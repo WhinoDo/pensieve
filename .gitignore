@@ -37,3 +37,8 @@ clients/desktop/.build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local-only AI agent overrides
+CLAUDE.local.md
+AGENTS.override.md
+.claude/settings.local.json
