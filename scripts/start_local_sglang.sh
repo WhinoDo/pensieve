@@ -1,0 +1,495 @@
+#!/usr/bin/env bash
+# Pensieve 本地 SGLang 双模型一键启动脚本（ROCm W7900D 48GB / NVIDIA CUDA / 12GB 轻量档 / Mock）
+# 用法：
+#   ./scripts/start_local_sglang.sh                     # 自动探测 ROCm / CUDA（<=16GB 显存自动切 local-12g）并拉起 :30001 + :30000 + :8095
+#   ./scripts/start_local_sglang.sh --profile local-12g # 显式启用 12GB 显卡轻量档位（Qwen3-0.6B + Qwen3-4B-FP8）
+#   ./scripts/start_local_sglang.sh --dry-run           # 仅打印探测结果与实际启动命令，不拉起进程
+#   ./scripts/start_local_sglang.sh --mock              # 无 GPU 演示模式（内置 MockThinkingEngine）
+# 常用环境变量：
+#   PENSIEVE_BIND_HOST=0.0.0.0                       # 监听地址（默认 127.0.0.1；跨机联调设 0.0.0.0）
+#   PENSIEVE_OFFLINE=1                               # 离线模式（默认 1；首次在线拉权重可设 0）
+#   PENSIEVE_MAIN_MODEL=...                          # 主模型 ID 或本地目录路径
+#   PENSIEVE_DECISION_MODEL=...                      # 决策模型 ID 或本地目录路径
+#   PENSIEVE_MAIN_SERVED_NAME=...                    # 可选：主模型对外名称（传本地路径时建议设为 Qwen/Qwen3-4B-FP8）
+#   PENSIEVE_DECISION_SERVED_NAME=...                # 可选：决策模型对外名称（传本地路径时建议设为 Qwen/Qwen3-0.6B）
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG_DIR="${PENSIEVE_LOG_DIR:-$ROOT_DIR/data/sglang-logs}"
+DRY_RUN=0
+MOCK_MODE="${PENSIEVE_THINKING_MOCK:-0}"
+PROFILE="${PENSIEVE_PROFILE:-auto}"
+
+while (( $# > 0 )); do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --mock)
+      MOCK_MODE=1
+      shift
+      ;;
+    --profile)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        echo "错误：--profile 需要指定档位名称（auto | local-12g | competition）" >&2
+        exit 2
+      fi
+      PROFILE="$2"
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE="${1#--profile=}"
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,14p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "未知参数：$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$PROFILE" in
+  auto|local-12g|competition) ;;
+  *)
+    echo "未知档位：$PROFILE（可选：auto | local-12g | competition）" >&2
+    exit 2
+    ;;
+esac
+
+# 默认开启断网离线模式（赛事评审环境无公网）；若需在线拉权重可显式传 PENSIEVE_OFFLINE=0
+export PENSIEVE_OFFLINE="${PENSIEVE_OFFLINE:-1}"
+if [[ "$PENSIEVE_OFFLINE" == "1" ]]; then
+  export HF_HUB_OFFLINE=1
+  export TRANSFORMERS_OFFLINE=1
+  export SGLANG_DISABLE_USAGE_STATS=1
+fi
+
+PYTHON_BIN="${PENSIEVE_PYTHON:-$ROOT_DIR/.venv/bin/python}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3 || command -v python)"
+fi
+SGLANG_PYTHON="${PENSIEVE_SGLANG_PYTHON:-$PYTHON_BIN}"
+
+BIND_HOST="${PENSIEVE_BIND_HOST:-127.0.0.1}"
+if [[ "$BIND_HOST" == "0.0.0.0" || "$BIND_HOST" == "::" ]]; then
+  PROBE_HOST="127.0.0.1"
+else
+  PROBE_HOST="$BIND_HOST"
+fi
+
+MAIN_PORT="${PENSIEVE_MAIN_PORT:-30000}"
+DECISION_PORT="${PENSIEVE_DECISION_PORT:-30001}"
+APP_PORT="${PENSIEVE_APP_PORT:-8095}"
+DECISION_MODEL="${PENSIEVE_DECISION_MODEL:-Qwen/Qwen3-0.6B}"
+
+detect_gpu_backend() {
+  if [[ -n "${PENSIEVE_GPU_BACKEND:-}" ]]; then
+    echo "$PENSIEVE_GPU_BACKEND"
+    return
+  fi
+  if command -v rocm-smi >/dev/null 2>&1 || command -v rocminfo >/dev/null 2>&1 || [[ -e /dev/kfd ]]; then
+    echo "rocm"
+    return
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    echo "cuda"
+    return
+  fi
+  echo "cpu"
+}
+
+detect_avail_ram_gb() {
+  if [[ -n "${PENSIEVE_AVAIL_RAM_GB:-}" ]]; then
+    echo "$PENSIEVE_AVAIL_RAM_GB"
+    return
+  fi
+  if command -v free >/dev/null 2>&1; then
+    free -g | awk '/^Mem:/ {print ($7 != "" ? $7 : $4)}'
+    return
+  fi
+  if command -v sysctl >/dev/null 2>&1; then
+    local bytes
+    bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    echo $(( bytes / 1024 / 1024 / 1024 ))
+    return
+  fi
+  echo 32
+}
+
+detect_cuda_vram_gb() {
+  if [[ -n "${PENSIEVE_GPU_VRAM_GB:-}" ]]; then
+    echo "$PENSIEVE_GPU_VRAM_GB"
+    return
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local mib
+    mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9')"
+    if [[ -n "$mib" ]]; then
+      echo $(( mib / 1024 ))
+      return
+    fi
+  fi
+  echo 48
+}
+
+GPU_BACKEND="$(detect_gpu_backend)"
+AVAIL_RAM_GB="$(detect_avail_ram_gb)"
+CUDA_VRAM_GB="$(detect_cuda_vram_gb)"
+
+# 判断是否命中 12GB 本地平替档位或 Qwen3 主模型兼容模式（正式比赛 48GB W7900D 与大显存 CUDA 保持零退化）
+LOCAL_12G_PROFILE=0
+if [[ "$PROFILE" == "local-12g" ]]; then
+  LOCAL_12G_PROFILE=1
+elif [[ "$PROFILE" == "auto" && "$GPU_BACKEND" == "cuda" ]] && (( CUDA_VRAM_GB <= 16 )); then
+  LOCAL_12G_PROFILE=1
+fi
+
+if [[ -n "${PENSIEVE_MAIN_MODEL:-}" ]]; then
+  MAIN_MODEL="$PENSIEVE_MAIN_MODEL"
+elif (( LOCAL_12G_PROFILE == 1 )); then
+  MAIN_MODEL="Qwen/Qwen3-4B-FP8"
+else
+  MAIN_MODEL="Qwen4-35B-A3B"
+fi
+
+MAIN_SERVED_NAME="${PENSIEVE_MAIN_SERVED_NAME:-$MAIN_MODEL}"
+DECISION_SERVED_NAME="${PENSIEVE_DECISION_SERVED_NAME:-$DECISION_MODEL}"
+
+MAIN_MODEL_LOWER="$(printf '%s' "$MAIN_MODEL" | tr '[:upper:]' '[:lower:]')"
+MAIN_SERVED_LOWER="$(printf '%s' "$MAIN_SERVED_NAME" | tr '[:upper:]' '[:lower:]')"
+IS_QWEN3_MAIN=0
+if [[ ( "$MAIN_MODEL_LOWER" == *qwen3* || "$MAIN_SERVED_LOWER" == *qwen3* ) && "$MAIN_MODEL_LOWER" != *qwen4* && "$MAIN_SERVED_LOWER" != *qwen4* ]]; then
+  IS_QWEN3_MAIN=1
+fi
+
+USE_QWEN3_COMPAT=0
+if (( LOCAL_12G_PROFILE == 1 || IS_QWEN3_MAIN == 1 )); then
+  USE_QWEN3_COMPAT=1
+fi
+
+if (( LOCAL_12G_PROFILE == 1 )); then
+  EFFECTIVE_PROFILE="local-12g"
+elif (( IS_QWEN3_MAIN == 1 )); then
+  EFFECTIVE_PROFILE="qwen3-compat"
+elif [[ "$GPU_BACKEND" == "rocm" ]]; then
+  EFFECTIVE_PROFILE="rocm-w7900d"
+elif [[ "$GPU_BACKEND" == "cuda" ]]; then
+  EFFECTIVE_PROFILE="cuda-qwen4"
+else
+  EFFECTIVE_PROFILE="cpu"
+fi
+
+# 若系统无 /usr/local/cuda/bin/nvcc，自动探测 SGLang 虚拟环境内置的 nvidia/cu* (如 nvidia-cuda-nvcc)，供 SGLang JIT 算子使用
+detect_bundled_cuda_home() {
+  local py_bin="$1"
+  if [[ -z "$py_bin" || ! -x "$py_bin" ]]; then
+    return
+  fi
+  local venv_root
+  venv_root="$(cd "$(dirname "$py_bin")/.." 2>/dev/null && pwd || true)"
+  [[ -n "$venv_root" ]] || return
+  local cand
+  for cand in "$venv_root"/lib/python*/site-packages/nvidia/cu* "$venv_root"/lib/python*/site-packages/nvidia/cuda_nvcc; do
+    if [[ -x "$cand/bin/nvcc" ]]; then
+      echo "$cand"
+      return
+    fi
+  done
+}
+
+USED_BUNDLED_CUDA=0
+if [[ "$GPU_BACKEND" == "cuda" ]]; then
+  if [[ -z "${CUDA_HOME:-}" || ! -x "${CUDA_HOME}/bin/nvcc" ]]; then
+    if [[ -x "/usr/local/cuda/bin/nvcc" ]]; then
+      export CUDA_HOME="/usr/local/cuda"
+    else
+      BUNDLED_CUDA_HOME="$(detect_bundled_cuda_home "$SGLANG_PYTHON")"
+      if [[ -n "$BUNDLED_CUDA_HOME" ]]; then
+        USED_BUNDLED_CUDA=1
+        if [[ -d "$BUNDLED_CUDA_HOME/lib" && ! -e "$BUNDLED_CUDA_HOME/lib64" ]]; then
+          ln -s lib "$BUNDLED_CUDA_HOME/lib64" 2>/dev/null || true
+        fi
+        if [[ -d "$BUNDLED_CUDA_HOME/lib" && ! -e "$BUNDLED_CUDA_HOME/lib/libcudart.so" ]]; then
+          _cudart_target="$(ls "$BUNDLED_CUDA_HOME/lib"/libcudart.so.* 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$_cudart_target" ]]; then
+            ln -s "$(basename "$_cudart_target")" "$BUNDLED_CUDA_HOME/lib/libcudart.so" 2>/dev/null || true
+          fi
+        fi
+        export CUDA_HOME="$BUNDLED_CUDA_HOME"
+        export PATH="$CUDA_HOME/bin:$PATH"
+        if [[ -d "$CUDA_HOME/lib" ]]; then
+          export LD_LIBRARY_PATH="$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+      fi
+    fi
+  fi
+fi
+
+QWEN3_ATTN_BACKEND="${PENSIEVE_ATTENTION_BACKEND:-}"
+QWEN3_SAMPLING_BACKEND="${PENSIEVE_SAMPLING_BACKEND:-}"
+if (( USE_QWEN3_COMPAT == 1 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
+  # 无系统 CUDA Toolkit 或仅依赖虚拟环境内置 CUDA 13.5 时，使用 triton + pytorch 采样跳过 flashinfer 的 CCCL 头文件版本冲突
+  if (( USED_BUNDLED_CUDA == 1 )) || ( ! command -v nvcc >/dev/null 2>&1 && [[ ! -x "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" ]] ); then
+    if [[ -z "$QWEN3_ATTN_BACKEND" ]]; then
+      QWEN3_ATTN_BACKEND="triton"
+    fi
+    if [[ -z "$QWEN3_SAMPLING_BACKEND" ]]; then
+      QWEN3_SAMPLING_BACKEND="pytorch"
+    fi
+  fi
+fi
+
+# 1) 构造 :30001 决策网关模型启动命令（严禁启用 --enable-mis / --dllm-algorithm / 自定义 chat template）
+DECISION_CMD=(
+  "$SGLANG_PYTHON" -m sglang.launch_server
+  --model-path "$DECISION_MODEL"
+  --host "$BIND_HOST"
+  --port "$DECISION_PORT"
+  --tp 1
+  --context-length 8192
+)
+if [[ -n "${PENSIEVE_DECISION_SERVED_NAME:-}" ]]; then
+  DECISION_CMD+=(--served-model-name "$PENSIEVE_DECISION_SERVED_NAME")
+fi
+if (( USE_QWEN3_COMPAT == 1 )) && [[ -n "$QWEN3_ATTN_BACKEND" ]]; then
+  DECISION_CMD+=(--attention-backend "$QWEN3_ATTN_BACKEND")
+fi
+if (( USE_QWEN3_COMPAT == 1 )) && [[ -n "$QWEN3_SAMPLING_BACKEND" ]]; then
+  DECISION_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
+fi
+if (( USE_QWEN3_COMPAT == 1 )); then
+  DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.15}")
+elif [[ "$GPU_BACKEND" == "rocm" ]]; then
+  DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.08}")
+else
+  DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.10}")
+fi
+
+# 2) 构造 :30000 主生成模型启动命令（按 12GB/Qwen3 平替、ROCm W7900D 48GB、大显存 CUDA 自动调优）
+MAIN_CMD=(
+  "$SGLANG_PYTHON" -m sglang.launch_server
+  --model-path "$MAIN_MODEL"
+  --host "$BIND_HOST"
+  --port "$MAIN_PORT"
+  --tp 1
+  --max-running-requests 8
+)
+if [[ -n "${PENSIEVE_MAIN_SERVED_NAME:-}" ]]; then
+  MAIN_CMD+=(--served-model-name "$PENSIEVE_MAIN_SERVED_NAME")
+fi
+
+if (( USE_QWEN3_COMPAT == 1 )); then
+  # 12GB 本地平替或 Qwen3 主模型：严禁附加 Qwen4 专属参数（qsa-indexer / NEXTN / EAGLE / PLE offload）
+  MAIN_CMD+=(
+    --reasoning-parser qwen3
+    --context-length "${PENSIEVE_MAIN_CONTEXT_LENGTH:-16384}"
+    --mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.65}"
+  )
+  if [[ -n "$QWEN3_ATTN_BACKEND" ]]; then
+    MAIN_CMD+=(--attention-backend "$QWEN3_ATTN_BACKEND")
+  fi
+  if [[ -n "$QWEN3_SAMPLING_BACKEND" ]]; then
+    MAIN_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
+  fi
+elif [[ "$GPU_BACKEND" == "rocm" ]]; then
+  # AMD Radeon PRO W7900D (48GB)：去掉 --qsa-indexer-dtype 与 flashinfer，采用 EAGLE 投机解码
+  MAIN_CMD+=(
+    --speculative-algorithm EAGLE
+    --speculative-num-steps 3
+    --speculative-eagle-topk 1
+    --speculative-num-draft-tokens 4
+    --mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.74}"
+  )
+  if [[ -n "${PENSIEVE_MAIN_CONTEXT_LENGTH:-}" ]]; then
+    MAIN_CMD+=(--context-length "$PENSIEVE_MAIN_CONTEXT_LENGTH")
+  elif [[ "$MAIN_MODEL" == *FP8* || "$MAIN_MODEL" == *fp8* ]]; then
+    MAIN_CMD+=(--context-length 16384)
+  fi
+elif [[ "$GPU_BACKEND" == "cuda" ]]; then
+  SPEC_ALGO="${PENSIEVE_CUDA_SPEC_ALGO:-NEXTN}"
+  MAIN_CMD+=(
+    --qsa-indexer-dtype fp8_e4m3
+    --attention-backend flashinfer
+    --speculative-algorithm "$SPEC_ALGO"
+    --mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.78}"
+  )
+  if (( CUDA_VRAM_GB > 96 )); then
+    MAIN_CMD+=(--no-ple-offload-embedding)
+  fi
+fi
+
+# Host RAM < 36GB 时仅对 Qwen4 启用 PLE 文件映射保护（常驻 ~8GB，避免 OOM）；Qwen3 / local-12g 严禁附加
+SKIP_PLE_OFFLOAD=0
+if (( USE_QWEN3_COMPAT == 1 )); then
+  SKIP_PLE_OFFLOAD=1
+elif [[ "$GPU_BACKEND" == "cuda" ]] && (( CUDA_VRAM_GB > 96 )); then
+  SKIP_PLE_OFFLOAD=1
+fi
+if (( AVAIL_RAM_GB < 36 )) && [[ "$GPU_BACKEND" != "cpu" ]] && (( SKIP_PLE_OFFLOAD == 0 )); then
+  MAIN_CMD+=(--ple-offload-backend file)
+fi
+
+# 自动发现可选的本地 CPU INT8 ONNX 中文向量模型（0 显存占用，不存在时静默回退词法检索）
+if [[ -z "${PENSIEVE_EMBEDDING_MODEL_PATH:-}" ]]; then
+  for _emb_dir in \
+    "$ROOT_DIR/data/models/bge-small-zh-v1.5-onnx" \
+    "$HOME/models/pensieve-sglang/bge-small-zh-v1.5-onnx"; do
+    if [[ -f "$_emb_dir/tokenizer.json" ]] && { [[ -f "$_emb_dir/model_quantized.onnx" ]] || [[ -f "$_emb_dir/model.onnx" ]]; }; then
+      export PENSIEVE_EMBEDDING_MODEL_PATH="$_emb_dir"
+      break
+    fi
+  done
+fi
+
+# 3) 构造 :8095 Pensieve 服务命令
+APP_CMD=(
+  "$PYTHON_BIN" -m uvicorn server.main:app
+  --host "$BIND_HOST"
+  --port "$APP_PORT"
+)
+
+echo "============================================================"
+echo "Pensieve × SGLang 本地离线思考图谱启动器"
+echo "  运行档位      : $EFFECTIVE_PROFILE (请求=${PROFILE})"
+echo "  GPU 后端      : $GPU_BACKEND"
+if [[ "$GPU_BACKEND" == "cuda" ]]; then
+  echo "  CUDA 显存     : ${CUDA_VRAM_GB} GB"
+fi
+echo "  主机可用内存  : ${AVAIL_RAM_GB} GB"
+echo "  绑定地址      : $BIND_HOST"
+echo "  离线模式      : $PENSIEVE_OFFLINE (Mock=$MOCK_MODE)"
+echo "  决策模型      : $DECISION_SERVED_NAME -> ${BIND_HOST}:$DECISION_PORT"
+echo "  主生成模型    : $MAIN_SERVED_NAME -> ${BIND_HOST}:$MAIN_PORT"
+echo "  Pensieve 服务 : http://${BIND_HOST}:$APP_PORT"
+echo "============================================================"
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  if [[ "$MOCK_MODE" == "1" ]]; then
+    echo "[DRY-RUN] Mock 模式：跳过 SGLang GPU 服务，仅启动 Pensieve（PENSIEVE_THINKING_MOCK=1）"
+  else
+    printf "[DRY-RUN] DECISION_CMD: "
+    printf "%q " "${DECISION_CMD[@]}"
+    echo ""
+    printf "[DRY-RUN] MAIN_CMD:     "
+    printf "%q " "${MAIN_CMD[@]}"
+    echo ""
+  fi
+  printf "[DRY-RUN] APP_CMD:      "
+  printf "%q " "${APP_CMD[@]}"
+  echo ""
+  exit 0
+fi
+
+mkdir -p "$LOG_DIR"
+PIDS=()
+
+cleanup() {
+  echo ""
+  echo "正在停止 Pensieve 与 SGLang 进程…"
+  for pid in "${PIDS[@]:-}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+wait_http() {
+  local name="$1"
+  local url="$2"
+  local timeout_sec="$3"
+  local watch_pid="${4:-}"
+  local log_file="${5:-}"
+  local elapsed=0
+  while (( elapsed < timeout_sec )); do
+    if [[ -n "$watch_pid" ]] && ! kill -0 "$watch_pid" 2>/dev/null; then
+      echo "✗ ${name} 进程提前退出（PID=${watch_pid}）" >&2
+      if [[ -n "$log_file" && -f "$log_file" ]]; then
+        echo "--- 最近日志：${log_file} ---" >&2
+        tail -n 40 "$log_file" >&2 || true
+      fi
+      return 1
+    fi
+    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+      echo "✓ ${name} 已就绪：${url}"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  echo "✗ ${name} 启动超时（>${timeout_sec}s）：${url}" >&2
+  if [[ -n "$log_file" && -f "$log_file" ]]; then
+    echo "--- 最近日志：${log_file} ---" >&2
+    tail -n 40 "$log_file" >&2 || true
+  fi
+  return 1
+}
+
+if [[ "$MOCK_MODE" != "1" ]]; then
+  if [[ "$GPU_BACKEND" == "cpu" ]]; then
+    echo "未检测到 ROCm 或 CUDA GPU；如需无卡演示请使用 --mock 参数。" >&2
+    exit 1
+  fi
+
+  # 12GB/Qwen3 档位按当前 SGLang 版本自动限制 CUDA Graph 解码 batch 上限（兼容 1.0 的 --cuda-graph-max-bs-decode 与旧版 --cuda-graph-max-bs）
+  if (( USE_QWEN3_COMPAT == 1 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
+    _sglang_help="$("$SGLANG_PYTHON" -m sglang.launch_server --help 2>&1 || true)"
+    if printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs-decode'; then
+      DECISION_CMD+=(--cuda-graph-max-bs-decode 8)
+      MAIN_CMD+=(--cuda-graph-max-bs-decode 8)
+    elif printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs '; then
+      DECISION_CMD+=(--cuda-graph-max-bs 8)
+      MAIN_CMD+=(--cuda-graph-max-bs 8)
+    fi
+  fi
+
+  echo "[1/3] 启动 SGLang 决策网关 (${BIND_HOST}:$DECISION_PORT)…"
+  "${DECISION_CMD[@]}" >"$LOG_DIR/sglang-decision.log" 2>&1 &
+  DECISION_PID="$!"
+  PIDS+=("$DECISION_PID")
+  wait_http "决策网关 ${DECISION_SERVED_NAME}" "http://${PROBE_HOST}:${DECISION_PORT}/health" 180 "$DECISION_PID" "$LOG_DIR/sglang-decision.log"
+
+  echo "  -> 执行 /v1/decisions 零输出健康自检…"
+  curl -fsS --max-time 5 -X POST "http://${PROBE_HOST}:${DECISION_PORT}/v1/decisions" \
+    -H "content-type: application/json" \
+    -d "{\"model\":\"${DECISION_SERVED_NAME}\",\"input\":\"ping\",\"questions\":[{\"id\":\"ok\",\"type\":\"yes_no\",\"question\":\"ready?\"}]}" \
+    >/dev/null && echo "  ✓ /v1/decisions 自检通过"
+
+  echo "[2/3] 启动 SGLang 主生成引擎 (${BIND_HOST}:$MAIN_PORT)…"
+  "${MAIN_CMD[@]}" >"$LOG_DIR/sglang-main.log" 2>&1 &
+  MAIN_PID="$!"
+  PIDS+=("$MAIN_PID")
+  wait_http "主生成引擎 ${MAIN_SERVED_NAME}" "http://${PROBE_HOST}:${MAIN_PORT}/health" 300 "$MAIN_PID" "$LOG_DIR/sglang-main.log"
+else
+  echo "[1-2/3] 已启用 Mock 模式（PENSIEVE_THINKING_MOCK=1），跳过 SGLang GPU 进程。"
+fi
+
+echo "[3/3] 启动 Pensieve 服务端 (${BIND_HOST}:$APP_PORT)…"
+export PENSIEVE_LLM_BASE_URL="http://${PROBE_HOST}:${MAIN_PORT}/v1"
+export PENSIEVE_LLM_MODEL="$MAIN_SERVED_NAME"
+export PENSIEVE_LLM_API_KEY="${PENSIEVE_LLM_API_KEY:-EMPTY}"
+export PENSIEVE_DECISION_BASE_URL="http://${PROBE_HOST}:${DECISION_PORT}"
+export PENSIEVE_DECISION_MODEL="$DECISION_SERVED_NAME"
+export PENSIEVE_FRONTEND_DIST="${PENSIEVE_FRONTEND_DIST:-$ROOT_DIR/frontend/dist}"
+export PENSIEVE_THINKING_MOCK="$MOCK_MODE"
+export PENSIEVE_AUTH_PASSWORD="${PENSIEVE_AUTH_PASSWORD:-pensieve-demo}"
+
+cd "$ROOT_DIR"
+"${APP_CMD[@]}" >"$LOG_DIR/pensieve-server.log" 2>&1 &
+APP_PID="$!"
+PIDS+=("$APP_PID")
+wait_http "Pensieve API" "http://${PROBE_HOST}:${APP_PORT}/api/health" 45 "$APP_PID" "$LOG_DIR/pensieve-server.log"
+
+echo ""
+echo "全部服务已就绪，访问：http://${PROBE_HOST}:${APP_PORT}/write"
+if [[ "$BIND_HOST" == "0.0.0.0" ]]; then
+  echo "已开启跨机监听（0.0.0.0）：可通过本机局域网 / Tailscale IP 访问 :${DECISION_PORT} / :${MAIN_PORT} / :${APP_PORT}"
+fi
+echo "默认演示密码：${PENSIEVE_AUTH_PASSWORD}（按 Ctrl+C 一键停止全部进程）"
+wait "$APP_PID"

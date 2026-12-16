@@ -1,0 +1,39 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+/dist/
+/build/
+
+# Node / Frontend / Desktop
+node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+frontend/e2e/.auth/
+e2e/.auth/
+clients/desktop/release/
+clients/desktop/resources/
+clients/desktop/.build/
+
+# Local data, secrets, databases & runtime logs
+/data/
+/baseline/
+/.local/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

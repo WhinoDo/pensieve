@@ -1,0 +1,1159 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Pensieve mobile sync contract (pensieve-mobile-sync/1)",
+    "version": "1.1.0",
+    "x-pensieve-status": "partial",
+    "x-pensieve-note": "The six read routes (capabilities, create snapshot, snapshot page, complete, changes, versioned details) are registered and appear in the generated production OpenAPI. The two operations write paths are registered as implemented and gated by capabilities features; only announced operation types execute. Revision 1.1.0 adds one more read-only route, GET /api/mobile-sync/operations/{op_id}/processing, which reports the processing state of a known capture operation; it adds no write path and changes no existing route.",
+    "x-pensieve-revision": "1.1.0 (2026-10-23, LAYA-188 T19 processing status): adds the read-only GET /api/mobile-sync/operations/{op_id}/processing route and the CaptureProcessingStatusResponse component. The response has exactly six fields (contract_version, epoch, op_id, request_hash, status, processing); status is one of available/unavailable/source_invalidated/entity_deleted, and only available carries a processing projection. processing reuses the frozen judgment-v1 ProcessingResponse through a real $ref (no loose copy). This is an additive read-only surface: no existing path, schema, feature, limit or operation status shape changed, so contract_version stays pensieve-mobile-sync/1 and the implemented capabilities surface is untouched. A strict 1.0.1 consumer is unaffected because it never calls the new route; any future semantics change on an implemented surface still follows the normal version-upgrade rule. 1.0.1 (2026-10-17, LAYA-23 T14 read-side completion; correction after the independent bccc4d4 review): adds SnapshotCompleteResponse.catch_up_cursor, tightens ChangesPage.next_cursor to a non-empty string, adds JudgmentAnswerProjection (and the real candidate state invalidated), adds the nine-class EntityDetail values, defines out-of-line projection_hash, and adds ChangeRecord.projection_hash so an omitted projection stays verifiable. JudgmentCaseDetail is a real $ref to the frozen judgment-v1 document (offline referencing.Registry, no network); JudgmentAnswerDetail reuses AnswerRequest.answer unchanged; active diary/draft/candidate bodies and answers require a fixed-version detail_ref, and invalidated answers must not publish one. Only planned, never-registered read-side paths changed, so contract_version stays pensieve-mobile-sync/1 and the implemented capabilities surface is untouched. A strict 1.0.0 consumer rejects the new required fields: every fixture and consumer must take this revision in the same batch. This is not a compatibility promise for a released client; any future semantics change on an implemented surface still follows the normal version-upgrade rule."
+  },
+  "paths": {
+    "/api/mobile-sync/capabilities": {
+      "get": {
+        "operationId": "mobileSyncCapabilities",
+        "x-pensieve-status": "implemented",
+        "summary": "Contract version, server/owner identity, epoch, limits and supported operations.",
+        "responses": {
+          "200": { "description": "Capabilities", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CapabilitiesResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/snapshots": {
+      "post": {
+        "operationId": "mobileSyncCreateSnapshot",
+        "x-pensieve-status": "implemented",
+        "summary": "Create a consistent initial snapshot; returns the first page.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SnapshotCreateRequest" } } } },
+        "responses": {
+          "201": { "description": "Snapshot created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SnapshotCreateResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "409": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/snapshots/{snapshot_id}": {
+      "get": {
+        "operationId": "mobileSyncReadSnapshotPage",
+        "x-pensieve-status": "implemented",
+        "summary": "Read one page of a fixed snapshot copy; cursor is opaque and server-assigned.",
+        "parameters": [
+          { "name": "snapshot_id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Snapshot page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SnapshotPage" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "410": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/snapshots/{snapshot_id}/complete": {
+      "post": {
+        "operationId": "mobileSyncCompleteSnapshot",
+        "x-pensieve-status": "implemented",
+        "summary": "Verify snapshot completeness; fixes catch_up_high_water H2 on first completion.",
+        "parameters": [
+          { "name": "snapshot_id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": { "description": "Snapshot completed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SnapshotCompleteResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "410": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/changes": {
+      "get": {
+        "operationId": "mobileSyncChanges",
+        "x-pensieve-status": "implemented",
+        "summary": "Incremental upsert/delete/invalidate changes from a committed cursor.",
+        "parameters": [
+          { "name": "cursor", "in": "query", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
+        ],
+        "responses": {
+          "200": { "description": "Changes page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangesPage" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "409": { "$ref": "#/components/responses/MobileSyncError" },
+          "410": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/details/{ref}": {
+      "get": {
+        "operationId": "mobileSyncDetailChunk",
+        "x-pensieve-status": "implemented",
+        "summary": "Read a versioned detail (long body/options/evidence) in chunks of at most 256 KiB.",
+        "description": "The chunk envelope is DetailChunk; after reconstruction its logical value must validate against the nine-class EntityDetail union keyed by DetailChunk.entity_type. A removed/never-registered detail is a 404/410 error, never a 200 with a null or empty successful body.",
+        "x-pensieve-detail-value-schema": "#/components/schemas/EntityDetail",
+        "parameters": [
+          { "name": "ref", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "name": "chunk", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Detail chunk", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DetailChunk" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "404": { "$ref": "#/components/responses/MobileSyncError" },
+          "410": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/operations": {
+      "post": {
+        "operationId": "mobileSyncOperations",
+        "x-pensieve-status": "implemented",
+        "summary": "Submit an operation envelope (operations maxItems 1); each item gets an atomic receipt.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationsRequest" } } } },
+        "responses": {
+          "200": { "description": "Per-operation results; operation-level failures use result.state and result.error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationsResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "409": { "$ref": "#/components/responses/MobileSyncError" },
+          "422": { "$ref": "#/components/responses/MobileSyncError" },
+          "429": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/operations/{op_id}": {
+      "get": {
+        "operationId": "mobileSyncOperationStatus",
+        "x-pensieve-status": "implemented",
+        "summary": "Read the stored result of an operation whose response may have been lost.",
+        "description": "Read-only lookup using the original operation's contract_version and epoch. The request epoch must match the current epoch before receipt lookup. A stored receipt belonging to another owner returns internal_error before its epoch is considered. A current-epoch request returns unknown for an absent or same-owner old-epoch receipt; unknown does not prove that the operation was never executed. Deleted and invalidated targets are reported as states in a 200 response. This read route remains available when operation write features are disabled. Version 1 does not emit expired.",
+        "parameters": [
+          { "name": "op_id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 8, "maxLength": 64 } },
+          { "name": "contract_version", "in": "query", "required": true, "description": "The contract_version from the original operation envelope.", "schema": { "type": "string", "const": "pensieve-mobile-sync/1", "minLength": 1 } },
+          { "name": "epoch", "in": "query", "required": true, "description": "The epoch from the original operation envelope; do not replace it with a refreshed epoch when recovering that operation.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": { "description": "Operation status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationStatusResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "409": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    },
+    "/api/mobile-sync/operations/{op_id}/processing": {
+      "get": {
+        "operationId": "mobileSyncCaptureProcessingStatus",
+        "x-pensieve-status": "implemented",
+        "summary": "Read the processing state of a known capture operation.",
+        "description": "Independent read-only sub-resource; it does not change the operation status response and never re-executes the operation. The request must carry the original operation's contract_version and epoch plus the original request_hash. The epoch must match the current epoch before the receipt is read. A known same-epoch receipt whose stored request_hash differs from the request_hash is rejected with invalid_request; an unknown operation, a non-capture operation, a rejected or conflicted operation and a same-owner old-epoch receipt all return unavailable with no processing projection. A deleted or invalidated target returns entity_deleted or source_invalidated and never returns a run. Corrupted, missing, foreign-owner or mismatched proofs fail closed as internal_error instead of degrading into a successful status. The response has exactly six fields; only available carries a processing projection, and that projection is the frozen judgment-v1 ProcessingResponse.",
+        "parameters": [
+          { "name": "op_id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 8, "maxLength": 64 } },
+          { "name": "contract_version", "in": "query", "required": true, "description": "The contract_version from the original operation envelope.", "schema": { "type": "string", "const": "pensieve-mobile-sync/1", "minLength": 1 } },
+          { "name": "epoch", "in": "query", "required": true, "description": "The epoch from the original operation envelope; do not replace it with a refreshed epoch when recovering that operation.", "schema": { "type": "string", "minLength": 1 } },
+          { "name": "request_hash", "in": "query", "required": true, "description": "The request_hash of the original operation envelope; it must equal the stored receipt hash of the same-epoch operation.", "schema": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Capture processing status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CaptureProcessingStatusResponse" } } } },
+          "400": { "$ref": "#/components/responses/MobileSyncError" },
+          "401": { "$ref": "#/components/responses/MobileSyncError" },
+          "409": { "$ref": "#/components/responses/MobileSyncError" },
+          "500": { "$ref": "#/components/responses/MobileSyncError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "MobileSyncError": {
+        "description": "Stable machine-readable error; retryable never depends on parsing the message text.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MobileSyncError" } } }
+      }
+    },
+    "schemas": {
+      "MobileSyncError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message", "retryable"],
+        "properties": {
+          "code": { "type": "string", "enum": ["auth_required", "epoch_changed", "version_conflict", "generation_stale", "entity_deleted", "source_invalidated", "operation_key_reused", "snapshot_expired", "cursor_expired", "change_group_too_large", "entity_detail_too_large", "body_too_large", "invalid_request", "rate_limited", "provider_unavailable", "internal_error"] },
+          "message": { "type": "string", "minLength": 1 },
+          "retryable": { "type": "boolean" },
+          "request_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "current_version": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] },
+          "current_generation": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }], "description": "Current date-slot generation when the failure is generation_stale; null otherwise." },
+          "current_state": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+        }
+      },
+      "EntityType": { "type": "string", "enum": ["diary", "draft", "revision", "judgment_case", "judgment_answer", "personal_item", "question", "candidate", "export_file"] },
+      "EntityRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "entity_id"],
+        "properties": {
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "entity_id": { "type": "string", "minLength": 1 }
+        }
+      },
+      "Tombstone": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Permanent minimal deletion proof (no body). entity_id is never reused; generation is the incarnation number of the logical slot (date generation for diary/draft, otherwise the entity generation).",
+        "required": ["entity_type", "entity_id", "entity_version", "generation", "diary_date", "committed_seq", "epoch"],
+        "properties": {
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "entity_id": { "type": "string", "minLength": 1 },
+          "entity_version": { "type": "integer", "minimum": 1, "description": "Version at deletion (the tombstone's current version)." },
+          "generation": { "type": "integer", "minimum": 1 },
+          "diary_date": { "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, { "type": "null" }] },
+          "committed_seq": { "type": "integer", "minimum": 1, "description": "Commit sequence of the deletion. Snapshot tombstones must satisfy committed_seq <= SnapshotPage.high_water: the snapshot is materialized at fixed H and later deletions propagate only via H->H2 changes. JSON Schema cannot compare the two fields, so consumers must enforce it; the fixture negative sample snapshot_tombstone_beyond_high_water (1050 > 1042) is schema-valid and must be rejected by that check." },
+          "epoch": { "type": "string", "minLength": 1 }
+        }
+      },
+      "AcceptedSpan": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end", "text", "suggestion_id"],
+        "properties": {
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "text": { "type": "string", "minLength": 1 },
+          "suggestion_id": { "type": "string", "minLength": 1 }
+        }
+      },
+      "EvidenceRange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end", "quote", "content_hash"],
+        "properties": {
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "quote": { "type": "string", "minLength": 1 },
+          "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      },
+      "SaveDraftPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body", "accepted_spans", "device_id"],
+        "properties": {
+          "body": { "type": "string", "minLength": 0, "maxLength": 50000 },
+          "accepted_spans": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/AcceptedSpan" } },
+          "device_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+        }
+      },
+      "CapturePayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body", "capture_mode", "accepted_spans"],
+        "properties": {
+          "body": { "type": "string", "minLength": 1, "maxLength": 50000 },
+          "capture_mode": { "type": "string", "enum": ["freeform", "template"] },
+          "accepted_spans": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/AcceptedSpan" } }
+        }
+      },
+      "JudgmentAnswerPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "question_id", "question_version", "options_version", "option_id", "free_text"],
+        "properties": {
+          "action": { "type": "string", "enum": ["select", "skip", "uncertain", "need_more_information", "clarify"] },
+          "question_id": { "type": "string", "minLength": 1 },
+          "question_version": { "type": "integer", "minimum": 1 },
+          "options_version": { "type": "integer", "minimum": 1 },
+          "option_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "free_text": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+        }
+      },
+      "JudgmentReviewPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "usage"],
+        "properties": {
+          "action": { "type": "string", "enum": ["approve", "reject", "revoke"] },
+          "usage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["assistance", "training"],
+            "properties": {
+              "assistance": { "type": "boolean" },
+              "training": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "QuestionAnswerPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "题目作答。action=answer 时 raw_response 必填且非空，保留旧路由 2000 字符上限与当前题目选项校验；skip/dismiss 不产生答案，raw_response 必须为 null（非 null 不得被静默丢弃）。question_version 是题目业务版本，与信封 expected_version（题目 outer entity_version）分别核对。",
+        "required": ["action", "raw_response", "question_version"],
+        "properties": {
+          "action": { "type": "string", "enum": ["answer", "skip", "dismiss"] },
+          "raw_response": {
+            "anyOf": [
+              { "type": "string", "minLength": 1, "maxLength": 2000 },
+              { "type": "null" }
+            ]
+          },
+          "question_version": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "CandidateReviewPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "候选审核。decision 与旧 HTTP action 的映射固定：accept→approve、reject→reject、needs_clarification→旧 skip（只改状态，不写审核事件）。correction 可选、可为 null，只允许 accept 携带非 null：按候选真实 kind 校验后写入更正题目/答案并作为正式条目 payload；其他 decision 携带非 null correction 会被拒绝，不能静默丢弃或塞进 reason。reason 沿用旧 note 语义（审核事件备注，nullable，≤500 字符）；needs_clarification 与旧 skip 一样不持久化 note。信封 expected_version 是候选 outer entity_version，0 不用于审核已有候选。",
+        "required": ["decision", "reason"],
+        "properties": {
+          "decision": { "type": "string", "enum": ["accept", "reject", "needs_clarification"] },
+          "reason": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 500 }, { "type": "null" }] },
+          "correction": { "anyOf": [{ "type": "object" }, { "type": "null" }] }
+        }
+      },
+      "ItemSupersedePayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "条目更正。payload 是旧条目真实 kind 的新业务对象（fact/preference/event/state/decision），按旧条目 kind 校验，不能用一个 statement 字符串代替 kind payload；display_text 可空（null 表示使用业务默认展示文本，非空时沿用旧接口 500 字符上限）；reason 是审核事件备注；supersedes_item_version 与信封 expected_version 都表示旧条目当前 item_version，必须相等并通过同一 CAS。成功回执指向新 personal_item，result_version 是新条目的 item_version。",
+        "required": ["payload", "display_text", "reason", "supersedes_item_version"],
+        "properties": {
+          "payload": { "type": "object" },
+          "display_text": { "anyOf": [{ "type": "string", "maxLength": 500 }, { "type": "null" }] },
+          "reason": { "type": "string", "minLength": 1 },
+          "supersedes_item_version": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "WithdrawPayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason"],
+        "properties": {
+          "reason": { "anyOf": [{ "type": "string", "maxLength": 500 }, { "type": "null" }] }
+        }
+      },
+      "DiaryPurgePayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "confirm"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["diary", "content_only"] },
+          "confirm": { "const": true }
+        }
+      },
+      "DatasetExportCreatePayload": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "在线导出创建，两个真实域必须显式声明：export_domain=personal 走旧 POST /api/datasets/exports 的个人快照导出，format 取 personal-jsonl|fact-qa-jsonl|decision-v2，membership_hash 必须为 null；export_domain=judgment 走判断训练包冻结预览，format 取 pensieve-judgment/1|decision-v2|agentjev，membership_hash 必须是服务端真实 preview 返回的 64 位十六进制键。两域共用 decision-v2 名称不能用来猜域。expected_eligibility_version 必填且允许 0（新库个人域），判断域沿真实 preview 资格版本（当前 1）；服务端按真实当次版本校验，不会静默改成当前版本。信封 expected_version 固定为 0，entity_id/client_entity_id 为 null。",
+        "required": ["export_domain", "format", "membership_hash", "expected_eligibility_version"],
+        "properties": {
+          "export_domain": { "type": "string", "enum": ["personal", "judgment"] },
+          "format": { "type": "string", "enum": ["personal-jsonl", "fact-qa-jsonl", "decision-v2", "pensieve-judgment/1", "agentjev"] },
+          "membership_hash": {
+            "anyOf": [
+              { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              { "type": "null" }
+            ]
+          },
+          "expected_eligibility_version": { "type": "integer", "minimum": 0 }
+        },
+        "allOf": [
+          { "if": { "properties": { "export_domain": { "const": "personal" } }, "required": ["export_domain"] }, "then": { "properties": { "format": { "enum": ["personal-jsonl", "fact-qa-jsonl", "decision-v2"] }, "membership_hash": { "type": "null" } } } },
+          { "if": { "properties": { "export_domain": { "const": "judgment" } }, "required": ["export_domain"] }, "then": { "properties": { "format": { "enum": ["pensieve-judgment/1", "decision-v2", "agentjev"] }, "membership_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } } }
+        ]
+      },
+      "Operation": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Operation envelope. payload is bound to type by allOf/if-then: exactly the payload schema of the declared type is accepted (a save_draft body can never be validated against diary_purge, or vice versa).",
+        "required": ["op_id", "type", "entity_id", "expected_version", "client_entity_id", "diary_date", "diary_generation", "payload", "depends_on"],
+        "properties": {
+          "op_id": { "type": "string", "minLength": 8, "maxLength": 64 },
+          "type": { "type": "string", "enum": ["save_draft", "capture", "judgment_answer", "judgment_review", "question_answer", "candidate_review", "item_supersede", "item_revoke", "diary_withdraw", "diary_purge", "dataset_export_create"] },
+          "entity_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }], "description": "Canonical server entity id. Null only for creation (expected_version=0); the server returns the mapping in receipt.entity_ref." },
+          "expected_version": { "type": "integer", "minimum": 0, "description": "0 means the entity must not exist yet; positive values are a CAS against the current version. Null is never accepted." },
+          "client_entity_id": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }], "description": "Client-generated stable id for offline creation: required for save_draft with expected_version=0 and null everywhere else (including dataset_export_create, which is online-only and has no client->server id mapping)." },
+          "diary_date": { "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, { "type": "null" }], "description": "Date slot for save_draft creation (expected_version=0). Must be null for save_draft updates and for every operation that is not save_draft." },
+          "diary_generation": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }], "description": "For save_draft creation: must equal current date-slot generation + 1; any other value is rejected with generation_stale. Must be null for save_draft updates and for every operation that is not save_draft." },
+          "payload": { "type": "object" },
+          "depends_on": { "type": "array", "maxItems": 8, "items": { "type": "string", "minLength": 8, "maxLength": 64 } }
+        },
+        "allOf": [
+          { "if": { "properties": { "type": { "const": "save_draft" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/SaveDraftPayload" } } } },
+          { "if": { "properties": { "type": { "const": "capture" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/CapturePayload" } } } },
+          { "if": { "properties": { "type": { "const": "judgment_answer" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/JudgmentAnswerPayload" } } } },
+          { "if": { "properties": { "type": { "const": "judgment_review" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/JudgmentReviewPayload" } } } },
+          { "if": { "properties": { "type": { "const": "question_answer" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/QuestionAnswerPayload" } } } },
+          { "if": { "properties": { "type": { "const": "candidate_review" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/CandidateReviewPayload" } } } },
+          { "if": { "properties": { "type": { "const": "item_supersede" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/ItemSupersedePayload" } } } },
+          { "if": { "properties": { "type": { "const": "item_revoke" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/WithdrawPayload" } } } },
+          { "if": { "properties": { "type": { "const": "diary_withdraw" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/WithdrawPayload" } } } },
+          { "if": { "properties": { "type": { "const": "diary_purge" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/DiaryPurgePayload" } } } },
+          { "if": { "properties": { "type": { "const": "dataset_export_create" } }, "required": ["type"] }, "then": { "properties": { "payload": { "$ref": "#/components/schemas/DatasetExportCreatePayload" } } } },
+          { "if": { "properties": { "type": { "const": "dataset_export_create" } }, "required": ["type"] }, "then": { "properties": { "expected_version": { "const": 0 } } } },
+          { "if": { "properties": { "expected_version": { "const": 0 } }, "required": ["expected_version"] }, "then": { "properties": { "entity_id": { "type": "null" } } } },
+          { "if": { "properties": { "expected_version": { "not": { "const": 0 } } }, "required": ["expected_version"] }, "then": { "properties": { "entity_id": { "type": "string", "minLength": 1 }, "client_entity_id": { "type": "null" } } } },
+          { "if": { "properties": { "type": { "const": "save_draft" }, "expected_version": { "const": 0 } }, "required": ["type", "expected_version"] }, "then": { "properties": { "client_entity_id": { "type": "string", "minLength": 1, "maxLength": 64 }, "diary_date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, "diary_generation": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "type": { "const": "save_draft" }, "expected_version": { "not": { "const": 0 } } }, "required": ["type", "expected_version"] }, "then": { "properties": { "diary_date": { "type": "null" }, "diary_generation": { "type": "null" } } } },
+          { "if": { "properties": { "type": { "not": { "const": "save_draft" } }, "expected_version": { "const": 0 } }, "required": ["type", "expected_version"] }, "then": { "properties": { "client_entity_id": { "type": "null" } } } },
+          { "if": { "properties": { "type": { "not": { "const": "save_draft" } } }, "required": ["type"] }, "then": { "properties": { "diary_date": { "type": "null" }, "diary_generation": { "type": "null" } } } }
+        ]
+      },
+      "RequestSample": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Complete request sample for read-only endpoints: method plus path and query (body when the endpoint takes one). Fixtures are complete only when a case carries both the request and the response side.",
+        "required": ["method", "path"],
+        "properties": {
+          "method": { "type": "string", "enum": ["GET", "POST"] },
+          "path": { "type": "string", "minLength": 1 },
+          "query": { "type": "object" },
+          "body": { "type": "object" }
+        }
+      },
+      "OperationsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_version", "epoch", "operations"],
+        "properties": {
+          "contract_version": { "const": "pensieve-mobile-sync/1" },
+          "epoch": { "type": "string", "minLength": 1 },
+          "operations": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/components/schemas/Operation" } }
+        }
+      },
+      "OperationReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Body-less commit proof. applied=true means this op executed a write and was committed; applied=false means the receipt is a tombstone/dedupe proof (the target was already deleted, or the client_entity_id ensure was already satisfied by another op).",
+        "required": ["op_id", "request_hash", "applied", "result_version", "committed_seq", "revision_id", "run_id", "entity_ref", "entity_generation", "client_entity_id", "deleted"],
+        "properties": {
+          "op_id": { "type": "string", "minLength": 8, "maxLength": 64 },
+          "request_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "applied": { "type": "boolean" },
+          "result_version": { "type": "integer", "minimum": 1 },
+          "committed_seq": { "type": "integer", "minimum": 0 },
+          "revision_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "run_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "entity_ref": { "$ref": "#/components/schemas/EntityRef" },
+          "entity_generation": { "type": "integer", "minimum": 1, "description": "Canonical generation of the target slot after this operation (date generation for diary/draft)." },
+          "client_entity_id": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }], "description": "Echo of the create op's client_entity_id; the permanent client->server id mapping key." },
+          "deleted": { "type": "boolean", "description": "True when the target is currently deleted; the receipt stays body-less and the op is never re-executed." }
+        }
+      },
+      "OperationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["op_id", "state", "receipt", "error"],
+        "properties": {
+          "op_id": { "type": "string", "minLength": 8, "maxLength": 64 },
+          "state": { "type": "string", "enum": ["applied", "conflict", "deleted", "invalidated", "rejected"] },
+          "receipt": { "anyOf": [{ "$ref": "#/components/schemas/OperationReceipt" }, { "type": "null" }] },
+          "error": { "anyOf": [{ "$ref": "#/components/schemas/MobileSyncError" }, { "type": "null" }] }
+        }
+      },
+      "OperationsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_version", "epoch", "results"],
+        "properties": {
+          "contract_version": { "const": "pensieve-mobile-sync/1" },
+          "epoch": { "type": "string", "minLength": 1 },
+          "results": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/components/schemas/OperationResult" } }
+        }
+      },
+      "OperationStatusResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["op_id", "state", "receipt", "error"],
+        "properties": {
+          "op_id": { "type": "string", "minLength": 8, "maxLength": 64 },
+          "state": { "type": "string", "enum": ["applied", "conflict", "deleted", "invalidated", "rejected", "unknown", "expired"] },
+          "receipt": { "anyOf": [{ "$ref": "#/components/schemas/OperationReceipt" }, { "type": "null" }] },
+          "error": { "anyOf": [{ "$ref": "#/components/schemas/MobileSyncError" }, { "type": "null" }] }
+        }
+      },
+      "CaptureProcessingStatusResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_version", "epoch", "op_id", "request_hash", "status", "processing"],
+        "properties": {
+          "contract_version": { "const": "pensieve-mobile-sync/1", "title": "Contract Version", "type": "string" },
+          "epoch": { "minLength": 1, "title": "Epoch", "type": "string" },
+          "op_id": { "maxLength": 64, "minLength": 8, "title": "Op Id", "type": "string" },
+          "request_hash": { "pattern": "^[0-9a-f]{64}$", "title": "Request Hash", "type": "string" },
+          "status": { "enum": ["available", "unavailable", "source_invalidated", "entity_deleted"], "title": "Status", "type": "string" },
+          "processing": { "anyOf": [{ "$ref": "judgment-v1.openapi.json#/components/schemas/ProcessingResponse" }, { "type": "null" }] }
+        },
+        "title": "CaptureProcessingStatusResponse"
+      },
+      "CapabilitiesLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body_max_code_points", "accepted_spans_max", "operations_per_request", "snapshot_page_max_items", "snapshot_page_max_bytes", "projection_inline_max_bytes", "detail_chunk_max_bytes", "detail_total_max_bytes", "snapshot_ttl_seconds", "snapshots_concurrent_max", "changes_page_max_items", "changes_page_max_bytes"],
+        "properties": {
+          "body_max_code_points": { "const": 50000 },
+          "accepted_spans_max": { "const": 100 },
+          "operations_per_request": { "const": 1 },
+          "snapshot_page_max_items": { "const": 200 },
+          "snapshot_page_max_bytes": { "const": 524288 },
+          "projection_inline_max_bytes": { "const": 65536 },
+          "detail_chunk_max_bytes": { "const": 262144 },
+          "detail_total_max_bytes": { "const": 8388608 },
+          "snapshot_ttl_seconds": { "const": 1800 },
+          "snapshots_concurrent_max": { "const": 2 },
+          "changes_page_max_items": { "const": 200 },
+          "changes_page_max_bytes": { "const": 524288 }
+        }
+      },
+      "CapabilitiesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_version", "server_id", "owner_id", "epoch", "limits", "features"],
+        "properties": {
+          "contract_version": { "const": "pensieve-mobile-sync/1" },
+          "server_id": { "type": "string", "minLength": 1 },
+          "owner_id": { "type": "string", "minLength": 1 },
+          "epoch": { "type": "string", "minLength": 1 },
+          "limits": { "$ref": "#/components/schemas/CapabilitiesLimits" },
+          "features": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["save_draft", "capture", "judgment_answer", "judgment_review", "question_answer", "candidate_review", "item_supersede", "item_revoke", "diary_withdraw", "diary_purge", "dataset_export_create"] }
+          }
+        }
+      },
+      "SnapshotCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract_version", "epoch", "reason"],
+        "properties": {
+          "contract_version": { "const": "pensieve-mobile-sync/1" },
+          "epoch": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "enum": ["initial", "rebuild_after_epoch_change", "rebuild_after_cursor_expired"] }
+        }
+      },
+      "DiaryProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "diary_date", "diary_version", "diary_generation", "withdrawn"],
+        "properties": {
+          "entity_type": { "const": "diary" },
+          "diary_date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+          "diary_version": { "type": "integer", "minimum": 1 },
+          "diary_generation": { "type": "integer", "minimum": 1 },
+          "withdrawn": { "type": "boolean" }
+        }
+      },
+      "DraftProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "body", "draft_version", "accepted_spans"],
+        "properties": {
+          "entity_type": { "const": "draft" },
+          "body": { "type": "string", "minLength": 0, "maxLength": 50000 },
+          "draft_version": { "type": "integer", "minimum": 1 },
+          "accepted_spans": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/AcceptedSpan" } }
+        }
+      },
+      "RevisionProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "revision_no", "body_hash", "template_version", "body_ref"],
+        "properties": {
+          "entity_type": { "const": "revision" },
+          "revision_no": { "type": "integer", "minimum": 1 },
+          "body_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "template_version": { "type": "string", "minLength": 1 },
+          "body_ref": { "type": "string", "minLength": 1 }
+        }
+      },
+      "JudgmentCaseProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "case_version", "source_state", "record_ref"],
+        "properties": {
+          "entity_type": { "const": "judgment_case" },
+          "case_version": { "type": "integer", "minimum": 1 },
+          "source_state": { "type": "string", "enum": ["current", "invalidated"] },
+          "record_ref": { "type": "string", "minLength": 1 }
+        }
+      },
+      "PersonalItemProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "item_version", "source_state", "payload_ref", "export_eligible"],
+        "properties": {
+          "entity_type": { "const": "personal_item" },
+          "item_version": { "type": "integer", "minimum": 1 },
+          "source_state": { "type": "string", "enum": ["current", "stale", "superseded", "revoked"] },
+          "payload_ref": { "type": "string", "minLength": 1 },
+          "export_eligible": { "type": "boolean" }
+        }
+      },
+      "QuestionProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "question_version", "state", "prompt_ref"],
+        "properties": {
+          "entity_type": { "const": "question" },
+          "question_version": { "type": "integer", "minimum": 1 },
+          "state": { "type": "string", "enum": ["open", "answered", "skipped"] },
+          "prompt_ref": { "type": "string", "minLength": 1 }
+        }
+      },
+      "CandidateProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "candidate has no business version column of its own: candidate_version is the sync registry entity_version (see the wire mapping table in the contract md). invalidated is a real source-invalidation state (server/sync/journal.py candidate_lifecycle maps source_stale to invalidated) and must never be reported as rejected.",
+        "required": ["entity_type", "candidate_version", "state", "item_ref"],
+        "properties": {
+          "entity_type": { "const": "candidate" },
+          "candidate_version": { "type": "integer", "minimum": 1 },
+          "state": { "type": "string", "enum": ["proposed", "needs_clarification", "ready_for_review", "accepted", "rejected", "invalidated"] },
+          "item_ref": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }], "description": "Ref of the accepted personal_item; null while the candidate has no confirmed item (including invalidated candidates)." }
+        }
+      },
+      "JudgmentAnswerProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Strict wire projection for judgment_answer. Every answer id is an immutable row, so the business answer_version is fixed at 1; the outer entity_version advances independently when the source is invalidated (a case version bump never rewrites the answer). T13 registry/journal metadata is internal and must not be passed through as this payload.",
+        "required": ["entity_type", "answer_version", "case_id", "expected_case_version", "question_id", "question_version", "options_version", "state", "answer_ref"],
+        "properties": {
+          "entity_type": { "const": "judgment_answer" },
+          "answer_version": { "const": 1 },
+          "case_id": { "type": "string", "minLength": 1 },
+          "expected_case_version": { "type": "integer", "minimum": 1, "description": "Case version the answer was bound to; it is not the current case_version after a later case version is created." },
+          "question_id": { "type": "string", "minLength": 1 },
+          "question_version": { "type": "integer", "minimum": 1 },
+          "options_version": { "type": "integer", "minimum": 1 },
+          "state": { "type": "string", "enum": ["active", "invalidated"], "description": "Source invalidation is reported here, never disguised as rejected." },
+          "answer_ref": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }], "description": "Detail ref bound to this answer version; null only when state=invalidated, because the old offline confirmation is void and its body must not be served." }
+        },
+        "allOf": [
+          { "if": { "properties": { "state": { "const": "active" } }, "required": ["state"] }, "then": { "properties": { "answer_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "state": { "const": "invalidated" } }, "required": ["state"] }, "then": { "properties": { "answer_ref": { "type": "null" } } } }
+        ]
+      },
+      "ExportFileProjection": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "export_file has no business CAS of its own: entity_version is the sync registry version. content_hash/byte_size are nullable when the artifact hash or total size is not recorded for this export; null is a recorded absence, not a missing entity (a missing entity is a 404/410 error, never a successful page).",
+        "required": ["entity_type", "export_id", "kind", "status", "content_hash", "byte_size"],
+        "properties": {
+          "entity_type": { "const": "export_file" },
+          "export_id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["judgment_package", "personal_data", "server_backup"] },
+          "status": { "type": "string", "enum": ["ready", "expired", "invalidated"] },
+          "content_hash": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }] },
+          "byte_size": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+        }
+      },
+      "DiaryDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "diary detail: the body appears only here (the projection carries date/version/withdrawal only). Captured inside the business transaction that registered this version; never read back as latest from a page or an outer flush. The body limit is the capture limit CONTENT_MAX=50,000 code points (server/plugins/writing.py); the older 20,000 limit of the legacy /api/diaries route must not truncate a stored diary body.",
+        "required": ["entity_type", "diary_date", "diary_version", "diary_generation", "withdrawn", "body", "latest_revision_id"],
+        "properties": {
+          "entity_type": { "const": "diary" },
+          "diary_date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+          "diary_version": { "type": "integer", "minimum": 1 },
+          "diary_generation": { "type": "integer", "minimum": 1 },
+          "withdrawn": { "type": "boolean" },
+          "body": { "type": "string", "minLength": 0, "maxLength": 50000 },
+          "latest_revision_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+        }
+      },
+      "DraftDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "draft detail for the version-bound body (and for any draft whose logical projection is out of line). accepted_spans use UTF-16 code units like the save_draft payload; device_id is the recorded creator device and keeps the real legacy semantics (empty string, null or a value), so it is never guessed away. A draft with no provable span source keeps accepted_spans=[] and must not guess spans from the latest revision.",
+        "required": ["entity_type", "draft_version", "body", "accepted_spans", "device_id"],
+        "properties": {
+          "entity_type": { "const": "draft" },
+          "draft_version": { "type": "integer", "minimum": 1 },
+          "body": { "type": "string", "minLength": 0, "maxLength": 50000 },
+          "accepted_spans": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/AcceptedSpan" } },
+          "device_id": { "anyOf": [{ "type": "string", "maxLength": 64 }, { "type": "null" }] }
+        }
+      },
+      "RevisionDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "revision detail pinned to one exact revision_id. revision_no is the business version; the outer entity_version is the sync registry version and is independent, not equal by definition: a newly inserted revision with revision_no=2 may first be registered at outer entity_version=1, and later source/state changes advance outer independently. The detail keeps the parent diary_id, submit time and existing source fields so a client never has to read a later revision. body_hash must be sha256(body); evidence ranges/quotes are checked against this exact body, never a later edit.",
+        "required": ["entity_type", "revision_id", "diary_id", "revision_no", "body", "body_hash", "template_version", "template_date", "submitted_at", "revision_spans", "segments"],
+        "properties": {
+          "entity_type": { "const": "revision" },
+          "revision_id": { "type": "string", "minLength": 1 },
+          "diary_id": { "type": "string", "minLength": 1 },
+          "revision_no": { "type": "integer", "minimum": 1 },
+          "body": { "type": "string", "minLength": 1, "maxLength": 50000 },
+          "body_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "template_version": { "type": "string", "minLength": 1 },
+          "template_date": { "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, { "type": "null" }] },
+          "submitted_at": { "type": "string", "format": "date-time" },
+          "revision_spans": {
+            "type": "array",
+            "description": "Rows of revision_spans for THIS exact revision_id (server/db.py inserts them with the revision and the capture transaction). This is the fixed read location of the accepted-span provenance: the client reads the spans of the pinned revision, never the latest draft/revision, so a later edit cannot rewrite the recorded source. range_start/range_end are Unicode code-point half-open intervals into THIS body and text equals body[range_start:range_end]; the source of the span is the pinned revision, never a later draft. Empty is a recorded absence.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["range_start", "range_end", "origin", "suggestion_id", "text"],
+              "properties": {
+                "range_start": { "type": "integer", "minimum": 0 },
+                "range_end": { "type": "integer", "minimum": 0 },
+                "origin": { "type": "string", "minLength": 1 },
+                "suggestion_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+                "text": { "type": "string" }
+              }
+            }
+          },
+          "segments": {
+            "type": "array",
+            "description": "revision_segments JOIN source_segments rows for THIS exact revision_id, with the source hash/origin frozen on the source segment (server/capture.py and server/judgments/compiler.py read it the same way). Fixed read location: the pinned revision's segment mapping, never a later mapping of the diary. content_hash is the complete SHA256 of THIS body's code-point slice body[range_start:range_end] (server/judgments/repository.py map_segment hashes revision.raw_text[start:end]), NOT sha256(whole body). It is the same caliber as the source-segment hash that judgment Evidence.content_hash carries (server/judgments/compiler.py reads that hash from the joined source_segments row, so it is a mapped-range digest, not automatically a whole-body digest); ranges are non-overlapping code-point half-open intervals of the same fixed revision body, so a mapping is only readable when every slice hash recomputes. The whole-body digest is body_hash and is verified separately.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["segment_id", "range_start", "range_end", "content_hash", "origin", "suggestion_id"],
+              "properties": {
+                "segment_id": { "type": "string", "minLength": 1 },
+                "range_start": { "type": "integer", "minimum": 0 },
+                "range_end": { "type": "integer", "minimum": 0 },
+                "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "origin": { "type": "string", "enum": ["user", "ai_assisted", "transcription"] },
+                "suggestion_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+              }
+            }
+          }
+        }
+      },
+      "JudgmentCaseDetail": {
+        "description": "judgment_case detail is the complete JudgmentCase payload of judgment-v1, byte-for-byte the frozen canonical JSON recipe. It is a real $ref to the frozen judgment-v1 document (resolved offline against a fixed base URI; no network retrieval), so a loose seven-field shell, a payload with entity_type, or a payload with wrong schema_version/status/options is rejected by that document instead of by a second local case model. The payload has no entity_type field by design; dispatch is by DetailChunk.entity_type / the external (entity_type, value) pair.",
+        "$ref": "judgment-v1.openapi.json#/components/schemas/JudgmentCase"
+      },
+      "JudgmentTypedAnswer": {
+        "$ref": "judgment-v1.openapi.json#/components/schemas/AnswerRequest/properties/answer",
+        "description": "The typed answer value of one judgment_answer. This is not a local copy of the five actions: it is the frozen judgment-v1 AnswerRequest.answer union (SelectAnswer / DeferAnswer / ClarifyAnswer) resolved from the same offline Registry, so the real rules apply unchanged, including the \\S code-point pattern on question_id, option_id and free_text: select requires option_id and forbids free_text; skip/uncertain/need_more_information carry neither; clarify requires non-blank free_text and forbids option_id. A hand-copied action model that only re-states two of those patterns is a second business model and is rejected by the blank-value negatives in the fixture."
+      },
+      "JudgmentAnswerDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Strict typed judgment_answer detail: small entity/time metadata plus an `answer` sub-value that is exactly the frozen AnswerRequest.answer value. Answer rows are immutable, so answer_version is fixed at 1 and expected_case_version (inside answer) is the case version bound at answer time. A source-invalidated answer is never served: its detail is a 410 and the projection must not publish the old private answer through detail_ref.",
+        "required": ["entity_type", "answer_id", "answer_version", "created_at", "case_id", "answer"],
+        "properties": {
+          "entity_type": { "const": "judgment_answer" },
+          "answer_id": { "type": "string", "minLength": 1 },
+          "answer_version": { "const": 1 },
+          "created_at": { "type": "string", "format": "date-time" },
+          "case_id": { "type": "string", "minLength": 1 },
+          "answer": { "$ref": "#/components/schemas/JudgmentTypedAnswer" }
+        }
+      },
+      "BusinessEventTime": {
+        "anyOf": [{ "type": "string" }, { "type": "null" }],
+        "description": "User-visible business event time (occurred_at) exactly as the real extraction/persist path keeps it. server/personal.py validate_candidate and validate_dataset_item pass occurred_at through unchanged and server/db.py merges it into dataset_items.lineage_json; the existing regression keeps the original text, e.g. occurred_at='2026-09-28' with time_precision='day', while an already stored month or half-day expression and a full date-time with timezone are equally legal. This is NOT a technical timestamp, so the sync contract must not impose format=date-time, invent a midnight or add a timezone on the client's behalf; the value is interpreted together with time_precision. Only created_at/committed_at/completed_at/expires_at are technical timestamps and keep the strict explicit-timezone rule. Non-string values are not a recorded time; an unknown time is null."
+      },
+      "PersonalItemDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "personal_item detail from the real dataset_items row. item_version is the business version; rows of the same item_version can be updated (upsert) and each update gets its own outer entity_version captured inside that business transaction, so these are not immutable rows. content_hash is the business hash of server/personal.py (sha256(payload) truncated to 16 hex; legacy rows may carry the full 64 hex), never the 64-hex projection hash and never recomputed into a different shape. display_text/statement_type/source stay nullable/absent exactly like validate_dataset_item and the import apply path allow: an imported confirmation with no local source is visible but ineligible/source_stale, and no revision/category is invented for it. lineage keeps the real correction chain (supersedes_id/valid_from/valid_to/recorded_at); the user-visible occurred_at/time_precision/uncertainty_reasons are surfaced top-level because server/db.py stores them inside lineage_json and a four-field lineage projection would otherwise lose them. Private model-run parameters (extraction_run_id/model_id/prompt_version) are not part of the wire detail.",
+        "required": ["entity_type", "logical_id", "item_version", "kind", "payload", "evidence", "lineage", "content_hash", "status", "export_eligible"],
+        "properties": {
+          "entity_type": { "const": "personal_item" },
+          "logical_id": { "type": "string", "minLength": 1 },
+          "item_version": { "type": "integer", "minimum": 1 },
+          "kind": { "type": "string", "enum": ["fact", "preference", "event", "state", "decision"] },
+          "display_text": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "Display text produced by the business default-display mapping (server/personal.py _default_display) when it exists. A legal imported row may have no display_text, so absence/null is preserved instead of inventing a statement." },
+          "statement_type": { "anyOf": [{ "type": "string", "enum": ["explicit_statement", "observed_action", "endorsed_preference", "reported_reason", "inferred_reason", "outcome"] }, { "type": "null" }], "description": "validate_dataset_item allows an absent/null statement_type (export rows omit it), so the wire keeps null instead of fabricating a category." },
+          "payload": { "type": "object" },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["block", "quote", "span"],
+              "properties": {
+                "block": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "quote": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "span": { "anyOf": [{ "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 }, { "type": "null" }] }
+              }
+            }
+          },
+          "source": {
+            "description": "Real source of the item. server/plugins/imports.py accepts imported confirmations whose local source is missing: they stay visible but are recorded as ineligible/source_stale, so revision_id may be null and the whole source may be absent/null. The client must show the missing-source state, not a fabricated revision.",
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "revision_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+                  "diary_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+                  "diary_date": { "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, { "type": "null" }] },
+                  "answer_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+                }
+              },
+              { "type": "null" }
+            ]
+          },
+          "lineage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["supersedes_id", "valid_from", "valid_to", "recorded_at"],
+            "properties": {
+              "supersedes_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+              "valid_from": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
+              "valid_to": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
+              "recorded_at": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] }
+            }
+          },
+          "occurred_at": { "$ref": "#/components/schemas/BusinessEventTime", "description": "User-visible business event time, kept exactly as the business stores it (see BusinessEventTime). server/db.py upsert_dataset_item merges occurred_at/time_precision/uncertainty_reasons into lineage_json, so they are column-backed user data and must be readable from the detail instead of being dropped by a four-field lineage; a date-only value such as 2026-09-28 with time_precision=day is legal and must not be rewritten into a midnight/timezone." },
+          "time_precision": { "anyOf": [{ "type": "string", "enum": ["minute", "hour", "half_day", "day", "month", "unknown"] }, { "type": "null" }] },
+          "uncertainty_reasons": { "type": "array", "items": { "type": "string" }, "description": "User-visible uncertainty reasons recorded with the item; empty is a recorded absence." },
+          "content_hash": { "type": "string", "pattern": "^(?:[0-9a-f]{16}|[0-9a-f]{64})$" },
+          "status": { "type": "string", "enum": ["proposed", "needs_clarification", "ready_for_review", "approved", "rejected", "superseded", "revoked", "source_stale"], "description": "Real dataset_items.status values (server/personal.py REVIEW_STATUSES). Imported rows with a missing local source are 'source_stale'." },
+          "export_eligible": { "type": "boolean" }
+        }
+      },
+      "QuestionDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "question detail keeps the real user-visible question meaning: questions_v2 type/status/prompt/options/metadata (metadata.phase is the observed_action vs endorsed_preference phase of decision-review questions), plus the legacy answers_v2 raw_response rows for this question, independent of the typed judgment_answer branch. insert_answer registers a question change in the same transaction, so this detail is version-bound capture-time data. type->judgment task mapping: decision_review + phase=observed_action -> predict_observed_action; decision_review + phase=endorsed_preference -> predict_endorsed_action; every other type/phase has no judgment task (null).",
+        "required": ["entity_type", "question_version", "type", "task", "status", "prompt", "options", "source_refs", "candidate_refs", "metadata", "answers"],
+        "properties": {
+          "entity_type": { "const": "question" },
+          "question_version": { "type": "integer", "minimum": 1 },
+          "type": { "type": "string", "enum": ["extraction_verify", "missing_info", "preference_confirm", "conflict_clarify", "decision_review"] },
+          "task": { "anyOf": [{ "type": "string", "enum": ["predict_observed_action", "predict_endorsed_action"] }, { "type": "null" }] },
+          "status": { "type": "string", "enum": ["open", "answered", "resolved", "deferred", "dismissed", "stale"] },
+          "prompt": { "type": "string", "minLength": 1 },
+          "options": { "type": "array", "items": { "type": "string" } },
+          "source_refs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "candidate_refs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "phase": { "anyOf": [{ "type": "string", "enum": ["observed_action", "endorsed_preference"] }, { "type": "null" }] },
+              "topic": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+              "group_size": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 8 }, { "type": "null" }] }
+            }
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["answer_id", "answer_version", "raw_response", "created_at"],
+              "properties": {
+                "answer_id": { "type": "string", "minLength": 1 },
+                "answer_version": { "type": "integer", "minimum": 1 },
+                "raw_response": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        },
+        "allOf": [
+          { "if": { "properties": { "type": { "enum": ["extraction_verify", "missing_info", "preference_confirm", "conflict_clarify"] } }, "required": ["type"] }, "then": { "properties": { "task": { "type": "null" } } } },
+          { "if": { "properties": { "type": { "const": "decision_review" }, "metadata": { "type": "object", "required": ["phase"], "properties": { "phase": { "const": "observed_action" } } } }, "required": ["type", "metadata"] }, "then": { "properties": { "task": { "const": "predict_observed_action" } } } },
+          { "if": { "properties": { "type": { "const": "decision_review" }, "metadata": { "type": "object", "required": ["phase"], "properties": { "phase": { "const": "endorsed_preference" } } } }, "required": ["type", "metadata"] }, "then": { "properties": { "task": { "const": "predict_endorsed_action" } } } },
+          { "if": { "properties": { "type": { "const": "decision_review" }, "metadata": { "type": "object", "required": ["phase"], "properties": { "phase": { "type": "null" } } } }, "required": ["type", "metadata"] }, "then": { "properties": { "task": { "type": "null" } } } }
+        ]
+      },
+      "CandidateDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "candidate detail is the proposed extraction, never a confirmed item: real revision_id, evidence (block/quote/span), source (with the source revision_id), quality, recorded metadata and display_text already computed by the business default-display mapping. candidate_version is the sync registry entity_version (the candidates table has no business version column). An accepted candidate keeps its own detail; item_ref is never a substitute for it.",
+        "required": ["entity_type", "candidate_version", "revision_id", "kind", "statement_type", "payload", "evidence", "display_text", "source", "quality", "metadata"],
+        "properties": {
+          "entity_type": { "const": "candidate" },
+          "candidate_version": { "type": "integer", "minimum": 1 },
+          "revision_id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["fact", "preference", "event", "state", "decision"] },
+          "statement_type": { "type": "string", "enum": ["explicit_statement", "observed_action", "endorsed_preference", "reported_reason", "inferred_reason", "outcome"] },
+          "payload": { "type": "object" },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["block", "quote", "span"],
+              "properties": {
+                "block": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "quote": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "span": { "anyOf": [{ "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 }, { "type": "null" }] }
+              }
+            }
+          },
+          "display_text": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["revision_id", "diary_id", "diary_date"],
+            "properties": {
+              "revision_id": { "type": "string", "minLength": 1 },
+              "diary_id": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+              "diary_date": { "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }, { "type": "null" }] }
+            }
+          },
+          "quality": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["statement_type", "uncertainty_reasons", "memory_eligible", "export_eligible"],
+            "properties": {
+              "statement_type": { "type": "string", "enum": ["explicit_statement", "observed_action", "endorsed_preference", "reported_reason", "inferred_reason", "outcome"] },
+              "uncertainty_reasons": { "type": "array", "items": { "type": "string" } },
+              "memory_eligible": { "type": "boolean" },
+              "export_eligible": { "type": "boolean" }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["time_precision", "occurred_at", "uncertainty_reasons"],
+            "properties": {
+              "time_precision": { "anyOf": [{ "type": "string", "enum": ["minute", "hour", "half_day", "day", "month", "unknown"] }, { "type": "null" }] },
+              "occurred_at": { "$ref": "#/components/schemas/BusinessEventTime", "description": "Candidate metadata.occurred_at comes from the same extraction RAW value (server/personal.py validate_candidate passes it through into candidates.metadata_json), so the real date-only/day shape is legal here too and is never rewritten into an invented midnight/timezone." },
+              "uncertainty_reasons": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      },
+      "ExportFileDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "export_file detail is the frozen inventory of one real export (dataset_exports.manifest_json/files_json): the manifest of that export domain, its members/partitions (manifest.members for a judgment package, manifest.items/split_item_refs/splits for a personal export), a version-bound download location, and the per-file hashes from that same manifest. kind/recipe/format/files must come from one export domain; a package-wide hash or size that was not recorded is null, never a member hash padded into a package hash. No server_backup export is fabricated here (a real backup registration would be required). It never embeds diary bodies or credentials.",
+        "required": ["entity_type", "export_id", "kind", "status", "format", "recipe_version", "download_ref", "manifest", "files", "package_content_hash", "package_size"],
+        "properties": {
+          "entity_type": { "const": "export_file" },
+          "export_id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["judgment_package", "personal_data", "server_backup"] },
+          "status": { "type": "string", "enum": ["ready", "expired", "invalidated"] },
+          "format": { "type": "string", "minLength": 1 },
+          "recipe_version": { "type": "string", "minLength": 1 },
+          "download_ref": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "manifest": {
+            "type": "object",
+            "required": ["recipe_version", "format", "file_hashes"],
+            "properties": {
+              "recipe_version": { "type": "string", "minLength": 1 },
+              "format": { "type": "string", "minLength": 1 },
+              "file_hashes": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" } }
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "byte_size", "content_hash"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "byte_size": { "type": "integer", "minimum": 0 },
+                "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              }
+            }
+          },
+          "package_content_hash": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }] },
+          "package_size": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+        }
+      },
+      "EntityDetail": {
+        "type": "object",
+        "description": "Logical detail value of one entity version, as reconstructed from DetailChunk bytes (or structure items). The branch is keyed by DetailChunk.entity_type; judgment_case uses the frozen JudgmentCase payload and every other class is a tagged strict detail. A removed/never-registered detail is a 404/410 error, never a null/empty success.",
+        "anyOf": [
+          { "$ref": "#/components/schemas/DiaryDetail" },
+          { "$ref": "#/components/schemas/DraftDetail" },
+          { "$ref": "#/components/schemas/RevisionDetail" },
+          { "$ref": "#/components/schemas/JudgmentCaseDetail" },
+          { "$ref": "#/components/schemas/JudgmentAnswerDetail" },
+          { "$ref": "#/components/schemas/PersonalItemDetail" },
+          { "$ref": "#/components/schemas/QuestionDetail" },
+          { "$ref": "#/components/schemas/CandidateDetail" },
+          { "$ref": "#/components/schemas/ExportFileDetail" }
+        ]
+      },
+      "EntityProjection": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/DiaryProjection" },
+          { "$ref": "#/components/schemas/DraftProjection" },
+          { "$ref": "#/components/schemas/RevisionProjection" },
+          { "$ref": "#/components/schemas/JudgmentCaseProjection" },
+          { "$ref": "#/components/schemas/JudgmentAnswerProjection" },
+          { "$ref": "#/components/schemas/PersonalItemProjection" },
+          { "$ref": "#/components/schemas/QuestionProjection" },
+          { "$ref": "#/components/schemas/CandidateProjection" },
+          { "$ref": "#/components/schemas/ExportFileProjection" }
+        ]
+      },
+      "SnapshotItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entity_type", "entity_id", "entity_version", "lifecycle", "projection", "projection_hash", "tombstone", "detail_ref", "detail_bytes"],
+        "properties": {
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "entity_id": { "type": "string", "minLength": 1 },
+          "entity_version": { "type": "integer", "minimum": 1 },
+          "lifecycle": { "type": "string", "enum": ["active", "deleted"] },
+          "projection": { "anyOf": [{ "$ref": "#/components/schemas/EntityProjection" }, { "type": "null" }], "description": "Wire projection; null only for a tombstone (lifecycle=deleted) or when the full logical projection exceeds projection_inline_max_bytes (then detail_ref/detail_bytes are non-null). A null projection is never a substitute for an unimplemented entity: a live entity with no detail ref is an error, not a successful page." },
+          "projection_hash": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }], "description": "Inline items: sha256(canon(projection)). Out-of-line items (projection=null because the logical projection is larger than projection_inline_max_bytes): sha256 of the canonical FULL logical wire projection BEFORE omission (reconstruct it from the versioned detail). It is never sha256(null) and never the detail hash. Always non-null for active items; null only for tombstones." },
+          "tombstone": { "anyOf": [{ "$ref": "#/components/schemas/Tombstone" }, { "type": "null" }], "description": "Present for lifecycle=deleted. Permanent, body-less; lets a fresh client learn the date-slot generation before recreating." },
+          "detail_ref": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }], "description": "Version-bound detail ref (see the detail operation and EntityDetail). Null only when there is no out-of-line detail for this exact version." },
+          "detail_bytes": { "type": "integer", "minimum": 0 }
+        },
+        "allOf": [
+          { "if": { "properties": { "lifecycle": { "const": "deleted" } }, "required": ["lifecycle"] }, "then": { "properties": { "tombstone": { "$ref": "#/components/schemas/Tombstone" }, "projection": { "type": "null" }, "projection_hash": { "type": "null" }, "detail_ref": { "type": "null" }, "detail_bytes": { "const": 0 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" } }, "required": ["lifecycle"] }, "then": { "properties": { "tombstone": { "type": "null" }, "projection_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" }, "projection": { "type": "null" } }, "required": ["lifecycle", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 }, "detail_bytes": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" }, "entity_type": { "const": "diary" } }, "required": ["lifecycle", "entity_type"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 }, "detail_bytes": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" }, "entity_type": { "const": "draft" } }, "required": ["lifecycle", "entity_type"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 }, "detail_bytes": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" }, "entity_type": { "const": "candidate" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "enum": ["proposed", "needs_clarification", "ready_for_review", "accepted", "rejected"] } } } }, "required": ["lifecycle", "entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 }, "detail_bytes": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "entity_type": { "const": "candidate" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "invalidated" } } } }, "required": ["entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "null" }, "detail_bytes": { "const": 0 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "active" }, "entity_type": { "const": "judgment_answer" } }, "required": ["lifecycle", "entity_type"] }, "then": { "properties": { "projection": { "$ref": "#/components/schemas/JudgmentAnswerProjection" } } } },
+          { "if": { "properties": { "entity_type": { "const": "judgment_answer" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "invalidated" } } } }, "required": ["entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "null" }, "detail_bytes": { "const": 0 } } } },
+          { "if": { "properties": { "entity_type": { "const": "judgment_answer" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "active" } } } }, "required": ["entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 }, "detail_bytes": { "type": "integer", "minimum": 1 } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "diary" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "diary" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "draft" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "draft" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "revision" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "revision" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "judgment_case" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "judgment_case" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "judgment_answer" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "judgment_answer" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "personal_item" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "personal_item" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "question" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "question" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "candidate" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "candidate" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "export_file" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "export_file" } } } }
+        ]
+      },
+      "SnapshotPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["snapshot_id", "high_water", "cursor", "next_cursor", "complete", "page_bytes", "items"],
+        "properties": {
+          "snapshot_id": { "type": "string", "minLength": 1 },
+          "high_water": { "type": "integer", "minimum": 0 },
+          "cursor": { "type": "string" },
+          "next_cursor": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "complete": { "type": "boolean" },
+          "page_bytes": { "type": "integer", "minimum": 0, "maximum": 524288 },
+          "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/components/schemas/SnapshotItem" } }
+        }
+      },
+      "SnapshotCreateResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["snapshot_id", "high_water", "created_at", "expires_at", "page"],
+        "properties": {
+          "snapshot_id": { "type": "string", "minLength": 1 },
+          "high_water": { "type": "integer", "minimum": 0 },
+          "created_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "page": { "$ref": "#/components/schemas/SnapshotPage" }
+        }
+      },
+      "SnapshotCompleteResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["snapshot_id", "high_water", "catch_up_high_water", "catch_up_cursor", "completed_at", "released"],
+        "properties": {
+          "snapshot_id": { "type": "string", "minLength": 1 },
+          "high_water": { "type": "integer", "minimum": 0 },
+          "catch_up_high_water": { "type": "integer", "minimum": 0, "description": "Catch-up water mark H2 fixed on the first completion of this snapshot; repeated calls return the same H2. H2 >= high_water, and H2 == high_water is a legal empty catch-up." },
+          "catch_up_cursor": { "type": "string", "minLength": 1, "description": "Opaque server-assigned cursor minted together with this exact completion and bound to server_id + owner_id + epoch + snapshot high_water H + catch-up high_water H2. The client must pass it verbatim as GET /api/mobile-sync/changes?cursor= and must not build c-<H>, parse its contents, or look up 'the latest completion' of the same owner. Two snapshots with the same H but different H2 get different cursors, and a cursor of another snapshot/owner/epoch is rejected instead of silently re-based. H == H2 still returns a non-empty cursor." },
+          "completed_at": { "type": "string", "format": "date-time" },
+          "released": { "type": "boolean" }
+        }
+      },
+      "ChangeRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One committed change. Records of one server transaction share group_id/group_size and are contiguous in seq order; a changes page never splits a group.",
+        "required": ["seq", "group_id", "group_size", "entity_type", "entity_id", "entity_version", "lifecycle", "projection", "projection_hash", "tombstone", "detail_ref", "committed_at"],
+        "properties": {
+          "seq": { "type": "integer", "minimum": 1 },
+          "group_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Stable transaction-group boundary; all records committed by one transaction share it." },
+          "group_size": { "type": "integer", "minimum": 1, "description": "Number of records in this group; a page that contains the group must contain exactly this many records with the same group_id." },
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "entity_id": { "type": "string", "minLength": 1 },
+          "entity_version": { "type": "integer", "minimum": 1 },
+          "lifecycle": { "type": "string", "enum": ["upsert", "delete", "invalidate"] },
+          "projection": { "anyOf": [{ "$ref": "#/components/schemas/EntityProjection" }, { "type": "null" }], "description": "Same wire projection as SnapshotItem: null only for delete or an out-of-line projection (then detail_ref is non-null); never a substitute for an unimplemented entity." },
+          "projection_hash": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }], "description": "sha256 of the canonical FULL logical wire projection (before omission), recomputable from the versioned detail; never sha256(null), never the detail hash. Non-null for upsert/invalidate, null for delete." },
+          "tombstone": { "anyOf": [{ "$ref": "#/components/schemas/Tombstone" }, { "type": "null" }] },
+          "detail_ref": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+          "committed_at": { "type": "string", "format": "date-time" }
+        },
+        "allOf": [
+          { "if": { "properties": { "lifecycle": { "const": "delete" } }, "required": ["lifecycle"] }, "then": { "properties": { "tombstone": { "$ref": "#/components/schemas/Tombstone" }, "projection": { "type": "null" }, "projection_hash": { "type": "null" }, "detail_ref": { "type": "null" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" } }, "required": ["lifecycle"] }, "then": { "properties": { "tombstone": { "type": "null" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "invalidate" } }, "required": ["lifecycle"] }, "then": { "properties": { "tombstone": { "type": "null" } } } },
+          { "if": { "properties": { "lifecycle": { "enum": ["upsert", "invalidate"] }, "projection": { "type": "null" } }, "required": ["lifecycle", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "enum": ["upsert", "invalidate"] } }, "required": ["lifecycle"] }, "then": { "properties": { "projection_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" }, "entity_type": { "const": "diary" } }, "required": ["lifecycle", "entity_type"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" }, "entity_type": { "const": "draft" } }, "required": ["lifecycle", "entity_type"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" }, "entity_type": { "const": "candidate" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "enum": ["proposed", "needs_clarification", "ready_for_review", "accepted", "rejected"] } } } }, "required": ["lifecycle", "entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "lifecycle": { "const": "invalidate" }, "entity_type": { "const": "candidate" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "invalidated" } } } }, "required": ["lifecycle", "entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "null" } } } },
+          { "if": { "properties": { "entity_type": { "const": "judgment_answer" }, "lifecycle": { "enum": ["upsert", "invalidate"] } }, "required": ["entity_type", "lifecycle"] }, "then": { "properties": { "projection": { "$ref": "#/components/schemas/JudgmentAnswerProjection" } } } },
+          { "if": { "properties": { "entity_type": { "const": "judgment_answer" }, "lifecycle": { "const": "invalidate" } }, "required": ["entity_type", "lifecycle"] }, "then": { "properties": { "projection": { "allOf": [{ "$ref": "#/components/schemas/JudgmentAnswerProjection" }, { "properties": { "state": { "const": "invalidated" } } }] }, "detail_ref": { "type": "null" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" }, "entity_type": { "const": "judgment_answer" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "invalidated" } } } }, "required": ["lifecycle", "entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "null" } } } },
+          { "if": { "properties": { "lifecycle": { "const": "upsert" }, "entity_type": { "const": "judgment_answer" }, "projection": { "type": "object", "required": ["state"], "properties": { "state": { "const": "active" } } } }, "required": ["lifecycle", "entity_type", "projection"] }, "then": { "properties": { "detail_ref": { "type": "string", "minLength": 1 } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "diary" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "diary" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "draft" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "draft" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "revision" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "revision" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "judgment_case" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "judgment_case" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "judgment_answer" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "judgment_answer" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "personal_item" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "personal_item" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "question" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "question" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "candidate" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "candidate" } } } },
+          { "if": { "properties": { "projection": { "type": "object", "required": ["entity_type"], "properties": { "entity_type": { "const": "export_file" } } } }, "required": ["projection"] }, "then": { "properties": { "entity_type": { "const": "export_file" } } } }
+        ]
+      },
+      "ChangesPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["epoch", "from_cursor", "next_cursor", "has_more", "high_water", "page_bytes", "changes"],
+        "properties": {
+          "epoch": { "type": "string", "minLength": 1 },
+          "from_cursor": { "type": "string", "minLength": 1, "description": "Echo of the exact cursor the client sent; the server never rewrites it into c-<H>." },
+          "next_cursor": { "type": "string", "minLength": 1, "description": "Always non-empty, including the terminal page (has_more=false): a terminal page returns a checkpoint that fixes the next window, and only a request with that checkpoint may open the next window. Retrying the same window cursor (including for recovery) must replay the same window and never silently start a later round." },
+          "has_more": { "type": "boolean" },
+          "high_water": { "type": "integer", "minimum": 0 },
+          "page_bytes": { "type": "integer", "minimum": 0, "maximum": 524288, "description": "len(utf-8(canon(changes))); makes the frozen 512 KiB changes-page budget observable, exactly like SnapshotPage.page_bytes." },
+          "changes": { "type": "array", "maxItems": 200, "items": { "$ref": "#/components/schemas/ChangeRecord" } }
+        }
+      },
+      "DetailChunk": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One detail page. bytes mode carries the canonical UTF-8 bytes of one EntityDetail value (see the detail operation's x-pensieve-detail-value-schema); v1 serves all nine entity classes in bytes mode because every detail value is a single JSON object, so structure mode remains reserved and is not used by the v1 nine-class mapping. The envelope itself never carries a null or empty body on success: an unreadable/withdrawn detail is an error.",
+        "required": ["detail_ref", "entity_type", "entity_id", "entity_version", "total_bytes", "total_hash", "mode", "page_index", "page_count", "offset", "length", "data_b64", "items", "page_hash"],
+        "properties": {
+          "detail_ref": { "type": "string", "minLength": 1 },
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "entity_id": { "type": "string", "minLength": 1 },
+          "entity_version": { "type": "integer", "minimum": 1 },
+          "total_bytes": { "type": "integer", "minimum": 0 },
+          "total_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "mode": { "type": "string", "enum": ["bytes", "structure"] },
+          "page_index": { "type": "integer", "minimum": 0 },
+          "page_count": { "type": "integer", "minimum": 1 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "length": { "type": "integer", "minimum": 0, "maximum": 262144 },
+          "data_b64": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "items": { "anyOf": [{ "type": "array" }, { "type": "null" }] },
+          "page_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "allOf": [
+          { "if": { "properties": { "mode": { "const": "bytes" } }, "required": ["mode"] }, "then": { "properties": { "data_b64": { "type": "string" }, "items": { "type": "null" } } } },
+          { "if": { "properties": { "mode": { "const": "structure" } }, "required": ["mode"] }, "then": { "properties": { "data_b64": { "type": "null" }, "items": { "type": "array" } } } }
+        ]
+      }
+    }
+  }
+}

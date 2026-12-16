@@ -1,0 +1,10 @@
+{
+  "revision_id": "rev-example-1",
+  "segment_id": "seg-example-1",
+  "raw_text": "今晚只剩30分钟，精力很低。改方案和散步之间，我选了散步。回来轻松了一点。",
+  "answer": {
+    "answer_id": "answer-example-1",
+    "raw_text": "现在回看希望选改方案",
+    "option_id": "revise"
+  }
+}

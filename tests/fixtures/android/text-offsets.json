@@ -1,0 +1,254 @@
+{
+  "schema": "pensieve.android-text-offsets/1",
+  "contract_version": "pensieve-mobile-sync/1",
+  "description": "accepted_spans 用 UTF-16 code unit 半开区间；Evidence 用 Unicode code point 半开区间。二者不可混用。",
+  "conventions": {
+    "accepted_spans": {
+      "unit": "utf16_code_unit",
+      "interval": "half_open",
+      "max_items": 100,
+      "invariant": "end - start == len(text.encode('utf-16-le')) // 2"
+    },
+    "evidence": {
+      "unit": "unicode_code_point",
+      "interval": "half_open",
+      "invariant": "quote == text[code_point_start:code_point_end]",
+      "content_hash": "sha256(utf-8(原文全文))，禁止规范化、替换换行或 trim"
+    },
+    "kotlin_reference": "fun codePointRangeToUtf16(text: String, start: Int, end: Int): Pair<Int, Int> { val count = text.codePointCount(0, text.length); require(start >= 0 && end >= start && end <= count); return text.offsetByCodePoints(0, start) to text.offsetByCodePoints(0, end) }"
+  },
+  "valid_cases": [
+    {
+      "name": "ascii",
+      "text": "hello",
+      "accepted_span": {
+        "start": 1,
+        "end": 3,
+        "text": "el"
+      },
+      "evidence_range": {
+        "start": 1,
+        "end": 3,
+        "quote": "el"
+      },
+      "code_points": 5,
+      "utf16_units": 5,
+      "content_hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      "note": "ASCII：两种单位一致。"
+    },
+    {
+      "name": "emoji_surrogate_pair",
+      "text": "A🙂中",
+      "accepted_span": {
+        "start": 1,
+        "end": 3,
+        "text": "🙂"
+      },
+      "evidence_range": {
+        "start": 1,
+        "end": 2,
+        "quote": "🙂"
+      },
+      "code_points": 3,
+      "utf16_units": 4,
+      "content_hash": "2ffa0857b59d85e1c1ac0220ad20559e291e7fe871a9ea20e2b7521921e5877e",
+      "note": "计划 §6.4 基准样例：同一选择 accepted_spans [1,3)、Evidence [1,2)。"
+    },
+    {
+      "name": "combining_mark",
+      "text": "é中",
+      "accepted_span": {
+        "start": 0,
+        "end": 2,
+        "text": "é"
+      },
+      "evidence_range": {
+        "start": 0,
+        "end": 2,
+        "quote": "é"
+      },
+      "code_points": 3,
+      "utf16_units": 3,
+      "content_hash": "9deda3a54521e68f7dcdbd4db1fc10199e56543ebf959149487c01427dc7a811",
+      "note": "组合字符是 2 个 code point；不得规范化。"
+    },
+    {
+      "name": "zwj_family_emoji",
+      "text": "👨‍👩‍👧‍👦!",
+      "accepted_span": {
+        "start": 0,
+        "end": 11,
+        "text": "👨‍👩‍👧‍👦"
+      },
+      "evidence_range": {
+        "start": 0,
+        "end": 7,
+        "quote": "👨‍👩‍👧‍👦"
+      },
+      "code_points": 8,
+      "utf16_units": 12,
+      "content_hash": "d250e5f17012549afb2b5887af04afc3a7b0c3541919a912ff48ce1f05010aa6",
+      "note": "ZWJ 家庭 emoji：11 个 UTF-16 unit、7 个 code point、1 个视觉字符簇。"
+    },
+    {
+      "name": "end_boundary",
+      "text": "结尾🙂",
+      "accepted_span": {
+        "start": 2,
+        "end": 4,
+        "text": "🙂"
+      },
+      "evidence_range": {
+        "start": 2,
+        "end": 3,
+        "quote": "🙂"
+      },
+      "code_points": 3,
+      "utf16_units": 4,
+      "content_hash": "db0307c721f92476d7a48fc8e02ddb12df8b18b0de9d08c68e47488fd6b57cab",
+      "note": "行尾代理对：范围恰好落在文本末端。"
+    },
+    {
+      "name": "multiline_fullwidth",
+      "text": "第一行\n第二行🙂。",
+      "accepted_span": {
+        "start": 4,
+        "end": 9,
+        "text": "第二行🙂"
+      },
+      "evidence_range": {
+        "start": 4,
+        "end": 8,
+        "quote": "第二行🙂"
+      },
+      "code_points": 9,
+      "utf16_units": 10,
+      "content_hash": "18d845ded8448707293f836cc985c4ed5774e0cdfc87020a103e6906a3367494",
+      "note": "换行与全角标点不改变坐标规则；跨行引用合法。"
+    },
+    {
+      "name": "heart_variation_selector",
+      "text": "❤️",
+      "accepted_span": {
+        "start": 0,
+        "end": 2,
+        "text": "❤️"
+      },
+      "evidence_range": {
+        "start": 0,
+        "end": 2,
+        "quote": "❤️"
+      },
+      "code_points": 2,
+      "utf16_units": 2,
+      "content_hash": "16e81418a36c58995e00aeb9c261c9ef7fb739b37c72351f511dc3b3a89e5962",
+      "note": "变体选择符是独立 code point，不能按图像数量推断长度。"
+    },
+    {
+      "name": "split_units_same_selection",
+      "text": "A🙂中",
+      "accepted_span": {
+        "start": 1,
+        "end": 3,
+        "text": "🙂"
+      },
+      "evidence_range": {
+        "start": 1,
+        "end": 2,
+        "quote": "🙂"
+      },
+      "code_points": 3,
+      "utf16_units": 4,
+      "content_hash": "2ffa0857b59d85e1c1ac0220ad20559e291e7fe871a9ea20e2b7521921e5877e",
+      "note": "同一选择在 accepted_spans 是 [1,3)，在 Evidence 是 [1,2)。"
+    },
+    {
+      "name": "no_normalization_precomposed",
+      "text": "é",
+      "accepted_span": {
+        "start": 0,
+        "end": 1,
+        "text": "é"
+      },
+      "evidence_range": {
+        "start": 0,
+        "end": 1,
+        "quote": "é"
+      },
+      "code_points": 1,
+      "utf16_units": 1,
+      "content_hash": "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c",
+      "note": "预组合形式；不得自动 NFC/NFD。"
+    },
+    {
+      "name": "no_normalization_decomposed",
+      "text": "é",
+      "accepted_span": {
+        "start": 0,
+        "end": 2,
+        "text": "é"
+      },
+      "evidence_range": {
+        "start": 0,
+        "end": 2,
+        "quote": "é"
+      },
+      "code_points": 2,
+      "utf16_units": 2,
+      "content_hash": "bf12767b0f2a56b2190075bae8169f656e3ce8d6357d4aff184bc6c7ea48f9f6",
+      "note": "分解形式；与预组合形式 hash 不同，是两个不同的原文。"
+    }
+  ],
+  "invalid_cases": [
+    {
+      "name": "empty_span",
+      "kind": "accepted_span",
+      "text": "A🙂",
+      "start": 1,
+      "end": 1,
+      "reason": "半开区间必须 end > start。"
+    },
+    {
+      "name": "out_of_range",
+      "kind": "accepted_span",
+      "text": "A🙂",
+      "start": 1,
+      "end": 4,
+      "reason": "超出 UTF-16 长度 3。"
+    },
+    {
+      "name": "split_surrogate_pair",
+      "kind": "accepted_span",
+      "text": "A🙂",
+      "start": 1,
+      "end": 2,
+      "reason": "范围切断代理对，解码不是完整字符。"
+    },
+    {
+      "name": "lone_surrogate_source",
+      "kind": "source_encoding",
+      "text_utf16_units": [
+        65,
+        55357
+      ],
+      "reason": "原文含不完整代理对（U+D83D 单独出现），不能作为有效选择；用 UTF-16 unit 序列表示以避免写入非法 UTF-8。"
+    },
+    {
+      "name": "evidence_out_of_range",
+      "kind": "evidence",
+      "text": "A🙂",
+      "start": 1,
+      "end": 4,
+      "reason": "code point 总数只有 3，end=4 越界。"
+    },
+    {
+      "name": "evidence_quote_mismatch",
+      "kind": "evidence",
+      "text": "A🙂中",
+      "start": 1,
+      "end": 2,
+      "quote": "中",
+      "reason": "quote 必须等于原文 code point 切片。"
+    }
+  ]
+}

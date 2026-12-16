@@ -1,0 +1,1652 @@
+[
+  {
+    "schema_version": 2,
+    "id": "life-v1-001",
+    "group_id": "life-v1-event-001",
+    "observed_at": "2026-09-25T07:40:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T07:40:00+08:00",
+      "available_minutes": 30,
+      "energy": "刚起床，精神正常",
+      "current_goal": "早餐｜省时间还是慢慢吃：希望吃好早餐，也准时出门",
+      "constraints": [
+        "08:10 必须出门；家中有鸡蛋和面包；楼下早餐店约排队 5 分钟"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "在家做一份热早餐",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "吃面包和牛奶，留时间整理东西",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "提前出门，在楼下买早餐",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "在家做一份热早餐",
+          "B": "吃面包和牛奶，留时间整理东西",
+          "C": "提前出门，在楼下买早餐"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-002",
+    "group_id": "life-v1-event-002",
+    "observed_at": "2026-09-25T10:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T10:00:00+08:00",
+      "available_minutes": 45,
+      "energy": "精力不错",
+      "current_goal": "家务｜先洗衣还是整理厨房：让家里更舒适，并留出自己的时间",
+      "constraints": [
+        "衣物够穿两天；厨房台面有昨晚的餐具；午后要外出"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "洗衣并晾晒，其他家务晚点处理",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "洗餐具、擦台面",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "各处理一小部分，剩余时间休息",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "洗衣并晾晒，其他家务晚点处理",
+          "B": "洗餐具、擦台面",
+          "C": "各处理一小部分，剩余时间休息"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-003",
+    "group_id": "life-v1-event-003",
+    "observed_at": "2026-09-25T17:20:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T17:20:00+08:00",
+      "available_minutes": 50,
+      "energy": "一般，略饿",
+      "current_goal": "采购｜小店方便还是超市齐全：安排晚饭并补充明早食材",
+      "constraints": [
+        "家里有米和鸡蛋；小店往返 15 分钟但品类少；超市往返加购物 40 分钟"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "去小店买够今晚和明早的食材",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "去超市一次买齐未来三天的食材",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "用现有食材做饭，明天再采购",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "去小店买够今晚和明早的食材",
+          "B": "去超市一次买齐未来三天的食材",
+          "C": "用现有食材做饭，明天再采购"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-004",
+    "group_id": "life-v1-event-004",
+    "observed_at": "2026-09-25T09:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T09:30:00+08:00",
+      "available_minutes": 60,
+      "energy": "睡得不错",
+      "current_goal": "整理｜周末空闲的第一件事：周末想改善居住环境，也想保留兴趣时间",
+      "constraints": [
+        "桌面杂乱但不影响使用；衣柜需要整理；没有访客和紧急任务"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "整理桌面，随后做自己喜欢的事",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "集中整理衣柜一个区域",
+          "duration_minutes": 45,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先读喜欢的书，家务下午再做",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "整理桌面，随后做自己喜欢的事",
+          "B": "集中整理衣柜一个区域",
+          "C": "先读喜欢的书，家务下午再做"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-005",
+    "group_id": "life-v1-event-005",
+    "observed_at": "2026-09-25T14:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T14:00:00+08:00",
+      "available_minutes": 50,
+      "energy": "正常，愿意活动",
+      "current_goal": "出行｜步行还是坐车：按时去图书馆，也控制出行花费",
+      "constraints": [
+        "14:50 与朋友在图书馆门口见面；天气舒适；步行 35 分钟；公交含等车约 20 分钟"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在步行前往",
+          "duration_minutes": 35,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "坐公交，把提前到达的时间用来阅读",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "在家处理一件小事，15 分钟后坐公交",
+          "duration_minutes": 35,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "现在步行前往",
+          "B": "坐公交，把提前到达的时间用来阅读",
+          "C": "在家处理一件小事，15 分钟后坐公交"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-006",
+    "group_id": "life-v1-event-006",
+    "observed_at": "2026-09-25T20:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T20:00:00+08:00",
+      "available_minutes": 45,
+      "energy": "还能集中注意力",
+      "current_goal": "学习｜做笔记还是继续阅读：持续学一点新东西，也记住已经读过的内容",
+      "constraints": [
+        "刚读完一章；没有考试或提交要求；明晚也有空"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "整理这一章的三个要点",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "继续读下一章",
+          "duration_minutes": 35,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "找一个小例子应用本章内容",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "整理这一章的三个要点",
+          "B": "继续读下一章",
+          "C": "找一个小例子应用本章内容"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-007",
+    "group_id": "life-v1-event-007",
+    "observed_at": "2026-09-25T19:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T19:00:00+08:00",
+      "available_minutes": 30,
+      "energy": "心情不错",
+      "current_goal": "消费｜普通日子的购物念头：买到需要的东西，同时控制冲动消费",
+      "constraints": [
+        "看到一款 180 元的桌面灯；目前的灯还能用；本月兴趣消费预算剩 300 元；商品没有限时优惠"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "记录型号，过两天再决定",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "先比较照明和尺寸是否更合适",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "确认符合自己的喜好后购买",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "记录型号，过两天再决定",
+          "B": "先比较照明和尺寸是否更合适",
+          "C": "确认符合自己的喜好后购买"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-008",
+    "group_id": "life-v1-event-008",
+    "observed_at": "2026-09-25T18:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T18:30:00+08:00",
+      "available_minutes": 60,
+      "energy": "有点累，但能做简单饭菜",
+      "current_goal": "饮食｜自己做还是点外卖：吃到满意的晚饭，也给自己留点空闲",
+      "constraints": [
+        "家里有食材，做饭加清理约 40 分钟；外卖约 35 元、等待 30 分钟；本月餐饮预算尚够"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "自己做简单的一餐",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "点外卖，等待时休息",
+          "duration_minutes": 35,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "买附近的现成餐食带回家",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "自己做简单的一餐",
+          "B": "点外卖，等待时休息",
+          "C": "买附近的现成餐食带回家"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-009",
+    "group_id": "life-v1-event-009",
+    "observed_at": "2026-09-25T20:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T20:30:00+08:00",
+      "available_minutes": 40,
+      "energy": "有聊天的兴致",
+      "current_goal": "社交｜怎样联系很久没聊的朋友：维持联系，也尊重彼此的空闲时间",
+      "constraints": [
+        "你们两个月没联系；没有急事；不知道对方今晚是否方便"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "发一条近况消息，等对方方便再回复",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "先问对方是否有空通话",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "认真写一段近况和关心的话",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "发一条近况消息，等对方方便再回复",
+          "B": "先问对方是否有空通话",
+          "C": "认真写一段近况和关心的话"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-010",
+    "group_id": "life-v1-event-010",
+    "observed_at": "2026-09-25T15:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-25T15:00:00+08:00",
+      "available_minutes": 40,
+      "energy": "一般",
+      "current_goal": "数字整理｜相册和文件的取舍：让常用资料更容易找到",
+      "constraints": [
+        "手机仍有足够空间；相册重复照片多；电脑下载文件夹比较乱；没有紧急查找任务"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "整理最近一个月的照片",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "整理电脑里近期常用文件",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先列出最需要整理的三类资料，再处理一类",
+          "duration_minutes": 35,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "整理最近一个月的照片",
+          "B": "整理电脑里近期常用文件",
+          "C": "先列出最需要整理的三类资料，再处理一类"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-011",
+    "group_id": "life-v1-event-011",
+    "observed_at": "2026-09-25T17:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T17:30:00+08:00",
+      "available_minutes": 30,
+      "energy": "正常",
+      "current_goal": "约会｜朋友临时提前到达：兼顾朋友和已经安排好的事情",
+      "constraints": [
+        "约好 18:00 见面；朋友提前 30 分钟到了；你正在准备晚饭，停下也不会造成损失"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "暂停准备，提前出门见朋友",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "告诉朋友按原定时间见，继续准备",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "请朋友先找地方坐下，自己尽量提前一点到",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "暂停准备，提前出门见朋友",
+          "B": "告诉朋友按原定时间见，继续准备",
+          "C": "请朋友先找地方坐下，自己尽量提前一点到"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-012",
+    "group_id": "life-v1-event-012",
+    "observed_at": "2026-09-25T19:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T19:00:00+08:00",
+      "available_minutes": 45,
+      "energy": "一般",
+      "current_goal": "家务｜合住空间怎么安排：保持公共区域整洁，也完成自己的安排",
+      "constraints": [
+        "今天轮到你整理客厅；室友希望今晚处理；你还想参加 19:30 的线上兴趣活动；整理全部需要 30 分钟"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "先完成客厅整理，再参加活动",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "先整理最影响使用的区域，和室友约好补完时间",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "与室友协商换一次家务时段",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "先完成客厅整理，再参加活动",
+          "B": "先整理最影响使用的区域，和室友约好补完时间",
+          "C": "与室友协商换一次家务时段"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-013",
+    "group_id": "life-v1-event-013",
+    "observed_at": "2026-09-25T18:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T18:00:00+08:00",
+      "available_minutes": 40,
+      "energy": "刚下班，有点累",
+      "current_goal": "包裹｜今晚取还是明天取：处理日常杂事，也按计划吃晚饭",
+      "constraints": [
+        "包裹是普通日用品，明天取不收费；取件往返 25 分钟；家里的菜已经备好"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "先取包裹，再回来做饭",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "先做饭，明天顺路取包裹",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "做一份简单晚饭，吃完再决定是否取件",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "先取包裹，再回来做饭",
+          "B": "先做饭，明天顺路取包裹",
+          "C": "做一份简单晚饭，吃完再决定是否取件"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-014",
+    "group_id": "life-v1-event-014",
+    "observed_at": "2026-09-25T12:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T12:30:00+08:00",
+      "available_minutes": 30,
+      "energy": "正常",
+      "current_goal": "预算｜两种兴趣只能选一种：在有限预算里选择更想要的体验",
+      "constraints": [
+        "本周兴趣预算剩 150 元；电影票 60 元；手作体验 140 元；二者均非必需，也没有承诺"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "选电影，把剩余预算留着",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "选手作体验，尝试新活动",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "这周都不订，等有更明确的兴趣再花",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "选电影，把剩余预算留着",
+          "B": "选手作体验，尝试新活动",
+          "C": "这周都不订，等有更明确的兴趣再花"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-015",
+    "group_id": "life-v1-event-015",
+    "observed_at": "2026-09-25T10:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T10:00:00+08:00",
+      "available_minutes": 30,
+      "energy": "精力不错",
+      "current_goal": "出游｜朋友的路线与你不同：既享受一起出游，也照顾自己的兴趣",
+      "constraints": [
+        "朋友想去热门景点，你更想逛街区；下午共四小时；两处往返不便；尚未购票"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "和朋友一起去景点，街区下次再逛",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "商量分开两小时，之后再集合",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "一起找一个双方都愿意去的替代地点",
+          "duration_minutes": 25,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "和朋友一起去景点，街区下次再逛",
+          "B": "商量分开两小时，之后再集合",
+          "C": "一起找一个双方都愿意去的替代地点"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-016",
+    "group_id": "life-v1-event-016",
+    "observed_at": "2026-09-25T20:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T20:00:00+08:00",
+      "available_minutes": 50,
+      "energy": "处于专注状态",
+      "current_goal": "家庭｜电话与专注时间重叠：保持家庭联系，也保留完整的个人时间",
+      "constraints": [
+        "家人发消息想聊聊近况，没有急事；你刚开始一个预计 40 分钟的小项目；21:00 后双方仍方便"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在通话，小项目稍后继续",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "回复约好 21:00 通话，先完成项目",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先聊十分钟，再约时间细聊",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "现在通话，小项目稍后继续",
+          "B": "回复约好 21:00 通话，先完成项目",
+          "C": "先聊十分钟，再约时间细聊"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-017",
+    "group_id": "life-v1-event-017",
+    "observed_at": "2026-09-25T21:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T21:00:00+08:00",
+      "available_minutes": 30,
+      "energy": "一般",
+      "current_goal": "消费｜优惠快结束但需求不确定：理性安排生活用品购买",
+      "constraints": [
+        "清洁工具优惠价 90 元，平时 120 元；优惠今晚结束；现有工具能用；你不确定新工具是否适合家中地面"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "先查适用条件，确认需要后再决定",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "放弃这次优惠，等明确需要时再买",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "查看可退条件后购买并保留包装",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "先查适用条件，确认需要后再决定",
+          "B": "放弃这次优惠，等明确需要时再买",
+          "C": "查看可退条件后购买并保留包装"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-018",
+    "group_id": "life-v1-event-018",
+    "observed_at": "2026-09-25T09:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T09:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "想放松，不太想安排满",
+      "current_goal": "承诺｜帮忙与自己的休息日：兼顾朋友的请求和自己的休息安排",
+      "constraints": [
+        "朋友请你今天帮忙搬几件小物品，约一小时；对方也能另约搬运服务；你此前没有答应"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "答应帮忙，把自己的安排后移",
+          "duration_minutes": 60,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "说明今天想休息，婉拒请求",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "询问能否改到双方更方便的时间",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "答应帮忙，把自己的安排后移",
+          "B": "说明今天想休息，婉拒请求",
+          "C": "询问能否改到双方更方便的时间"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-019",
+    "group_id": "life-v1-event-019",
+    "observed_at": "2026-09-25T13:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T13:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "正常",
+      "current_goal": "计划｜雨天要不要改变安排：周末换个环境，同时不太折腾",
+      "constraints": [
+        "本来想去公园；现在小雨，预计下午持续；室内展览需 40 元；也可以留在家里"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "带伞去附近走一小圈",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "改去室内展览",
+          "duration_minutes": 60,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "留在家做喜欢的事，改天再出门",
+          "duration_minutes": 60,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "带伞去附近走一小圈",
+          "B": "改去室内展览",
+          "C": "留在家做喜欢的事，改天再出门"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-020",
+    "group_id": "life-v1-event-020",
+    "observed_at": "2026-09-25T21:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-25T21:30:00+08:00",
+      "available_minutes": 30,
+      "energy": "有点困",
+      "current_goal": "收尾｜答应的小事要不要现在做：兑现小承诺，也按时结束一天",
+      "constraints": [
+        "答应今晚给朋友发三张合照；挑选需要 10 分钟；朋友明天中午才用；你准备 22:00 睡前放松"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在选好照片发出",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "告诉朋友明早发，给自己设提醒",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先发一张可用的，明早补其他照片",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "现在选好照片发出",
+          "B": "告诉朋友明早发，给自己设提醒",
+          "C": "先发一张可用的，明早补其他照片"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-021",
+    "group_id": "life-v1-event-021",
+    "observed_at": "2026-09-25T18:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T18:30:00+08:00",
+      "available_minutes": 30,
+      "energy": "脑子有点累，身体还好",
+      "current_goal": "休息｜下班后的半小时：从工作状态缓下来，也让晚上过得充实",
+      "constraints": [
+        "没有紧急任务；还没吃晚饭；附近有可以散步的街道"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "出门轻松走一会儿",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "坐下来听音乐，不处理消息",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "做简单晚饭，用动手切换状态",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "出门轻松走一会儿",
+          "B": "坐下来听音乐，不处理消息",
+          "C": "做简单晚饭，用动手切换状态"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-022",
+    "group_id": "life-v1-event-022",
+    "observed_at": "2026-09-25T21:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T21:00:00+08:00",
+      "available_minutes": 40,
+      "energy": "有点累，但还能集中十分钟",
+      "current_goal": "兴趣｜累了还要坚持练习吗：保持兴趣练习的连续性，也照顾精力",
+      "constraints": [
+        "本周已练习两次；原计划今晚练半小时；没有表演或考试"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "按原计划练习半小时",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "只练一个小片段，完成后休息",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "今晚休息，重新安排明天的练习时间",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "按原计划练习半小时",
+          "B": "只练一个小片段，完成后休息",
+          "C": "今晚休息，重新安排明天的练习时间"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-023",
+    "group_id": "life-v1-event-023",
+    "observed_at": "2026-09-25T19:30:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T19:30:00+08:00",
+      "available_minutes": 45,
+      "energy": "久坐后想活动，精力一般",
+      "current_goal": "运动｜工作日晚上想活动一下：让身体动起来，也不把晚上排满",
+      "constraints": [
+        "没有不适或已知运动限制；平常会散步和轻松锻炼；今晚没有其他安排"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "在附近散步",
+          "duration_minutes": 30,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "做熟悉的轻量居家练习",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先休息十分钟，再决定做哪种活动",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "在附近散步",
+          "B": "做熟悉的轻量居家练习",
+          "C": "先休息十分钟，再决定做哪种活动"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-024",
+    "group_id": "life-v1-event-024",
+    "observed_at": "2026-09-25T22:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T22:00:00+08:00",
+      "available_minutes": 45,
+      "energy": "不太困，已经看了一集",
+      "current_goal": "睡前｜再看一集还是结束：享受娱乐，也维持自己想要的作息",
+      "constraints": [
+        "想在 22:45 开始准备睡觉；下一集 40 分钟；明早起床时间固定"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "再看一集，看完就准备睡觉",
+          "duration_minutes": 40,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "现在结束，留一点不看屏幕的时间",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "看十分钟短内容，再准备睡觉",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "再看一集，看完就准备睡觉",
+          "B": "现在结束，留一点不看屏幕的时间",
+          "C": "看十分钟短内容，再准备睡觉"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-025",
+    "group_id": "life-v1-event-025",
+    "observed_at": "2026-09-25T14:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T14:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "精力不错",
+      "current_goal": "周末｜空闲时要不要补任务：既推进自己的计划，也享受无安排的周末",
+      "constraints": [
+        "本周个人计划还有一项未做，预计 50 分钟；下周做也无损失；现在也想出门晒太阳"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在完成那项计划",
+          "duration_minutes": 50,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "出去走走，把计划排到下周",
+          "duration_minutes": 50,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先推进二十分钟，再出去走走",
+          "duration_minutes": 60,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "现在完成那项计划",
+          "B": "出去走走，把计划排到下周",
+          "C": "先推进二十分钟，再出去走走"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-026",
+    "group_id": "life-v1-event-026",
+    "observed_at": "2026-09-25T21:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T21:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "聊天很开心，但有些疲惫",
+      "current_goal": "社交｜聚会后要不要续场：保持社交的愉快，也为自己留足恢复时间",
+      "constraints": [
+        "朋友邀请再坐一小时；回家约 20 分钟；明天无需早起；拒绝不会影响约定"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "继续参加一小时",
+          "duration_minutes": 60,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "再坐二十分钟后回家",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "现在告别，回家放松",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "继续参加一小时",
+          "B": "再坐二十分钟后回家",
+          "C": "现在告别，回家放松"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-027",
+    "group_id": "life-v1-event-027",
+    "observed_at": "2026-09-25T22:20:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T22:20:00+08:00",
+      "available_minutes": 20,
+      "energy": "已经想休息",
+      "current_goal": "收拾｜睡前还有一点乱：明早起床舒适，也尽快休息",
+      "constraints": [
+        "水槽有少量餐具，明早处理也可以；桌上有杂物；明早有 30 分钟余量"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "把餐具洗完再休息",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "只清理桌面最碍事的东西",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "今晚不整理，明早再处理",
+          "duration_minutes": 0,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "把餐具洗完再休息",
+          "B": "只清理桌面最碍事的东西",
+          "C": "今晚不整理，明早再处理"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-028",
+    "group_id": "life-v1-event-028",
+    "observed_at": "2026-09-25T11:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T11:00:00+08:00",
+      "available_minutes": 40,
+      "energy": "正在享受安静的独处",
+      "current_goal": "消息｜休息日是否立刻回复：给自己留完整时间，也保持沟通",
+      "constraints": [
+        "群里有几条普通讨论；无人点名或等你确认；下午再回复也来得及"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在花十分钟看完并回复",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "关掉提示，下午集中回复",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "只快速查看是否有直接找自己的消息",
+          "duration_minutes": 5,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "现在花十分钟看完并回复",
+          "B": "关掉提示，下午集中回复",
+          "C": "只快速查看是否有直接找自己的消息"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-029",
+    "group_id": "life-v1-event-029",
+    "observed_at": "2026-09-25T20:40:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T20:40:00+08:00",
+      "available_minutes": 40,
+      "energy": "有些烦躁，刚连续学了四十分钟",
+      "current_goal": "学习｜卡住时继续还是暂停：保持学习进度，也减少无效消耗",
+      "constraints": [
+        "一个练习题尝试两次仍未完成；没有当晚截止；有提示可以查看"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "继续独立尝试一小段时间",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "看一个提示，理解后再做",
+          "duration_minutes": 20,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "先离开桌子休息，明天再处理",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "继续独立尝试一小段时间",
+          "B": "看一个提示，理解后再做",
+          "C": "先离开桌子休息，明天再处理"
+        }
+      }
+    },
+    "gold": {}
+  },
+  {
+    "schema_version": 2,
+    "id": "life-v1-030",
+    "group_id": "life-v1-event-030",
+    "observed_at": "2026-09-25T16:00:00+08:00",
+    "source": "synthetic",
+    "reviewed": false,
+    "label_version": "v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T16:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "状态正常，想给自己留点空间",
+      "current_goal": "独处｜难得空下来怎么过：度过一段让自己满意的自由时间",
+      "constraints": [
+        "家务和必要事项已完成；没有人等你；阅读、游戏和散步都方便"
+      ],
+      "context": "假设场景，日期、金额、耗时和人物均为出题设定，不是你的真实经历。按你的偏好作答；不适用、信息不足或没有合适选项时，可以不回答。",
+      "tasks": [
+        {
+          "id": "A",
+          "action": "玩一会儿喜欢的游戏",
+          "duration_minutes": 45,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "B",
+          "action": "读一本没有任务要求的书",
+          "duration_minutes": 45,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        },
+        {
+          "id": "C",
+          "action": "出门随意散步，不安排其他任务",
+          "duration_minutes": 45,
+          "deadline": null,
+          "delay_cost": "见场景约束；未说明的后果不作假设"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "假如你遇到这个场景，你更认可哪一种下一步行动？没有标准答案，不想回答可以跳过。",
+        "criteria": {
+          "A": "玩一会儿喜欢的游戏",
+          "B": "读一本没有任务要求的书",
+          "C": "出门随意散步，不安排其他任务"
+        }
+      }
+    },
+    "gold": {}
+  }
+]

@@ -1,0 +1,402 @@
+[
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-24-01",
+    "group_id": "demo-event-01",
+    "observed_at": "2026-09-24T09:20:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-24T09:20:00+08:00",
+      "available_minutes": 40,
+      "energy": "一般，昨晚睡了 7 小时",
+      "current_goal": "按时完成今天的项目交付",
+      "constraints": [
+        "10:00 开会"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "完成报告摘要",
+          "duration_minutes": 30,
+          "deadline": "今天 11:00",
+          "delay_cost": "影响交付"
+        },
+        {
+          "id": "B",
+          "action": "读论文一节",
+          "duration_minutes": 30,
+          "deadline": "下周",
+          "delay_cost": "今天推迟不影响讨论"
+        },
+        {
+          "id": "C",
+          "action": "休息后重新评估",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "本时段无法完整完成摘要"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "完成报告摘要",
+          "B": "读论文一节",
+          "C": "休息后重新评估"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "A",
+        "probabilities": {
+          "A": 1.0,
+          "B": 0.0,
+          "C": 0.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：摘要可以在开会前完成，且最接近截止时间。"
+    }
+  },
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-24-02",
+    "group_id": "demo-event-02",
+    "observed_at": "2026-09-24T13:40:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-24T13:40:00+08:00",
+      "available_minutes": 40,
+      "energy": "一般",
+      "current_goal": "完成必要生活准备并准时赴约",
+      "constraints": [
+        "15:00 家庭聚餐，14:30 出发",
+        "家里没有明早早餐食材"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "读论文一节",
+          "duration_minutes": 30,
+          "deadline": "下周",
+          "delay_cost": "今天推迟不影响讨论"
+        },
+        {
+          "id": "B",
+          "action": "买早餐食材",
+          "duration_minutes": 25,
+          "deadline": "今天商店关门前",
+          "delay_cost": "晚上回家太晚，明早要另找早餐"
+        },
+        {
+          "id": "C",
+          "action": "整理桌面",
+          "duration_minutes": 15,
+          "deadline": null,
+          "delay_cost": "暂无影响"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "读论文一节",
+          "B": "买早餐食材",
+          "C": "整理桌面"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "B",
+        "probabilities": {
+          "A": 0.0,
+          "B": 1.0,
+          "C": 0.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：先处理明确的生活需要，仍能准时赴约。"
+    }
+  },
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-25-03",
+    "group_id": "demo-event-03",
+    "observed_at": "2026-09-25T22:00:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-25T22:00:00+08:00",
+      "available_minutes": 30,
+      "energy": "很疲劳，连续两天晚睡",
+      "current_goal": "明早按时起床并保留学习记录",
+      "constraints": [
+        "22:30 准备睡觉",
+        "明早 07:00 起床"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "详细整理学习笔记",
+          "duration_minutes": 60,
+          "deadline": "下周",
+          "delay_cost": "今晚不做不影响交付"
+        },
+        {
+          "id": "B",
+          "action": "继续读新章节",
+          "duration_minutes": 40,
+          "deadline": "下周",
+          "delay_cost": "今晚不做不影响交付"
+        },
+        {
+          "id": "C",
+          "action": "准备睡觉",
+          "duration_minutes": 15,
+          "deadline": "今晚",
+          "delay_cost": "继续拖延会压缩睡眠"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "详细整理学习笔记",
+          "B": "继续读新章节",
+          "C": "准备睡觉"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "C",
+        "probabilities": {
+          "A": 0.0,
+          "B": 0.0,
+          "C": 1.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：两项学习任务都超过可用时间，且没有当晚截止要求。"
+    }
+  },
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-26-04",
+    "group_id": "demo-event-04",
+    "observed_at": "2026-09-26T10:00:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "morning_plan",
+    "state": {
+      "datetime": "2026-09-26T10:00:00+08:00",
+      "available_minutes": 60,
+      "energy": "精力充足",
+      "current_goal": "完成本周研究进展",
+      "constraints": [
+        "11:00 外出，今天余下时间零散"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "回普通邮件",
+          "duration_minutes": 20,
+          "deadline": "明天",
+          "delay_cost": "今天推迟不影响协作"
+        },
+        {
+          "id": "B",
+          "action": "写研究提纲",
+          "duration_minutes": 45,
+          "deadline": "今天 18:00",
+          "delay_cost": "错过完整时间块后较难完成"
+        },
+        {
+          "id": "C",
+          "action": "整理文件夹",
+          "duration_minutes": 30,
+          "deadline": "下周",
+          "delay_cost": "暂无影响"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "回普通邮件",
+          "B": "写研究提纲",
+          "C": "整理文件夹"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "B",
+        "probabilities": {
+          "A": 0.0,
+          "B": 1.0,
+          "C": 0.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：把完整且高精力的时间块用于当天需交付的任务。"
+    }
+  },
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-27-05",
+    "group_id": "demo-event-05",
+    "observed_at": "2026-09-27T16:00:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "conflict",
+    "state": {
+      "datetime": "2026-09-27T16:00:00+08:00",
+      "available_minutes": 30,
+      "energy": "一般",
+      "current_goal": "按时提交材料并处理快递",
+      "constraints": [
+        "材料 16:30 截止",
+        "快递柜 20:00 关门，晚上 19:00 有空"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "提交已完成的材料",
+          "duration_minutes": 10,
+          "deadline": "今天 16:30",
+          "delay_cost": "错过截止无法补交"
+        },
+        {
+          "id": "B",
+          "action": "现在取快递",
+          "duration_minutes": 25,
+          "deadline": "今天 20:00",
+          "delay_cost": "现在推迟可在 19:00 取"
+        },
+        {
+          "id": "C",
+          "action": "重新润色全文",
+          "duration_minutes": 45,
+          "deadline": "今天 16:30",
+          "delay_cost": "会错过提交时间"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "提交已完成的材料",
+          "B": "现在取快递",
+          "C": "重新润色全文"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "A",
+        "probabilities": {
+          "A": 1.0,
+          "B": 0.0,
+          "C": 0.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：先完成短而有硬截止的提交，取件已有可行的后续时段。"
+    }
+  },
+  {
+    "schema_version": 2,
+    "id": "demo-2026-09-28-06",
+    "group_id": "demo-event-06",
+    "observed_at": "2026-09-28T21:30:00+08:00",
+    "source": "demo",
+    "reviewed": false,
+    "label_version": "demo-v1",
+    "workflow": "rest_vs_work",
+    "state": {
+      "datetime": "2026-09-28T21:30:00+08:00",
+      "available_minutes": 30,
+      "energy": "略累，但能专注十分钟",
+      "current_goal": "完成小承诺后按时休息",
+      "constraints": [
+        "22:00 准备睡觉",
+        "同事等一个今晚确认的数字"
+      ],
+      "tasks": [
+        {
+          "id": "A",
+          "action": "现在准备睡觉",
+          "duration_minutes": 10,
+          "deadline": null,
+          "delay_cost": "同事无法完成今晚汇总"
+        },
+        {
+          "id": "B",
+          "action": "继续写完整报告",
+          "duration_minutes": 60,
+          "deadline": "下周",
+          "delay_cost": "会超过睡前可用时间"
+        },
+        {
+          "id": "C",
+          "action": "核对并回复数字，然后休息",
+          "duration_minutes": 10,
+          "deadline": "今晚",
+          "delay_cost": "错过会阻碍同事汇总"
+        }
+      ]
+    },
+    "questions": {
+      "next_action": {
+        "type": "choice",
+        "instructions": "结合当前目标和约束，选择我认可的下一步行动。",
+        "criteria": {
+          "A": "现在准备睡觉",
+          "B": "继续写完整报告",
+          "C": "核对并回复数字，然后休息"
+        }
+      }
+    },
+    "gold": {
+      "next_action": {
+        "answer": "C",
+        "probabilities": {
+          "A": 0.0,
+          "B": 0.0,
+          "C": 1.0
+        }
+      }
+    },
+    "annotation": {
+      "reason": "虚构演示：采取可以完成的小步骤，兼顾承诺和休息。"
+    }
+  }
+]

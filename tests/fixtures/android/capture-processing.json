@@ -1,0 +1,217 @@
+{
+  "format": "pensieve.synthetic-capture-processing/1",
+  "target": {
+    "epoch": "epoch-b52",
+    "op_id": "op-b52-capture-0001",
+    "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "revision_id": "revision-b52-1",
+    "run_id": "run-b52-1",
+    "body_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786"
+  },
+  "cases": [
+    {
+      "name": "saved",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "saved",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "queued",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "queued",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "extracting",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "extracting",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "validating",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "validating",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "preview_ready",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "preview_ready",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "retryable_failed",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "retryable_failed",
+          "error": {
+            "code": "provider_unavailable",
+            "message": "暂时无法处理，稍后重试",
+            "retryable": true
+          }
+        }
+      }
+    },
+    {
+      "name": "terminal_failed",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "terminal_failed",
+          "error": {
+            "code": "model_output_invalid",
+            "message": "处理失败，请检查模型配置或重试",
+            "retryable": false
+          }
+        }
+      }
+    },
+    {
+      "name": "cancelled",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "cancelled",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "stale",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "available",
+        "processing": {
+          "run_id": "run-b52-1",
+          "revision_id": "revision-b52-1",
+          "recipe_version": "synthetic-recipe-v1",
+          "input_hash": "26cd749548ccb9a36dec4b90ba2392bec549ee38d607473b23c1b96d82200786",
+          "state": "stale",
+          "error": null
+        }
+      }
+    },
+    {
+      "name": "unavailable",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "unavailable",
+        "processing": null
+      }
+    },
+    {
+      "name": "source_invalidated",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "source_invalidated",
+        "processing": null
+      }
+    },
+    {
+      "name": "entity_deleted",
+      "response": {
+        "contract_version": "pensieve-mobile-sync/1",
+        "epoch": "epoch-b52",
+        "op_id": "op-b52-capture-0001",
+        "request_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "entity_deleted",
+        "processing": null
+      }
+    }
+  ],
+  "scope": "Synthetic codec/schema vectors only, not live server or model completion proof"
+}

@@ -1,0 +1,70 @@
+name: Desktop installers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/desktop.yml"
+      - "clients/desktop/**"
+      - "tools/build_desktop.py"
+      - "tools/desktop_entry.py"
+      - "tests/test_desktop*.py"
+      - "tests/test_inbox*.py"
+      - "tests/test_imports.py"
+      - "tests/fixtures/imports/**"
+      - "server/**"
+      - "frontend/**"
+      - "agent-runtime/**"
+      - "seed/**"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+            appPath: clients/desktop/release/mac-arm64/Pensieve.app/Contents/MacOS/Pensieve
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+            appPath: clients/desktop/release/mac/Pensieve.app/Contents/MacOS/Pensieve
+          - runner: windows-2025
+            platform: win32
+            arch: x64
+            appPath: clients/desktop/release/win-unpacked/Pensieve.exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          architecture: ${{ matrix.arch }}
+      - run: python -m pip install -r requirements.txt -r clients/desktop/requirements-build.txt
+      - run: npm ci --prefix clients/desktop
+      - run: npm test --prefix clients/desktop
+      - run: python -m pytest tests/test_desktop.py tests/test_desktop_build.py tests/test_imports.py tests/test_inbox.py tests/test_inbox_backup.py tests/test_inbox_extract.py
+      - run: python tools/build_desktop.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist
+      - run: node clients/desktop/test/smoke.cjs
+        env:
+          PENSIEVE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/${{ matrix.appPath }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pensieve-${{ matrix.platform }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            clients/desktop/release/*.dmg
+            clients/desktop/release/*.zip
+            clients/desktop/release/*.exe

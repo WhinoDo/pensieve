@@ -1,0 +1,644 @@
+import { apiURL } from '../../api/base';
+import type {
+  CheckpointMetrics,
+  CheckpointRecord,
+  ContextEventPayload,
+  DivergeMetaPayload,
+  DivergeMode,
+  DoneEventPayload,
+  EngineTier,
+  GateEventPayload,
+  GlossaryEntry,
+  GraphOp,
+  GraphOpEventPayload,
+  KbMode,
+  KnowledgeDocumentItem,
+  NodeReferenceItem,
+  PersonalProfileRecord,
+  PinnedReference,
+  RagHintItem,
+  ReferenceDetailRecord,
+  SynthesizeResponse,
+  ThinkingCapabilities,
+  ThinkingGraphState,
+} from './types';
+
+export interface ThinkingStreamParams {
+  diary_id: string;
+  diary_date?: string | null;
+  parent_ckpt_id?: string | null;
+  body: string;
+  prev_body: string;
+  current_graph: ThinkingGraphState;
+  seq: number;
+  auto_checkpoint?: boolean;
+  refresh_profile?: boolean;
+  mood?: string | null;
+  energy?: string | null;
+}
+
+export interface ThinkingStreamHandlers {
+  onGate?: (payload: GateEventPayload) => void;
+  onContext?: (payload: ContextEventPayload) => void;
+  onGraphOp?: (payload: GraphOpEventPayload) => void;
+  onRagHint?: (payload: { seq: number; hint: RagHintItem }) => void;
+  onCheckpoint?: (payload: { seq: number; checkpoint: CheckpointRecord }) => void;
+  onError?: (payload: { seq: number; message: string }) => void;
+  onDone?: (payload: DoneEventPayload) => void;
+}
+
+interface ParsedSseBlock {
+  event: string;
+  data: string;
+}
+
+function parseSseBlock(block: string): ParsedSseBlock | null {
+  const lines = block.split(/\r?\n/);
+  let event = 'message';
+  const dataLines: string[] = [];
+  for (const rawLine of lines) {
+    if (rawLine.startsWith('event:')) {
+      event = rawLine.slice(6).trim();
+    } else if (rawLine.startsWith('data:')) {
+      dataLines.push(rawLine.slice(5).trim());
+    }
+  }
+  if (!dataLines.length) return null;
+  return { event, data: dataLines.join('\n') };
+}
+
+function dispatchSseEvent(
+  parsed: ParsedSseBlock,
+  handlers: ThinkingStreamHandlers,
+): void {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(parsed.data);
+  } catch {
+    return;
+  }
+  if (!payload || typeof payload !== 'object') return;
+  switch (parsed.event) {
+    case 'gate':
+      handlers.onGate?.(payload as GateEventPayload);
+      break;
+    case 'context':
+      handlers.onContext?.(payload as ContextEventPayload);
+      break;
+    case 'graph_op':
+      handlers.onGraphOp?.(payload as GraphOpEventPayload);
+      break;
+    case 'rag_hint':
+      handlers.onRagHint?.(payload as { seq: number; hint: RagHintItem });
+      break;
+    case 'checkpoint':
+      handlers.onCheckpoint?.(payload as { seq: number; checkpoint: CheckpointRecord });
+      break;
+    case 'error':
+      handlers.onError?.(payload as { seq: number; message: string });
+      break;
+    case 'done':
+      handlers.onDone?.(payload as DoneEventPayload);
+      break;
+    default:
+      break;
+  }
+}
+
+/**
+ * 发起 SSE 流式思考图谱请求；支持 AbortSignal 抢占取消，逐帧零缓冲回调。
+ */
+export async function streamThinkingGraph(
+  params: ThinkingStreamParams,
+  handlers: ThinkingStreamHandlers,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(apiURL('api/thinking/stream'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(`思考图谱请求失败（HTTP ${response.status}）`);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const fullText = await response.text();
+    for (const block of fullText.split(/\r?\n\r?\n/)) {
+      const parsed = parseSseBlock(block.trim());
+      if (parsed) dispatchSseEvent(parsed, handlers);
+    }
+    return;
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSseBlock(trimmed);
+        if (parsed) dispatchSseEvent(parsed, handlers);
+      }
+    }
+    const tail = (buffer + decoder.decode()).trim();
+    if (tail) {
+      const parsed = parseSseBlock(tail);
+      if (parsed) dispatchSseEvent(parsed, handlers);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface CheckpointsListResponse {
+  diary_id: string;
+  active_ckpt_id: string | null;
+  checkpoints: CheckpointRecord[];
+}
+
+export async function fetchCheckpoints(
+  diaryId: string,
+  signal?: AbortSignal,
+): Promise<CheckpointsListResponse> {
+  const query = new URLSearchParams({ diary_id: diaryId });
+  const response = await fetch(
+    apiURL(`api/thinking/checkpoints?${query.toString()}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`读取思考检查点失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as CheckpointsListResponse;
+}
+
+export async function saveManualCheckpoint(params: {
+  diary_id: string;
+  parent_ckpt_id: string | null;
+  diary_body_snapshot: string;
+  graph: ThinkingGraphState;
+  branch_name?: string | null;
+  metrics?: CheckpointMetrics;
+}): Promise<CheckpointRecord> {
+  const response = await fetch(apiURL('api/thinking/checkpoints'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`保存思考检查点失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as CheckpointRecord;
+}
+
+export interface RollbackApiResponse {
+  active_checkpoint: CheckpointRecord;
+  archived_ckpt_ids: string[];
+  checkpoints: CheckpointRecord[];
+}
+
+export async function rollbackCheckpoint(params: {
+  diary_id: string;
+  target_ckpt_id: string;
+  archive_note?: string | null;
+}): Promise<RollbackApiResponse> {
+  const response = await fetch(apiURL('api/thinking/rollback'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`回退思考检查点失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as RollbackApiResponse;
+}
+
+export async function pinSidecarReference(params: {
+  ckpt_id: string;
+  reference: PinnedReference;
+}): Promise<{ checkpoint: CheckpointRecord }> {
+  const response = await fetch(apiURL('api/thinking/pin-reference'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`引入历史参考失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as { checkpoint: CheckpointRecord };
+}
+
+export async function fetchPersonalProfile(
+  signal?: AbortSignal,
+): Promise<PersonalProfileRecord> {
+  const response = await fetch(apiURL('api/thinking/profile'), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`读取个人画像失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as PersonalProfileRecord;
+}
+
+export async function savePersonalProfileApi(params: {
+  enabled: boolean;
+  role_context: string;
+  glossary: GlossaryEntry[];
+  splitting_prefs: string;
+  auto_merge_memories: boolean;
+}): Promise<PersonalProfileRecord> {
+  const response = await fetch(apiURL('api/thinking/profile'), {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`保存个人画像失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as PersonalProfileRecord;
+}
+
+export interface KnowledgeListApiResponse {
+  documents: KnowledgeDocumentItem[];
+  counts: Record<KbMode, number>;
+}
+
+export async function fetchKnowledgeDocuments(
+  signal?: AbortSignal,
+): Promise<KnowledgeListApiResponse> {
+  const response = await fetch(apiURL('api/thinking/knowledge'), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`读取知识库列表失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as KnowledgeListApiResponse;
+}
+
+export async function updateKnowledgeMode(
+  docId: string,
+  kbMode: KbMode,
+): Promise<KnowledgeDocumentItem> {
+  const response = await fetch(
+    apiURL(`api/thinking/knowledge/${encodeURIComponent(docId)}`),
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kb_mode: kbMode }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`更新知识库模式失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as KnowledgeDocumentItem;
+}
+
+export async function quickAddKnowledge(params: {
+  title: string;
+  content: string;
+  kb_mode?: KbMode;
+}): Promise<{
+  ok: boolean;
+  added: number;
+  skipped: number;
+  document: KnowledgeDocumentItem | null;
+}> {
+  const response = await fetch(apiURL('api/thinking/knowledge/quick-add'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: params.title,
+      content: params.content,
+      kb_mode: params.kb_mode ?? 'context',
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response
+      .json()
+      .then((d: unknown) =>
+        d && typeof d === 'object' && 'detail' in d && typeof (d as { detail: unknown }).detail === 'string'
+          ? (d as { detail: string }).detail
+          : null,
+      )
+      .catch(() => null);
+    throw new Error(detail ?? `保存知识卡片失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as {
+    ok: boolean;
+    added: number;
+    skipped: number;
+    document: KnowledgeDocumentItem | null;
+  };
+}
+
+// ———————————————————— 节点级自由发散、文献源挂载与笔记汇编 API ————————————————————
+
+export async function fetchThinkingCapabilities(
+  signal?: AbortSignal,
+): Promise<ThinkingCapabilities> {
+  const response = await fetch(apiURL('api/thinking/capabilities'), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`读取引擎能力状态失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as ThinkingCapabilities;
+}
+
+export async function fetchNodeReferences(
+  diaryId: string,
+  signal?: AbortSignal,
+): Promise<{ diary_id: string; references: NodeReferenceItem[] }> {
+  const query = new URLSearchParams({ diary_id: diaryId });
+  const response = await fetch(
+    apiURL(`api/thinking/references?${query.toString()}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`读取节点文献列表失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as {
+    diary_id: string;
+    references: NodeReferenceItem[];
+  };
+}
+
+export async function fetchReferenceDetail(
+  docId: string,
+  signal?: AbortSignal,
+): Promise<ReferenceDetailRecord> {
+  const response = await fetch(
+    apiURL(`api/thinking/references/${encodeURIComponent(docId)}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`读取文献全文失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as ReferenceDetailRecord;
+}
+
+export async function extractReferenceBinaryFile(
+  file: File,
+): Promise<{ content: string; warnings: string[] }> {
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'md' || ext === 'markdown' || ext === 'txt') {
+    const content = await file.text();
+    return { content, warnings: [] };
+  }
+  const query = new URLSearchParams({ filename: file.name });
+  const response = await fetch(apiURL(`api/inbox/extract?${query.toString()}`), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: await file.arrayBuffer(),
+  });
+  if (!response.ok) {
+    let detail = `提取文件内容失败（HTTP ${response.status}）`;
+    try {
+      const errJson = (await response.json()) as { detail?: string };
+      if (errJson.detail) detail = errJson.detail;
+    } catch {
+      // 保持默认错误文案
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as { content: string; warnings: string[] };
+}
+
+export interface AttachReferenceParams {
+  diary_id: string;
+  node_id?: string | null;
+  parent_node_id?: string | null;
+  doc_id?: string | null;
+  title?: string | null;
+  content?: string | null;
+  source_kind?: 'file' | 'paste';
+  source_path?: string | null;
+  role?: 'source_node' | 'attached_ref';
+  create_source_node?: boolean;
+  anchor_quote?: string | null;
+  anchor_start?: number | null;
+  anchor_end?: number | null;
+  parent_ckpt_id?: string | null;
+  diary_body_snapshot?: string;
+  current_graph?: ThinkingGraphState;
+  auto_checkpoint?: boolean;
+}
+
+export interface AttachReferenceApiResponse {
+  reference: NodeReferenceItem;
+  ops: GraphOp[];
+  checkpoint: CheckpointRecord | null;
+}
+
+export async function attachNodeReference(
+  params: AttachReferenceParams,
+): Promise<AttachReferenceApiResponse> {
+  const response = await fetch(apiURL('api/thinking/references/attach'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    let detail = `挂载参考文献失败（HTTP ${response.status}）`;
+    try {
+      const errJson = (await response.json()) as { detail?: string };
+      if (errJson.detail) detail = errJson.detail;
+    } catch {
+      // 忽略非 JSON 错误体
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as AttachReferenceApiResponse;
+}
+
+export interface DivergeNodeParams {
+  diary_id: string;
+  target_node_id: string;
+  parent_ckpt_id?: string | null;
+  body?: string;
+  current_graph: ThinkingGraphState;
+  mode: DivergeMode;
+  user_prompt?: string;
+  engine_tier?: EngineTier;
+  auto_commit?: boolean;
+  extra_doc_ids?: string[];
+  seq: number;
+}
+
+export interface DivergeStreamHandlers {
+  onMeta?: (payload: DivergeMetaPayload) => void;
+  onGraphOp?: (payload: GraphOpEventPayload) => void;
+  onCheckpoint?: (payload: { seq: number; checkpoint: CheckpointRecord }) => void;
+  onError?: (payload: { seq: number; message: string }) => void;
+  onDone?: (payload: DoneEventPayload) => void;
+}
+
+function dispatchDivergeEvent(
+  parsed: ParsedSseBlock,
+  handlers: DivergeStreamHandlers,
+): void {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(parsed.data);
+  } catch {
+    return;
+  }
+  if (!payload || typeof payload !== 'object') return;
+  switch (parsed.event) {
+    case 'diverge_meta':
+      handlers.onMeta?.(payload as DivergeMetaPayload);
+      break;
+    case 'graph_op':
+      handlers.onGraphOp?.(payload as GraphOpEventPayload);
+      break;
+    case 'checkpoint':
+      handlers.onCheckpoint?.(payload as { seq: number; checkpoint: CheckpointRecord });
+      break;
+    case 'error':
+      handlers.onError?.(payload as { seq: number; message: string });
+      break;
+    case 'done':
+      handlers.onDone?.(payload as DoneEventPayload);
+      break;
+    default:
+      break;
+  }
+}
+
+export async function streamNodeDivergence(
+  params: DivergeNodeParams,
+  handlers: DivergeStreamHandlers,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(apiURL('api/thinking/diverge'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`节点发散请求失败（HTTP ${response.status}）`);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const fullText = await response.text();
+    for (const block of fullText.split(/\r?\n\r?\n/)) {
+      const parsed = parseSseBlock(block.trim());
+      if (parsed) dispatchDivergeEvent(parsed, handlers);
+    }
+    return;
+  }
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSseBlock(trimmed);
+        if (parsed) dispatchDivergeEvent(parsed, handlers);
+      }
+    }
+    const tail = (buffer + decoder.decode()).trim();
+    if (tail) {
+      const parsed = parseSseBlock(tail);
+      if (parsed) dispatchDivergeEvent(parsed, handlers);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface AdoptNodesApiResponse {
+  graph: ThinkingGraphState;
+  adopted_ids: string[];
+  removed_ids: string[];
+  checkpoint: CheckpointRecord | null;
+}
+
+export async function adoptThinkingNodes(params: {
+  diary_id: string;
+  parent_ckpt_id?: string | null;
+  focus_node_id?: string | null;
+  diary_body_snapshot: string;
+  graph: ThinkingGraphState;
+  adopt_node_ids: string[];
+  dismiss_node_ids?: string[];
+  promote_personal?: boolean;
+  dismiss_sibling_candidates?: boolean;
+}): Promise<AdoptNodesApiResponse> {
+  const response = await fetch(apiURL('api/thinking/nodes/adopt'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`采纳候选节点失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as AdoptNodesApiResponse;
+}
+
+export async function synthesizeThinkingGraph(params: {
+  graph: ThinkingGraphState;
+  include_reference_footnotes?: boolean;
+}): Promise<SynthesizeResponse> {
+  const response = await fetch(apiURL('api/thinking/synthesize'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) {
+    throw new Error(`汇编笔记失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as SynthesizeResponse;
+}

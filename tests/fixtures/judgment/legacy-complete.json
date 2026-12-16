@@ -1,0 +1,8 @@
+{
+  "id": "legacy-complete",
+  "group_id": "g-agentjev-001",
+  "workflow": "morning_plan",
+  "state": "{\"datetime\":\"2026-09-25T10:00:00+08:00\",\"available_minutes\":40,\"energy\":\"正常\",\"current_goal\":\"按时提交测试报告\",\"constraints\":[\"10:00 开会\"],\"tasks\":[{\"id\":\"A\",\"action\":\"写摘要\",\"duration_minutes\":20,\"deadline\":\"今天\",\"delay_cost\":\"影响提交\"},{\"id\":\"B\",\"action\":\"休息\",\"duration_minutes\":10,\"deadline\":\"今天\",\"delay_cost\":\"未知\"}]}",
+  "questions": "{\"next_action\":{\"type\":\"choice\",\"instructions\":\"结合当前目标和约束，选择我认可的下一步行动。\",\"criteria\":{\"A\":\"写摘要\",\"B\":\"休息\"}},\"quality\":{\"type\":\"score\",\"instructions\":\"给这个安排的合理程度打分。\",\"criteria\":[\"很差\",\"一般\",\"很好\"]},\"need_break\":{\"type\":\"noul\",\"instructions\":\"现在是否需要先休息？\"}}",
+  "gold": "{\"next_action\":{\"answer\":\"A\",\"probabilities\":{\"A\":1.0,\"B\":0.0}},\"quality\":{\"answer\":1,\"probabilities\":{\"0\":0.0,\"1\":1.0,\"2\":0.0}},\"need_break\":{\"answer\":true,\"probabilities\":{\"false\":0.0,\"true\":1.0}}}"
+}

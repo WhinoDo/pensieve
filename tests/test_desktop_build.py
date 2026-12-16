@@ -1,0 +1,457 @@
+import json
+import os
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from tools import build_desktop as build
+from tools.build_desktop import validate_target
+
+
+@pytest.mark.parametrize("system,machine,arch", [
+    ("darwin", "arm64", "arm64"),
+    ("darwin", "x86_64", "x64"),
+    ("win32", "AMD64", "x64"),
+    ("win32", "ARM64", "arm64"),
+])
+def test_build_uses_host_platform_and_architecture(system, machine, arch):
+    with patch("tools.build_desktop.sys.platform", system), patch("tools.build_desktop.platform.machine", return_value=machine):
+        assert validate_target(None, None) == (system, arch)
+        assert validate_target(system, arch) == (system, arch)
+
+
+@pytest.mark.parametrize("target_platform,target_arch", [("win32", "arm64"), ("darwin", "x64")])
+def test_build_rejects_cross_compilation(target_platform, target_arch):
+    with patch("tools.build_desktop.sys.platform", "darwin"), patch("tools.build_desktop.platform.machine", return_value="arm64"):
+        with pytest.raises(ValueError, match="cross-compiling"):
+            validate_target(target_platform, target_arch)
+
+
+def test_build_rejects_32_bit_python():
+    with patch("tools.build_desktop.struct.calcsize", return_value=4):
+        with pytest.raises(ValueError, match="x64 or arm64 Python"):
+            validate_target(None, None)
+
+
+@pytest.fixture
+def build_repo(tmp_path, monkeypatch):
+    for filename in (
+        "frontend/src/app.ts", "frontend/public/icon.svg", "frontend/scripts/check.mjs",
+        "frontend/index.html", "frontend/package.json", "frontend/package-lock.json", "frontend/vite.config.ts",
+        "server/main.py", "requirements.txt", "tools/desktop_entry.py", "tools/build_desktop.py",
+        "clients/desktop/requirements-build.txt", "clients/desktop/package-lock.json",
+        "agent-runtime/runtime.mjs", "agent-runtime/package.json", "agent-runtime/package-lock.json",
+        "seed/demo_cases.json", "seed/life_cases.json",
+    ):
+        path = tmp_path / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(filename)
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build, "DESKTOP", tmp_path / "clients" / "desktop")
+    monkeypatch.setattr(build.platform, "platform", lambda: "test-os")
+    monkeypatch.setattr(build.subprocess, "check_output", lambda command, **kwargs: f"{command[0]}-22.0.0")
+    monkeypatch.setattr(build.importlib.metadata, "distributions", lambda: [])
+    built = []
+
+    def fake_build(name, staged, work, npm):
+        built.append(name)
+        (staged / name).mkdir()
+        (staged / name / "content").write_text(f"{name}-{len(built)}")
+
+    monkeypatch.setattr(build, "build_resource", fake_build)
+    return tmp_path, built
+
+
+def run_resources():
+    build.build_resources("npm", "node", "darwin", "arm64")
+
+
+@pytest.mark.parametrize("changed,component", [
+    ("frontend/src/app.ts", "frontend"),
+    ("frontend/package-lock.json", "frontend"),
+    ("frontend/.env.production", "frontend"),
+    ("server/main.py", "backend"),
+    ("clients/desktop/requirements-build.txt", "backend"),
+    ("agent-runtime/package-lock.json", "agent-runtime"),
+    ("clients/desktop/package-lock.json", "agent-runtime"),
+    ("seed/demo_cases.json", "seed"),
+])
+def test_resources_reuse_verified_outputs_and_rebuild_only_changed_inputs(build_repo, changed, component):
+    root, built = build_repo
+    run_resources()
+    assert set(built) == {"frontend", "backend", "agent-runtime", "seed"}
+    built.clear()
+    run_resources()
+    assert built == []
+    path = root / changed
+    old_time = path.stat().st_mtime if path.exists() else 1
+    path.write_text("changed")
+    os.utime(path, (old_time, old_time))
+    run_resources()
+    assert built == [component]
+    assert not list((build.DESKTOP / ".build").iterdir())
+
+
+def test_cache_checks_contents_permissions_and_manifest(build_repo):
+    _, built = build_repo
+    run_resources()
+    built.clear()
+    output = build.DESKTOP / "resources" / "backend" / "content"
+    output.write_text("corrupted")
+    run_resources()
+    assert built == ["backend"]
+    if os.name != "nt":
+        built.clear()
+        output.chmod(0o755)
+        run_resources()
+        assert built == ["backend"]
+    built.clear()
+    (build.DESKTOP / "resources" / ".build-manifest.json").write_text('{"frontend": null}')
+    run_resources()
+    assert set(built) == {"frontend", "backend", "agent-runtime", "seed"}
+
+
+def test_runtime_and_platform_versions_invalidate_relevant_resources(build_repo, monkeypatch):
+    _, built = build_repo
+    run_resources()
+    built.clear()
+    monkeypatch.setattr(build.subprocess, "check_output", lambda command, **kwargs: f"{command[0]}-23.0.0")
+    run_resources()
+    assert set(built) == {"frontend", "agent-runtime"}
+    built.clear()
+    with patch.object(build.sys, "version", "different Python"):
+        run_resources()
+    assert built == ["backend"]
+    built.clear()
+    build.build_resources("npm", "node", "win32", "x64")
+    assert set(built) == {"frontend", "backend", "agent-runtime"}
+
+
+def test_build_script_changes_invalidate_all_resources(build_repo):
+    root, built = build_repo
+    run_resources()
+    built.clear()
+    (root / "tools" / "build_desktop.py").write_text("new build recipe")
+    run_resources()
+    assert set(built) == {"frontend", "backend", "agent-runtime", "seed"}
+
+
+@pytest.mark.parametrize("failure", ["compile", "inputs_changed", "publish"])
+def test_failed_build_preserves_previous_resources(build_repo, monkeypatch, failure):
+    root, _ = build_repo
+    run_resources()
+    resources = build.DESKTOP / "resources"
+    original = build.tree_hash(resources, resources)
+    (root / "tools" / "build_desktop.py").write_text("new recipe")
+    original_build, original_rename = build.build_resource, Path.rename
+
+    def changed_build(name, staged, work, npm):
+        if failure == "compile" and name == "backend":
+            raise subprocess.CalledProcessError(1, "compile")
+        original_build(name, staged, work, npm)
+        if failure == "inputs_changed" and name == "backend":
+            (root / "server" / "main.py").write_text("edited while compiling")
+
+    def failed_rename(path, target):
+        if failure == "publish" and path.name == "resources" and path.parent != build.DESKTOP:
+            raise OSError("publish failed")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(build, "build_resource", changed_build)
+    monkeypatch.setattr(Path, "rename", failed_rename)
+    with pytest.raises((subprocess.CalledProcessError, ValueError, OSError)):
+        run_resources()
+    assert build.tree_hash(resources, resources) == original
+    assert not list((build.DESKTOP / ".build").iterdir())
+
+
+def test_failed_publish_and_rollback_keep_recoverable_resources(build_repo, monkeypatch):
+    root, _ = build_repo
+    run_resources()
+    resources = build.DESKTOP / "resources"
+    original = build.tree_hash(resources, resources)
+    (root / "server" / "main.py").write_text("changed")
+    original_rename = Path.rename
+
+    def failed_rename(path, target):
+        if target == resources:
+            raise OSError("publication and recovery blocked")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", failed_rename)
+    with pytest.raises(OSError, match="preserved for recovery"):
+        run_resources()
+    previous = build.DESKTOP / ".build" / "previous-resources"
+    assert build.tree_hash(previous, previous) == original
+
+
+def symlink(link, target, *, directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError:
+        pytest.skip("Symlinks are unavailable for this test account")
+
+
+def test_unsafe_cache_symlink_is_rebuilt_without_touching_target(build_repo, tmp_path):
+    root, built = build_repo
+    run_resources()
+    built.clear()
+    outside = root / "private-data"
+    outside.write_text("private")
+    content = build.DESKTOP / "resources" / "frontend" / "content"
+    content.unlink()
+    symlink(content, outside)
+    run_resources()
+    assert built == ["frontend"]
+    assert outside.read_text() == "private"
+    assert not content.is_symlink()
+
+
+@pytest.mark.parametrize("name", [".build", "resources"])
+def test_build_rejects_symlinked_managed_directory(build_repo, name):
+    root, _ = build_repo
+    outside = root / "private-data"
+    outside.mkdir()
+    (outside / "keep").write_text("private")
+    symlink(build.DESKTOP / name, outside, directory=True)
+    with pytest.raises(ValueError, match="regular build directory"):
+        run_resources()
+    assert (outside / "keep").read_text() == "private"
+
+
+def test_build_rejects_symlinked_source(build_repo):
+    root, _ = build_repo
+    source = root / "frontend" / "src" / "app.ts"
+    source.unlink()
+    symlink(source, root / "requirements.txt")
+    with pytest.raises(ValueError, match="source must not be a symlink"):
+        run_resources()
+    assert not (build.DESKTOP / "resources").exists()
+
+
+def test_retention_keeps_two_versions_and_never_recurses_or_removes_unknown_files(tmp_path):
+    for version in ("1.9.0", "1.10.0", "1.11.0"):
+        for suffix in ("arm64.dmg", "x64.zip", "arm64.dmg.blockmap"):
+            (tmp_path / f"Pensieve-{version}-{suffix}").write_text("installer")
+        (tmp_path / f"Pensieve-Setup-{version}-x64.exe").write_text("installer")
+    protected = [
+        "backup.zip", "Pensieve-1.0.0-arm64.exe", "Pensieve-Setup-1.0.0-x64.dmg",
+        "Pensieve-1.0.0-beta.1-arm64.zip", "builder-debug.yml",
+    ]
+    for filename in protected:
+        (tmp_path / filename).write_text("keep")
+    nested = tmp_path / "windows-1.0.0"
+    nested.mkdir()
+    (nested / "Pensieve-Setup-1.0.0-x64.exe").write_text("keep")
+    app = tmp_path / "mac-arm64" / "Pensieve.app"
+    app.mkdir(parents=True)
+    removed = build.prune_installers(tmp_path, "1.11.0")
+    assert len(removed) == 4
+    assert all("-1.9.0-" in name for name in removed)
+    assert all((tmp_path / name).exists() for name in protected)
+    assert (nested / "Pensieve-Setup-1.0.0-x64.exe").exists()
+    assert app.is_dir()
+    assert build.prune_installers(tmp_path, "1.11.0") == []
+
+
+def test_retention_requires_current_installer_and_preserves_symlinks(tmp_path):
+    current = tmp_path / "Pensieve-1.3.0-arm64.dmg"
+    old = tmp_path / "Pensieve-1.0.0-arm64.dmg"
+    old.write_text("old")
+    (tmp_path / "Pensieve-1.2.0-arm64.dmg").write_text("recent")
+    (tmp_path / "Pensieve-1.3.0-arm64.dmg.blockmap").write_text("metadata only")
+    assert build.prune_installers(tmp_path, "1.3.0") == []
+    current.write_text("current")
+    old.unlink()
+    symlink(old, current)
+    assert build.prune_installers(tmp_path, "1.3.0") == []
+    assert old.is_symlink()
+
+
+@pytest.mark.parametrize("failure", ["pack", "verify", None])
+def test_installers_pruned_only_after_successful_package_verification(build_repo, monkeypatch, failure):
+    _, _ = build_repo
+    (build.DESKTOP / "package.json").write_text(
+        json.dumps({"version": "1.3.0", "description": "可持续决策标注台"}, ensure_ascii=False), encoding="utf-8"
+    )
+    read_text = Path.read_text
+    # Simulate Windows' legacy default encoding even when this regression runs on macOS.
+    monkeypatch.setattr(Path, "read_text", lambda path, **kwargs: read_text(path, **({"encoding": "cp1252"} | kwargs)))
+    monkeypatch.setattr(build.sys, "argv", ["build_desktop.py", "--dist"])
+    monkeypatch.setattr(build, "validate_target", lambda *args: ("darwin", "arm64"))
+    monkeypatch.setattr(build.shutil, "which", lambda name: name)
+    monkeypatch.setattr(build.subprocess, "check_output", lambda *args, **kwargs: "arm64")
+    monkeypatch.setattr(build, "build_resources", lambda *args: None)
+    events = []
+
+    def step(name):
+        events.append(name)
+        if name == failure:
+            raise subprocess.CalledProcessError(1, name)
+
+    monkeypatch.setattr(build.subprocess, "run", lambda *args, **kwargs: step("pack"))
+    monkeypatch.setattr(build, "verify_package", lambda *args: step("verify"))
+    monkeypatch.setattr(build, "prune_installers", lambda *args: events.append("prune"))
+    assert build.main() == (0 if failure is None else 1)
+    assert events == (["pack", "verify", "prune"] if failure is None
+                      else ["pack", "verify"] if failure == "verify" else ["pack"])
+
+
+def test_thinking_graph_sources_invalidate_only_their_build_components(build_repo):
+    root, built = build_repo
+    (root / "server" / "thinking_graph.py").write_text("# v1\n")
+    (root / "frontend" / "src" / "features" / "thinking").mkdir(parents=True, exist_ok=True)
+    (root / "frontend" / "src" / "features" / "thinking" / "ThinkingGraphPane.tsx").write_text("// v1\n")
+    run_resources()
+    built.clear()
+
+    (root / "server" / "thinking_graph.py").write_text("# v2\n")
+    run_resources()
+    assert built == ["backend"]
+    built.clear()
+
+    (root / "frontend" / "src" / "features" / "thinking" / "ThinkingGraphPane.tsx").write_text("// v2\n")
+    run_resources()
+    assert built == ["frontend"]
+
+
+def test_hackathon_start_script_syntax_and_gpu_profiles():
+    primary_script = Path(__file__).resolve().parents[1] / "scripts" / "start_local_sglang.sh"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "hackathon_start.sh"
+    assert primary_script.is_file()
+    assert script.is_file()
+    for candidate in (primary_script, script):
+        syntax = subprocess.run(["bash", "-n", str(candidate)], capture_output=True, text=True)
+        assert syntax.returncode == 0, syntax.stderr
+
+    # AMD Radeon PRO W7900D (ROCm, RAM < 36GB): 启用 EAGLE + --ple-offload-backend file，严禁 flashinfer / fp8_e4m3 / --enable-mis
+    rocm_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "rocm",
+        "PENSIEVE_AVAIL_RAM_GB": "28",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    rocm_out = subprocess.run(["bash", str(script), "--dry-run"], env=rocm_env, capture_output=True, text=True)
+    assert rocm_out.returncode == 0, rocm_out.stderr
+    assert "--speculative-algorithm EAGLE" in rocm_out.stdout
+    assert "--mem-fraction-static 0.74" in rocm_out.stdout
+    assert "--ple-offload-backend file" in rocm_out.stdout
+    assert "--mem-fraction-static 0.08" in rocm_out.stdout
+    assert "flashinfer" not in rocm_out.stdout
+    assert "--qsa-indexer-dtype" not in rocm_out.stdout
+    assert "--enable-mis" not in rocm_out.stdout
+    assert "--dllm-algorithm" not in rocm_out.stdout
+
+    # NVIDIA CUDA (>96GB VRAM): 保留 fp8_e4m3 + flashinfer + --no-ple-offload-embedding
+    cuda_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_AVAIL_RAM_GB": "64",
+        "PENSIEVE_GPU_VRAM_GB": "140",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    cuda_out = subprocess.run(["bash", str(script), "--dry-run"], env=cuda_env, capture_output=True, text=True)
+    assert cuda_out.returncode == 0, cuda_out.stderr
+    assert "--qsa-indexer-dtype fp8_e4m3" in cuda_out.stdout
+    assert "--attention-backend flashinfer" in cuda_out.stdout
+    assert "--no-ple-offload-embedding" in cuda_out.stdout
+    assert "--ple-offload-backend file" not in cuda_out.stdout
+    assert "--host 127.0.0.1" in cuda_out.stdout
+
+    # 1) 显式 --profile local-12g + 跨机监听 PENSIEVE_BIND_HOST=0.0.0.0（RTX 4070 Super 12GB + RAM<36GB）
+    local12g_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "12",
+        "PENSIEVE_AVAIL_RAM_GB": "20",
+        "PENSIEVE_BIND_HOST": "0.0.0.0",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    local12g_out = subprocess.run(
+        ["bash", str(script), "--profile", "local-12g", "--dry-run"],
+        env=local12g_env,
+        capture_output=True,
+        text=True,
+    )
+    assert local12g_out.returncode == 0, local12g_out.stderr
+    assert "--model-path Qwen/Qwen3-0.6B" in local12g_out.stdout
+    assert "--model-path Qwen/Qwen3-4B-FP8" in local12g_out.stdout
+    assert "--mem-fraction-static 0.15" in local12g_out.stdout
+    assert "--mem-fraction-static 0.65" in local12g_out.stdout
+    assert "--reasoning-parser qwen3" in local12g_out.stdout
+    assert "--context-length 16384" in local12g_out.stdout
+    assert "--max-running-requests 8" in local12g_out.stdout
+    assert local12g_out.stdout.count("--host 0.0.0.0") == 3
+    for forbidden in (
+        "--qsa-indexer-dtype",
+        "fp8_e4m3",
+        "--speculative-algorithm",
+        "NEXTN",
+        "EAGLE",
+        "--ple-offload-backend",
+        "--no-ple-offload-embedding",
+        "--enable-mis",
+        "--dllm-algorithm",
+    ):
+        assert forbidden not in local12g_out.stdout, f"local-12g 不应包含 {forbidden}"
+
+    # 2) 自动探测 CUDA_VRAM_GB <= 16：未传 --profile 时自动切到 local-12g 平替档位
+    auto12g_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "12",
+        "PENSIEVE_AVAIL_RAM_GB": "18",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    auto12g_out = subprocess.run(["bash", str(script), "--dry-run"], env=auto12g_env, capture_output=True, text=True)
+    assert auto12g_out.returncode == 0, auto12g_out.stderr
+    assert "--model-path Qwen/Qwen3-4B-FP8" in auto12g_out.stdout
+    assert "--reasoning-parser qwen3" in auto12g_out.stdout
+    assert "--mem-fraction-static 0.15" in auto12g_out.stdout
+    assert "--mem-fraction-static 0.65" in auto12g_out.stdout
+    assert "--qsa-indexer-dtype" not in auto12g_out.stdout
+    assert "--speculative-algorithm" not in auto12g_out.stdout
+    assert "--ple-offload-backend" not in auto12g_out.stdout
+
+    # 3) 显式指定 Qwen3 主模型（如 Qwen/Qwen3-8B-AWQ）+ 本地权重 served-model-name：同样禁用 Qwen4 专属参数
+    qwen3_main_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "24",
+        "PENSIEVE_AVAIL_RAM_GB": "24",
+        "PENSIEVE_MAIN_MODEL": "/models/Qwen3-8B-AWQ",
+        "PENSIEVE_MAIN_SERVED_NAME": "Qwen/Qwen3-8B-AWQ",
+        "PENSIEVE_DECISION_MODEL": "/models/Qwen3-0.6B",
+        "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    qwen3_out = subprocess.run(["bash", str(script), "--dry-run"], env=qwen3_main_env, capture_output=True, text=True)
+    assert qwen3_out.returncode == 0, qwen3_out.stderr
+    assert "--served-model-name Qwen/Qwen3-8B-AWQ" in qwen3_out.stdout
+    assert "--served-model-name Qwen/Qwen3-0.6B" in qwen3_out.stdout
+    assert "--reasoning-parser qwen3" in qwen3_out.stdout
+    assert "--context-length 16384" in qwen3_out.stdout
+    assert "--qsa-indexer-dtype" not in qwen3_out.stdout
+    assert "--speculative-algorithm" not in qwen3_out.stdout
+    assert "--ple-offload-backend" not in qwen3_out.stdout
+    assert "--no-ple-offload-embedding" not in qwen3_out.stdout
+
+    # 4) WSL2 4070S 一键部署与验收脚本语法及 --dry-run 检查
+    wsl_script = Path(__file__).resolve().parents[1] / "scripts" / "setup_wsl_4070s.sh"
+    assert wsl_script.is_file()
+    wsl_syntax = subprocess.run(["bash", "-n", str(wsl_script)], capture_output=True, text=True)
+    assert wsl_syntax.returncode == 0, wsl_syntax.stderr
+    wsl_dry = subprocess.run(["bash", str(wsl_script), "--dry-run"], capture_output=True, text=True)
+    assert wsl_dry.returncode == 0, wsl_dry.stderr
+    assert "--served-model-name Qwen/Qwen3-0.6B" in wsl_dry.stdout
+    assert "--served-model-name Qwen/Qwen3-4B-FP8" in wsl_dry.stdout
+    assert "--mem-fraction-static 0.15" in wsl_dry.stdout
+    assert "--mem-fraction-static 0.65" in wsl_dry.stdout
+    assert "--reasoning-parser qwen3" in wsl_dry.stdout
+    assert "--qsa-indexer-dtype" not in wsl_dry.stdout
+    assert "--ple-offload-backend" not in wsl_dry.stdout
+
+
+

@@ -1,0 +1,3771 @@
+"""SGLang 双模型实时思考图谱引擎（:30001 零输出门控 + :30000 流式 NDJSON 图谱 + Checkpoint 分支树）。
+
+核心工程不变量：
+1. Qwen4 思考档位严格限定为 ``Literal["off", "low", "high", "xhigh"]``，严禁传入 ``"medium"``。
+2. 主思考 Prompt 按 Checkpoint 祖先链追加构造，历史已固化块字节永不改写，实现
+   SGLang RadixAttention 前缀树精确命中；未获用户主动 ``pin-reference`` 的旁路
+   RAG 结果绝不写入主模型 Prompt。
+3. 逐行流式校验 NDJSON Graph Ops：严格限定 IBIS 5 类语义卡（``issue`` / ``fact`` /
+   ``option`` / ``pro`` / ``con`` / ``ghost_question``），全局 ``ghost_question <= 2``，
+   原文证据采用 Unicode Code Point 精确切片核对，失配时降级隐藏高亮而不抛错。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import difflib
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+import httpx
+
+from .memory.sidecar_rag import SidecarCandidate, SidecarHistoryRetriever
+from .personal import now_iso
+
+ReasoningEffort = Literal["off", "low", "high", "xhigh"]
+ThinkingMove = Literal["framing", "branching", "weighing", "concluding"]
+EntryMode = Literal["daily_plan", "decision", "reflection"]
+CardKind = Literal["issue", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
+NodeOrigin = Literal["body", "node_input", "reference", "ai_diverged"]
+NodeStage = Literal["committed", "candidate"]
+DivergeMode = Literal["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"]
+EngineTier = Literal["local", "deep_api", "auto"]
+EdgeKind = Literal["tree", "reference_link"]
+RagRelation = Literal["similar_case", "view_shift", "archived_attempt"]
+
+VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "low", "high", "xhigh"})
+VALID_THINKING_MOVES: frozenset[str] = frozenset({"framing", "branching", "weighing", "concluding"})
+VALID_ENTRY_MODES: frozenset[str] = frozenset({"daily_plan", "decision", "reflection"})
+VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
+VALID_NODE_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
+VALID_NODE_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
+VALID_DIVERGE_MODES: frozenset[str] = frozenset({"free_prompt", "drill_down", "challenge", "actionize", "broad_explore"})
+VALID_ENGINE_TIERS: frozenset[str] = frozenset({"local", "deep_api", "auto"})
+VALID_EDGE_KINDS: frozenset[str] = frozenset({"tree", "reference_link"})
+VALID_RAG_RELATIONS: frozenset[str] = frozenset({"similar_case", "view_shift", "archived_attempt"})
+VALID_CHECKPOINT_TRIGGERS: frozenset[str] = frozenset({"text_milestone", "node_diverge", "ref_attach", "manual"})
+MAX_GHOST_QUESTIONS = 2
+MAX_DIVERGE_CARDS = 4
+MAX_DIVERGE_CONTEXT_CHARS = 10_000
+
+DEFAULT_LLM_BASE_URL = "http://127.0.0.1:30000/v1"
+DEFAULT_LLM_MODEL = "Qwen4-35B-A3B"
+DEFAULT_DECISION_BASE_URL = "http://127.0.0.1:30001"
+DEFAULT_DECISION_MODEL = "Qwen/Qwen3-0.6B"
+
+THINKING_SYSTEM_PROMPT = (
+    "你是 Pensieve 的实时语义推演助手。根据用户自由写作的思考内容，先判断本轮聚焦意图 intent、当前聚焦主题 active_topic 以及是否开启了独立新主题 is_new_topic，"
+    "再按结构化 JSON Schema 输出增量图谱操作 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
+    "核心规则：\n"
+    "1. 卡片 kind 与多主题森林规则：\n"
+    "   - issue：某条独立思考主线的核心主题/目标/待解议题（根节点优先选真正的工作或思考主线，绝不把「今天还蛮不错的」这类心情评价或日期当根节点）。\n"
+    "   - 允许并列多根节点（多主题森林）：当本轮新段落或新句子与画布已有 issue 根节点属于完全无关的新话题（通常空行分段或主体彻底切换，无直接从属关系）时，"
+    "必须设 is_new_topic=true，并用全新未占用 id 新建一张 parent_id=null 的并列 issue 根节点，严禁把无关新话题硬挂到旧树下，也不必捏造「今日汇总」虚拟总根，更不可复用旧根 id 覆盖原树。\n"
+    "   - 克制建根防碎片化：同一主题下的多项并行待办、同议题的多个方案/论据，仍须挂在同一个 issue 根节点下（常规随笔一般 1-3 个根）。\n"
+    "   - action：明确要做的计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
+    "   - fact：客观背景、状态感受或硬性约束（如当日状态、时间限制、已有事实）。\n"
+    "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B）。\n"
+    "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。\n"
+    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton，绝不替用户下结论。\n"
+    "2. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
+    "3. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
+    "必须复用原卡片 id 输出 upsert_node 更新 label 与完整 quote，禁止把同一分句拆成两张平行卡。\n"
+    "4. 删减对账：仅当本轮附带「本轮删减内容」时，对不再被正文支撑的卡片输出 remove_node。\n"
+    "\n"
+    "【对照范例 1 · 日常进展与计划（daily_plan）：心情不作根，并行打算拆成同级 action】\n"
+    "正文：今天状态挺好。开始做 Pensieve Demo 第一天，打算先把输入输出跑通，晚上再学习 SGLang 具体用法。\n"
+    '输出：{"intent":"daily_plan","active_topic":"开发 Pensieve Demo（第 1 天）","is_new_topic":true,"ops":['
+    '{"op":"upsert_node","id":"n1","kind":"issue","label":"开发 Pensieve Demo（第 1 天）","parent_id":null,"quote":"开始做 Pensieve Demo 第一天"},'
+    '{"op":"upsert_node","id":"n2","kind":"action","label":"跑通输入输出链路","parent_id":"n1","quote":"打算先把输入输出跑通"},'
+    '{"op":"upsert_node","id":"n3","kind":"action","label":"晚上学习 SGLang 用法","parent_id":"n1","quote":"晚上再学习 SGLang 具体用法"},'
+    '{"op":"upsert_node","id":"n4","kind":"fact","label":"当日状态不错","parent_id":"n1","quote":"今天状态挺好"}'
+    "]}\n"
+    "\n"
+    "【对照范例 2 · 方案对比权衡（decision）：仅真实二选一用 option，明确利弊用 pro/con】\n"
+    "正文：本地推理选方案 A（4B 直出）还是方案 B（35B 思考），A 延迟低但容易漏细节。\n"
+    '输出：{"intent":"decision","active_topic":"本地推理模型选型","is_new_topic":true,"ops":['
+    '{"op":"upsert_node","id":"n1","kind":"issue","label":"本地推理模型选型","parent_id":null,"quote":"本地推理选方案 A（4B 直出）还是方案 B（35B 思考）"},'
+    '{"op":"upsert_node","id":"n2","kind":"option","label":"方案 A：4B 直出","parent_id":"n1","quote":"方案 A（4B 直出）"},'
+    '{"op":"upsert_node","id":"n3","kind":"option","label":"方案 B：35B 思考","parent_id":"n1","quote":"方案 B（35B 思考）"},'
+    '{"op":"upsert_node","id":"n4","kind":"pro","label":"延迟低","parent_id":"n2","quote":"A 延迟低"},'
+    '{"op":"upsert_node","id":"n5","kind":"con","label":"容易漏细节","parent_id":"n2","quote":"容易漏细节"}'
+    "]}\n"
+    "\n"
+    "【对照范例 3 · 多主题并行（已有画布含 n1「开发 Pensieve Demo」，空行新增无关话题 → 新建并列根）】\n"
+    "已有画布含根：n1(issue, 开发 Pensieve Demo（第 1 天）)\n"
+    "本轮新增段落：Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚，各自擅长场景不一样。\n"
+    '输出：{"intent":"reflection","active_topic":"对比 Antigravity 与 Codex/Claude","is_new_topic":true,"ops":['
+    '{"op":"upsert_node","id":"n5","kind":"issue","label":"对比 Antigravity 与 Codex/Claude","parent_id":null,"quote":"Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚"},'
+    '{"op":"upsert_node","id":"n6","kind":"fact","label":"各工具擅长场景不同","parent_id":"n5","quote":"各自擅长场景不一样"}'
+    "]}"
+)
+
+
+def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, Any]:
+    """构造 SGLang XGrammar 强约束 JSON Schema（前置 intent/active_topic/is_new_topic 思维锚点 + ops 流式数组）。"""
+    op_variants: list[dict[str, Any]] = [
+        {
+            "type": "object",
+            "properties": {
+                "op": {"const": "upsert_node"},
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "kind": {"enum": ["issue", "fact", "action", "option", "pro", "con"]},
+                "label": {"type": "string", "minLength": 1, "maxLength": 240},
+                "parent_id": {"type": ["string", "null"]},
+                "quote": {"type": ["string", "null"]},
+            },
+            "required": ["op", "id", "kind", "label", "parent_id", "quote"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "op": {"const": "upsert_node"},
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "kind": {"const": "ghost_question"},
+                "label": {"type": "string", "minLength": 1, "maxLength": 240},
+                "parent_id": {"type": ["string", "null"]},
+                "insert_skeleton": {"type": "string", "minLength": 1, "maxLength": 360},
+            },
+            "required": ["op", "id", "kind", "label", "parent_id", "insert_skeleton"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "op": {"const": "upsert_edge"},
+                "id": {"type": "string", "minLength": 1, "maxLength": 80},
+                "from": {"type": "string", "minLength": 1, "maxLength": 64},
+                "to": {"type": "string", "minLength": 1, "maxLength": 64},
+                "relation": {"type": "string", "maxLength": 40},
+            },
+            "required": ["op", "id", "from", "to", "relation"],
+            "additionalProperties": False,
+        },
+    ]
+    if allow_remove:
+        op_variants.append(
+            {
+                "type": "object",
+                "properties": {
+                    "op": {"const": "remove_node"},
+                    "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                },
+                "required": ["op", "id"],
+                "additionalProperties": False,
+            }
+        )
+    return {
+        "type": "object",
+        "properties": {
+            "intent": {"enum": ["daily_plan", "decision", "reflection"]},
+            "active_topic": {"type": "string", "maxLength": 48},
+            "is_new_topic": {"type": "boolean"},
+            "ops": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {"oneOf": op_variants},
+            },
+        },
+        "required": ["intent", "active_topic", "is_new_topic", "ops"],
+        "additionalProperties": False,
+    }
+
+
+THINKING_OPS_SCHEMA_NORMAL: dict[str, Any] = build_thinking_ops_json_schema(allow_remove=False)
+THINKING_OPS_SCHEMA_RECONCILE: dict[str, Any] = build_thinking_ops_json_schema(allow_remove=True)
+
+
+def build_thinking_response_format(*, allow_remove: bool = False) -> dict[str, Any]:
+    """返回 SGLang OpenAI 兼容的 XGrammar response_format 载荷（双名固定以命中 FSM 缓存）。"""
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "thinking_graph_ops_reconcile" if allow_remove else "thinking_graph_ops",
+            "strict": True,
+            "schema": THINKING_OPS_SCHEMA_RECONCILE if allow_remove else THINKING_OPS_SCHEMA_NORMAL,
+        },
+    }
+
+
+@dataclass(frozen=True)
+class ReasoningProfile:
+    """Qwen4 思考档位与采样参数（Spec §2.2）。"""
+
+    effort: ReasoningEffort
+    temperature: float
+    top_p: float
+    top_k: int
+    presence_penalty: float
+
+    def __post_init__(self) -> None:
+        if self.effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"不支持的 Qwen4 reasoning_effort 档位：{self.effort!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "effort": self.effort,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "presence_penalty": self.presence_penalty,
+        }
+
+
+def select_reasoning_profile(
+    complexity_score: int,
+    label_mass: float,
+    *,
+    allow_xhigh: bool = False,
+) -> ReasoningProfile:
+    """按 0.6B 复杂度评分与置信度质量映射 Qwen4 动态思考档位（严禁输出 medium）。"""
+    score = max(1, min(5, int(complexity_score)))
+    mass = max(0.0, min(1.0, float(label_mass)))
+    if score in (1, 2) and mass >= 0.80:
+        return ReasoningProfile(
+            effort="off",
+            temperature=0.7,
+            top_p=0.80,
+            top_k=20,
+            presence_penalty=1.5,
+        )
+    if score in (3, 4) and mass >= 0.80:
+        return ReasoningProfile(
+            effort="low",
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            presence_penalty=0.0,
+        )
+    effort: ReasoningEffort = "xhigh" if (allow_xhigh and score >= 5 and mass < 0.55) else "high"
+    return ReasoningProfile(
+        effort=effort,
+        temperature=1.0,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=0.0,
+    )
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    should_update: bool
+    thinking_move: ThinkingMove
+    complexity: int
+    label_mass: float
+    need_rag: bool
+    profile: ReasoningProfile
+    gate_ms: float
+    fallback: bool = False
+    entry_mode: EntryMode = "reflection"
+
+    def to_event_dict(self, *, seq: int) -> dict[str, Any]:
+        return {
+            "seq": seq,
+            "should_update": self.should_update,
+            "thinking_move": self.thinking_move,
+            "entry_mode": self.entry_mode,
+            "complexity": self.complexity,
+            "label_mass": round(self.label_mass, 4),
+            "need_rag": self.need_rag,
+            "effort": self.profile.effort,
+            "gate_ms": round(self.gate_ms, 1),
+            "fallback": self.fallback,
+        }
+
+
+@dataclass(frozen=True)
+class SidecarHint:
+    ref_id: str
+    source_type: str
+    source_id: str
+    title: str
+    snippet: str
+    relation: RagRelation
+    confidence: float
+    target_node_id: str | None = None
+    created_at: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ref_id": self.ref_id,
+            "source_type": self.source_type,
+            "source_id": self.source_id,
+            "title": self.title,
+            "snippet": self.snippet,
+            "relation": self.relation,
+            "confidence": round(float(self.confidence), 4),
+            "target_node_id": self.target_node_id,
+            "created_at": self.created_at,
+            "metadata": dict(self.metadata),
+        }
+
+
+def _locate_quote_slice(
+    raw_text: str,
+    quote: str,
+    *,
+    hint_start: int | None = None,
+) -> dict[str, Any] | None:
+    """在正文中精确定位 quote 的 Unicode Code Point 切片；重复出现时就近对齐 hint_start。"""
+    frag = (quote or "").strip()
+    if not raw_text or not frag:
+        return None
+    best_idx = -1
+    best_dist = len(raw_text) + 1
+    search_from = 0
+    while search_from <= len(raw_text) - len(frag):
+        idx = raw_text.find(frag, search_from)
+        if idx < 0:
+            break
+        if hint_start is None:
+            best_idx = idx
+            break
+        dist = abs(idx - hint_start)
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = idx
+        search_from = idx + max(1, len(frag))
+    if best_idx < 0:
+        return None
+    return {"start": best_idx, "end": best_idx + len(frag), "quote": frag}
+
+
+def validate_evidence(
+    raw_text: str,
+    evidence: Any,
+    *,
+    reference_docs: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """多源 Unicode Code Point 精确切片校验与自动定位；失配时降级为 None，永不中断图谱渲染。
+
+    支持：
+    - 日记正文切片（默认 ``source_type='diary_body'``）；
+    - 挂载参考文献切片（``source_type='inbox_doc'`` 且传入 ``reference_docs`` 时精确反查文献原文偏移）。
+    """
+    if isinstance(evidence, str):
+        frag = evidence.strip()
+        if not frag:
+            return None
+        if raw_text:
+            body_hit = _locate_quote_slice(raw_text, frag)
+            if body_hit is not None:
+                return body_hit
+        if reference_docs:
+            for doc_id, doc_content in reference_docs.items():
+                doc_hit = _locate_quote_slice(doc_content, frag)
+                if doc_hit is not None:
+                    return {**doc_hit, "source_type": "inbox_doc", "source_id": doc_id}
+        return None
+
+    if not isinstance(evidence, dict):
+        return None
+    quote = evidence.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    source_type = evidence.get("source_type")
+    source_id = evidence.get("source_id")
+    chunk_id = evidence.get("chunk_id")
+    start = evidence.get("start")
+    end = evidence.get("end")
+    hint = start if type(start) is int else None
+
+    if source_type == "inbox_doc" and reference_docs:
+        target_doc_id = str(source_id or "").strip()
+        target_content = reference_docs.get(target_doc_id) if target_doc_id else None
+        if target_content is not None:
+            if (
+                type(start) is int
+                and type(end) is int
+                and 0 <= start < end <= len(target_content)
+                and target_content[start:end] == quote
+            ):
+                res: dict[str, Any] = {
+                    "start": start,
+                    "end": end,
+                    "quote": quote,
+                    "source_type": "inbox_doc",
+                    "source_id": target_doc_id,
+                }
+                if isinstance(chunk_id, str) and chunk_id.strip():
+                    res["chunk_id"] = chunk_id.strip()
+                return res
+            located = _locate_quote_slice(target_content, quote, hint_start=hint)
+            if located is not None:
+                res = {**located, "source_type": "inbox_doc", "source_id": target_doc_id}
+                if isinstance(chunk_id, str) and chunk_id.strip():
+                    res["chunk_id"] = chunk_id.strip()
+                return res
+        # 指定 doc_id 未命中时，在已挂载文献池内跨文档精确反查
+        for doc_id, doc_content in reference_docs.items():
+            located = _locate_quote_slice(doc_content, quote)
+            if located is not None:
+                return {**located, "source_type": "inbox_doc", "source_id": doc_id}
+        return None
+
+    if raw_text:
+        if (
+            type(start) is int
+            and type(end) is int
+            and 0 <= start < end <= len(raw_text)
+            and raw_text[start:end] == quote
+        ):
+            res = {"start": start, "end": end, "quote": quote}
+            if source_type in ("diary_body", "node_note"):
+                res["source_type"] = source_type
+            if isinstance(source_id, str) and source_id.strip():
+                res["source_id"] = source_id.strip()
+            return res
+        located = _locate_quote_slice(raw_text, quote, hint_start=hint)
+        if located is not None:
+            if source_type in ("diary_body", "node_note"):
+                located["source_type"] = source_type
+            if isinstance(source_id, str) and source_id.strip():
+                located["source_id"] = source_id.strip()
+            return located
+
+    if reference_docs:
+        for doc_id, doc_content in reference_docs.items():
+            located = _locate_quote_slice(doc_content, quote)
+            if located is not None:
+                return {**located, "source_type": "inbox_doc", "source_id": doc_id}
+    return None
+
+
+def _clean_text(value: Any, *, max_len: int = 240) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value.strip())[:max_len]
+
+
+_MALFORMED_OFFSET_KEY_RE = re.compile(r'"(start|end):(\d+)"')
+
+
+def parse_and_validate_graph_op(
+    line: str,
+    raw_text: str,
+    *,
+    existing_ghost_ids: set[str],
+    reference_docs: dict[str, str] | None = None,
+    default_origin: NodeOrigin | None = None,
+    default_stage: NodeStage | None = None,
+) -> dict[str, Any] | None:
+    """解析并校验单条 Graph Op JSON 对象；非法行安全忽略，返回规范化 op 字典或 None。"""
+    stripped = (line or "").strip()
+    if not stripped or stripped.startswith("```"):
+        return None
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        # 兼容非 XGrammar 场景下小模型把 "end":32 漏引号写成 "end:32" 的笔误
+        repaired = _MALFORMED_OFFSET_KEY_RE.sub(r'"\1":\2', stripped)
+        if repaired == stripped:
+            return None
+        try:
+            payload = json.loads(repaired)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+
+    op = payload.get("op")
+    if op == "upsert_node":
+        node_id = _clean_text(payload.get("id"), max_len=64)
+        kind = payload.get("kind")
+        label = _clean_text(payload.get("label"), max_len=240)
+        if not node_id or kind not in VALID_CARD_KINDS or not label:
+            return None
+        parent_raw = payload.get("parent_id")
+        parent_id = _clean_text(parent_raw, max_len=64) if isinstance(parent_raw, str) and parent_raw.strip() else None
+        if parent_id == node_id:
+            parent_id = None
+
+        raw_origin = payload.get("origin")
+        origin: NodeOrigin | None = (
+            raw_origin if isinstance(raw_origin, str) and raw_origin in VALID_NODE_ORIGINS else default_origin
+        )  # type: ignore[assignment]
+        raw_stage = payload.get("stage")
+        stage: NodeStage | None = (
+            raw_stage if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES else default_stage
+        )  # type: ignore[assignment]
+        raw_note = _clean_text(payload.get("note"), max_len=360)
+        raw_ref_ids = payload.get("ref_doc_ids")
+        ref_doc_ids = (
+            [str(x).strip() for x in raw_ref_ids if isinstance(x, str) and x.strip()][:8]
+            if isinstance(raw_ref_ids, list)
+            else []
+        )
+
+        if kind == "ghost_question":
+            if node_id not in existing_ghost_ids and len(existing_ghost_ids) >= MAX_GHOST_QUESTIONS:
+                return None
+            existing_ghost_ids.add(node_id)
+            skeleton = _clean_text(payload.get("insert_skeleton"), max_len=360)
+            result: dict[str, Any] = {
+                "op": "upsert_node",
+                "id": node_id,
+                "kind": kind,
+                "label": label,
+                "parent_id": parent_id,
+            }
+            if skeleton:
+                result["insert_skeleton"] = skeleton
+            if origin:
+                result["origin"] = origin
+            if stage:
+                result["stage"] = stage
+            return result
+
+        # 若某节点从 ghost_question 转为实线卡片，释放盲点名额
+        existing_ghost_ids.discard(node_id)
+        raw_evidence = payload.get("evidence") if payload.get("evidence") is not None else payload.get("quote")
+        if (
+            isinstance(raw_evidence, str)
+            and payload.get("source_doc_id")
+            and isinstance(payload.get("source_doc_id"), str)
+        ):
+            raw_evidence = {
+                "quote": raw_evidence,
+                "source_type": "inbox_doc",
+                "source_id": str(payload["source_doc_id"]).strip(),
+            }
+        evidence = validate_evidence(raw_text, raw_evidence, reference_docs=reference_docs)
+        if evidence and evidence.get("source_type") == "inbox_doc" and origin in (None, "ai_diverged"):
+            origin = "reference"
+        result = {
+            "op": "upsert_node",
+            "id": node_id,
+            "kind": kind,
+            "label": label,
+            "parent_id": parent_id,
+        }
+        if evidence is not None:
+            result["evidence"] = evidence
+        if origin:
+            result["origin"] = origin
+        if stage:
+            result["stage"] = stage
+        if raw_note:
+            result["note"] = raw_note
+        if ref_doc_ids:
+            result["ref_doc_ids"] = ref_doc_ids
+        return result
+
+    if op == "upsert_edge":
+        src = _clean_text(payload.get("from"), max_len=64)
+        dst = _clean_text(payload.get("to"), max_len=64)
+        if not src or not dst or src == dst:
+            return None
+        edge_id = _clean_text(payload.get("id"), max_len=80) or f"e_{src}_{dst}"
+        relation = _clean_text(payload.get("relation"), max_len=40)
+        raw_edge_kind = payload.get("edge_kind")
+        edge_result: dict[str, Any] = {
+            "op": "upsert_edge",
+            "id": edge_id,
+            "from": src,
+            "to": dst,
+            "relation": relation,
+        }
+        if isinstance(raw_edge_kind, str) and raw_edge_kind in VALID_EDGE_KINDS:
+            edge_result["edge_kind"] = raw_edge_kind
+        return edge_result
+
+    if op == "remove_node":
+        node_id = _clean_text(payload.get("id"), max_len=64)
+        if not node_id:
+            return None
+        existing_ghost_ids.discard(node_id)
+        return {"op": "remove_node", "id": node_id}
+
+    return None
+
+
+def _find_top_level_ops_array_start(buf: str) -> int:
+    """在流式 JSON 缓冲区中扫描顶层 ``"ops":[`` 的起始位置（兼容前置 intent/active_topic/is_new_topic 或旧 core_topic 锚点）。
+
+    返回值：
+    - ``>= 0``：已命中顶层 ``"ops":[``，返回 ``[`` 之后的字符下标；
+    - ``-1``：首字符不是 ``{``（如 Markdown 围栏），明确切入 NDJSON；
+    - ``-2``：命中顶层 ``"op":`` 键（单条 op JSON 行），明确切入 NDJSON；
+    - ``-3``：尚在接收前置字段（如 ``{"intent":...,"active_topic":...,"is_new_topic":...``），继续缓冲。
+    """
+    n = len(buf)
+    i = 0
+    while i < n and buf[i].isspace():
+        i += 1
+    if i >= n:
+        return -3
+    if buf[i] != "{":
+        return -1
+
+    depth = 0
+    in_string = False
+    escape = False
+    str_start = -1
+    while i < n:
+        ch = buf[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+                if depth == 1 and str_start >= 0:
+                    key_text = buf[str_start + 1 : i]
+                    j = i + 1
+                    while j < n and buf[j].isspace():
+                        j += 1
+                    if j < n and buf[j] == ":":
+                        if key_text == "op":
+                            return -2
+                        if key_text == "ops":
+                            k = j + 1
+                            while k < n and buf[k].isspace():
+                                k += 1
+                            if k < n and buf[k] == "[":
+                                return k + 1
+                            if k >= n:
+                                return -3
+                str_start = -1
+        else:
+            if ch == '"':
+                in_string = True
+                str_start = i
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return -1
+        i += 1
+    return -3
+
+
+class NdjsonGraphOpParser:
+    """双模增量流式图谱操作解析器：
+    1. SGLang XGrammar 结构化输出 ``{"intent":...,"active_topic":...,"is_new_topic":...,"ops":[{...}]}`` 或 ``{"ops":[...]}``：
+       跳过前置短锚点后，每闭合一个 ops 数组元素立即产出，零整包等待；
+    2. 传统逐行 NDJSON（兼容测试夹具与降级端点）；
+    同时有状态剥离可能内联在 content 中的 ``<think>...</think>`` 推理块。
+    """
+
+    def __init__(
+        self,
+        raw_text: str,
+        *,
+        initial_ghost_ids: set[str] | None = None,
+        reference_docs: dict[str, str] | None = None,
+        default_origin: NodeOrigin | None = None,
+        default_stage: NodeStage | None = None,
+    ) -> None:
+        self._raw_text = raw_text
+        self._reference_docs = reference_docs
+        self._default_origin = default_origin
+        self._default_stage = default_stage
+        self._buffer = ""
+        self._in_think = False
+        self._tag_carry = ""
+        self._ghost_ids: set[str] = set(initial_ghost_ids or set())
+        self._mode: Literal["auto", "ops_array", "ndjson"] = "auto"
+        # ops_array 模式下的增量对象扫描状态
+        self._array_done = False
+        self._obj_depth = 0
+        self._in_string = False
+        self._escape = False
+        self._obj_chars: list[str] = []
+
+    @staticmethod
+    def _trailing_tag_prefix_len(text: str, tag: str) -> int:
+        max_k = min(len(text), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if text.endswith(tag[:k]):
+                return k
+        return 0
+
+    def _strip_think_segments(self, text: str) -> str:
+        """有状态剥离可能内联在 content 中的 <think>...</think> 推理块（支持标签跨任意分片边界）。"""
+        out: list[str] = []
+        cursor = self._tag_carry + text
+        self._tag_carry = ""
+        while cursor:
+            if self._in_think:
+                end_idx = cursor.find("</think>")
+                if end_idx < 0:
+                    keep = self._trailing_tag_prefix_len(cursor, "</think>")
+                    self._tag_carry = cursor[-keep:] if keep else ""
+                    return "".join(out)
+                cursor = cursor[end_idx + len("</think>") :]
+                self._in_think = False
+            else:
+                start_idx = cursor.find("<think>")
+                if start_idx < 0:
+                    keep = self._trailing_tag_prefix_len(cursor, "<think>")
+                    if keep:
+                        out.append(cursor[:-keep])
+                        self._tag_carry = cursor[-keep:]
+                    else:
+                        out.append(cursor)
+                    break
+                out.append(cursor[:start_idx])
+                cursor = cursor[start_idx + len("<think>") :]
+                self._in_think = True
+        return "".join(out)
+
+    def _consume_ops_array_text(self, text: str) -> list[dict[str, Any]]:
+        """逐字符扫描 ops 数组，每遇到深度归零的完整 {...} 对象立即校验产出。"""
+        ops: list[dict[str, Any]] = []
+        if self._array_done or not text:
+            return ops
+        for ch in text:
+            if self._array_done:
+                break
+            if self._obj_depth == 0:
+                if ch == "{":
+                    self._obj_depth = 1
+                    self._in_string = False
+                    self._escape = False
+                    self._obj_chars = ["{"]
+                elif ch == "]":
+                    self._array_done = True
+                continue
+
+            self._obj_chars.append(ch)
+            if self._in_string:
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._in_string = False
+            else:
+                if ch == '"':
+                    self._in_string = True
+                elif ch == "{":
+                    self._obj_depth += 1
+                elif ch == "}":
+                    self._obj_depth -= 1
+                    if self._obj_depth == 0:
+                        raw_obj = "".join(self._obj_chars)
+                        self._obj_chars = []
+                        op = parse_and_validate_graph_op(
+                            raw_obj,
+                            self._raw_text,
+                            existing_ghost_ids=self._ghost_ids,
+                            reference_docs=self._reference_docs,
+                            default_origin=self._default_origin,
+                            default_stage=self._default_stage,
+                        )
+                        if op is not None:
+                            ops.append(op)
+        return ops
+
+    def _consume_ndjson_buffer(self) -> list[dict[str, Any]]:
+        ops: list[dict[str, Any]] = []
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            op = parse_and_validate_graph_op(
+                line,
+                self._raw_text,
+                existing_ghost_ids=self._ghost_ids,
+                reference_docs=self._reference_docs,
+                default_origin=self._default_origin,
+                default_stage=self._default_stage,
+            )
+            if op is not None:
+                ops.append(op)
+        return ops
+
+    def _detect_mode_from_buffer(self) -> list[dict[str, Any]]:
+        """识别流格式是 XGrammar ``{...,"ops":[...]}`` 还是逐行 NDJSON。"""
+        probe = _find_top_level_ops_array_start(self._buffer)
+        if probe >= 0:
+            self._mode = "ops_array"
+            rest = self._buffer[probe:]
+            self._buffer = ""
+            return self._consume_ops_array_text(rest)
+        if probe == -3 and len(self._buffer) < 480:
+            return []
+        self._mode = "ndjson"
+        return self._consume_ndjson_buffer()
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk:
+            return []
+        cleaned = self._strip_think_segments(chunk)
+        if not cleaned:
+            return []
+        if self._mode == "ops_array":
+            return self._consume_ops_array_text(cleaned)
+        self._buffer += cleaned
+        if self._mode == "auto":
+            return self._detect_mode_from_buffer()
+        return self._consume_ndjson_buffer()
+
+    def flush(self) -> list[dict[str, Any]]:
+        if self._in_think:
+            self._tag_carry = ""
+            self._buffer = ""
+            return []
+        ops_from_carry: list[dict[str, Any]] = []
+        if self._tag_carry:
+            carry = self._tag_carry
+            self._tag_carry = ""
+            if self._mode == "ops_array":
+                ops_from_carry.extend(self._consume_ops_array_text(carry))
+            else:
+                self._buffer += carry
+                if self._mode == "auto":
+                    ops_from_carry.extend(self._detect_mode_from_buffer())
+                else:
+                    ops_from_carry.extend(self._consume_ndjson_buffer())
+        if self._mode == "ops_array":
+            self._obj_chars = []
+            self._obj_depth = 0
+            return ops_from_carry
+        if not self._buffer.strip():
+            self._buffer = ""
+            return ops_from_carry
+        tail = self._buffer
+        self._buffer = ""
+        if self._mode == "auto":
+            if _find_top_level_ops_array_start(tail) >= 0:
+                self._buffer = tail
+                return ops_from_carry + self._detect_mode_from_buffer()
+            try:
+                parsed = json.loads(tail.strip())
+                if isinstance(parsed, dict) and isinstance(parsed.get("ops"), list):
+                    collected: list[dict[str, Any]] = list(ops_from_carry)
+                    for item in parsed["ops"]:
+                        if isinstance(item, dict):
+                            op = parse_and_validate_graph_op(
+                                json.dumps(item, ensure_ascii=False),
+                                self._raw_text,
+                                existing_ghost_ids=self._ghost_ids,
+                                reference_docs=self._reference_docs,
+                                default_origin=self._default_origin,
+                                default_stage=self._default_stage,
+                            )
+                            if op is not None:
+                                collected.append(op)
+                    return collected
+            except (TypeError, ValueError):
+                pass
+        op = parse_and_validate_graph_op(
+            tail,
+            self._raw_text,
+            existing_ghost_ids=self._ghost_ids,
+            reference_docs=self._reference_docs,
+            default_origin=self._default_origin,
+            default_stage=self._default_stage,
+        )
+        return ops_from_carry + ([op] if op is not None else [])
+
+
+def normalize_graph_state(graph: dict[str, Any] | None) -> dict[str, Any]:
+    raw = graph if isinstance(graph, dict) else {}
+    nodes = [dict(n) for n in (raw.get("nodes") or []) if isinstance(n, dict) and n.get("id")]
+    edges = [dict(e) for e in (raw.get("edges") or []) if isinstance(e, dict) and e.get("from") and e.get("to")]
+    return {"nodes": nodes, "edges": edges}
+
+
+def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
+    """将单条校验过的 Graph Op 合并到图谱快照，保留用户手动拖拽锚定坐标。"""
+    state = normalize_graph_state(graph)
+    nodes: list[dict[str, Any]] = state["nodes"]
+    edges: list[dict[str, Any]] = state["edges"]
+
+    kind = op.get("op")
+    if kind == "upsert_node":
+        node_id = op["id"]
+        idx = next((i for i, n in enumerate(nodes) if n.get("id") == node_id), -1)
+        next_node: dict[str, Any] = {
+            "id": node_id,
+            "kind": op["kind"],
+            "label": op["label"],
+            "parent_id": op.get("parent_id"),
+        }
+        if "evidence" in op and op["evidence"] is not None:
+            next_node["evidence"] = op["evidence"]
+        if "insert_skeleton" in op and op["insert_skeleton"]:
+            next_node["insert_skeleton"] = op["insert_skeleton"]
+        for opt_key in ("origin", "stage", "note", "ref_doc_ids", "collapsed"):
+            if opt_key in op and op[opt_key] is not None:
+                next_node[opt_key] = op[opt_key]
+        if idx >= 0:
+            prev = nodes[idx]
+            # 保留用户拖拽微调锁定坐标与既有来源/折叠元数据（不变量 #1 & #3）
+            for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "ref_doc_ids", "note"):
+                if keep_key in prev and keep_key not in next_node:
+                    next_node[keep_key] = prev[keep_key]
+            nodes[idx] = next_node
+        else:
+            nodes.append(next_node)
+        # 单父树不变量（Spec v2 不变量 #2）：移除该节点此前指向旧父节点的历史 tree 结构边，仅保留虚线 reference_link
+        parent_id = next_node.get("parent_id")
+        edges = [
+            e
+            for e in edges
+            if not (
+                e.get("to") == node_id
+                and e.get("edge_kind") != "reference_link"
+                and e.get("from") != parent_id
+            )
+        ]
+        if parent_id and not any(
+            e.get("from") == parent_id and e.get("to") == node_id and e.get("edge_kind") != "reference_link"
+            for e in edges
+        ):
+            edges.append({"id": f"e_{parent_id}_{node_id}", "from": parent_id, "to": node_id, "relation": ""})
+    elif kind == "upsert_edge":
+        edge_id = op["id"]
+        src, dst = op["from"], op["to"]
+        is_ref_link = op.get("edge_kind") == "reference_link"
+        if not is_ref_link:
+            dst_node = next((n for n in nodes if n.get("id") == dst), None)
+            if dst_node is not None and dst_node.get("parent_id") and dst_node.get("parent_id") != src:
+                # 拒绝与节点明确 parent_id 冲突的跨分支或同级实线顺序边，维持单父树结构
+                return {"nodes": nodes, "edges": edges}
+        idx = next(
+            (i for i, e in enumerate(edges) if e.get("id") == edge_id or (e.get("from") == src and e.get("to") == dst)),
+            -1,
+        )
+        next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": op.get("relation", "")}
+        if op.get("edge_kind") in VALID_EDGE_KINDS:
+            next_edge["edge_kind"] = op["edge_kind"]
+        if idx >= 0:
+            if "edge_kind" not in next_edge and edges[idx].get("edge_kind"):
+                next_edge["edge_kind"] = edges[idx]["edge_kind"]
+            edges[idx] = next_edge
+        else:
+            edges.append(next_edge)
+    elif kind == "remove_node":
+        node_id = op["id"]
+        cascade = bool(op.get("cascade"))
+        by_id = {str(n["id"]): n for n in nodes if n.get("id")}
+        removed_ids: set[str] = {node_id}
+        # 默认级联清理悬空 ghost_question/candidate 子节点；cascade=True 时级联删除整条分支
+        changed = True
+        while changed:
+            changed = False
+            for n in nodes:
+                nid = str(n.get("id") or "")
+                if not nid or nid in removed_ids:
+                    continue
+                should_cascade = (
+                    cascade
+                    or n.get("kind") == "ghost_question"
+                    or n.get("stage") == "candidate"
+                )
+                if should_cascade and n.get("parent_id") in removed_ids:
+                    removed_ids.add(nid)
+                    changed = True
+
+        def _surviving_ancestor(pid: Any) -> str | None:
+            cursor = pid if isinstance(pid, str) and pid else None
+            seen: set[str] = set()
+            while cursor and cursor not in seen:
+                seen.add(cursor)
+                if cursor not in removed_ids and cursor in by_id:
+                    return cursor
+                parent_node = by_id.get(cursor)
+                cursor = parent_node.get("parent_id") if parent_node else None
+            return None
+
+        next_nodes: list[dict[str, Any]] = []
+        reparented: list[tuple[str, str]] = []
+        for n in nodes:
+            nid = str(n.get("id") or "")
+            if nid in removed_ids:
+                continue
+            updated_node = dict(n)
+            if updated_node.get("parent_id") in removed_ids:
+                promoted = _surviving_ancestor(updated_node.get("parent_id"))
+                updated_node["parent_id"] = promoted
+                if promoted:
+                    reparented.append((promoted, nid))
+            next_nodes.append(updated_node)
+
+        next_edges = [
+            e
+            for e in edges
+            if e.get("from") not in removed_ids and e.get("to") not in removed_ids
+        ]
+        for anc_id, child_id in reparented:
+            if not any(e.get("from") == anc_id and e.get("to") == child_id for e in next_edges):
+                next_edges.append({"id": f"e_{anc_id}_{child_id}", "from": anc_id, "to": child_id, "relation": ""})
+        nodes = next_nodes
+        edges = next_edges
+
+    return {"nodes": nodes, "edges": edges}
+
+
+@dataclass(frozen=True)
+class BodyDeletionAnalysis:
+    """对比上轮与本轮正文，识别显著删减并提取被删片段与新增片段。"""
+
+    is_significant: bool
+    deleted_text: str
+    added_text: str
+    prev_non_ws_len: int
+    curr_non_ws_len: int
+    net_removed_chars: int
+
+
+def _non_ws_len(text: str) -> int:
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def _graph_summary_has_nodes(graph_summary: str) -> bool:
+    if not graph_summary:
+        return False
+    return '"nodes":[]' not in graph_summary and '"nodes": []' not in graph_summary
+
+
+def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletionAnalysis:
+    """检测正文相对上轮是否明显缩短，并精确提取「本轮删减内容」与「本轮新增片段」。
+
+    判定阈值：
+    - 净删减非空白字符数 >= 8（覆盖长文档中删掉单句/单个论点）；或
+    - 净删减 >= 4 且删减占比 >= 15%（覆盖短随笔删去关键半句）；
+    同时确保仅修改 1-3 个错字或纯排版空格不会误触发删减同步。
+    """
+    prev = previous_text or ""
+    curr = current_text or ""
+    prev_len = _non_ws_len(prev)
+    curr_len = _non_ws_len(curr)
+    net_removed = max(0, prev_len - curr_len)
+    if not prev or prev == curr:
+        return BodyDeletionAnalysis(
+            is_significant=False,
+            deleted_text="",
+            added_text=curr.strip() if (not prev and curr.strip()) else "",
+            prev_non_ws_len=prev_len,
+            curr_non_ws_len=curr_len,
+            net_removed_chars=net_removed,
+        )
+
+    # 先线性剥离公共前后缀，单处删除/插入零 SequenceMatcher 开销
+    start = 0
+    limit = min(len(prev), len(curr))
+    while start < limit and prev[start] == curr[start]:
+        start += 1
+    end_prev = len(prev)
+    end_curr = len(curr)
+    while end_prev > start and end_curr > start and prev[end_prev - 1] == curr[end_curr - 1]:
+        end_prev -= 1
+        end_curr -= 1
+
+    prev_mid = prev[start:end_prev]
+    curr_mid = curr[start:end_curr]
+    deleted_chunks: list[str] = []
+    added_chunks: list[str] = []
+
+    if prev_mid and not curr_mid:
+        seg = prev_mid.strip()
+        if seg:
+            deleted_chunks.append(seg)
+    elif curr_mid and not prev_mid:
+        seg = curr_mid.strip()
+        if seg:
+            added_chunks.append(seg)
+    elif prev_mid and curr_mid:
+        if len(prev_mid) <= 4000 and len(curr_mid) <= 4000:
+            matcher = difflib.SequenceMatcher(None, prev_mid, curr_mid, autojunk=False)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag == "delete":
+                    seg = prev_mid[i1:i2].strip()
+                    if seg:
+                        deleted_chunks.append(seg)
+                elif tag == "insert":
+                    seg = curr_mid[j1:j2].strip()
+                    if seg:
+                        added_chunks.append(seg)
+                elif tag == "replace":
+                    old_seg = prev_mid[i1:i2].strip()
+                    new_seg = curr_mid[j1:j2].strip()
+                    if old_seg and (_non_ws_len(old_seg) > _non_ws_len(new_seg) or _non_ws_len(old_seg) >= 4):
+                        deleted_chunks.append(old_seg)
+                    if new_seg:
+                        added_chunks.append(new_seg)
+        else:
+            prev_lines = prev_mid.splitlines()
+            curr_lines = curr_mid.splitlines()
+            matcher = difflib.SequenceMatcher(None, prev_lines, curr_lines, autojunk=False)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag in ("delete", "replace"):
+                    seg = "\n".join(prev_lines[i1:i2]).strip()
+                    if seg:
+                        deleted_chunks.append(seg)
+                if tag in ("insert", "replace"):
+                    seg = "\n".join(curr_lines[j1:j2]).strip()
+                    if seg:
+                        added_chunks.append(seg)
+
+    deleted_text = "\n".join(deleted_chunks)[:1200]
+    added_text = "\n".join(added_chunks)[:1200]
+    is_significant = (
+        prev_len > 0
+        and net_removed > 0
+        and bool(deleted_text.strip())
+        and (
+            net_removed >= 8
+            or (net_removed >= 4 and (net_removed / prev_len) >= 0.15)
+        )
+    )
+    return BodyDeletionAnalysis(
+        is_significant=is_significant,
+        deleted_text=deleted_text,
+        added_text=added_text,
+        prev_non_ws_len=prev_len,
+        curr_non_ws_len=curr_len,
+        net_removed_chars=net_removed,
+    )
+
+
+_SENTENCE_END_CHARS: frozenset[str] = frozenset("。！？!?；;\n")
+_CLAUSE_BOUNDARY_RE = re.compile(r"[，,、。！？!?；;\n]+")
+_SENTENCE_BOUNDARY_RE = re.compile(r"[。！？!?；;\n]+")
+_OPEN_TRAIL_PHRASES: tuple[str, ...] = (
+    "包括", "如何", "怎么", "怎样", "借助", "通过", "利用", "使用", "采用",
+    "关于", "对于", "针对", "围绕", "基于", "以及", "并且", "或者", "还是",
+    "如果", "假如", "要是", "虽然", "尽管", "因为", "由于", "所以", "因此",
+    "但是", "然而", "不过", "比如", "例如", "像是", "是否", "能否",
+    "准备", "打算", "正在", "需要", "想要", "希望", "以便", "为了", "从而", "进而", "导致", "使得",
+)
+_OPEN_TRAIL_SINGLE_CHARS: frozenset[str] = frozenset("把将与和及对向从在被让由或且的地得")
+_OPEN_BRACKETS: frozenset[str] = frozenset("（([【「『《“\"")
+_LEAD_IN_PREFIX_RE = re.compile(
+    r"^(?:包括|还有|另外|以及|或者|并且|而且|但是|然而|不过|如果|虽然|因为|所以|关于|对于|比如|例如|如何|怎么|怎样|借助|通过|利用|使用|采用|是否|能否)+\s*"
+)
+
+
+def extract_active_clause(text: str) -> str:
+    """提取正文末尾最后一个分句（最后一个中英文逗号/句末标点之后的片段）。"""
+    stripped = (text or "").rstrip()
+    if not stripped:
+        return ""
+    if stripped[-1] in _SENTENCE_END_CHARS or stripped[-1] in (",", "，", "、"):
+        return ""
+    parts = _CLAUSE_BOUNDARY_RE.split(stripped)
+    return parts[-1].strip() if parts else stripped
+
+
+def extract_active_sentence(text: str, *, max_len: int = 320) -> str:
+    """提取正文末尾当前正在书写的完整句（最后一个句末标点或换行之后的整句）。"""
+    stripped = (text or "").rstrip()
+    if not stripped:
+        return ""
+    # 末尾刚好以句末标点结束时，回退取刚写完的那一整句
+    trimmed_end = stripped.rstrip("。！？!?；;\n ")
+    if not trimmed_end:
+        return ""
+    parts = _SENTENCE_BOUNDARY_RE.split(trimmed_end)
+    last_sentence = parts[-1].strip() if parts else trimmed_end
+    return last_sentence[-max_len:]
+
+
+def is_incomplete_clause_text(fragment: str) -> bool:
+    """判断单个分句片段是否属于动宾未闭合、仅含引导词或过短的悬空半句。"""
+    clean = (fragment or "").strip()
+    if not clean:
+        return True
+    non_ws = re.sub(r"\s+", "", clean)
+    if len(non_ws) < 4:
+        return True
+    if non_ws[-1] in _OPEN_BRACKETS or non_ws[-1] in _OPEN_TRAIL_SINGLE_CHARS:
+        return True
+    for phrase in _OPEN_TRAIL_PHRASES:
+        if non_ws.endswith(phrase):
+            return True
+    remainder = _LEAD_IN_PREFIX_RE.sub("", non_ws)
+    if len(remainder) < 3:
+        return True
+    return False
+
+
+def is_incomplete_trailing_clause(prev_body: str, body: str) -> bool:
+    """判断本轮纯尾部追字是否仅新增了一个尚未闭合的悬空半句（如「包括如何借助」）。
+
+    若新增增量内部已包含至少一个较完整的前置分句（>= 6 非空白字），则放行，
+    交给主模型处理前置完整分句并忽略句末残片。
+    """
+    curr = (body or "").rstrip()
+    if not curr:
+        return False
+    if curr[-1] in _SENTENCE_END_CHARS:
+        return False
+    prev = (prev_body or "").rstrip()
+    if prev and not curr.startswith(prev):
+        return False
+    delta = compute_text_delta(prev_body, body).strip()
+    if not delta:
+        return False
+    # 若本轮新增文本跨过了至少一个标点且前面已有 >= 6 字实质内容，不阻断整轮更新
+    delta_parts = [p.strip() for p in _CLAUSE_BOUNDARY_RE.split(delta)]
+    if len(delta_parts) > 1 and any(_non_ws_len(seg) >= 6 for seg in delta_parts[:-1]):
+        return False
+    active_clause = extract_active_clause(curr)
+    if not active_clause:
+        return False
+    return is_incomplete_clause_text(active_clause)
+
+
+def should_auto_checkpoint(
+    prev_snapshot: str,
+    body: str,
+    *,
+    force_deletion_reconcile: bool,
+    has_existing_checkpoints: bool,
+) -> bool:
+    """仅在句末闭合或足够大的稳定里程碑时自动落 Checkpoint，避免半句检查点切碎后续增量。"""
+    if force_deletion_reconcile:
+        return True
+    stripped = (body or "").rstrip()
+    if not stripped:
+        return False
+    if stripped[-1] in _SENTENCE_END_CHARS:
+        return True
+    active_clause = extract_active_clause(stripped)
+    if active_clause and is_incomplete_clause_text(active_clause):
+        return False
+    if is_incomplete_trailing_clause(prev_snapshot, body):
+        return False
+    delta_len = _non_ws_len(compute_text_delta(prev_snapshot, body))
+    if not has_existing_checkpoints and _non_ws_len(stripped) >= 12:
+        return True
+    return delta_len >= 24
+
+
+class ClauseContinuationCoalescer:
+    """流式连续分句合并守卫：防止同一分句前后两截被模型拆成两张平行卡片。
+
+    当模型对同一无标点分句内紧邻已有短残片卡片的新增后缀创建新节点 id 时，
+    自动将其重写为复用前卡 id 的原位 upsert_node，并同步映射后续边与子节点的引用。
+    """
+
+    def __init__(self, raw_text: str) -> None:
+        self._raw_text = raw_text
+        self._id_remap: dict[str, str] = {}
+
+    def _remap(self, node_id: str | None) -> str | None:
+        if not node_id:
+            return node_id
+        seen: set[str] = set()
+        cursor = node_id
+        while cursor in self._id_remap and cursor not in seen:
+            seen.add(cursor)
+            cursor = self._id_remap[cursor]
+        return cursor
+
+    def process(self, op: dict[str, Any], working_graph: dict[str, Any]) -> dict[str, Any] | None:
+        kind = op.get("op")
+        if kind == "upsert_edge":
+            src = self._remap(str(op.get("from") or "")) or ""
+            dst = self._remap(str(op.get("to") or "")) or ""
+            if not src or not dst or src == dst:
+                return None
+            edge_id = str(op.get("id") or "")
+            if src != op.get("from") or dst != op.get("to"):
+                edge_id = f"e_{src}_{dst}"
+            return {**op, "id": edge_id, "from": src, "to": dst}
+
+        if kind == "remove_node":
+            target = self._remap(str(op.get("id") or "")) or ""
+            return {**op, "id": target} if target else None
+
+        if kind != "upsert_node":
+            return op
+
+        out = dict(op)
+        raw_parent = out.get("parent_id")
+        if isinstance(raw_parent, str) and raw_parent:
+            out["parent_id"] = self._remap(raw_parent)
+
+        if out.get("kind") == "ghost_question":
+            return out
+
+        nodes = working_graph.get("nodes") or []
+        node_id = str(out.get("id") or "")
+        existing_ids = {str(n.get("id")) for n in nodes if n.get("id")}
+        if node_id in existing_ids:
+            return out
+
+        ev = out.get("evidence")
+        if not isinstance(ev, dict):
+            return out
+        start = ev.get("start")
+        end = ev.get("end")
+        if type(start) is not int or type(end) is not int or not (0 <= start < end <= len(self._raw_text)):
+            return out
+
+        # 统计已有节点的实线子节点数，优先合并无实线子树的短前缀/同分句续写节点
+        solid_children_count: dict[str, int] = {}
+        for n in nodes:
+            pid = n.get("parent_id")
+            if isinstance(pid, str) and pid and n.get("kind") != "ghost_question":
+                solid_children_count[pid] = solid_children_count.get(pid, 0) + 1
+
+        candidate: dict[str, Any] | None = None
+        for prev in reversed(nodes):
+            prev_id = str(prev.get("id") or "")
+            if not prev_id or prev.get("kind") == "ghost_question":
+                continue
+            prev_ev = prev.get("evidence")
+            if not isinstance(prev_ev, dict):
+                continue
+            p_start = prev_ev.get("start")
+            p_end = prev_ev.get("end")
+            p_quote = prev_ev.get("quote")
+            if (
+                type(p_start) is not int
+                or type(p_end) is not int
+                or not isinstance(p_quote, str)
+                or not (0 <= p_start < p_end <= len(self._raw_text))
+            ):
+                continue
+
+            # 判定是否位于同一无标点分句内的直接紧邻续写或重叠扩展
+            adjacent_continuation = p_end <= start <= p_end + 2
+            overlapping_extension = p_start <= start < p_end < end
+            if not (adjacent_continuation or overlapping_extension):
+                continue
+
+            merged_start = min(p_start, start)
+            merged_end = max(p_end, end)
+            merged_span = self._raw_text[merged_start:merged_end]
+            if _CLAUSE_BOUNDARY_RE.search(merged_span):
+                continue
+
+            prev_is_short_fragment = _non_ws_len(p_quote) < 10 or is_incomplete_clause_text(p_quote)
+            same_parent_leaf = (
+                prev.get("parent_id") == out.get("parent_id")
+                and solid_children_count.get(prev_id, 0) == 0
+            )
+            if prev_is_short_fragment or overlapping_extension or same_parent_leaf:
+                candidate = prev
+                break
+
+        if candidate is None:
+            return out
+
+        target_id = str(candidate["id"])
+        self._id_remap[node_id] = target_id
+        c_ev = candidate["evidence"]
+        merged_start = min(int(c_ev["start"]), start)
+        merged_end = max(int(c_ev["end"]), end)
+        out["id"] = target_id
+        if out.get("parent_id") == target_id:
+            out["parent_id"] = candidate.get("parent_id")
+        out["evidence"] = {
+            "start": merged_start,
+            "end": merged_end,
+            "quote": self._raw_text[merged_start:merged_end],
+        }
+        return out
+
+
+def compute_text_delta(previous_text: str, current_text: str) -> str:
+    """计算相对前序 Checkpoint 的追加增量；非前缀追加时返回当前完整文本。"""
+    prev = previous_text or ""
+    curr = current_text or ""
+    if prev and curr.startswith(prev):
+        return curr[len(prev) :]
+    return curr
+
+
+def _canonical_graph_summary(graph: dict[str, Any]) -> str:
+    """生成用于 RadixAttention 前缀对齐的确定性图谱摘要（保留简短 quote 以支持续写原位合并）。"""
+    normalized = normalize_graph_state(graph)
+    compact_nodes: list[dict[str, Any]] = []
+    for n in normalized["nodes"]:
+        item: dict[str, Any] = {
+            "id": str(n.get("id", "")),
+            "kind": str(n.get("kind", "")),
+            "label": str(n.get("label", "")),
+            "parent_id": n.get("parent_id"),
+        }
+        ev = n.get("evidence")
+        if isinstance(ev, dict) and isinstance(ev.get("quote"), str) and ev["quote"].strip():
+            item["quote"] = ev["quote"].strip()[:64]
+        compact_nodes.append(item)
+    compact_edges = [
+        {
+            "id": str(e.get("id", "")),
+            "from": str(e.get("from", "")),
+            "to": str(e.get("to", "")),
+            "relation": str(e.get("relation", "")),
+        }
+        for e in normalized["edges"]
+    ]
+    return json.dumps(
+        {"nodes": compact_nodes, "edges": compact_edges},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _canonical_pinned_rag(pinned_rag: list[dict[str, Any]]) -> str:
+    if not pinned_rag:
+        return ""
+    compact = [
+        {
+            "ref_id": str(item.get("ref_id", "")),
+            "title": str(item.get("title", "")),
+            "snippet": str(item.get("snippet", "")),
+            "relation": str(item.get("relation", "")),
+        }
+        for item in pinned_rag
+        if isinstance(item, dict) and item.get("ref_id")
+    ]
+    if not compact:
+        return ""
+    return json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+_TEMPLATE_BLOCK_DETECT_RE = re.compile(r"(?:^|\n)[ \t]*【(?:开头|状态|内容)】")
+_INLINE_CONTENT_HEADER_RE = re.compile(r"【内容】[ \t]*")
+
+
+def sanitize_thinking_input(body: str) -> tuple[str, dict[str, str]]:
+    """剥离旧版【开头/状态/内容】日记模板中的日期元数据与空白占位行，避免把情绪短语错当核心议题根。
+
+    返回 ``(clean_body, ambient_meta)``：
+    - 若输入为纯自由正文，原样返回 ``(body, {})``；
+    - 若输入含旧模板块，抽取有效正文内容（兼容 ``【内容】正文`` 同行写法）与非空情绪/一句话背景。
+    注：``validate_evidence`` 仍对照原始未改写的 ``raw_text`` 校验 Unicode 切片，不影响双向高亮。
+    """
+    raw = body or ""
+    if not _TEMPLATE_BLOCK_DETECT_RE.search(raw):
+        return raw, {}
+
+    meta: dict[str, str] = {}
+    section: str | None = None
+    content_lines: list[str] = []
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("【开头】"):
+            section = "开头"
+            tail = stripped[4:].strip()
+            if tail:
+                content_lines.append(tail)
+            continue
+        if stripped.startswith("【状态】"):
+            section = "状态"
+            continue
+        if stripped.startswith("【内容】"):
+            section = "内容"
+            tail = _INLINE_CONTENT_HEADER_RE.sub("", stripped, count=1).strip()
+            if tail:
+                content_lines.append(tail)
+            continue
+
+        if section in ("开头", "状态"):
+            m = re.match(r"^(日期|date|一句话|summary|精力|energy|心情|mood)[ \t]*[：:][ \t]*(.*)$", stripped, re.IGNORECASE)
+            if m:
+                key_raw = m.group(1).lower()
+                val = m.group(2).strip()
+                if key_raw in ("日期", "date") or not val:
+                    continue
+                if key_raw in ("一句话", "summary"):
+                    meta["一句话"] = val[:120]
+                elif key_raw in ("精力", "energy"):
+                    meta["精力"] = val[:40]
+                elif key_raw in ("心情", "mood"):
+                    meta["心情"] = val[:40]
+                continue
+            if stripped:
+                content_lines.append(raw_line)
+        else:
+            content_lines.append(raw_line)
+
+    clean_body = "\n".join(content_lines).strip()
+    if not clean_body:
+        # 若用户只在旧模板的【开头】里写了一句话还没写【内容】，仍保留原始可读内容而不退为空
+        fallback = meta.get("一句话", "")
+        return fallback or raw, meta
+    return clean_body, meta
+
+
+def _infer_entry_mode_heuristic(text: str) -> EntryMode:
+    """启发式识别写作场景：方案权衡（decision）/ 日常进展与计划（daily_plan）/ 复盘梳理（reflection）。"""
+    clean = (text or "").strip()
+    if not clean:
+        return "reflection"
+    decision_hits = sum(
+        1
+        for k in ("方案", "备选", "对比", "权衡", "选型", "二选一", "利弊", "缺点", "代价", "优缺点", "还是", "或者", "vs", "versus")
+        if k in clean
+    )
+    if decision_hits >= 2 or ("方案" in clean and any(k in clean for k in ("缺点", "风险", "优势", "代价", "对比", "或者"))):
+        return "decision"
+    plan_hits = sum(
+        1
+        for k in ("打算", "计划", "准备", "安排", "今天", "上午", "下午", "晚上", "明天", "第一天", "跑通", "学习", "开发", "待办", "先", "再")
+        if k in clean
+    )
+    if plan_hits >= 2 and any(k in clean for k in ("打算", "计划", "准备", "晚上", "明天", "待办", "跑通", "学习")):
+        return "daily_plan"
+    return "reflection"
+
+
+def _starts_new_paragraph(prev_body: str, body: str, delta: str) -> bool:
+    """判断本轮新增片段是否通过空行另起了独立新段落。"""
+    if not prev_body or not delta:
+        return False
+    if re.search(r"\n[ \t]*\n", delta):
+        return True
+    if body.startswith(prev_body):
+        boundary = prev_body[-2:] + delta[:2]
+        return bool(re.search(r"\n[ \t]*\n", boundary))
+    return False
+
+
+def _resolve_entry_mode_heuristic(body: str, delta: str = "", *, prev_body: str = "") -> EntryMode:
+    """优先依据本轮新增段落判断场景，避免第一段的日常计划锁定后续无关新话题。"""
+    clean_delta = (delta or "").strip()
+    if _non_ws_len(clean_delta) >= 8:
+        delta_mode = _infer_entry_mode_heuristic(clean_delta)
+        if delta_mode != "reflection" or _starts_new_paragraph(prev_body, body, delta):
+            return delta_mode
+    return _infer_entry_mode_heuristic(body)
+
+
+_ENTRY_MODE_GUIDANCE: dict[EntryMode, str] = {
+    "daily_plan": (
+        "当前新增内容偏向【日常进展与计划】：请围绕本轮核心工作/学习主线建或续接 issue 节点，"
+        "把“打算/计划/晚上再”等多项并行任务拆成多张同级 action（行动计划）卡片，状态/心情仅作旁侧 fact；"
+        "不要把并行计划错标成 option（备选方案），不要编造未提及的优缺点；"
+        "若本轮开启了与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+    ),
+    "decision": (
+        "当前新增内容偏向【方案对比权衡】：围绕对应议题 issue 拆出各竞争备选 option 分支，"
+        "仅对正文明确写出的优势或风险挂 pro/con，严禁脑补未提及的优缺点；"
+        "若本轮是与画布已有根无关的新选型议题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+    ),
+    "reflection": (
+        "当前新增内容偏向【复盘与梳理】：提炼本轮核心主题建或续接 issue 节点，拆出关键观察/约束 fact、"
+        "具体行动 action 或探索路径 option，未提及的延伸问题仅放虚线 ghost_question；"
+        "若本轮切入与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+    ),
+}
+
+
+def build_prefix_aligned_messages(
+    checkpoint_chain: list[dict[str, Any]],
+    *,
+    current_body: str,
+    current_graph: dict[str, Any],
+    thinking_move: ThinkingMove = "framing",
+    entry_mode: EntryMode = "reflection",
+    deleted_text: str = "",
+    profile_snapshot: str = "",
+    kb_context_blocks: list[dict[str, str]] | None = None,
+    ambient_meta: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """构造严格对齐 SGLang RadixAttention 前缀树的消息序列。
+
+    - System 消息字节恒定（含本篇会话锁定的个人画像前缀块）；
+    - 祖先链中每个已固化 Checkpoint 产生确定性的 (user, assistant) 对，
+      仅包含当时正文增量、图谱摘要与用户显式 Pin 的参考；
+    - 绝不将未确认的旁路 RAG 写入前缀；知识库背景与场景路由仅附于最末尾的 [LIVE_TURN]；
+    - 回退至父 Checkpoint 后分叉续写，前序消息字节与原分支完全一致。
+    """
+    resolved_profile = (profile_snapshot or "").strip()
+    if not resolved_profile and checkpoint_chain:
+        first_snap = checkpoint_chain[0].get("profile_snapshot")
+        if isinstance(first_snap, str) and first_snap.strip():
+            resolved_profile = first_snap.strip()
+
+    system_content = THINKING_SYSTEM_PROMPT
+    if resolved_profile:
+        system_content = (
+            f"{THINKING_SYSTEM_PROMPT}\n\n"
+            "[PERSONAL_PROFILE]\n"
+            "以下是用户的个人认知画像与常用术语（仅用于准确理解语境、术语含义与拆解角度，严禁当作用户本篇正文原文引用到 quote）：\n"
+            f"{resolved_profile}"
+        )
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_content},
+    ]
+    prev_snapshot = ""
+    for idx, ckpt in enumerate(checkpoint_chain, start=1):
+        snapshot = str(ckpt.get("diary_body_snapshot") or "")
+        delta = compute_text_delta(prev_snapshot, snapshot)
+        pinned_json = _canonical_pinned_rag(ckpt.get("pinned_rag") or [])
+        user_lines = [f"[CHECKPOINT #{idx}]", "正文增量：", delta]
+        if pinned_json:
+            user_lines.extend(["用户显式引入的参考锚点：", pinned_json])
+        messages.append({"role": "user", "content": "\n".join(user_lines)})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"[GRAPH_STATE #{idx}]\n{_canonical_graph_summary(ckpt.get('graph') or {})}",
+            }
+        )
+        prev_snapshot = snapshot
+
+    kb_lines: list[str] = []
+    if kb_context_blocks:
+        formatted_blocks = [
+            f"- [{str(b.get('title') or '知识库').strip()}] {str(b.get('snippet') or '').strip()}"
+            for b in kb_context_blocks
+            if isinstance(b, dict) and str(b.get("snippet") or "").strip()
+        ]
+        if formatted_blocks:
+            kb_lines = [
+                "关联知识库背景（仅供理解专有名词与业务关系，严禁当作用户正文写入 quote）：",
+                *formatted_blocks,
+            ]
+
+    meta_lines: list[str] = []
+    if ambient_meta:
+        pairs = [f"{k}：{v}" for k, v in ambient_meta.items() if str(v or "").strip()]
+        if pairs:
+            meta_lines = [
+                f"背景状态参考（非核心议题，绝不当根节点，仅作参考或旁侧 fact）：{'；'.join(pairs)}"
+            ]
+
+    resolved_mode: EntryMode = entry_mode if entry_mode in VALID_ENTRY_MODES else "reflection"
+    mode_guidance = _ENTRY_MODE_GUIDANCE[resolved_mode]
+
+    clean_deleted = (deleted_text or "").strip()
+    if clean_deleted:
+        live_lines = [
+            f"[LIVE_TURN move={thinking_move} scene={resolved_mode} mode=deletion_reconcile]",
+            "当前最新正文：",
+            current_body,
+            "本轮删减内容：",
+            clean_deleted,
+            "当前画布状态：",
+            _canonical_graph_summary(current_graph),
+        ]
+        if meta_lines:
+            live_lines.extend(meta_lines)
+        if kb_lines:
+            live_lines.extend(kb_lines)
+        live_lines.append(
+            "本轮检测到正文相对上轮明显缩短。请按结构化 Schema 输出 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，"
+            "逐一核对当前画布中的已有卡片（尤其是没有原文引用的归纳/总结型卡片及虚线盲点），对不再被当前最新正文支撑的卡片输出 "
+            "{\"op\":\"remove_node\",\"id\":\"...\"}；仍被正文支撑的卡片保持不变。"
+            "若同时有新增实质思考内容，可一并增量输出 upsert_node / upsert_edge；若无需任何变更则输出空 ops。"
+        )
+        live_prompt = "\n".join(live_lines)
+    else:
+        tail_delta = compute_text_delta(prev_snapshot, current_body)
+        active_sentence = extract_active_sentence(current_body)
+        clean_delta_core = tail_delta.strip().rstrip("。！？!?；;\n ")
+        live_lines = [
+            f"[LIVE_TURN move={thinking_move} scene={resolved_mode}]",
+            "当前最新正文增量：",
+            tail_delta,
+        ]
+        if (
+            active_sentence
+            and clean_delta_core
+            and active_sentence != clean_delta_core
+            and clean_delta_core in active_sentence
+        ):
+            live_lines.extend(["当前所在完整句（判断续写合并用）：", active_sentence])
+        if meta_lines:
+            live_lines.extend(meta_lines)
+        live_lines.extend(["当前画布状态：", _canonical_graph_summary(current_graph)])
+        if kb_lines:
+            live_lines.extend(kb_lines)
+        live_lines.append(
+            f"{mode_guidance}"
+            "先在 intent、active_topic 与 is_new_topic 中判断本轮意图、聚焦主题以及是否独立新话题，再在 ops 中输出简洁的 6-18 字短标题卡片；"
+            "若 is_new_topic=true，务必用全新 id 新建 parent_id=null 的并列 issue 根节点（绝不覆盖旧根）；"
+            "若本轮是对已有卡片 quote 同一分句的续写补全，务必复用原卡片 id 原位更新而非新建平行卡。"
+        )
+        live_prompt = "\n".join(live_lines)
+    messages.append({"role": "user", "content": live_prompt})
+    return messages
+
+
+def serialize_prefix_bytes(
+    checkpoint_chain: list[dict[str, Any]],
+    *,
+    profile_snapshot: str = "",
+) -> bytes:
+    """序列化除最后一个实时轮之外的固化前缀字节（用于 RadixAttention 命中验证）。"""
+    messages = build_prefix_aligned_messages(
+        checkpoint_chain,
+        current_body="",
+        current_graph={"nodes": [], "edges": []},
+        profile_snapshot=profile_snapshot,
+    )[:-1]
+    return json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+# ———————————————————— Checkpoint SQLite 存储层 ————————————————————
+
+
+class ThinkingCheckpointError(ValueError):
+    """思考图谱检查点领域异常。"""
+
+
+class ThinkingCheckpointNotFound(LookupError):
+    """目标检查点不存在。"""
+
+
+def _row_to_checkpoint(row: Any) -> dict[str, Any]:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    return {
+        "ckpt_id": row["ckpt_id"],
+        "diary_id": row["diary_id"],
+        "parent_ckpt_id": row["parent_ckpt_id"],
+        "branch_name": row["branch_name"],
+        "status": row["status"],
+        "diary_body_snapshot": row["diary_body_snapshot"],
+        "graph": json.loads(row["graph_json"]),
+        "pinned_rag": json.loads(row["pinned_rag_json"]),
+        "archive_note": row["archive_note"],
+        "metrics": json.loads(row["metrics_json"]),
+        "profile_snapshot": row["profile_snapshot"] if "profile_snapshot" in keys else None,
+        "trigger_kind": row["trigger_kind"] if "trigger_kind" in keys and row["trigger_kind"] else "text_milestone",
+        "focus_node_id": row["focus_node_id"] if "focus_node_id" in keys else None,
+        "created_at": row["created_at"],
+    }
+
+
+def list_checkpoints(db: Any, diary_id: str) -> list[dict[str, Any]]:
+    with db._lock:
+        rows = db._conn.execute(
+            """
+            SELECT * FROM thought_checkpoints
+            WHERE diary_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (diary_id,),
+        ).fetchall()
+    return [_row_to_checkpoint(row) for row in rows]
+
+
+def get_checkpoint(db: Any, ckpt_id: str) -> dict[str, Any] | None:
+    with db._lock:
+        row = db._conn.execute(
+            "SELECT * FROM thought_checkpoints WHERE ckpt_id = ? LIMIT 1",
+            (ckpt_id,),
+        ).fetchone()
+    return _row_to_checkpoint(row) if row else None
+
+
+def get_ancestor_chain(
+    db: Any,
+    ckpt_id: str | None,
+    *,
+    diary_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """按根 → 叶顺序返回从根检查点到 ``ckpt_id`` 的祖先链（传 diary_id 时严格隔离跨日记引用）。"""
+    if not ckpt_id:
+        return []
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cursor: str | None = ckpt_id
+    while cursor:
+        if cursor in seen:
+            break
+        seen.add(cursor)
+        item = get_checkpoint(db, cursor)
+        if item is None:
+            break
+        if diary_id and item["diary_id"] != diary_id:
+            return []
+        chain.append(item)
+        cursor = item["parent_ckpt_id"]
+    chain.reverse()
+    return chain
+
+
+def create_checkpoint(
+    db: Any,
+    *,
+    diary_id: str,
+    parent_ckpt_id: str | None,
+    diary_body_snapshot: str,
+    graph: dict[str, Any],
+    pinned_rag: list[dict[str, Any]] | None = None,
+    branch_name: str | None = None,
+    metrics: dict[str, Any] | None = None,
+    profile_snapshot: str | None = None,
+    trigger_kind: str = "text_milestone",
+    focus_node_id: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(diary_id, str) or not diary_id.strip():
+        raise ThinkingCheckpointError("diary_id 不能为空")
+    resolved_trigger = trigger_kind if trigger_kind in VALID_CHECKPOINT_TRIGGERS else "text_milestone"
+    resolved_focus = focus_node_id.strip() if isinstance(focus_node_id, str) and focus_node_id.strip() else None
+    normalized_graph = normalize_graph_state(graph)
+    ckpt_id = f"ckpt-{uuid.uuid4().hex[:12]}"
+    created_at = now_iso()
+
+    with db.transaction():
+        resolved_branch = (branch_name or "").strip() or "main"
+        inherited_pinned: list[dict[str, Any]] = list(pinned_rag or [])
+        resolved_profile_snapshot: str | None = (
+            profile_snapshot.strip() if isinstance(profile_snapshot, str) and profile_snapshot.strip() else None
+        )
+        if parent_ckpt_id:
+            parent_row = db._conn.execute(
+                "SELECT diary_id, branch_name, pinned_rag_json, profile_snapshot FROM thought_checkpoints WHERE ckpt_id = ?",
+                (parent_ckpt_id,),
+            ).fetchone()
+            if parent_row is None:
+                raise ThinkingCheckpointNotFound(f"父检查点 {parent_ckpt_id} 不存在")
+            if parent_row["diary_id"] != diary_id:
+                raise ThinkingCheckpointError("父检查点不属于当前日记")
+            if not branch_name:
+                # 若父节点已有子节点（说明是回退后的新分叉），自动分配分支名
+                sibling_count = db._conn.execute(
+                    "SELECT count(*) FROM thought_checkpoints WHERE parent_ckpt_id = ?",
+                    (parent_ckpt_id,),
+                ).fetchone()[0]
+                if sibling_count > 0:
+                    existing_branches = db._conn.execute(
+                        "SELECT count(DISTINCT branch_name) FROM thought_checkpoints WHERE diary_id = ?",
+                        (diary_id,),
+                    ).fetchone()[0]
+                    resolved_branch = f"branch-{existing_branches + 1}"
+                else:
+                    resolved_branch = parent_row["branch_name"]
+            if pinned_rag is None:
+                inherited_pinned = json.loads(parent_row["pinned_rag_json"] or "[]")
+            if resolved_profile_snapshot is None and parent_row["profile_snapshot"]:
+                resolved_profile_snapshot = str(parent_row["profile_snapshot"])
+
+        db._conn.execute(
+            """
+            INSERT INTO thought_checkpoints(
+                ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
+                diary_body_snapshot, graph_json, pinned_rag_json,
+                archive_note, metrics_json, profile_snapshot,
+                trigger_kind, focus_node_id, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                ckpt_id,
+                diary_id.strip(),
+                parent_ckpt_id,
+                resolved_branch,
+                "active",
+                diary_body_snapshot,
+                json.dumps(normalized_graph, ensure_ascii=False),
+                json.dumps(inherited_pinned, ensure_ascii=False),
+                None,
+                json.dumps(metrics or {}, ensure_ascii=False),
+                resolved_profile_snapshot,
+                resolved_trigger,
+                resolved_focus,
+                created_at,
+            ),
+        )
+    created = get_checkpoint(db, ckpt_id)
+    assert created is not None
+    return created
+
+
+def rollback_to_checkpoint(
+    db: Any,
+    *,
+    diary_id: str,
+    target_ckpt_id: str,
+    archive_note: str | None = None,
+) -> dict[str, Any]:
+    """回退至目标 Checkpoint：将目标之后的活动子链标为 archived（不物理删除）。"""
+    with db.transaction():
+        rows = db._conn.execute(
+            """
+            SELECT * FROM thought_checkpoints
+            WHERE diary_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (diary_id,),
+        ).fetchall()
+        by_id = {row["ckpt_id"]: row for row in rows}
+        target = by_id.get(target_ckpt_id)
+        if target is None:
+            raise ThinkingCheckpointNotFound(f"检查点 {target_ckpt_id} 不存在")
+
+        # 收集目标节点的祖先集合（含目标本身），均保持 active
+        keep_active: set[str] = set()
+        cursor: str | None = target_ckpt_id
+        while cursor and cursor not in keep_active:
+            keep_active.add(cursor)
+            row = by_id.get(cursor)
+            cursor = row["parent_ckpt_id"] if row is not None else None
+
+        # 所有不属于目标祖先链的当前活动节点一律归档（包含目标子孙与原兄弟活动分支），
+        # 保证活动链严格保持单条根 → 目标的线性路径，绝不物理删除。
+        archived_ids: list[str] = []
+        for row in rows:
+            cid = row["ckpt_id"]
+            if cid not in keep_active and row["status"] == "active":
+                archived_ids.append(cid)
+                db._conn.execute(
+                    """
+                    UPDATE thought_checkpoints
+                    SET status = 'archived',
+                        archive_note = COALESCE(?, archive_note)
+                    WHERE ckpt_id = ?
+                    """,
+                    (archive_note, cid),
+                )
+
+        # 若目标本身曾属于被归档分支，恢复回滚路径为 active
+        for aid in keep_active:
+            db._conn.execute(
+                "UPDATE thought_checkpoints SET status = 'active' WHERE ckpt_id = ?",
+                (aid,),
+            )
+
+    updated = list_checkpoints(db, diary_id)
+    active_target = next(c for c in updated if c["ckpt_id"] == target_ckpt_id)
+    return {
+        "active_checkpoint": active_target,
+        "archived_ckpt_ids": archived_ids,
+        "checkpoints": updated,
+    }
+
+
+def pin_reference_to_checkpoint(
+    db: Any,
+    *,
+    ckpt_id: str,
+    reference: dict[str, Any],
+) -> dict[str, Any]:
+    """仅当用户主动点击「引入当前思考」时，将旁路参考写入指定 Checkpoint 的 pinned_rag_json。"""
+    ref_id = _clean_text(reference.get("ref_id"), max_len=128)
+    if not ref_id:
+        raise ThinkingCheckpointError("reference.ref_id 不能为空")
+    normalized_ref = {
+        "ref_id": ref_id,
+        "source_type": _clean_text(reference.get("source_type"), max_len=32) or "dataset_item",
+        "title": _clean_text(reference.get("title"), max_len=160),
+        "snippet": _clean_text(reference.get("snippet"), max_len=400),
+        "relation": _clean_text(reference.get("relation"), max_len=32) or "similar_case",
+        "pinned_at": now_iso(),
+    }
+    with db.transaction():
+        row = db._conn.execute(
+            "SELECT pinned_rag_json FROM thought_checkpoints WHERE ckpt_id = ?",
+            (ckpt_id,),
+        ).fetchone()
+        if row is None:
+            raise ThinkingCheckpointNotFound(f"检查点 {ckpt_id} 不存在")
+        pinned: list[dict[str, Any]] = json.loads(row["pinned_rag_json"] or "[]")
+        if not any(isinstance(item, dict) and item.get("ref_id") == ref_id for item in pinned):
+            pinned.append(normalized_ref)
+            db._conn.execute(
+                "UPDATE thought_checkpoints SET pinned_rag_json = ? WHERE ckpt_id = ?",
+                (json.dumps(pinned, ensure_ascii=False), ckpt_id),
+            )
+    updated = get_checkpoint(db, ckpt_id)
+    assert updated is not None
+    return updated
+
+
+# ———————————————————— SGLang 双引擎客户端 ————————————————————
+
+
+def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, gate_ms: float) -> GateDecision:
+    """单端点或 :30001 暂不可用时的本地轻量启发式兜底，确保写作零阻塞。"""
+    deletion = analyze_body_deletion(prev_body, body)
+    has_nodes = _graph_summary_has_nodes(graph_summary)
+    if has_nodes and deletion.is_significant:
+        # 检测到正文明显缩短且画布仍有卡片：自动放行门控，交由主模型对无 evidence 归纳卡做语义对账
+        added = deletion.added_text.strip()
+        if len(added) >= 6:
+            complexity = 3 if len(added) > 60 else 2
+            need_rag = any(
+                k in added
+                for k in ("之前", "以前", "过去", "经验", "习惯", "偏好", "部署", "方案", "架构", "历史", "上次", "参考", "复盘", "优化")
+            )
+            move: ThinkingMove = "weighing"
+        else:
+            complexity = 2 if deletion.net_removed_chars <= 60 else 3
+            need_rag = False
+            move = "weighing"
+        mass = 0.88
+        profile = select_reasoning_profile(complexity, mass)
+        return GateDecision(
+            should_update=True,
+            thinking_move=move,
+            complexity=complexity,
+            label_mass=mass,
+            need_rag=need_rag,
+            profile=profile,
+            gate_ms=gate_ms,
+            fallback=True,
+            entry_mode=_resolve_entry_mode_heuristic(body, added, prev_body=prev_body),
+        )
+
+    raw_delta = compute_text_delta(prev_body, body)
+    delta = raw_delta.strip()
+    if len(body.strip()) < 6 or (has_nodes and len(delta) < 6):
+        profile = select_reasoning_profile(1, 0.95)
+        return GateDecision(
+            should_update=False,
+            thinking_move="framing",
+            complexity=1,
+            label_mass=0.95,
+            need_rag=False,
+            profile=profile,
+            gate_ms=gate_ms,
+            fallback=True,
+            entry_mode=_resolve_entry_mode_heuristic(body, raw_delta, prev_body=prev_body),
+        )
+
+    move: ThinkingMove = "framing"
+    if any(k in delta for k in ("方案", "或者", "备选", "路线", "option", "versus", "vs")):
+        move = "branching"
+    elif any(k in delta for k in ("但是", "风险", "缺点", "代价", "优势", "好处", "支撑", "不过", "然而")):
+        move = "weighing"
+    elif any(k in delta for k in ("结论", "决定", "最终", "综上", "因此", "选择")):
+        move = "concluding"
+
+    complexity = 2
+    if len(delta) > 80 or move in ("branching", "weighing"):
+        complexity = 3
+    if len(delta) > 180 or ("但是" in delta and "方案" in delta):
+        complexity = 5
+
+    need_rag = any(
+        k in body
+        for k in ("之前", "以前", "过去", "经验", "习惯", "偏好", "部署", "方案", "架构", "历史", "上次", "参考", "复盘", "优化")
+    ) or len(body) >= 24
+
+    mass = 0.88 if complexity <= 4 else 0.76
+    profile = select_reasoning_profile(complexity, mass)
+    return GateDecision(
+        should_update=True,
+        thinking_move=move,
+        complexity=complexity,
+        label_mass=mass,
+        need_rag=need_rag,
+        profile=profile,
+        gate_ms=gate_ms,
+        fallback=True,
+        entry_mode=_resolve_entry_mode_heuristic(body, raw_delta, prev_body=prev_body),
+    )
+
+
+def _extract_decision_entry(payload: dict[str, Any], key: str, index: int) -> dict[str, Any]:
+    """兼容 SGLang 1.0 /v1/decisions 的 answers(dict) 及旧式 list（decisions/results/outputs）。"""
+    decisions = (
+        payload.get("answers")
+        or payload.get("decisions")
+        or payload.get("results")
+        or payload.get("outputs")
+    )
+    if isinstance(decisions, dict):
+        entry = decisions.get(key)
+        return entry if isinstance(entry, dict) else {}
+    if isinstance(decisions, list):
+        for item in decisions:
+            if isinstance(item, dict) and (item.get("name") == key or item.get("id") == key):
+                return item
+        if 0 <= index < len(decisions) and isinstance(decisions[index], dict):
+            return decisions[index]
+    return {}
+
+
+def _parse_yes_no_entry(entry: dict[str, Any], *, default: bool) -> tuple[bool, float]:
+    """解析 SGLang yes_no 决策条目，返回 (判定布尔值, 正向置信度)。"""
+    if "value" in entry or "answer" in entry:
+        raw = entry.get("value", entry.get("answer", default))
+        flag = raw.strip().lower() in ("yes", "true", "1", "是") if isinstance(raw, str) else bool(raw)
+        conf_raw = entry.get("confidence", entry.get("label_mass", 1.0 if flag else 0.0))
+        try:
+            return flag, max(0.0, min(1.0, float(conf_raw)))
+        except (TypeError, ValueError):
+            return flag, 1.0 if flag else 0.0
+    probs = entry.get("probabilities")
+    if isinstance(probs, dict):
+        yes_p = float(probs.get("yes", probs.get("Yes", 0.0)) or 0.0)
+        no_p = float(probs.get("no", probs.get("No", 0.0)) or 0.0)
+        return yes_p >= no_p, max(0.0, min(1.0, yes_p))
+    return default, 1.0 if default else 0.0
+
+
+def _should_trust_env(base_url: str) -> bool:
+    """本机、局域网与 Tailscale 内网 SGLang 端点默认直连，避免被系统代理或 IPv6 NO_PROXY 解析异常中断。"""
+    try:
+        host = (urlparse(base_url).hostname or "").strip().lower()
+    except Exception:
+        return True
+    if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10"))
+    except ValueError:
+        return True
+
+
+class DecisionGateClient:
+    """SGLang :30001 /v1/decisions 零输出 Token 毫秒级决策网关客户端。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        timeout: float = 2.5,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        raw_base = (base_url or os.environ.get("PENSIEVE_DECISION_BASE_URL") or DEFAULT_DECISION_BASE_URL).rstrip("/")
+        if raw_base.endswith("/v1"):
+            raw_base = raw_base[:-3]
+        self.base_url = raw_base
+        self.model = model or os.environ.get("PENSIEVE_DECISION_MODEL") or DEFAULT_DECISION_MODEL
+        self.api_key = api_key if api_key is not None else os.environ.get("PENSIEVE_DECISION_API_KEY", "")
+        self.timeout = timeout
+        self._transport = transport
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    async def evaluate_turn(
+        self,
+        *,
+        body: str,
+        prev_body: str,
+        graph_summary: str,
+    ) -> GateDecision:
+        started = time.perf_counter()
+        deletion = analyze_body_deletion(prev_body, body)
+        has_nodes = _graph_summary_has_nodes(graph_summary)
+        force_deletion_pass = has_nodes and deletion.is_significant
+        delta = deletion.added_text if deletion.is_significant else compute_text_delta(prev_body, body)
+        if deletion.is_significant:
+            input_parts = [
+                f"当前正文全貌（截断）：{body[-1200:]}",
+                f"本轮删减内容：{deletion.deleted_text[-500:]}",
+            ]
+            if delta.strip():
+                input_parts.append(f"本轮新增片段：{delta[-500:]}")
+            input_parts.append(f"已有图谱摘要：{graph_summary[:600]}")
+            gate_input = "\n".join(input_parts)
+        else:
+            gate_input = (
+                f"当前正文全貌（截断）：{body[-1200:]}\n"
+                f"本轮新增片段：{delta[-500:]}\n"
+                f"已有图谱摘要：{graph_summary[:600]}"
+            )
+        request_payload = {
+            "model": self.model,
+            "input": gate_input,
+            "questions": [
+                {
+                    "id": "should_update",
+                    "type": "yes_no",
+                    "question": "新增或删减文本是否引入了新的完整事实、议题、备选方案、利弊论据、明显转折，或删去了既有论点（若仅为措辞微调、引导词或未写完半句如“包括如何借助”则选 no）？",
+                    "yes": "引入了新的完整实质思考内容或删去了既有观点，需要增量更新或对账思考图谱",
+                    "no": "仅措辞微调、引导词停顿或未写完半句，无需更新图谱",
+                },
+                {
+                    "id": "thinking_move",
+                    "type": "choice",
+                    "question": "识别当前思考推进动作：",
+                    "options": [
+                        {"name": "framing", "description": "界定核心议题或摆事实约束"},
+                        {"name": "branching", "description": "展开新的备选方案或路径分叉"},
+                        {"name": "weighing", "description": "权衡方案的支撑理由或潜在风险代价"},
+                        {"name": "concluding", "description": "收敛取舍或形成阶段性结论"},
+                    ],
+                },
+                {
+                    "id": "complexity",
+                    "type": "score",
+                    "question": "这段新增文本的思维推理复杂度有多高？短句和日常随笔选低分，多方案冲突与隐含前提选高分。",
+                    "levels": [
+                        "极简短句、闲聊、单一日常记录或顺延补充（1-2张卡即可，无需深度思考）",
+                        "清晰的单点想法、简单计划或局部事实补充",
+                        "包含多个备选方案对比或明确优缺点分析",
+                        "多维约束条件与较复杂的利弊权衡",
+                        "高度复杂的系统性决策，含多重隐含前提与尖锐价值冲突",
+                    ],
+                },
+                {
+                    "id": "need_rag",
+                    "type": "yes_no",
+                    "question": "当前段落是否涉及个人过往经验、长期约束或需要对照历史资料？",
+                    "yes": "需要检索历史日记、复盘经验或已收集资料作旁路参考",
+                    "no": "纯当下新话题，无需检索历史资料",
+                },
+                {
+                    "id": "entry_mode",
+                    "type": "choice",
+                    "question": "优先根据【本轮新增片段】（无新增时看当前正文）判断当前这一段的写作场景类型：",
+                    "options": [
+                        {"name": "daily_plan", "description": "日常工作进展、开发记录、打算或待办计划（如今天做什么、晚上学什么）"},
+                        {"name": "decision", "description": "多方案对比、架构选型或明确的优缺点权衡取舍"},
+                        {"name": "reflection", "description": "会议纪要、流程梳理、概念思考或经历复盘"},
+                    ],
+                },
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                trust_env=_should_trust_env(self.base_url),
+            ) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/decisions",
+                    headers=self._headers(),
+                    json=request_payload,
+                )
+            gate_ms = (time.perf_counter() - started) * 1000.0
+            if response.status_code != 200:
+                return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
+            data = response.json()
+            if not isinstance(data, dict):
+                return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
+            decision = self._parse_turn_response(
+                data,
+                gate_ms=gate_ms,
+                delta=delta,
+                full_body=body,
+                prev_body=prev_body,
+            )
+            if force_deletion_pass:
+                # 正文相对上轮明显缩短且画布仍有节点：自动放行门控进行语义对账；纯删减时避免误触发旁路 RAG
+                pure_deletion = not delta.strip()
+                return GateDecision(
+                    should_update=True,
+                    thinking_move=decision.thinking_move,
+                    complexity=decision.complexity,
+                    label_mass=decision.label_mass,
+                    need_rag=False if pure_deletion else decision.need_rag,
+                    profile=decision.profile,
+                    gate_ms=decision.gate_ms,
+                    fallback=decision.fallback,
+                    entry_mode=decision.entry_mode,
+                )
+            return decision
+        except Exception:
+            gate_ms = (time.perf_counter() - started) * 1000.0
+            return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
+
+    def _parse_turn_response(
+        self,
+        data: dict[str, Any],
+        *,
+        gate_ms: float,
+        delta: str = "",
+        full_body: str = "",
+        prev_body: str = "",
+    ) -> GateDecision:
+        q_update = _extract_decision_entry(data, "should_update", 0)
+        q_move = _extract_decision_entry(data, "thinking_move", 1)
+        q_comp = _extract_decision_entry(data, "complexity", 2)
+        q_rag = _extract_decision_entry(data, "need_rag", 3)
+        q_mode = _extract_decision_entry(data, "entry_mode", 4)
+
+        should_update, _ = _parse_yes_no_entry(q_update, default=True)
+
+        raw_move_val = q_move.get("choice", q_move.get("value", q_move.get("answer")))
+        if not raw_move_val and isinstance(q_move.get("probabilities"), dict) and q_move["probabilities"]:
+            raw_move_val = max(q_move["probabilities"].items(), key=lambda kv: float(kv[1] or 0.0))[0]
+        raw_move = str(raw_move_val or "framing").strip().lower()
+        thinking_move: ThinkingMove = raw_move if raw_move in VALID_THINKING_MOVES else "framing"  # type: ignore[assignment]
+
+        raw_mode_val = q_mode.get("choice", q_mode.get("value", q_mode.get("answer")))
+        if not raw_mode_val and isinstance(q_mode.get("probabilities"), dict) and q_mode["probabilities"]:
+            raw_mode_val = max(q_mode["probabilities"].items(), key=lambda kv: float(kv[1] or 0.0))[0]
+        raw_mode = str(raw_mode_val or "").strip().lower()
+        entry_mode: EntryMode = (
+            raw_mode
+            if raw_mode in VALID_ENTRY_MODES
+            else _resolve_entry_mode_heuristic(full_body or delta, delta, prev_body=prev_body)
+        )  # type: ignore[assignment]
+
+        # SGLang 1.0 DecisionScoreQuestion 的 levels 索引为 0..4（score 期望值在 0.0..4.0），需 +1 映射到 1..5 档
+        if "value" in q_comp or "answer" in q_comp:
+            raw_score = q_comp.get("value", q_comp.get("answer", 2))
+            zero_based = False
+        elif "score" in q_comp and q_comp["score"] is not None:
+            raw_score = q_comp["score"]
+            probs = q_comp.get("probabilities")
+            zero_based = q_comp.get("type") == "score" or (isinstance(probs, dict) and "0" in probs)
+        else:
+            raw_score = 2
+            zero_based = False
+        try:
+            numeric_score = int(round(float(raw_score))) + (1 if zero_based else 0)
+            complexity = max(1, min(5, numeric_score))
+        except (TypeError, ValueError):
+            complexity = 2
+
+        # 纠偏 0.6B 对短句的中间档先验偏置：简短无对比/权衡关键词的单句增量优先走极速直出（effort="off"）
+        clean_delta = delta.strip()
+        has_tradeoff_signal = any(
+            k in clean_delta
+            for k in ("方案", "对比", "备选", "权衡", "利弊", "缺点", "风险", "代价", "但是", "然而", "纠结", "冲突", "vs", "versus")
+        )
+        if zero_based and clean_delta and len(clean_delta) < 40 and not has_tradeoff_signal:
+            complexity = min(complexity, 2)
+
+        raw_mass = q_comp.get("label_mass", data.get("label_mass", 0.90))
+        try:
+            label_mass = max(0.0, min(1.0, float(raw_mass)))
+        except (TypeError, ValueError):
+            label_mass = 0.90
+
+        need_rag, _ = _parse_yes_no_entry(q_rag, default=False)
+
+        profile = select_reasoning_profile(complexity, label_mass)
+        return GateDecision(
+            should_update=should_update,
+            thinking_move=thinking_move,
+            complexity=complexity,
+            label_mass=label_mass,
+            need_rag=need_rag,
+            profile=profile,
+            gate_ms=gate_ms,
+            fallback=False,
+            entry_mode=entry_mode,
+        )
+
+    async def filter_sidecar_candidates(
+        self,
+        *,
+        query: str,
+        candidates: list[SidecarCandidate],
+        target_node_id: str | None = None,
+    ) -> list[SidecarHint]:
+        """用 :30001 /v1/decisions 对 Top-5 旁路候选打相关性分与关系标签，保留 <= 2 条。"""
+        if not candidates:
+            return []
+        top5 = candidates[:5]
+        questions: list[dict[str, Any]] = []
+        for idx, cand in enumerate(top5):
+            questions.append(
+                {
+                    "id": f"rel_{idx}",
+                    "type": "yes_no",
+                    "question": f"历史记录「{cand.title}：{cand.snippet[:160]}」对当前思考是否具备直接参考价值？",
+                    "yes": "与当前议题、方案或约束直接相关，值得做旁路参考",
+                    "no": "无关或参考价值低",
+                }
+            )
+            questions.append(
+                {
+                    "id": f"tag_{idx}",
+                    "type": "choice",
+                    "question": f"判断历史记录「{cand.title}」与当前思考的关系类型：",
+                    "options": [
+                        {"name": "similar_case", "description": "相似经历或同类经验"},
+                        {"name": "view_shift", "description": "与过往观点或偏好发生变化"},
+                        {"name": "archived_attempt", "description": "曾放弃或归档过的尝试"},
+                    ],
+                }
+            )
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                trust_env=_should_trust_env(self.base_url),
+            ) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/decisions",
+                    headers=self._headers(),
+                    json={
+                        "model": self.model,
+                        "input": f"当前思考片段：{query[-800:]}",
+                        "questions": questions,
+                    },
+                )
+            if response.status_code != 200:
+                return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
+            data = response.json()
+            if not isinstance(data, dict):
+                return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
+            hints: list[SidecarHint] = []
+            for idx, cand in enumerate(top5):
+                rel_entry = _extract_decision_entry(data, f"rel_{idx}", idx * 2)
+                tag_entry = _extract_decision_entry(data, f"tag_{idx}", idx * 2 + 1)
+                is_rel, yes_conf = _parse_yes_no_entry(rel_entry, default=False)
+                conf = float(rel_entry.get("confidence", yes_conf if "probabilities" in rel_entry else rel_entry.get("label_mass", cand.score)))
+                if not is_rel or conf < 0.65:
+                    continue
+                raw_tag_val = tag_entry.get("choice", tag_entry.get("value", tag_entry.get("answer", "similar_case")))
+                raw_tag = str(raw_tag_val or "similar_case").strip().lower()
+                relation: RagRelation = raw_tag if raw_tag in VALID_RAG_RELATIONS else "similar_case"  # type: ignore[assignment]
+                hints.append(
+                    SidecarHint(
+                        ref_id=cand.ref_id,
+                        source_type=cand.source_type,
+                        source_id=cand.source_id,
+                        title=cand.title,
+                        snippet=cand.snippet,
+                        relation=relation,
+                        confidence=min(1.0, max(0.0, conf)),
+                        target_node_id=target_node_id,
+                        created_at=cand.created_at,
+                        metadata=cand.metadata,
+                    )
+                )
+            hints.sort(key=lambda h: h.confidence, reverse=True)
+            return hints[:2]
+        except Exception:
+            return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
+
+    def _fallback_sidecar_hints(
+        self,
+        candidates: list[SidecarCandidate],
+        *,
+        target_node_id: str | None,
+    ) -> list[SidecarHint]:
+        hints: list[SidecarHint] = []
+        for cand in candidates[:2]:
+            if cand.score < 0.15:
+                continue
+            relation: RagRelation = "similar_case"
+            if any(k in cand.snippet for k in ("放弃", "废弃", "回退", "不采纳")):
+                relation = "archived_attempt"
+            elif any(k in cand.snippet for k in ("改变", "不同", "以前认为", "调整")):
+                relation = "view_shift"
+            hints.append(
+                SidecarHint(
+                    ref_id=cand.ref_id,
+                    source_type=cand.source_type,
+                    source_id=cand.source_id,
+                    title=cand.title,
+                    snippet=cand.snippet,
+                    relation=relation,
+                    confidence=min(0.95, max(0.5, float(cand.score))),
+                    target_node_id=target_node_id,
+                    created_at=cand.created_at,
+                    metadata=cand.metadata,
+                )
+            )
+        return hints
+
+
+def is_qwen3_model(model_name: str) -> bool:
+    """判断模型标识或路径是否属于 Qwen3 平替系列（不区分大小写，排除 Qwen4）。"""
+    lowered = (model_name or "").strip().lower()
+    return "qwen3" in lowered and "qwen4" not in lowered
+
+
+class ThinkingStreamClient:
+    """SGLang :30000 主模型流式 NDJSON 图谱生成客户端（原生支持 Qwen4，兼容 Qwen3 平替）。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        timeout: float = 45.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        raw_base = (
+            base_url
+            or os.environ.get("PENSIEVE_LLM_BASE_URL")
+            or os.environ.get("LLM_BASE_URL")
+            or DEFAULT_LLM_BASE_URL
+        ).rstrip("/")
+        # 兼容传 http://127.0.0.1:30000 或 http://127.0.0.1:30000/v1
+        if not raw_base.endswith("/v1"):
+            raw_base = f"{raw_base}/v1"
+        self.base_url = raw_base
+        self.model = (
+            model
+            or os.environ.get("PENSIEVE_LLM_MODEL")
+            or os.environ.get("LLM_MODEL")
+            or DEFAULT_LLM_MODEL
+        )
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else (os.environ.get("PENSIEVE_LLM_API_KEY") or os.environ.get("LLM_API_KEY") or "EMPTY")
+        )
+        self.timeout = timeout
+        self._transport = transport
+        self.use_structured_output = os.environ.get("PENSIEVE_STRUCTURED_OUTPUT", "1").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        self.last_request_payload: dict[str, Any] | None = None
+        self.last_cache_hit: bool | None = None
+
+    def build_request_payload(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        allow_remove: bool = False,
+        structured_output: bool | None = None,
+    ) -> dict[str, Any]:
+        """构造 /v1/chat/completions 请求体，启用 SGLang XGrammar json_schema 强约束并自动区分 Qwen4/Qwen3。"""
+        if profile.effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"非法 reasoning_effort：{profile.effort!r}")
+
+        request_payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "temperature": profile.temperature,
+            "top_p": profile.top_p,
+            "top_k": profile.top_k,
+            "presence_penalty": profile.presence_penalty,
+            "max_tokens": 1024,
+        }
+        enable_schema = self.use_structured_output if structured_output is None else structured_output
+        if enable_schema:
+            request_payload["response_format"] = build_thinking_response_format(allow_remove=allow_remove)
+        if is_qwen3_model(self.model):
+            # Qwen3 平替模型仅有布尔开关 enable_thinking，没有 Qwen4 的短思考 "low" 预算：
+            # off / low 均关闭 <think> 保持 ~1s 极速直出，仅 high / xhigh 开启深度思考；
+            # 且不传 Qwen4 的 reasoning_effort（避免 "off"/"xhigh" 在 Qwen3 模板下触发 400/422）。
+            enable_thinking = profile.effort in ("high", "xhigh")
+            request_payload["chat_template_kwargs"] = {
+                "enable_thinking": enable_thinking
+            }
+            if enable_thinking:
+                # Qwen3 开启深度思考时会先产出数百 token 的 <think>，预留充足输出预算避免截断 JSON
+                request_payload["max_tokens"] = 2048
+        else:
+            request_payload["reasoning_effort"] = profile.effort
+        return request_payload
+
+    async def stream_graph_ops(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        raw_text: str,
+        current_graph: dict[str, Any],
+        allow_remove: bool = False,
+    ) -> AsyncIterator[tuple[dict[str, Any], float]]:
+        """流式输出 (validated_graph_op, tok_per_sec)；优先使用 SGLang XGrammar 强约束，不兼容端点自动降级。"""
+        request_payload = self.build_request_payload(
+            messages=messages,
+            profile=profile,
+            allow_remove=allow_remove,
+        )
+        self.last_request_payload = copy.deepcopy(request_payload)
+
+        initial_ghosts = {
+            str(n["id"])
+            for n in normalize_graph_state(current_graph)["nodes"]
+            if n.get("kind") == "ghost_question" and n.get("id")
+        }
+
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+
+        self.last_cache_hit = None
+        attempts: list[dict[str, Any]] = [request_payload]
+        if "response_format" in request_payload:
+            fallback_payload = copy.deepcopy(request_payload)
+            fallback_payload.pop("response_format", None)
+            attempts.append(fallback_payload)
+
+        async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                trust_env=_should_trust_env(self.base_url),
+            ) as client:
+            for attempt_idx, payload in enumerate(attempts):
+                parser = NdjsonGraphOpParser(raw_text, initial_ghost_ids=initial_ghosts)
+                started = time.perf_counter()
+                approx_tokens = 0
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as response:
+                    if response.status_code in (400, 422) and attempt_idx + 1 < len(attempts):
+                        # 第三方 OpenAI 兼容服务若暂不支持 json_schema，静默降级重试无约束流式输出
+                        await response.aread()
+                        self.last_request_payload = copy.deepcopy(attempts[attempt_idx + 1])
+                        continue
+                    response.raise_for_status()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_json = json.loads(data_str)
+                        except (TypeError, ValueError):
+                            continue
+                        usage = chunk_json.get("usage")
+                        if isinstance(usage, dict):
+                            prompt_details = usage.get("prompt_tokens_details")
+                            if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+                                self.last_cache_hit = prompt_details["cached_tokens"] > 0
+                        choices = chunk_json.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        reasoning_part = delta.get("reasoning_content")
+                        if isinstance(reasoning_part, str) and reasoning_part:
+                            approx_tokens += max(1, len(reasoning_part) // 2)
+                        content = delta.get("content")
+                        if not isinstance(content, str) or not content:
+                            continue
+                        approx_tokens += max(1, len(content) // 2)
+                        elapsed = max(0.01, time.perf_counter() - started)
+                        tok_per_sec = approx_tokens / elapsed
+                        for op in parser.feed(content):
+                            yield op, tok_per_sec
+
+                elapsed = max(0.01, time.perf_counter() - started)
+                final_tps = approx_tokens / elapsed
+                for op in parser.flush():
+                    yield op, final_tps
+                return
+
+    async def stream_diverge_ops(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        target_node_id: str,
+        raw_text: str = "",
+        reference_docs: dict[str, str] | None = None,
+        default_origin: NodeOrigin = "ai_diverged",
+        default_stage: NodeStage = "candidate",
+        max_cards: int = MAX_DIVERGE_CARDS,
+    ) -> AsyncIterator[tuple[dict[str, Any], float]]:
+        """流式生成围绕单个目标节点的发散子节点（严格限制张数与原文/文献切片校验）。"""
+        request_payload = self.build_request_payload(
+            messages=messages,
+            profile=profile,
+            allow_remove=False,
+            structured_output=False,
+        )
+        if self.use_structured_output:
+            request_payload["response_format"] = build_divergence_response_format(max_items=max_cards * 2)
+        self.last_request_payload = copy.deepcopy(request_payload)
+
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+
+        attempts: list[dict[str, Any]] = [request_payload]
+        if "response_format" in request_payload:
+            fallback_payload = copy.deepcopy(request_payload)
+            fallback_payload.pop("response_format", None)
+            attempts.append(fallback_payload)
+
+        emitted_nodes = 0
+        batch_prefix = f"d_{uuid.uuid4().hex[:6]}"
+        id_remap: dict[str, str] = {}
+        emitted_child_ids: set[str] = set()
+
+        def _sanitize_diverge_op(raw_op: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal emitted_nodes
+            op_kind = raw_op.get("op")
+            if op_kind == "upsert_node":
+                if emitted_nodes >= max_cards:
+                    return None
+                raw_id = str(raw_op.get("id") or "").strip()
+                if not raw_id:
+                    return None
+                scoped_id = id_remap.get(raw_id)
+                if scoped_id is None:
+                    scoped_id = f"{batch_prefix}_{emitted_nodes + 1}"
+                    id_remap[raw_id] = scoped_id
+                if scoped_id not in emitted_child_ids:
+                    emitted_nodes += 1
+                    emitted_child_ids.add(scoped_id)
+                sanitized = dict(raw_op)
+                sanitized["id"] = scoped_id
+                # 节点发散严格挂载在当前选中的 target_node_id 下，防止跨分支抢父节点或串联成多父顺序图
+                sanitized["parent_id"] = target_node_id
+                return sanitized
+
+            if op_kind == "upsert_edge":
+                raw_from = str(raw_op.get("from") or "").strip()
+                raw_to = str(raw_op.get("to") or "").strip()
+                src = id_remap.get(raw_from, raw_from)
+                dst = id_remap.get(raw_to, raw_to)
+                if not src or not dst or src == dst or dst not in emitted_child_ids:
+                    return None
+                if raw_op.get("edge_kind") == "reference_link":
+                    return {
+                        **raw_op,
+                        "id": f"e_ref_{src}_{dst}",
+                        "from": src,
+                        "to": dst,
+                        "edge_kind": "reference_link",
+                    }
+                if src == target_node_id:
+                    return {
+                        **raw_op,
+                        "id": f"e_{src}_{dst}",
+                        "from": src,
+                        "to": dst,
+                    }
+                return None
+
+            return None
+
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            transport=self._transport,
+            trust_env=_should_trust_env(self.base_url),
+        ) as client:
+            for attempt_idx, payload in enumerate(attempts):
+                emitted_nodes = 0
+                id_remap.clear()
+                emitted_child_ids.clear()
+                parser = NdjsonGraphOpParser(
+                    raw_text,
+                    reference_docs=reference_docs,
+                    default_origin=default_origin,
+                    default_stage=default_stage,
+                )
+                started = time.perf_counter()
+                approx_tokens = 0
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as response:
+                    if response.status_code in (400, 422) and attempt_idx + 1 < len(attempts):
+                        await response.aread()
+                        self.last_request_payload = copy.deepcopy(attempts[attempt_idx + 1])
+                        continue
+                    response.raise_for_status()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_json = json.loads(data_str)
+                        except (TypeError, ValueError):
+                            continue
+                        choices = chunk_json.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if not isinstance(content, str) or not content:
+                            continue
+                        approx_tokens += max(1, len(content) // 2)
+                        elapsed = max(0.01, time.perf_counter() - started)
+                        tok_per_sec = approx_tokens / elapsed
+                        for op in parser.feed(content):
+                            sanitized_op = _sanitize_diverge_op(op)
+                            if sanitized_op is not None:
+                                yield sanitized_op, tok_per_sec
+
+                elapsed = max(0.01, time.perf_counter() - started)
+                final_tps = approx_tokens / elapsed
+                for op in parser.flush():
+                    sanitized_op = _sanitize_diverge_op(op)
+                    if sanitized_op is not None:
+                        yield sanitized_op, final_tps
+                return
+
+
+# ———————————————————— 节点级发散、局部路径上下文与笔记汇编 ————————————————————
+
+
+DIVERGENCE_SYSTEM_PROMPT = (
+    "你是 Pensieve 的深度节点发散助手。用户选中了思考图谱上的一个目标节点，希望围绕它向更深层次、更细颗粒度发散。\n"
+    "请严格按 JSON Schema 输出 {\"focus_angle\":\"...\",\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
+    "核心规则：\n"
+    "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
+    "2. 卡片标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据。\n"
+    "3. 若上下文提供了【参考文献原文片段】：优先基于文献原文进行开卷深挖，quote 必须逐字摘自所提供文献段落并填对应 source_doc_id，绝不可编造文献未写的数据或结论。\n"
+    "4. 若当前处于 challenge 模式，重点揭示隐含前提、边界失效条件与潜在代价（优先 con / fact）；"
+    "actionize 模式重点拆出可验证的落地步骤（优先 action）；drill_down 模式逐层拆解核心机制与细分子议题（issue / fact / option）；"
+    "broad_explore 模式补充跨领域视角、替代路线或建议查阅方向（option / fact / ghost_question）。"
+)
+
+
+_DIVERGE_MODE_HINTS: dict[DivergeMode, str] = {
+    "free_prompt": "围绕用户的局部追问或补充笔记，在目标节点下展开紧扣语境的子节点。",
+    "drill_down": "向更深层、更细颗粒度拆解目标节点的核心机制、组成要素或文献中的技术细节。",
+    "challenge": "审视目标节点的隐含前提、边界条件、反例场景与潜在风险代价。",
+    "actionize": "将目标节点拆解为可执行、可验证的具体行动步骤与验收指标。",
+    "broad_explore": "跳出局部细节，补充跨领域对照方案、主流流派或值得进一步查证的新方向。",
+}
+
+
+def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
+    """构造节点定向发散的 XGrammar JSON Schema。"""
+    return {
+        "type": "object",
+        "properties": {
+            "focus_angle": {"type": "string", "maxLength": 64},
+            "ops": {
+                "type": "array",
+                "maxItems": max_items,
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "op": {"const": "upsert_node"},
+                                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "kind": {"enum": ["issue", "fact", "action", "option", "pro", "con"]},
+                                "label": {"type": "string", "minLength": 1, "maxLength": 240},
+                                "parent_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "note": {"type": ["string", "null"], "maxLength": 360},
+                                "quote": {"type": ["string", "null"]},
+                                "source_doc_id": {"type": ["string", "null"]},
+                            },
+                            "required": ["op", "id", "kind", "label", "parent_id"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "op": {"const": "upsert_edge"},
+                                "id": {"type": "string", "minLength": 1, "maxLength": 80},
+                                "from": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "to": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "relation": {"type": "string", "maxLength": 40},
+                                "edge_kind": {"enum": ["tree", "reference_link"]},
+                            },
+                            "required": ["op", "id", "from", "to", "relation"],
+                            "additionalProperties": False,
+                        },
+                    ]
+                },
+            },
+        },
+        "required": ["focus_angle", "ops"],
+        "additionalProperties": False,
+    }
+
+
+def build_divergence_response_format(*, max_items: int = 8) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "thinking_node_divergence_ops",
+            "strict": True,
+            "schema": build_divergence_ops_json_schema(max_items=max_items),
+        },
+    }
+
+
+def extract_node_ancestor_path(
+    graph: dict[str, Any],
+    target_node_id: str,
+    *,
+    max_hops: int = 6,
+) -> list[dict[str, Any]]:
+    """按 根 → 目标节点 顺序返回祖先路径链（不变量 #3：局部路径上下文裁剪）。"""
+    state = normalize_graph_state(graph)
+    by_id = {str(n["id"]): n for n in state["nodes"] if n.get("id")}
+    if target_node_id not in by_id:
+        return []
+    path: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cursor: str | None = target_node_id
+    while cursor and cursor not in seen and cursor in by_id and len(path) < max_hops:
+        seen.add(cursor)
+        node = by_id[cursor]
+        path.append(node)
+        parent = node.get("parent_id")
+        cursor = str(parent) if isinstance(parent, str) and parent else None
+    path.reverse()
+    return path
+
+
+def collect_inherited_ref_doc_ids(
+    ancestor_path: list[dict[str, Any]],
+    bound_refs: list[dict[str, Any]],
+) -> list[str]:
+    """收集目标节点及其祖先节点上挂载的全部文献 ID（按由近及远去重）。"""
+    doc_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(did: Any) -> None:
+        if isinstance(did, str) and did.strip() and did.strip() not in seen:
+            seen.add(did.strip())
+            doc_ids.append(did.strip())
+
+    # 优先目标节点自身挂载的文献，再向上继承父祖先文献池
+    refs_by_node: dict[str, list[str]] = {}
+    for ref in bound_refs:
+        nid = str(ref.get("node_id") or "")
+        did = str(ref.get("doc_id") or "")
+        if nid and did:
+            refs_by_node.setdefault(nid, []).append(did)
+
+    for node in reversed(ancestor_path):
+        nid = str(node.get("id") or "")
+        for did in refs_by_node.get(nid, []):
+            _add(did)
+        raw_ids = node.get("ref_doc_ids")
+        if isinstance(raw_ids, list):
+            for did in raw_ids:
+                _add(did)
+        ev = node.get("evidence")
+        if isinstance(ev, dict) and ev.get("source_type") == "inbox_doc":
+            _add(ev.get("source_id"))
+    return doc_ids
+
+
+def build_node_divergence_messages(
+    *,
+    graph: dict[str, Any],
+    target_node_id: str,
+    mode: DivergeMode,
+    user_prompt: str = "",
+    profile_snapshot: str = "",
+    reference_summaries: list[dict[str, Any]] | None = None,
+    reference_chunks: list[dict[str, Any]] | None = None,
+    max_context_chars: int = MAX_DIVERGE_CONTEXT_CHARS,
+) -> list[dict[str, str]]:
+    """构造严格受限于 16K 显存预算的局部子图发散 Prompt（严禁拼入整图无关分支或整篇文献全文）。"""
+    state = normalize_graph_state(graph)
+    ancestor_path = extract_node_ancestor_path(state, target_node_id)
+    if not ancestor_path:
+        raise ValueError(f"目标节点 {target_node_id} 不存在于当前画布")
+    target_node = ancestor_path[-1]
+
+    # 收集目标节点下已存在的实线子节点，避免重复发散
+    existing_children = [
+        n
+        for n in state["nodes"]
+        if n.get("parent_id") == target_node_id and n.get("stage", "committed") != "candidate"
+    ]
+
+    system_content = DIVERGENCE_SYSTEM_PROMPT
+    if profile_snapshot.strip():
+        system_content = (
+            f"{DIVERGENCE_SYSTEM_PROMPT}\n\n"
+            "[PERSONAL_PROFILE]\n"
+            f"{profile_snapshot.strip()[:650]}"
+        )
+
+    lines: list[str] = [
+        f"[NODE_DIVERGE mode={mode} target_id={target_node_id}]",
+        f"发散目标：{_DIVERGE_MODE_HINTS.get(mode, _DIVERGE_MODE_HINTS['drill_down'])}",
+        "",
+        "【思维祖先路径（根 → 当前目标节点）】",
+    ]
+    for depth, node in enumerate(ancestor_path, start=1):
+        marker = "★ 当前目标" if node["id"] == target_node_id else f"L{depth}"
+        line = f"- ({marker}) [{node['id']} | {node.get('kind', 'fact')}] {node.get('label', '')}"
+        if node.get("note"):
+            line += f"（补充：{str(node['note'])[:120]}）"
+        ev = node.get("evidence")
+        if isinstance(ev, dict) and ev.get("quote"):
+            line += f" | 引文：“{str(ev['quote'])[:100]}”"
+        lines.append(line)
+
+    if existing_children:
+        lines.append("")
+        lines.append("【目标节点已有子节点（勿重复生成）】")
+        for child in existing_children[:10]:
+            lines.append(f"- [{child['id']} | {child.get('kind', 'fact')}] {child.get('label', '')}")
+
+    if user_prompt.strip():
+        lines.append("")
+        lines.append("【用户围绕当前节点的补充输入 / 追问】")
+        lines.append(user_prompt.strip()[:1200])
+
+    if reference_summaries:
+        lines.append("")
+        lines.append("【挂载参考文献概览】")
+        for ref in reference_summaries[:4]:
+            title = str(ref.get("title") or "未命名文献")
+            did = str(ref.get("doc_id") or "")
+            summary = str(ref.get("summary_text") or "").strip()[:260]
+            anchor = str(ref.get("anchor_quote") or "").strip()[:180]
+            item_line = f"- doc_id={did} 《{title}》：{summary}"
+            if anchor:
+                item_line += f" | 划词焦点：“{anchor}”"
+            lines.append(item_line)
+
+    if reference_chunks:
+        lines.append("")
+        lines.append("【参考文献原文片段（quote 请逐字摘自以下段落并填 source_doc_id）】")
+        used_chars = sum(len(x) for x in lines)
+        for chunk in reference_chunks[:6]:
+            doc_id = str(chunk.get("doc_id") or "")
+            doc_title = str(chunk.get("doc_title") or "")
+            heading = str(chunk.get("heading") or "")
+            chunk_text = str(chunk.get("chunk_text") or "").strip()
+            block = f"[source_doc_id={doc_id} | 《{doc_title}》 - {heading}]\n{chunk_text}"
+            if used_chars + len(block) + 400 > max_context_chars:
+                remaining = max(0, max_context_chars - used_chars - 420)
+                if remaining >= 120:
+                    lines.append(block[:remaining] + "…")
+                break
+            lines.append(block)
+            used_chars += len(block)
+
+    lines.append("")
+    lines.append(
+        f"请为目标节点 {target_node_id}（{target_node.get('label', '')}）生成 2–4 张深入且互不重复的子节点操作。"
+    )
+
+    user_content = "\n".join(lines)
+    if len(user_content) > max_context_chars:
+        user_content = user_content[: max_context_chars - 1] + "…"
+    return [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def synthesize_graph_to_markdown(
+    graph: dict[str, Any],
+    *,
+    include_reference_footnotes: bool = True,
+) -> dict[str, Any]:
+    """按拓扑顺序将已采纳的个人思考节点汇编为结构化正文，严格隔离纯外部文献摘录（不变量 #5）。"""
+    state = normalize_graph_state(graph)
+    nodes = state["nodes"]
+    by_id: dict[str, dict[str, Any]] = {}
+    excluded_reference_count = 0
+    excluded_candidate_count = 0
+    reference_titles: list[str] = []
+
+    for node in nodes:
+        nid = str(node.get("id") or "")
+        if not nid:
+            continue
+        stage = node.get("stage", "committed")
+        kind = str(node.get("kind") or "fact")
+        origin = str(node.get("origin") or "body")
+        if stage == "candidate":
+            excluded_candidate_count += 1
+            continue
+        if kind == "ghost_question":
+            continue
+        if kind == "source":
+            excluded_reference_count += 1
+            label = str(node.get("label") or "").strip()
+            if label and label not in reference_titles:
+                reference_titles.append(label)
+            continue
+        if origin == "reference" and not node.get("personal_eligible"):
+            excluded_reference_count += 1
+            continue
+        by_id[nid] = node
+
+    if not by_id:
+        return {
+            "markdown": "",
+            "included_node_ids": [],
+            "excluded_reference_count": excluded_reference_count,
+            "excluded_candidate_count": excluded_candidate_count,
+        }
+
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
+    for node in by_id.values():
+        pid = node.get("parent_id")
+        # 若父节点是 source 文献源节点而被隔离，向上找最近保留的个人祖先，否则升为顶层
+        cursor = str(pid) if isinstance(pid, str) and pid else None
+        all_by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
+        seen: set[str] = set()
+        resolved_parent: str | None = None
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            if cursor in by_id:
+                resolved_parent = cursor
+                break
+            parent_obj = all_by_id.get(cursor)
+            raw_next = parent_obj.get("parent_id") if parent_obj else None
+            cursor = str(raw_next) if isinstance(raw_next, str) and raw_next else None
+        if resolved_parent is None:
+            roots.append(node)
+        else:
+            children_map.setdefault(resolved_parent, []).append(node)
+
+    kind_prefix = {
+        "issue": "议题",
+        "fact": "事实",
+        "action": "行动",
+        "option": "方案",
+        "pro": "优势",
+        "con": "顾虑",
+    }
+    included_ids: list[str] = []
+    md_lines: list[str] = []
+    visited: set[str] = set()
+
+    def _visit(node: dict[str, Any], depth: int) -> None:
+        nid = str(node["id"])
+        if nid in visited:
+            return
+        visited.add(nid)
+        included_ids.append(nid)
+        label = str(node.get("label") or "").strip()
+        note = str(node.get("note") or "").strip()
+        kind = str(node.get("kind") or "fact")
+        if depth == 0:
+            if md_lines:
+                md_lines.append("")
+            md_lines.append(f"## {label}")
+            if note:
+                md_lines.append(note)
+        else:
+            indent = "  " * (depth - 1)
+            tag = kind_prefix.get(kind, "要点")
+            bullet = f"{indent}- 【{tag}】{label}"
+            if note:
+                bullet += f"：{note}"
+            md_lines.append(bullet)
+        for child in children_map.get(nid, []):
+            _visit(child, depth + 1)
+
+    for root in roots:
+        _visit(root, 0)
+
+    if include_reference_footnotes and reference_titles:
+        md_lines.append("")
+        md_lines.append(f"> 参考出处（不作为个人亲历事实）：{'；'.join(reference_titles)}")
+
+    return {
+        "markdown": "\n".join(md_lines).strip(),
+        "included_node_ids": included_ids,
+        "excluded_reference_count": excluded_reference_count,
+        "excluded_candidate_count": excluded_candidate_count,
+    }
+
+
+# ———————————————————— 内置 MockThinkingEngine（无卡开发/E2E 联调） ————————————————————
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
+
+
+def _locate_slice(raw_text: str, fragment: str) -> dict[str, Any] | None:
+    frag = fragment.strip()
+    if not frag:
+        return None
+    idx = raw_text.find(frag)
+    if idx < 0:
+        return None
+    return {"start": idx, "end": idx + len(frag), "quote": frag}
+
+
+def _classify_sentence(sentence: str, *, is_first: bool) -> CardKind:
+    if is_first:
+        return "issue"
+    if any(k in sentence for k in ("方案", "路径", "或者", "备选", "对比", "选择", "采用", "option")):
+        return "option"
+    if any(k in sentence for k in ("打算", "计划", "准备", "晚上", "明天", "跑通", "学习", "待办")):
+        return "action"
+    if any(k in sentence for k in ("优势", "好处", "快", "命中", "零重算", "丝滑", "支持", "提升", "解决")):
+        return "pro"
+    if any(k in sentence for k in ("风险", "缺点", "代价", "担心", "但是", "不过", "瓶颈", "卡顿", "抖动", "顾虑")):
+        return "con"
+    if any(k in sentence for k in ("如何", "怎么", "目标", "问题", "思考", "?", "？")):
+        return "option"
+    return "fact"
+
+
+class MockThinkingEngine:
+    """无 GPU 环境内置双模型 Mock 引擎，保留真实前缀对齐、门控判定与分段流式体感。"""
+
+    def __init__(self, *, step_delay_ms: float = 45.0) -> None:
+        self.step_delay_ms = max(0.0, float(step_delay_ms))
+        self.recorded_prompts: list[dict[str, Any]] = []
+
+    async def evaluate_turn(
+        self,
+        *,
+        body: str,
+        prev_body: str,
+        graph_summary: str,
+    ) -> GateDecision:
+        started = time.perf_counter()
+        if self.step_delay_ms > 0:
+            await asyncio.sleep(min(0.025, self.step_delay_ms / 1000.0))
+        gate_ms = max(12.0, (time.perf_counter() - started) * 1000.0)
+        decision = _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
+        return GateDecision(
+            should_update=decision.should_update,
+            thinking_move=decision.thinking_move,
+            complexity=decision.complexity,
+            label_mass=decision.label_mass,
+            need_rag=decision.need_rag,
+            profile=decision.profile,
+            gate_ms=gate_ms,
+            fallback=False,
+            entry_mode=decision.entry_mode,
+        )
+
+    async def filter_sidecar_candidates(
+        self,
+        *,
+        query: str,
+        candidates: list[SidecarCandidate],
+        target_node_id: str | None = None,
+    ) -> list[SidecarHint]:
+        if self.step_delay_ms > 0:
+            await asyncio.sleep(min(0.06, self.step_delay_ms / 1000.0))
+        hints: list[SidecarHint] = []
+        for cand in candidates[:2]:
+            relation: RagRelation = "similar_case"
+            if any(k in cand.snippet for k in ("放弃", "回退", "旧方案")):
+                relation = "archived_attempt"
+            elif any(k in cand.snippet for k in ("调整", "改变", "不同")):
+                relation = "view_shift"
+            hints.append(
+                SidecarHint(
+                    ref_id=cand.ref_id,
+                    source_type=cand.source_type,
+                    source_id=cand.source_id,
+                    title=cand.title,
+                    snippet=cand.snippet,
+                    relation=relation,
+                    confidence=min(0.96, max(0.72, float(cand.score))),
+                    target_node_id=target_node_id,
+                    created_at=cand.created_at,
+                    metadata=cand.metadata,
+                )
+            )
+        return hints
+
+    async def stream_graph_ops(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        raw_text: str,
+        current_graph: dict[str, Any],
+        allow_remove: bool = False,
+    ) -> AsyncIterator[tuple[dict[str, Any], float]]:
+        self.recorded_prompts.append(
+            {
+                "messages": copy.deepcopy(messages),
+                "profile": profile.to_dict(),
+            }
+        )
+        state = normalize_graph_state(current_graph)
+        existing_nodes = state["nodes"]
+        existing_by_id = {str(n["id"]): n for n in existing_nodes}
+        existing_by_label = {
+            str(n.get("label", "")): str(n["id"])
+            for n in existing_nodes
+            if n.get("kind") != "ghost_question" and n.get("label")
+        }
+        existing_ghost_ids = {
+            str(n["id"]) for n in existing_nodes if n.get("kind") == "ghost_question"
+        }
+
+        ops_to_emit: list[dict[str, Any]] = []
+
+        # 语义对账兜底：若 Prompt 附带「本轮删减内容」，对不再被当前正文支撑的已有卡片输出 remove_node
+        deleted_section = ""
+        if messages:
+            last_content = str(messages[-1].get("content") or "")
+            marker = "本轮删减内容：\n"
+            end_marker = "\n当前画布状态："
+            m_idx = last_content.find(marker)
+            if m_idx >= 0:
+                e_idx = last_content.find(end_marker, m_idx + len(marker))
+                deleted_section = (
+                    last_content[m_idx + len(marker) : e_idx]
+                    if e_idx >= 0
+                    else last_content[m_idx + len(marker) :]
+                ).strip()
+
+        removed_node_ids: set[str] = set()
+        if deleted_section:
+            norm_raw = re.sub(r"[\s\W_]+", "", raw_text.lower())
+            norm_del = re.sub(r"[\s\W_]+", "", deleted_section.lower())
+            for node in existing_nodes:
+                nid = str(node.get("id") or "")
+                if not nid or node.get("kind") == "ghost_question":
+                    continue
+                # 优先检查 evidence.quote，无 evidence 的归纳型卡片则对比 label 与正文/删减段重叠度
+                ev = node.get("evidence")
+                probe = str(ev.get("quote") or "") if isinstance(ev, dict) and ev.get("quote") else str(node.get("label") or "")
+                norm_probe = re.sub(r"[\s\W_]+", "", probe.lower())
+                if not norm_probe:
+                    continue
+                if not norm_raw:
+                    removed_node_ids.add(nid)
+                    ops_to_emit.append({"op": "remove_node", "id": nid})
+                    continue
+                if norm_probe in norm_raw:
+                    continue
+                # 按 2-gram 比较卡片文案在剩余正文与被删内容中的支撑度
+                grams = [norm_probe[i : i + 2] for i in range(max(1, len(norm_probe) - 1))]
+                raw_hits = sum(1 for g in grams if g in norm_raw)
+                del_hits = sum(1 for g in grams if g in norm_del)
+                raw_ratio = raw_hits / len(grams)
+                del_ratio = del_hits / len(grams)
+                if raw_ratio < 0.35 and (del_ratio >= 0.35 or len(norm_raw) < 6):
+                    removed_node_ids.add(nid)
+                    ops_to_emit.append({"op": "remove_node", "id": nid})
+
+        surviving_nodes = [n for n in existing_nodes if str(n.get("id")) not in removed_node_ids]
+        sanitized_text, _ = sanitize_thinking_input(raw_text)
+        paragraph_blocks = [
+            block.strip()
+            for block in re.split(r"\n[ \t]*\n+", sanitized_text)
+            if block.strip()
+        ]
+        paragraph_segments: list[list[str]] = [
+            [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(block) if seg.strip()]
+            for block in paragraph_blocks
+        ]
+        paragraph_segments = [segs for segs in paragraph_segments if segs]
+        if not paragraph_segments:
+            parser_ghosts = set(existing_ghost_ids)
+            for step_idx, raw_op in enumerate(ops_to_emit, start=1):
+                if self.step_delay_ms > 0:
+                    await asyncio.sleep(self.step_delay_ms / 1000.0)
+                validated = parse_and_validate_graph_op(
+                    json.dumps(raw_op, ensure_ascii=False),
+                    raw_text,
+                    existing_ghost_ids=parser_ghosts,
+                )
+                if validated is not None:
+                    simulated_tps = 132.0 + (step_idx * 4.5) % 24.0
+                    yield validated, simulated_tps
+            return
+
+        first_root_id = next(
+            (str(n["id"]) for n in surviving_nodes if n.get("kind") == "issue" and n.get("parent_id") is None),
+            None,
+        ) or next((str(n["id"]) for n in surviving_nodes if n.get("kind") == "issue"), "n_root")
+        active_anchor_id = first_root_id
+
+        for p_idx, segments in enumerate(paragraph_segments):
+            para_root_id: str | None = first_root_id if p_idx == 0 else None
+            para_last_option_id: str | None = (
+                next(
+                    (
+                        str(n["id"])
+                        for n in reversed(surviving_nodes)
+                        if n.get("kind") == "option" and n.get("parent_id") == first_root_id
+                    ),
+                    None,
+                )
+                if p_idx == 0
+                else None
+            )
+
+            for s_idx, seg in enumerate(segments):
+                # 忽略全文最末尾的悬空未写完半句（如「包括如何借助」）
+                is_last_overall = p_idx == len(paragraph_segments) - 1 and s_idx == len(segments) - 1
+                if is_last_overall and raw_text.rstrip() and raw_text.rstrip()[-1] not in _SENTENCE_END_CHARS:
+                    if is_incomplete_clause_text(extract_active_clause(seg)):
+                        continue
+                kind = _classify_sentence(seg, is_first=(s_idx == 0))
+                label = seg[:80]
+                if label in existing_by_label and existing_by_label[label] not in removed_node_ids:
+                    existing_match_id = existing_by_label[label]
+                    if s_idx == 0:
+                        para_root_id = existing_match_id
+                    elif kind == "option":
+                        para_last_option_id = existing_match_id
+                    continue
+
+                continued_node = next(
+                    (
+                        n
+                        for n in reversed(surviving_nodes)
+                        if n.get("kind") != "ghost_question"
+                        and isinstance(n.get("evidence"), dict)
+                        and isinstance(n["evidence"].get("quote"), str)
+                        and n["evidence"]["quote"]
+                        and seg.startswith(n["evidence"]["quote"])
+                        and len(seg) > len(n["evidence"]["quote"])
+                    ),
+                    None,
+                )
+
+                if s_idx == 0:
+                    if p_idx == 0:
+                        node_id = para_root_id or first_root_id
+                    elif continued_node is not None and continued_node.get("parent_id") is None:
+                        node_id = str(continued_node["id"])
+                    else:
+                        root_digest = hashlib.sha1(f"p{p_idx}:{seg[:18]}".encode("utf-8")).hexdigest()[:6]
+                        node_id = f"n_root_{root_digest}"
+                    para_root_id = node_id
+                    parent_id = None
+                else:
+                    if continued_node is not None:
+                        node_id = str(continued_node["id"])
+                        parent_id = continued_node.get("parent_id")
+                    else:
+                        hash_seed = f"{s_idx}:{seg[:18]}" if p_idx == 0 else f"p{p_idx}:{s_idx}:{seg[:18]}"
+                        digest = hashlib.sha1(hash_seed.encode("utf-8")).hexdigest()[:6]
+                        node_id = f"n_{kind}_{digest}"
+                        if kind in ("pro", "con") and para_last_option_id:
+                            parent_id = para_last_option_id
+                        else:
+                            parent_id = para_root_id or first_root_id
+                    if kind == "option":
+                        para_last_option_id = node_id
+
+                if node_id in existing_by_id and node_id not in removed_node_ids and existing_by_id[node_id].get("label") == label:
+                    continue
+
+                ev = _locate_slice(raw_text, seg)
+                op: dict[str, Any] = {
+                    "op": "upsert_node",
+                    "id": node_id,
+                    "kind": kind,
+                    "label": label,
+                    "parent_id": parent_id,
+                }
+                if ev is not None:
+                    op["evidence"] = ev
+                ops_to_emit.append(op)
+                if parent_id:
+                    rel = {
+                        "action": "行动计划",
+                        "option": "备选路径",
+                        "pro": "支撑论据",
+                        "con": "潜在顾虑",
+                        "fact": "前提约束",
+                    }.get(kind, "推演")
+                    ops_to_emit.append(
+                        {
+                            "op": "upsert_edge",
+                            "id": f"e_{parent_id}_{node_id}",
+                            "from": parent_id,
+                            "to": node_id,
+                            "relation": rel,
+                        }
+                    )
+
+            if para_last_option_id or para_root_id:
+                active_anchor_id = para_last_option_id or para_root_id or active_anchor_id
+
+        # 若本轮属于纯删减对账且未产生新内容，不强行再挂新的待思考盲点
+        if deleted_section and not any(op.get("op") == "upsert_node" for op in ops_to_emit):
+            parser_ghosts = set(existing_ghost_ids)
+            for step_idx, raw_op in enumerate(ops_to_emit, start=1):
+                if self.step_delay_ms > 0:
+                    await asyncio.sleep(self.step_delay_ms / 1000.0)
+                validated = parse_and_validate_graph_op(
+                    json.dumps(raw_op, ensure_ascii=False),
+                    raw_text,
+                    existing_ghost_ids=parser_ghosts,
+                )
+                if validated is not None:
+                    simulated_tps = 132.0 + (step_idx * 4.5) % 24.0
+                    yield validated, simulated_tps
+            return
+
+        # 生成最多 1 条紧扣语境的待思考盲点（确保全图 ghost_question <= 2 且文案不重复）
+        existing_ghost_labels = {
+            str(n.get("label", "")) for n in existing_nodes if n.get("kind") == "ghost_question"
+        }
+        ghost_templates = [
+            (
+                "待思考：这个方向最容易忽略的边界条件或验证指标是什么？",
+                "关于这个方向的边界条件和验证标准，我打算先核对：",
+            ),
+            (
+                "待思考：如果前提发生变化，最小代价的回退或替代方案是什么？",
+                "如果关键前提出现变化，我准备这样最小代价切换：",
+            ),
+        ]
+        chosen_ghost = next(
+            (tpl for tpl in ghost_templates if tpl[0] not in existing_ghost_labels),
+            None,
+        )
+        anchor_id = active_anchor_id
+        ghost_id = f"g_{hashlib.sha1(raw_text[-40:].encode('utf-8')).hexdigest()[:6]}"
+        if (
+            chosen_ghost is not None
+            and len(existing_ghost_ids) < MAX_GHOST_QUESTIONS
+            and ghost_id not in existing_ghost_ids
+        ):
+            ops_to_emit.append(
+                {
+                    "op": "upsert_node",
+                    "id": ghost_id,
+                    "kind": "ghost_question",
+                    "label": chosen_ghost[0],
+                    "parent_id": anchor_id,
+                    "insert_skeleton": chosen_ghost[1],
+                }
+            )
+            ops_to_emit.append(
+                {
+                    "op": "upsert_edge",
+                    "id": f"e_{anchor_id}_{ghost_id}",
+                    "from": anchor_id,
+                    "to": ghost_id,
+                    "relation": "待追问",
+                }
+            )
+
+        parser_ghosts = set(existing_ghost_ids)
+        for step_idx, raw_op in enumerate(ops_to_emit, start=1):
+            if self.step_delay_ms > 0:
+                await asyncio.sleep(self.step_delay_ms / 1000.0)
+            validated = parse_and_validate_graph_op(
+                json.dumps(raw_op, ensure_ascii=False),
+                raw_text,
+                existing_ghost_ids=parser_ghosts,
+            )
+            if validated is not None:
+                # 模拟 MTP 吞吐读数（W7900D 目标 110–160 tok/s）
+                simulated_tps = 132.0 + (step_idx * 4.5) % 24.0
+                yield validated, simulated_tps
+
+    async def stream_diverge_ops(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        target_node_id: str,
+        raw_text: str = "",
+        reference_docs: dict[str, str] | None = None,
+        default_origin: NodeOrigin = "ai_diverged",
+        default_stage: NodeStage = "candidate",
+        max_cards: int = MAX_DIVERGE_CARDS,
+        mode: DivergeMode = "drill_down",
+        user_prompt: str = "",
+        reference_chunks: list[dict[str, Any]] | None = None,
+        target_label: str = "",
+    ) -> AsyncIterator[tuple[dict[str, Any], float]]:
+        self.recorded_prompts.append(
+            {
+                "kind": "diverge",
+                "target_node_id": target_node_id,
+                "mode": mode,
+                "messages": copy.deepcopy(messages),
+                "profile": profile.to_dict(),
+            }
+        )
+        ops_to_emit: list[dict[str, Any]] = []
+        clean_prompt = (user_prompt or "").strip()
+        seed_base = f"{target_node_id}:{mode}:{clean_prompt[:32]}:{len(reference_chunks or [])}"
+        prefix_hash = hashlib.sha1(seed_base.encode("utf-8")).hexdigest()[:6]
+
+        if mode == "free_prompt" and clean_prompt and default_stage == "committed":
+            segments = [s.strip() for s in _SENTENCE_SPLIT_RE.split(clean_prompt) if s.strip()][:max_cards]
+            if not segments:
+                segments = [clean_prompt[:80]]
+            for idx, seg in enumerate(segments, start=1):
+                nid = f"d_{prefix_hash}_{idx}"
+                kind = _classify_sentence(seg, is_first=False)
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_node",
+                        "id": nid,
+                        "kind": kind,
+                        "label": seg[:64],
+                        "parent_id": target_node_id,
+                        "origin": "node_input",
+                        "stage": "committed",
+                    }
+                )
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_{target_node_id}_{nid}",
+                        "from": target_node_id,
+                        "to": nid,
+                        "relation": "延伸补充",
+                    }
+                )
+        elif reference_chunks:
+            for idx, chunk in enumerate(reference_chunks[: min(3, max_cards)], start=1):
+                nid = f"d_ref_{prefix_hash}_{idx}"
+                heading = str(chunk.get("heading") or "").strip()
+                chunk_text = str(chunk.get("chunk_text") or "").strip()
+                doc_id = str(chunk.get("doc_id") or "")
+                chunk_id = str(chunk.get("chunk_id") or "")
+                first_sent = next((s.strip() for s in _SENTENCE_SPLIT_RE.split(chunk_text) if len(s.strip()) >= 6), chunk_text[:36])
+                quote = first_sent[:48]
+                label_prefix = f"{heading}：" if heading and heading not in first_sent[:16] else ""
+                label = f"{label_prefix}{first_sent[:26]}"[:48]
+                kind: CardKind = "con" if mode == "challenge" else ("action" if mode == "actionize" else "fact")
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_node",
+                        "id": nid,
+                        "kind": kind,
+                        "label": label,
+                        "parent_id": target_node_id,
+                        "origin": "reference",
+                        "stage": default_stage,
+                        "note": f"依据文献《{chunk.get('doc_title', '')}》{heading or '正文'}片段展开。",
+                        "evidence": {
+                            "quote": quote,
+                            "source_type": "inbox_doc",
+                            "source_id": doc_id,
+                            "chunk_id": chunk_id,
+                        },
+                    }
+                )
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_{target_node_id}_{nid}",
+                        "from": target_node_id,
+                        "to": nid,
+                        "relation": "文献细化" if mode != "challenge" else "边界质疑",
+                    }
+                )
+        else:
+            focus = (clean_prompt or target_label or "当前节点")[:18]
+            templates: dict[DivergeMode, list[tuple[CardKind, str, str]]] = {
+                "drill_down": [
+                    ("fact", f"拆解「{focus}」的核心前置条件", "明确成立前提与关键输入变量"),
+                    ("option", f"路径 A：最小闭环验证「{focus}」", "优先小样本实测以降低返工成本"),
+                    ("option", f"路径 B：系统重构「{focus}」底层约束", "适合需要长期演进的复用结构"),
+                ],
+                "challenge": [
+                    ("con", f"隐含假设风险：「{focus}」在极端规模下是否失效", "核验边界条件与资源上限"),
+                    ("con", f"忽略的维护代价与耦合面", "检查跨模块依赖是否带来后续演进阻力"),
+                    ("fact", f"最小反例测试：如何快速证伪当前判断", "设计一条能推翻假设的对照实验"),
+                ],
+                "actionize": [
+                    ("action", f"步骤 1：界定「{focus}」的量化验收指标", "避免模糊推进导致目标漂移"),
+                    ("action", f"步骤 2：搭建最小可复现实验样本", "先跑通端到端链路再扩展范围"),
+                    ("action", f"步骤 3：记录结果并决定是否分叉回退", "以实测数据为依据收敛下一步"),
+                ],
+                "broad_explore": [
+                    ("option", f"跨领域对照：借鉴同类系统的分层解耦思路", "对比成熟方案在延迟与精度间的取舍"),
+                    ("fact", f"建议查阅方向：围绕「{focus}」补充实证文献", "挂载原始资料后可进一步开卷细拆"),
+                    ("pro", f"长期复利视角：抽象为可复用模块的价值", "评估一次性解决与沉淀工具的收益差"),
+                ],
+                "free_prompt": [
+                    ("fact", f"围绕「{focus}」提炼关键约束", "梳理必须满足的硬边界"),
+                    ("option", f"备选展开方向：沿着「{focus}」细化执行路径", "对比不同推进粒度的成本"),
+                    ("action", f"下一步验证动作：针对「{focus}」做一次快速核验", "用明确反馈替代纯脑内推演"),
+                ],
+            }
+            chosen = templates.get(mode, templates["drill_down"])[:max_cards]
+            for idx, (kind, label, note) in enumerate(chosen, start=1):
+                nid = f"d_{prefix_hash}_{idx}"
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_node",
+                        "id": nid,
+                        "kind": kind,
+                        "label": label,
+                        "parent_id": target_node_id,
+                        "origin": default_origin,
+                        "stage": default_stage,
+                        "note": note,
+                    }
+                )
+                ops_to_emit.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_{target_node_id}_{nid}",
+                        "from": target_node_id,
+                        "to": nid,
+                        "relation": "发散探索" if mode == "broad_explore" else "深入拆解",
+                    }
+                )
+
+        parser_ghosts: set[str] = set()
+        for step_idx, raw_op in enumerate(ops_to_emit, start=1):
+            if self.step_delay_ms > 0:
+                await asyncio.sleep(self.step_delay_ms / 1000.0)
+            validated = parse_and_validate_graph_op(
+                json.dumps(raw_op, ensure_ascii=False),
+                raw_text,
+                existing_ghost_ids=parser_ghosts,
+                reference_docs=reference_docs,
+                default_origin=default_origin,
+                default_stage=default_stage,
+            )
+            if validated is not None:
+                simulated_tps = 128.0 + (step_idx * 5.0) % 26.0
+                yield validated, simulated_tps
+
+
+# ———————————————————— 双轨编排器与三层模型路由 ————————————————————
+
+
+def build_deep_stream_client() -> ThinkingStreamClient | None:
+    """构造可选的外部广域知识大模型 API 客户端（未配置时返回 None，严格保证纯离线零报错）。"""
+    base_url = (os.environ.get("PENSIEVE_DEEP_LLM_BASE_URL") or "").strip()
+    model = (os.environ.get("PENSIEVE_DEEP_LLM_MODEL") or "").strip()
+    if not base_url or not model:
+        return None
+    api_key = (os.environ.get("PENSIEVE_DEEP_LLM_API_KEY") or "").strip()
+    return ThinkingStreamClient(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout=60.0,
+    )
+
+
+@dataclass
+class ThinkingEngineBundle:
+    """封装门控、本地主生成流、可选外部广域大模型与旁路检索器的编排对象（支持单测注入覆盖）。"""
+
+    gate_client: Any
+    stream_client: Any
+    rag_retriever_factory: Callable[[Any], SidecarHistoryRetriever] = SidecarHistoryRetriever
+    deep_stream_client: Any = None
+
+
+def resolve_divergence_client(
+    engine: ThinkingEngineBundle,
+    *,
+    engine_tier: EngineTier = "local",
+    mode: DivergeMode = "drill_down",
+) -> tuple[Any, Literal["local", "deep_api"], bool]:
+    """按用户显式档位选择发散执行客户端：未配置外部 API 时自动无缝回退本地引擎（fallback=True）。"""
+    wants_deep = engine_tier == "deep_api" or (engine_tier == "auto" and mode == "broad_explore")
+    if wants_deep:
+        if engine.deep_stream_client is not None:
+            return engine.deep_stream_client, "deep_api", False
+        return engine.stream_client, "local", True
+    return engine.stream_client, "local", False
+
+
+def build_default_thinking_engine() -> ThinkingEngineBundle:
+    deep_client = build_deep_stream_client()
+    if os.environ.get("PENSIEVE_THINKING_MOCK") == "1":
+        delay_ms = float(os.environ.get("PENSIEVE_THINKING_MOCK_DELAY_MS", "45"))
+        mock = MockThinkingEngine(step_delay_ms=delay_ms)
+        return ThinkingEngineBundle(
+            gate_client=mock,
+            stream_client=mock,
+            deep_stream_client=deep_client,
+        )
+    return ThinkingEngineBundle(
+        gate_client=DecisionGateClient(),
+        stream_client=ThinkingStreamClient(),
+        deep_stream_client=deep_client,
+    )

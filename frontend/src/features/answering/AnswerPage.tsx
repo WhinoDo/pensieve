@@ -1,0 +1,1186 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Link } from 'react-router-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { apiURL } from '../../api/base';
+import { isObject } from '../../types/label';
+import { errorMessage } from '../../ui/errors';
+import { EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
+import { PayloadEditor } from '../data/PayloadEditor';
+import { JudgmentReview } from '../dataset/JudgmentReview';
+import { JUDGMENT_PAGE_SIZE, listJudgments, type Judgment } from '../writing/api';
+
+type Candidate = {
+  id: string;
+  kind: string;
+  display_text: string | null;
+  statement_type: string;
+  status: string;
+  diary_date: string | null;
+  payload: Record<string, unknown>;
+  evidence: Array<{ block: string | null; quote: string | null }>;
+  /** 服务端同步版本：审核/批量审核必须回传，过期即 409（T13 版本围栏）。 */
+  entity_version: number;
+};
+
+type Question = {
+  id: string;
+  type: string;
+  prompt: string;
+  candidate_refs: string[];
+  options: string[] | null;
+  metadata?: Record<string, unknown>;
+  status: string;
+  /** 服务端同步版本：作答必须回传，过期即 409（T13 版本围栏）。 */
+  entity_version: number;
+};
+
+type SettledItem = {
+  id: string;
+  kind?: string;
+  display_text: string;
+  payload: Record<string, unknown>;
+  status: string;
+  item_version: number;
+  source: { diary_date?: string };
+  evidence?: Array<{ quote: string }>;
+};
+
+type JudgmentRow = { case: Judgment; source_state: string };
+
+type ReviewTab = 'pending' | 'judgments' | 'settled';
+type JudgmentFilter = 'all' | 'todo' | 'approved';
+type SettledFilter = 'all' | 'approved' | 'stale' | 'closed';
+type LoadState = 'loading' | 'ready' | 'error';
+type ExitDirection = 'confirm' | 'skip';
+
+const KIND_LABELS: Record<string, string> = {
+  fact: '事实',
+  preference: '偏好',
+  event: '事件',
+  state: '状态',
+  decision: '决策',
+};
+
+const KIND_TONES: Record<string, { badge: string; rail: string }> = {
+  fact: { badge: 'ps-badge--fact', rail: 'var(--ps-fact)' },
+  preference: { badge: 'ps-badge--issue', rail: 'var(--ps-issue)' },
+  event: { badge: 'ps-badge--action', rail: 'var(--ps-action)' },
+  state: { badge: 'ps-badge--option', rail: 'var(--ps-option)' },
+  decision: { badge: 'ps-badge--con', rail: 'var(--ps-con)' },
+};
+
+const STATEMENT_LABELS: Record<string, string> = {
+  explicit_statement: '明确自述',
+  observed_action: '实际行为',
+  endorsed_preference: '认可偏好',
+  reported_reason: '自述原因',
+  inferred_reason: '模型推测',
+  outcome: '事后结果',
+};
+
+const QUESTION_TYPE_LABELS: Record<string, string> = {
+  extraction_verify: '提取核对',
+  missing_info: '补充信息',
+  preference_confirm: '偏好确认',
+  conflict_clarify: '冲突澄清',
+  decision_review: '决策回顾',
+};
+
+const SETTLED_STATUS_LABELS: Record<string, { label: string; tone: string; rail: string }> = {
+  approved: { label: '已确认', tone: 'ps-badge--pro', rail: 'var(--ps-pro)' },
+  superseded: { label: '已更正', tone: 'ps-badge--option', rail: 'var(--ps-option)' },
+  revoked: { label: '已撤回', tone: 'ps-badge--danger', rail: 'var(--ps-danger)' },
+  source_stale: { label: '来源已变化', tone: 'ps-badge--con', rail: 'var(--ps-con)' },
+};
+
+const ENDPOINTS = {
+  generate: '/api/questions/generate',
+  nextQuestion: '/api/questions/next',
+  pendingCandidates: '/api/candidates/pending',
+  batchReview: '/api/candidates/batch-review',
+  questionAnswers: (id: string) => `/api/questions/${encodeURIComponent(id)}/answers`,
+  candidateReview: (id: string) => `/api/candidates/${encodeURIComponent(id)}/review`,
+  settledItems: '/api/items?status=',
+  supersedeItem: (id: string) => `/api/items/${encodeURIComponent(id)}/supersede`,
+  revokeItem: (id: string) => `/api/items/${encodeURIComponent(id)}/revoke`,
+} as const;
+
+async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(apiURL(url), {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  });
+  if (!res.ok) {
+    const data: unknown = await res.json().catch(() => null);
+    const detail =
+      isObject(data) && typeof data.detail === 'string'
+        ? data.detail
+        : `请求失败（${res.status}）`;
+    throw new Error(detail);
+  }
+  if (res.status === 204) return { ok: true } as T;
+  return (await res.json()) as T;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+export function AnswerPage() {
+  const reduced = useReducedMotion();
+  const [activeTab, setActiveTab] = useState<ReviewTab>('pending');
+
+  // 待确认队列（追问 + 提取候选）
+  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [activeCandidateId, setActiveCandidateId] = useState<string | null>(null);
+  const [question, setQuestion] = useState<Question | null>(null);
+  const [remainingQuestions, setRemainingQuestions] = useState(0);
+  const [state, setState] = useState<LoadState>('loading');
+  const [editingCandidateId, setEditingCandidateId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; tone: 'info' | 'success' | 'error' } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sessionDone, setSessionDone] = useState(0);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [exitDir, setExitDir] = useState<ExitDirection>('confirm');
+
+  // 判断选择（原藏于更多页）
+  const [judgmentRows, setJudgmentRows] = useState<JudgmentRow[]>([]);
+  const [judgmentTotal, setJudgmentTotal] = useState(0);
+  const [judgmentOffset, setJudgmentOffset] = useState(0);
+  const [judgmentFilter, setJudgmentFilter] = useState<JudgmentFilter>('all');
+  const [judgmentLoading, setJudgmentLoading] = useState(false);
+  const [judgmentError, setJudgmentError] = useState('');
+  const latestJudgmentSeq = useRef(0);
+
+  // 已沉淀条目（原藏于更多页）
+  const [settledItems, setSettledItems] = useState<SettledItem[]>([]);
+  const [settledLoading, setSettledLoading] = useState(false);
+  const [settledError, setSettledError] = useState('');
+  const [settledQuery, setSettledQuery] = useState('');
+  const [settledFilter, setSettledFilter] = useState<SettledFilter>('all');
+  const [editingSettledId, setEditingSettledId] = useState<string | null>(null);
+  const [expandedSettledId, setExpandedSettledId] = useState<string | null>(null);
+
+  const loadPending = useCallback(async () => {
+    setState('loading');
+    try {
+      try {
+        await fetchJSON(ENDPOINTS.generate, { method: 'POST' });
+      } catch (cause) {
+        console.warn('题目生成失败（不阻塞加载）', cause);
+      }
+      const [qData, cData] = await Promise.all([
+        fetchJSON<{ question: Question | null; remaining: number }>(ENDPOINTS.nextQuestion),
+        fetchJSON<{ candidates: Candidate[] }>(ENDPOINTS.pendingCandidates),
+      ]);
+      setQuestion(qData.question);
+      setRemainingQuestions(qData.remaining);
+      setCandidates(cData.candidates);
+      setActiveCandidateId((prev) =>
+        prev && cData.candidates.some((c) => c.id === prev) ? prev : (cData.candidates[0]?.id ?? null),
+      );
+      setState('ready');
+    } catch (cause) {
+      console.error('加载核对数据失败', cause);
+      setLoadError(cause instanceof Error && cause.message ? cause.message : '加载失败，请重试。');
+      setState('error');
+    }
+  }, []);
+
+  const loadJudgments = useCallback(async (nextOffset: number) => {
+    const seq = ++latestJudgmentSeq.current;
+    setJudgmentLoading(true);
+    setJudgmentError('');
+    try {
+      const data = await listJudgments(nextOffset);
+      if (seq !== latestJudgmentSeq.current) return;
+      setJudgmentRows(data.cases);
+      setJudgmentTotal(data.total);
+    } catch (cause) {
+      if (seq === latestJudgmentSeq.current) setJudgmentError(errorMessage(cause));
+    } finally {
+      if (seq === latestJudgmentSeq.current) setJudgmentLoading(false);
+    }
+  }, []);
+
+  const loadSettled = useCallback(async () => {
+    setSettledLoading(true);
+    setSettledError('');
+    try {
+      const data = await fetchJSON<{ items: SettledItem[] }>(ENDPOINTS.settledItems);
+      setSettledItems(data.items);
+    } catch (cause) {
+      setSettledError(errorMessage(cause));
+    } finally {
+      setSettledLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPending();
+    void loadSettled();
+  }, [loadPending, loadSettled]);
+
+  useEffect(() => {
+    void loadJudgments(judgmentOffset);
+  }, [loadJudgments, judgmentOffset]);
+
+  const activeCandidate = useMemo(() => {
+    if (!candidates.length) return null;
+    return candidates.find((c) => c.id === activeCandidateId) ?? candidates[0];
+  }, [candidates, activeCandidateId]);
+
+  const activeCandidateIndex = useMemo(() => {
+    if (!activeCandidate) return 0;
+    const idx = candidates.findIndex((c) => c.id === activeCandidate.id);
+    return idx >= 0 ? idx : 0;
+  }, [candidates, activeCandidate]);
+
+  const answerQuestion = useCallback(
+    async (action: 'answer' | 'skip' | 'dismiss', response?: string) => {
+      if (!question || busy !== null) return;
+      setExitDir(action === 'answer' ? 'confirm' : 'skip');
+      setBusy(question.id);
+      setFeedback(null);
+      try {
+        await fetchJSON(ENDPOINTS.questionAnswers(question.id), {
+          method: 'POST',
+          body: JSON.stringify({
+            response: response ?? '',
+            action,
+            expected_entity_version: question.entity_version,
+          }),
+        });
+        const labels = { answer: '已回答并记录', skip: '已暂时跳过', dismiss: '已忽略该问题' };
+        setSessionDone((n) => n + 1);
+        setFeedback({ text: labels[action], tone: 'success' });
+        await loadPending();
+      } catch (cause) {
+        setFeedback({ text: cause instanceof Error ? cause.message : '操作失败', tone: 'error' });
+      } finally {
+        setBusy(null);
+      }
+    },
+    [question, busy, loadPending],
+  );
+
+  const reviewCandidate = useCallback(
+    async (id: string, action: 'approve' | 'reject' | 'skip', payload?: Record<string, unknown>) => {
+      if (busy !== null) return;
+      setExitDir(action === 'approve' ? 'confirm' : 'skip');
+      setBusy(id);
+      setFeedback(null);
+      try {
+        const target = candidates.find((c) => c.id === id);
+        await fetchJSON(ENDPOINTS.candidateReview(id), {
+          method: 'POST',
+          body: JSON.stringify({
+            action,
+            payload,
+            ...(target ? { expected_entity_version: target.entity_version } : {}),
+          }),
+        });
+        const labels = { approve: '已确认进入个人数据集', reject: '已标记为不准确', skip: '已跳过' };
+        setSessionDone((n) => n + 1);
+        setFeedback({ text: labels[action], tone: 'success' });
+        setEditingCandidateId(null);
+        setCandidates((prev) => {
+          const idx = prev.findIndex((c) => c.id === id);
+          const next = prev.filter((c) => c.id !== id);
+          const nextFocus = next[Math.min(idx, Math.max(0, next.length - 1))]?.id ?? null;
+          setActiveCandidateId(nextFocus);
+          return next;
+        });
+        if (action === 'approve') void loadSettled();
+      } catch (cause) {
+        setFeedback({ text: cause instanceof Error ? cause.message : '操作失败', tone: 'error' });
+        if (payload) throw cause;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [busy, candidates, loadSettled],
+  );
+
+  const batchApprove = useCallback(async () => {
+    if (busy !== null || !candidates.length) return;
+    setExitDir('confirm');
+    setBusy('batch');
+    setFeedback(null);
+    try {
+      const result = await fetchJSON<{ approved: number; errors: number }>(ENDPOINTS.batchReview, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'approve',
+          candidate_ids: candidates.map((c) => c.id),
+          items: candidates.map((c) => ({ id: c.id, expected_entity_version: c.entity_version })),
+        }),
+      });
+      setSessionDone((n) => n + result.approved);
+      setFeedback({
+        text: `已批量确认 ${result.approved} 条${result.errors ? `，另有 ${result.errors} 条需逐条更正` : ''}`,
+        tone: result.errors ? 'info' : 'success',
+      });
+      await Promise.all([loadPending(), loadSettled()]);
+    } catch (cause) {
+      setFeedback({ text: cause instanceof Error ? cause.message : '批量确认失败', tone: 'error' });
+      await loadPending();
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, candidates, loadPending, loadSettled]);
+
+  // 待确认聚焦流快捷键（不拦截输入框内打字）
+  useEffect(() => {
+    if (activeTab !== 'pending' || state !== 'ready' || busy !== null || editingCandidateId !== null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+
+      if (question) {
+        if (question.options && question.options.length > 0) {
+          const digit = Number(event.key);
+          if (Number.isInteger(digit) && digit >= 1 && digit <= question.options.length) {
+            event.preventDefault();
+            void answerQuestion('answer', question.options[digit - 1]);
+            return;
+          }
+        } else if (event.key === 'Enter') {
+          event.preventDefault();
+          void answerQuestion('answer', '是');
+          return;
+        }
+        if (event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          void answerQuestion('skip');
+        }
+        return;
+      }
+
+      if (activeCandidate) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          void reviewCandidate(activeCandidate.id, 'approve');
+        } else if (event.key.toLowerCase() === 'e') {
+          event.preventDefault();
+          setEditingCandidateId(activeCandidate.id);
+        } else if (event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          void reviewCandidate(activeCandidate.id, 'skip');
+        } else if (event.key.toLowerCase() === 'x') {
+          event.preventDefault();
+          void reviewCandidate(activeCandidate.id, 'reject');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, state, busy, editingCandidateId, question, activeCandidate, answerQuestion, reviewCandidate]);
+
+  const pendingTotal = remainingQuestions + candidates.length;
+  const todoJudgmentsCount = useMemo(
+    () => judgmentRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected').length,
+    [judgmentRows],
+  );
+
+  const visibleJudgments = useMemo(() => {
+    if (judgmentFilter === 'todo') {
+      return judgmentRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected');
+    }
+    if (judgmentFilter === 'approved') {
+      return judgmentRows.filter((r) => r.case.status === 'approved');
+    }
+    return judgmentRows;
+  }, [judgmentRows, judgmentFilter]);
+
+  const visibleSettled = useMemo(() => {
+    const q = settledQuery.trim().toLocaleLowerCase();
+    return settledItems.filter((item) => {
+      if (settledFilter === 'approved' && item.status !== 'approved') return false;
+      if (settledFilter === 'stale' && item.status !== 'source_stale') return false;
+      if (settledFilter === 'closed' && item.status !== 'superseded' && item.status !== 'revoked') return false;
+      if (!q) return true;
+      const haystack = `${item.display_text}\n${item.source.diary_date ?? ''}\n${item.evidence?.map((e) => e.quote).join(' ') ?? ''}`.toLocaleLowerCase();
+      return haystack.includes(q);
+    });
+  }, [settledItems, settledQuery, settledFilter]);
+
+  const tabOptions: readonly SegmentedOption<ReviewTab>[] = [
+    { value: 'pending', label: '待确认', count: pendingTotal },
+    { value: 'judgments', label: '判断选择', count: todoJudgmentsCount > 0 ? todoJudgmentsCount : judgmentTotal },
+    { value: 'settled', label: '已沉淀', count: settledItems.length },
+  ];
+
+  const subtitle = (() => {
+    if (activeTab === 'pending') {
+      if (question) return `${remainingQuestions} 个追问待回答，完成后核对 ${candidates.length} 条提取信息`;
+      if (candidates.length > 0) return `${candidates.length} 条整理结果等待核对，确认后沉淀为个人数据`;
+      return '当前待确认队列已清空';
+    }
+    if (activeTab === 'judgments') {
+      return `共 ${judgmentTotal} 条从日记整理的判断案例，分别确认实际行为与认可选择`;
+    }
+    return `已沉淀 ${settledItems.length} 条结构化记录，可随时检索、更正或撤回`;
+  })();
+
+  const progressRatio = useMemo(() => {
+    const total = sessionDone + pendingTotal;
+    if (total === 0) return 100;
+    return Math.min(100, Math.round((sessionDone / total) * 100));
+  }, [sessionDone, pendingTotal]);
+
+  const cardExitVariant = reduced
+    ? { opacity: 0 }
+    : exitDir === 'confirm'
+      ? { opacity: 0, y: -10, scale: 0.985 }
+      : { opacity: 0, x: 18 };
+
+  const activeKindTone = activeCandidate
+    ? (KIND_TONES[activeCandidate.kind] ?? { badge: 'ps-badge--issue', rail: 'var(--ps-issue)' })
+    : { badge: 'ps-badge--issue', rail: 'var(--ps-issue)' };
+
+  return (
+    <div className="ps-page ps-page--narrow">
+      <header className="ps-page-header">
+        <div className="ps-page-title-group">
+          <h1>核对</h1>
+          <p>{subtitle}</p>
+        </div>
+        <div className="ps-page-header-right">
+          <SegmentedPill
+            options={tabOptions}
+            value={activeTab}
+            onChange={(next) => {
+              setActiveTab(next);
+              setFeedback(null);
+            }}
+            ariaLabel="核对视图切换"
+            layoutId="review-page-tabs"
+            asTabs
+          />
+        </div>
+      </header>
+
+      <AnimatePresence mode="popLayout">
+        {feedback ? (
+          <motion.div
+            key={feedback.text}
+            className={`ps-banner ${
+              feedback.tone === 'error'
+                ? 'ps-banner--error'
+                : feedback.tone === 'success'
+                  ? 'ps-banner--success'
+                  : ''
+            }`}
+            style={{ marginBottom: 14 }}
+            role={feedback.tone === 'error' ? 'alert' : 'status'}
+            initial={reduced ? false : { opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={{ duration: 0.14 }}
+          >
+            <span>{feedback.text}</span>
+            <button
+              type="button"
+              className="ps-btn ps-btn--ghost ps-btn--sm"
+              onClick={() => setFeedback(null)}
+            >
+              知道了
+            </button>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      <AnimatePresence mode="wait">
+        {activeTab === 'pending' ? (
+          <motion.section
+            key="tab-pending"
+            aria-label="待确认队列"
+            initial={reduced ? false : { opacity: 0, y: 5 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+          >
+            {state === 'loading' ? (
+              <div className="ps-empty">
+                <p role="status">正在读取待确认队列…</p>
+              </div>
+            ) : state === 'error' ? (
+              <div className="ps-empty">
+                <h3>暂时无法加载核对队列</h3>
+                <p>{loadError ?? '加载失败，请稍后重试。'}</p>
+                <button type="button" className="ps-btn ps-btn--primary" onClick={() => void loadPending()}>
+                  重新加载
+                </button>
+              </div>
+            ) : !question && !activeCandidate ? (
+              <div className="ps-empty">
+                <span className="ps-empty-orb" aria-hidden="true" />
+                <h3>待确认队列已清空</h3>
+                <p>在思考写作中点击「完成记录」后，整理出的问题与提取信息会汇聚到这里供你快速确认。</p>
+                <div className="ps-focus-primary-actions">
+                  <Link to="/write" className="ps-btn ps-btn--primary">
+                    回到思考图谱
+                  </Link>
+                  <button type="button" className="ps-btn" onClick={() => void loadPending()}>
+                    刷新队列
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="ps-review-progress-bar">
+                  <div className="ps-progress-track-wrap">
+                    <div className="ps-progress-track" aria-hidden="true">
+                      <motion.div
+                        className="ps-progress-fill"
+                        animate={{ width: `${progressRatio}%` }}
+                        transition={reduced ? { duration: 0 } : { duration: 0.24, ease: EASE_OUT_EXPO }}
+                      />
+                    </div>
+                    <span className="ps-progress-label">
+                      {question
+                        ? `追问剩余 ${remainingQuestions} 题`
+                        : `第 ${activeCandidateIndex + 1} / ${candidates.length} 条`}
+                      {sessionDone > 0 ? ` · 本轮已处理 ${sessionDone}` : ''}
+                    </span>
+                  </div>
+                  <div className="ps-focus-secondary-actions">
+                    {!question && candidates.length > 0 ? (
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--soft ps-btn--sm"
+                        disabled={busy !== null}
+                        onClick={() => void batchApprove()}
+                      >
+                        全部准确
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn--ghost ps-btn--sm"
+                      disabled={busy !== null}
+                      onClick={() => void loadPending()}
+                    >
+                      刷新
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ps-focus-deck">
+                  <AnimatePresence mode="popLayout" initial={false}>
+                    {question ? (
+                      <motion.article
+                        key={`question-${question.id}`}
+                        className="ps-card ps-card--rail ps-focus-card"
+                        style={{ '--ps-rail-color': 'var(--ps-issue)' } as CSSProperties}
+                        initial={reduced ? false : { opacity: 0, y: 10, scale: 0.99 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={cardExitVariant}
+                        transition={{ duration: 0.17, ease: EASE_OUT_EXPO }}
+                      >
+                        <div className="ps-card-rail" aria-hidden="true" />
+                        <div className="ps-focus-meta">
+                          <div className="ps-focus-tags">
+                            <span className="ps-badge ps-badge--issue">
+                              {QUESTION_TYPE_LABELS[question.type] ?? question.type}
+                            </span>
+                            {typeof question.metadata?.phase === 'string' ? (
+                              <span className="ps-badge ps-badge--option">
+                                {question.metadata.phase === 'endorsed_preference' ? '认可偏好' : '实际行为'}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="ps-progress-label">剩余 {remainingQuestions} 题</span>
+                        </div>
+
+                        <p className="ps-focus-prompt">{question.prompt}</p>
+
+                        {question.options && question.options.length > 0 ? (
+                          <div className="ps-option-grid">
+                            {question.options.map((opt, idx) => (
+                              <button
+                                key={opt}
+                                type="button"
+                                className="ps-btn"
+                                disabled={busy !== null}
+                                onClick={() => void answerQuestion('answer', opt)}
+                              >
+                                {idx < 9 ? <span className="ps-kbd">{idx + 1}</span> : null}
+                                <span>{opt}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="ps-focus-primary-actions">
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--primary"
+                              disabled={busy !== null}
+                              onClick={() => void answerQuestion('answer', '是')}
+                            >
+                              <span>确认</span>
+                              <span className="ps-kbd">↵</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn"
+                              disabled={busy !== null}
+                              onClick={() => void answerQuestion('answer', '否')}
+                            >
+                              不是
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="ps-focus-footer">
+                          <span className="muted" style={{ fontSize: '11.5px' }}>
+                            回答将补充到对应记录，不确定时可先跳过。
+                          </span>
+                          <div className="ps-focus-secondary-actions">
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => void answerQuestion('skip')}
+                            >
+                              <span>暂时跳过</span>
+                              <span className="ps-kbd">S</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => void answerQuestion('dismiss')}
+                            >
+                              不想回答
+                            </button>
+                          </div>
+                        </div>
+                      </motion.article>
+                    ) : activeCandidate ? (
+                      <motion.article
+                        key={`candidate-${activeCandidate.id}`}
+                        className="ps-card ps-card--rail ps-focus-card"
+                        style={{ '--ps-rail-color': activeKindTone.rail } as CSSProperties}
+                        initial={reduced ? false : { opacity: 0, y: 10, scale: 0.99 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={cardExitVariant}
+                        transition={{ duration: 0.17, ease: EASE_OUT_EXPO }}
+                      >
+                        <div className="ps-card-rail" aria-hidden="true" />
+                        <div className="ps-focus-meta">
+                          <div className="ps-focus-tags">
+                            <span className={`ps-badge ${activeKindTone.badge}`}>
+                              {KIND_LABELS[activeCandidate.kind] ?? activeCandidate.kind}
+                            </span>
+                            <span className="ps-badge">
+                              {STATEMENT_LABELS[activeCandidate.statement_type] ?? activeCandidate.statement_type}
+                            </span>
+                          </div>
+                          {activeCandidate.diary_date ? (
+                            <Link
+                              to={`/write?date=${encodeURIComponent(activeCandidate.diary_date)}`}
+                              className="ps-badge"
+                              style={{ textDecoration: 'none' }}
+                              title="打开对应日记"
+                            >
+                              {activeCandidate.diary_date}
+                            </Link>
+                          ) : null}
+                        </div>
+
+                        <p className="ps-focus-prompt">
+                          {activeCandidate.display_text ?? JSON.stringify(activeCandidate.payload)}
+                        </p>
+
+                        {activeCandidate.evidence[0]?.quote ? (
+                          <blockquote className="ps-quote">
+                            {activeCandidate.evidence[0].quote}
+                            {activeCandidate.evidence[0].block ? (
+                              <cite>摘自【{activeCandidate.evidence[0].block}】</cite>
+                            ) : null}
+                          </blockquote>
+                        ) : null}
+
+                        <AnimatePresence initial={false}>
+                          {editingCandidateId === activeCandidate.id ? (
+                            <motion.div
+                              key="payload-edit"
+                              initial={reduced ? false : { opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                              transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                              style={{ overflow: 'hidden' }}
+                            >
+                              <PayloadEditor
+                                payload={activeCandidate.payload}
+                                onCancel={() => setEditingCandidateId(null)}
+                                onSave={(payload) => reviewCandidate(activeCandidate.id, 'approve', payload)}
+                              />
+                            </motion.div>
+                          ) : null}
+                        </AnimatePresence>
+
+                        <div className="ps-focus-footer">
+                          <div className="ps-focus-primary-actions">
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--primary"
+                              disabled={busy !== null}
+                              onClick={() => void reviewCandidate(activeCandidate.id, 'approve')}
+                            >
+                              <span>确认</span>
+                              <span className="ps-kbd">↵</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                setEditingCandidateId((prev) =>
+                                  prev === activeCandidate.id ? null : activeCandidate.id,
+                                )
+                              }
+                            >
+                              <span>{editingCandidateId === activeCandidate.id ? '收起更正' : '更正后确认'}</span>
+                              <span className="ps-kbd">E</span>
+                            </button>
+                          </div>
+                          <div className="ps-focus-secondary-actions">
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => void reviewCandidate(activeCandidate.id, 'reject')}
+                            >
+                              <span>不准确</span>
+                              <span className="ps-kbd">X</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => void reviewCandidate(activeCandidate.id, 'skip')}
+                            >
+                              <span>跳过</span>
+                              <span className="ps-kbd">S</span>
+                            </button>
+                          </div>
+                        </div>
+                      </motion.article>
+                    ) : null}
+                  </AnimatePresence>
+                </div>
+
+                {!question && candidates.length > 1 ? (
+                  <div className="ps-queue-drawer">
+                    <button
+                      type="button"
+                      className="ps-queue-toggle"
+                      aria-expanded={queueOpen}
+                      onClick={() => setQueueOpen((open) => !open)}
+                    >
+                      <span>待确认队列概览（{candidates.length} 条）</span>
+                      <span>{queueOpen ? '收起 ▴' : '展开选择 ▾'}</span>
+                    </button>
+                    <AnimatePresence initial={false}>
+                      {queueOpen ? (
+                        <motion.ul
+                          className="ps-queue-list"
+                          initial={reduced ? false : { opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                        >
+                          {candidates.map((item) => {
+                            const isCurrent = item.id === activeCandidate?.id;
+                            const tone = KIND_TONES[item.kind]?.badge ?? 'ps-badge--issue';
+                            return (
+                              <li key={item.id}>
+                                <button
+                                  type="button"
+                                  className={`ps-queue-item${isCurrent ? ' is-current' : ''}`}
+                                  onClick={() => {
+                                    setEditingCandidateId(null);
+                                    setActiveCandidateId(item.id);
+                                  }}
+                                >
+                                  <span className={`ps-badge ${tone}`}>
+                                    {KIND_LABELS[item.kind] ?? item.kind}
+                                  </span>
+                                  <span className="ps-queue-item-text">
+                                    {item.display_text ?? JSON.stringify(item.payload)}
+                                  </span>
+                                  {item.diary_date ? (
+                                    <span className="ps-progress-label">{item.diary_date}</span>
+                                  ) : null}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </motion.ul>
+                      ) : null}
+                    </AnimatePresence>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </motion.section>
+        ) : activeTab === 'judgments' ? (
+          <motion.section
+            key="tab-judgments"
+            className="ps-stack"
+            aria-label="判断选择核对"
+            initial={reduced ? false : { opacity: 0, y: 5 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+          >
+            <div className="ps-toolbar">
+              <SegmentedPill
+                size="sm"
+                layoutId="judgment-filter-pill"
+                ariaLabel="判断案例筛选"
+                value={judgmentFilter}
+                onChange={setJudgmentFilter}
+                options={[
+                  { value: 'all', label: '本页全部', count: judgmentRows.length },
+                  { value: 'todo', label: '待核对', count: todoJudgmentsCount },
+                  {
+                    value: 'approved',
+                    label: '已确认',
+                    count: judgmentRows.filter((r) => r.case.status === 'approved').length,
+                  },
+                ]}
+              />
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                disabled={judgmentLoading}
+                onClick={() => void loadJudgments(judgmentOffset)}
+              >
+                {judgmentLoading ? '正在刷新…' : '刷新列表'}
+              </button>
+            </div>
+
+            {judgmentError ? (
+              <div className="ps-banner ps-banner--error" role="alert">
+                {judgmentError}
+              </div>
+            ) : null}
+
+            {judgmentLoading && judgmentRows.length === 0 ? (
+              <div className="ps-empty">
+                <p role="status">正在读取判断案例…</p>
+              </div>
+            ) : visibleJudgments.length === 0 ? (
+              <div className="ps-empty">
+                <span className="ps-empty-orb" aria-hidden="true" />
+                <h3>暂无匹配的判断案例</h3>
+                <p>在写作页点击右下角「整理判断」生成候选案例后，可在此集中完成认可选择与训练用途授权。</p>
+                <Link to="/write" className="ps-btn ps-btn--primary">
+                  前往思考图谱
+                </Link>
+              </div>
+            ) : (
+              <div className="ps-stack">
+                {visibleJudgments.map((row) => (
+                  <article
+                    key={row.case.case_id}
+                    className="ps-card ps-card--rail ps-stack"
+                    style={
+                      {
+                        '--ps-rail-color':
+                          row.case.status === 'approved' ? 'var(--ps-pro)' : 'var(--ps-con)',
+                      } as CSSProperties
+                    }
+                  >
+                    <div className="ps-card-rail" aria-hidden="true" />
+                    <div className="ps-focus-meta">
+                      <h2 style={{ margin: 0, fontSize: '14.5px', fontWeight: 600 }}>
+                        {row.case.options.map((o) => o.text).join(' / ')}
+                      </h2>
+                      <span className="ps-badge">版本 {row.case.case_version}</span>
+                    </div>
+
+                    {row.case.field_evidence.episode?.length ? (
+                      <details>
+                        <summary style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                          查看原文证据（{row.case.field_evidence.episode.length} 段）
+                        </summary>
+                        <div className="ps-stack" style={{ marginTop: 8 }}>
+                          {row.case.field_evidence.episode.map((e) => (
+                            <blockquote
+                              key={'start' in e ? `${e.start}-${e.end}` : e.answer_id}
+                              className="ps-quote"
+                            >
+                              {e.quote}
+                            </blockquote>
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
+
+                    {row.source_state === 'current' ? (
+                      <JudgmentReview
+                        key={row.case.case_id}
+                        item={row.case}
+                        onChange={(updated) => {
+                          setJudgmentRows((all) =>
+                            all.map((r) => (r.case.case_id === updated.case_id ? { ...r, case: updated } : r)),
+                          );
+                        }}
+                      />
+                    ) : (
+                      <div className="ps-banner ps-banner--warn">
+                        来源已变化，请回到对应日记重新整理后再确认。
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+
+            {judgmentTotal > JUDGMENT_PAGE_SIZE ? (
+              <div className="ps-pagination">
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--sm"
+                  disabled={judgmentOffset === 0 || judgmentLoading}
+                  onClick={() => setJudgmentOffset((v) => Math.max(0, v - JUDGMENT_PAGE_SIZE))}
+                >
+                  上一页
+                </button>
+                <span>
+                  {judgmentTotal ? judgmentOffset + 1 : 0}–
+                  {Math.min(judgmentOffset + JUDGMENT_PAGE_SIZE, judgmentTotal)} / {judgmentTotal}
+                </span>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--sm"
+                  disabled={judgmentOffset + JUDGMENT_PAGE_SIZE >= judgmentTotal || judgmentLoading}
+                  onClick={() => setJudgmentOffset((v) => v + JUDGMENT_PAGE_SIZE)}
+                >
+                  下一页
+                </button>
+              </div>
+            ) : null}
+          </motion.section>
+        ) : (
+          <motion.section
+            key="tab-settled"
+            className="ps-stack"
+            aria-label="已沉淀个人数据"
+            initial={reduced ? false : { opacity: 0, y: 5 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+            transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+          >
+            <div className="ps-toolbar">
+              <div className="ps-toolbar-left">
+                <input
+                  type="search"
+                  className="ps-input ps-search-input"
+                  aria-label="搜索已沉淀数据"
+                  placeholder="搜索陈述、日期或原文证据…"
+                  value={settledQuery}
+                  onChange={(e) => setSettledQuery(e.target.value)}
+                />
+                <SegmentedPill
+                  size="sm"
+                  layoutId="settled-filter-pill"
+                  ariaLabel="已沉淀状态筛选"
+                  value={settledFilter}
+                  onChange={setSettledFilter}
+                  options={[
+                    { value: 'all', label: '全部', count: settledItems.length },
+                    {
+                      value: 'approved',
+                      label: '已确认',
+                      count: settledItems.filter((i) => i.status === 'approved').length,
+                    },
+                    {
+                      value: 'stale',
+                      label: '来源变化',
+                      count: settledItems.filter((i) => i.status === 'source_stale').length,
+                    },
+                    {
+                      value: 'closed',
+                      label: '已更正/撤回',
+                      count: settledItems.filter((i) => i.status === 'superseded' || i.status === 'revoked').length,
+                    },
+                  ]}
+                />
+              </div>
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                disabled={settledLoading}
+                onClick={() => void loadSettled()}
+              >
+                {settledLoading ? '正在刷新…' : '刷新'}
+              </button>
+            </div>
+
+            {settledError ? (
+              <div className="ps-banner ps-banner--error" role="alert">
+                {settledError}
+              </div>
+            ) : null}
+
+            {settledLoading && settledItems.length === 0 ? (
+              <div className="ps-empty">
+                <p role="status">正在读取已沉淀条目…</p>
+              </div>
+            ) : visibleSettled.length === 0 ? (
+              <div className="ps-empty">
+                <span className="ps-empty-orb" aria-hidden="true" />
+                <h3>{settledItems.length === 0 ? '还没有已沉淀条目' : '没有匹配的记录'}</h3>
+                <p>
+                  {settledItems.length === 0
+                    ? '在「待确认」中核对通过的内容会进入这里，并作为后续导出的个人数据集来源。'
+                    : '尝试清空搜索词或切换状态筛选。'}
+                </p>
+              </div>
+            ) : (
+              <div className="ps-stack">
+                {visibleSettled.map((item) => {
+                  const statusMeta = SETTLED_STATUS_LABELS[item.status] ?? {
+                    label: '待确认',
+                    tone: '',
+                    rail: 'var(--ps-border-strong)',
+                  };
+                  const expanded = expandedSettledId === item.id;
+                  const editing = editingSettledId === item.id;
+
+                  return (
+                    <article
+                      key={item.id}
+                      className="ps-card ps-card--rail ps-archive-item"
+                      style={{ '--ps-rail-color': statusMeta.rail } as CSSProperties}
+                    >
+                      <div className="ps-card-rail" aria-hidden="true" />
+                      <div className="ps-archive-item-head">
+                        <p className="ps-archive-item-title">{item.display_text}</p>
+                        <div className="ps-focus-tags" style={{ flexShrink: 0 }}>
+                          <span className={`ps-badge ${statusMeta.tone}`}>{statusMeta.label}</span>
+                          {item.source.diary_date ? (
+                            <span className="ps-badge">{item.source.diary_date}</span>
+                          ) : null}
+                          <span className="ps-badge">v{item.item_version}</span>
+                        </div>
+                      </div>
+
+                      <div className="ps-toolbar">
+                        <div className="ps-focus-secondary-actions">
+                          {item.evidence && item.evidence.length > 0 ? (
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              onClick={() => setExpandedSettledId(expanded ? null : item.id)}
+                            >
+                              {expanded ? '收起原文证据' : `原文证据（${item.evidence.length}）`}
+                            </button>
+                          ) : null}
+                        </div>
+                        {item.status === 'approved' ? (
+                          <div className="ps-focus-secondary-actions">
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => setEditingSettledId(editing ? null : item.id)}
+                            >
+                              {editing ? '取消更正' : '更正'}
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn--danger ps-btn--sm"
+                              disabled={busy !== null}
+                              onClick={() => {
+                                setBusy(item.id);
+                                void fetchJSON(ENDPOINTS.revokeItem(item.id), {
+                                  method: 'POST',
+                                  body: JSON.stringify({ expected_item_version: item.item_version }),
+                                })
+                                  .then(() => {
+                                    setFeedback({ text: '已撤回该条目', tone: 'info' });
+                                    return loadSettled();
+                                  })
+                                  .catch((cause) =>
+                                    setFeedback({ text: errorMessage(cause), tone: 'error' }),
+                                  )
+                                  .finally(() => setBusy(null));
+                              }}
+                            >
+                              撤回
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <AnimatePresence initial={false}>
+                        {expanded && item.evidence?.length ? (
+                          <motion.div
+                            key="settled-evidence"
+                            className="ps-stack"
+                            initial={reduced ? false : { opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                            transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+                            style={{ overflow: 'hidden' }}
+                          >
+                            {item.evidence.map((e, idx) => (
+                              <blockquote key={idx} className="ps-quote">
+                                {e.quote}
+                              </blockquote>
+                            ))}
+                          </motion.div>
+                        ) : null}
+                      </AnimatePresence>
+
+                      <AnimatePresence initial={false}>
+                        {editing ? (
+                          <motion.div
+                            key="settled-edit"
+                            initial={reduced ? false : { opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                            transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+                            style={{ overflow: 'hidden' }}
+                          >
+                            <PayloadEditor
+                              payload={item.payload}
+                              onCancel={() => setEditingSettledId(null)}
+                              onSave={async (payload) => {
+                                await fetchJSON(ENDPOINTS.supersedeItem(item.id), {
+                                  method: 'POST',
+                                  body: JSON.stringify({
+                                    payload,
+                                    expected_item_version: item.item_version,
+                                  }),
+                                });
+                                setEditingSettledId(null);
+                                setFeedback({ text: '已更正并生成新版本', tone: 'success' });
+                                await loadSettled();
+                              }}
+                            />
+                          </motion.div>
+                        ) : null}
+                      </AnimatePresence>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </motion.section>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

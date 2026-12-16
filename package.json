@@ -1,0 +1,8 @@
+{
+  "name": "pensieve",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Pensieve：本地优先实时思考图谱与可溯源个人判断数据集工作台。"
+}

@@ -1,0 +1,487 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { test } = require('node:test');
+const vm = require('node:vm');
+
+const mainFile = path.join(__dirname, '../main.js');
+const plain = value => JSON.parse(JSON.stringify(value));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const cancelable = () => ({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+
+function harness(platform = 'win32', options = {}) {
+  const windows = [];
+  const handlers = new Map();
+  const listeners = new Map();
+  const calls = { load: 0, save: [], test: [], removed: [], writes: [], relaunch: 0, quit: 0,
+    dialogs: [], timeline: [], stops: 0, exited: 0, reloads: 0, serviceAlive: false };
+  const config = { baseUrl: 'https://models.example/v1', model: 'test-model', apiKey: 'private-test-key', source: 'saved' };
+  let menu;
+  let choice = options.choice ?? 0;
+  let nativeQuitting = false;
+  let resolveReady;
+  const ready = new Promise(resolve => { resolveReady = resolve; });
+  const nativeApp = Object.assign(new EventEmitter(), {
+    requestSingleInstanceLock: () => !!options.lifecycle,
+    whenReady: () => ready,
+    getPath: () => '/test/user-data',
+    relaunch() { calls.relaunch++; },
+    quit() {
+      calls.quit++;
+      if (!options.lifecycle) return;
+      // Model Electron's documented lifecycle, independently of the production listeners.
+      const before = cancelable();
+      calls.timeline.push('before-quit');
+      this.emit('before-quit', before);
+      if (before.defaultPrevented) return;
+      nativeQuitting = true;
+      try { for (const window of BrowserWindow.getAllWindows()) window.close(); }
+      finally { nativeQuitting = false; }
+      if (BrowserWindow.getAllWindows().length) return;
+      const will = cancelable();
+      calls.timeline.push('will-quit');
+      this.emit('will-quit', will);
+      if (!will.defaultPrevented) {
+        calls.timeline.push('quit');
+        calls.exited++;
+        this.emit('quit');
+      }
+    },
+  });
+  class BrowserWindow extends EventEmitter {
+    constructor(settings) {
+      super();
+      this.options = settings;
+      this.destroyed = false;
+      this.minimized = false;
+      this.maximized = false;
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: { url: '' }, sent: [], setWindowOpenHandler() {},
+        send(channel, value) { this.sent.push([channel, value]); },
+        getURL() { return this.mainFrame.url; },
+        reload: () => { if (this.allowUnload()) calls.reloads++; },
+      });
+      this.normalBounds = { x: settings.x, y: settings.y, width: settings.width, height: settings.height };
+      this.overlays = [];
+      windows.push(this);
+    }
+    async loadURL(url) { this.webContents.mainFrame.url = url; await options.onLoad?.(this, api); }
+    async loadFile(file, options = {}) {
+      const url = new URL(pathToFileURL(file));
+      for (const [key, value] of Object.entries(options.query || {})) url.searchParams.set(key, value);
+      this.webContents.mainFrame.url = url.href;
+    }
+    show() {}
+    focus() {}
+    setMenuBarVisibility() {}
+    allowUnload() {
+      if (!this.beforeUnloadBlocked) return true;
+      const event = cancelable();
+      this.webContents.emit('will-prevent-unload', event);
+      return event.defaultPrevented;
+    }
+    close() {
+      if (this.destroyed) return;
+      const event = cancelable();
+      this.emit('close', event);
+      if (event.defaultPrevented || !this.allowUnload()) return;
+      calls.timeline.push(`close-approved:${windows.indexOf(this)}`);
+      if (this.delayClose) this.completeClose = () => this.destroy();
+      else this.destroy();
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      calls.timeline.push(`closed:${windows.indexOf(this)}`);
+      this.emit('closed');
+      if (!nativeQuitting && BrowserWindow.getAllWindows().length === 0) nativeApp.emit('window-all-closed');
+    }
+    isDestroyed() { return this.destroyed; }
+    isMinimized() { return this.minimized; }
+    isMaximized() { return this.maximized; }
+    maximize() { this.maximized = true; }
+    getNormalBounds() { return this.normalBounds; }
+    setTitleBarOverlay(value) { this.overlays.push(plain(value)); }
+    static getAllWindows() { return windows.filter(win => !win.destroyed); }
+    static fromWebContents(contents) { return windows.find(win => win.webContents === contents); }
+  }
+  const model = {
+    validateModelConfig: require('../model-settings').validateModelConfig,
+    loadModelConfig: async () => { calls.load++; return config; },
+    saveModelConfig: async (_file, value) => { calls.save.push(plain(value)); },
+    testModelConnection: async value => { calls.test.push(plain(value)); await options.testModel?.(); },
+  };
+  const fileSystem = {
+    readFileSync() { const error = new Error('missing'); error.code = 'ENOENT'; throw error; },
+    mkdirSync() {}, renameSync() {},
+    writeFileSync(file, value) { calls.writes.push({ file, value }); },
+    promises: { rm: async file => { calls.removed.push(file); } },
+  };
+  const electron = {
+    BrowserWindow,
+    app: nativeApp,
+    session: {
+      fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, protocol: { handle() {} } }),
+      defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} },
+    },
+    protocol: { registerSchemesAsPrivileged() {} },
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn), on: (name, fn) => listeners.set(name, fn) },
+    screen: { getAllDisplays: () => options.displays || [{ workArea: { x: 0, y: 24, width: 1920, height: 1056 } }] },
+    Menu: { buildFromTemplate: value => value, setApplicationMenu: value => { menu = value; } },
+    safeStorage: { isAsyncEncryptionAvailable: async () => true, encryptStringAsync: async () => Buffer.from('encrypted'), decryptStringAsync: async () => ({ result: config.apiKey }) },
+    dialog: { showErrorBox() {}, showMessageBoxSync(window, settings) {
+      calls.dialogs.push({ window, ...plain(settings) });
+      return choice;
+    } },
+  };
+  const api = vm.runInNewContext(`${fs.readFileSync(mainFile, 'utf8')}\n({ createMainWindow, createModelWindow, createSetupWindow, buildMenu, rememberDiary, rememberWindow, setState: value => { workspaceState = value; }, getState: () => workspaceState, currentWindow: () => mainWindow, currentURL: () => activeURL });`, {
+    __dirname: path.dirname(mainFile), process: { env: {}, platform }, URL, console,
+    setTimeout: () => 1, clearTimeout() {},
+    require: name => name === 'electron' ? electron : name === 'node:fs' ? fileSystem : name === './model-settings' ? model : name === './local-service'
+      ? { startLocalService: async () => {
+        calls.serviceAlive = true;
+        return { stop: async () => {
+          calls.stops++; calls.timeline.push('stop');
+          await options.stopService?.();
+          calls.serviceAlive = false; calls.timeline.push('stop-complete');
+        } };
+      } }
+      : name.startsWith('.') ? require(path.resolve(path.dirname(mainFile), name)) : require(name),
+  }, { filename: mainFile });
+  const event = win => ({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+  return { ...api, windows, handlers, listeners, calls, event, config, nativeApp,
+    choose: value => { choice = value; }, ready: async () => { resolveReady(); await tick(); }, get menu() { return menu; } };
+}
+
+test('only bundled workspaces receive native controls and the narrow workspace preload', async () => {
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const app = harness(platform);
+    await app.createMainWindow('pensieve://app/');
+    const local = app.windows[0].options;
+    assert.equal(local.titleBarStyle, platform === 'linux' ? undefined : 'hidden');
+    if (platform === 'darwin') assert.deepEqual(plain(local.trafficLightPosition), { x: 14, y: 15 });
+    if (platform === 'win32') assert.deepEqual(plain(local.titleBarOverlay), { height: 44, color: '#f4f4f3', symbolColor: '#303432' });
+    assert.equal(local.webPreferences.contextIsolation, true);
+    assert.equal(local.webPreferences.nodeIntegration, false);
+    assert.equal(local.webPreferences.sandbox, true);
+    assert.equal(path.basename(local.webPreferences.preload), 'workspace-preload.js');
+    await app.createMainWindow('https://example.com/pensieve/');
+    const remote = app.windows[1].options;
+    for (const key of ['titleBarStyle', 'titleBarOverlay', 'trafficLightPosition']) assert.equal(remote[key], undefined);
+    assert.equal(remote.webPreferences.preload, undefined);
+    assert.notEqual(remote.webPreferences.partition, local.webPreferences.partition);
+  }
+});
+
+test('window size, maximized state and the last diary are restored without leaving the app', async () => {
+  const app = harness('win32', { displays: [{ workArea: { x: -1920, y: 0, width: 1920, height: 1080 } }] });
+  app.setState({ bounds: { x: -1800, y: 50, width: 1000, height: 700 }, maximized: true, lastDiary: 'write?date=2024-02-29', theme: 'dark' });
+  await app.createMainWindow('pensieve://app/');
+  const win = app.windows[0];
+  assert.deepEqual(plain(win.normalBounds), { x: -1800, y: 50, width: 1000, height: 700 });
+  assert.equal(win.maximized, true);
+  assert.equal(win.webContents.getURL(), 'pensieve://app/write?date=2024-02-29');
+  assert.equal(win.options.titleBarOverlay.color, '#282b29');
+  win.normalBounds = { x: -1700, y: 80, width: 1100, height: 750 };
+  win.emit('resize');
+  assert.deepEqual(plain(app.getState().bounds), win.normalBounds);
+  win.minimized = true;
+  win.normalBounds = { x: 0, y: 0, width: 0, height: 0 };
+  win.emit('resize');
+  assert.equal(app.getState().bounds.width, 1100, 'Minimizing must not erase normal bounds');
+
+  const invalid = harness();
+  invalid.setState({ lastDiary: 'https://evil.example/write?date=2026-10-20' });
+  await invalid.createMainWindow('pensieve://app/');
+  assert.equal(invalid.windows[0].webContents.getURL(), 'pensieve://app/');
+});
+
+test('only the local workspace main frame can update Windows theme or receive menu commands', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  const win = app.windows[0];
+  const theme = app.listeners.get('pensieve:theme');
+  theme(app.event(win), 'dark');
+  assert.deepEqual(win.overlays.at(-1), { height: 44, color: '#282b29', symbolColor: '#e4e6e3' });
+  theme(app.event(win), 'light');
+  assert.equal(app.getState().theme, 'light');
+  const before = win.overlays.length;
+  theme(app.event(win), 'system');
+  theme({ sender: win.webContents, senderFrame: { url: 'pensieve://app/write' } }, 'dark');
+  win.webContents.mainFrame.url = 'https://example.com/';
+  theme(app.event(win), 'dark');
+  win.webContents.mainFrame.url = 'pensieve://app/';
+  app.createSetupWindow();
+  theme(app.event(app.windows[1]), 'dark');
+  assert.equal(win.overlays.length, before);
+  app.buildMenu();
+  const file = app.menu.find(item => item.label === '文件');
+  file.submenu.find(item => item.label === '搜索日记…').click();
+  file.submenu.find(item => item.label === '切换专注模式').click();
+  assert.deepEqual(win.webContents.sent, [['pensieve:command', 'search'], ['pensieve:command', 'focus']]);
+  await app.createMainWindow('https://example.com/');
+  const remote = app.windows.at(-1);
+  theme(app.event(remote), 'dark');
+  file.submenu.find(item => item.label === '搜索日记…').click();
+  assert.deepEqual(remote.webContents.sent, []);
+  assert.deepEqual(remote.overlays, []);
+});
+
+test('first-load theme and diary navigation are remembered before loadURL resolves', async () => {
+  const app = harness('win32', { onLoad: win => {
+    app.listeners.get('pensieve:theme')(app.event(win), 'dark');
+    win.webContents.mainFrame.url = 'pensieve://app/write?date=2026-10-21';
+    win.webContents.emit('did-navigate-in-page', {}, win.webContents.getURL(), true);
+  } });
+  await app.createMainWindow('pensieve://app/');
+  assert.equal(app.getState().theme, 'dark');
+  assert.equal(app.windows[0].overlays.at(-1).color, '#282b29');
+  assert.equal(app.getState().lastDiary, 'write?date=2026-10-21');
+  app.windows[0].webContents.emit('did-navigate-in-page', {}, 'pensieve://app/write?date=2026-10-22', false);
+  assert.equal(app.getState().lastDiary, 'write?date=2026-10-21', 'Subframes cannot change the restored diary');
+});
+
+test('closing the previous workspace cannot overwrite the new window state', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  app.windows[0].normalBounds = { x: 10, y: 24, width: 700, height: 500 };
+  const saved = { x: 200, y: 100, width: 1200, height: 800 };
+  app.setState({ bounds: saved });
+  await app.createMainWindow('https://example.com/');
+  assert.deepEqual(plain(app.getState().bounds), saved);
+  const current = app.windows.at(-1);
+  current.normalBounds = { x: 220, y: 120, width: 1100, height: 700 };
+  current.close();
+  assert.deepEqual(plain(app.getState().bounds), current.normalBounds);
+  assert.ok(app.calls.writes.some(write => write.file.endsWith('desktop-state.json.tmp')));
+});
+
+test('model settings IPC trusts only its current main frame and never returns the key', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  const workspace = app.windows[0];
+  app.createSetupWindow();
+  const setup = app.windows[1];
+  app.createModelWindow();
+  const model = app.windows[2];
+  await app.createMainWindow('https://example.com/');
+  const remote = app.windows.at(-1);
+  const forgedFrame = { url: model.webContents.getURL() };
+  const rejected = [app.event(workspace), app.event(setup), app.event(remote),
+    { sender: { mainFrame: forgedFrame }, senderFrame: forgedFrame },
+    { sender: model.webContents, senderFrame: { url: model.webContents.getURL() } },
+    { sender: model.webContents, senderFrame: null }];
+  const initial = { load: app.calls.load, save: app.calls.save.length, test: app.calls.test.length, removed: app.calls.removed.length, relaunch: app.calls.relaunch };
+  for (const event of rejected) {
+    for (const action of ['get', 'save', 'test', 'clear']) {
+      const result = await app.handlers.get(`pensieve:${action}-model-config`)(event, app.config);
+      assert.equal(result.ok, false);
+      assert.match(result.error, /不受信任/);
+    }
+    app.handlers.get('pensieve:restart')(event);
+  }
+  assert.deepEqual({ load: app.calls.load, save: app.calls.save.length, test: app.calls.test.length, removed: app.calls.removed.length, relaunch: app.calls.relaunch }, initial);
+  const result = await app.handlers.get('pensieve:get-model-config')(app.event(model));
+  assert.deepEqual(plain(result), { ok: true, baseUrl: app.config.baseUrl, model: app.config.model, hasKey: true, source: 'saved' });
+  assert.equal(JSON.stringify(result).includes(app.config.apiKey), false);
+  for (const action of ['save', 'test', 'clear']) assert.equal((await app.handlers.get(`pensieve:${action}-model-config`)(app.event(model), app.config)).ok, true);
+  assert.equal(app.calls.save.length, 1);
+  assert.equal(app.calls.test.length, 1);
+  assert.equal(app.calls.removed.length, 1);
+  const quitBeforeRestart = app.calls.quit;
+  app.handlers.get('pensieve:restart')(app.event(model));
+  assert.equal(app.calls.quit, quitBeforeRestart + 1);
+  assert.equal(app.calls.relaunch, 0, 'Restart is scheduled only after windows allow quitting');
+  model.webContents.mainFrame.url = 'https://example.com/model-settings.html';
+  assert.equal((await app.handlers.get('pensieve:get-model-config')(app.event(model))).ok, false);
+  model.destroy();
+  assert.equal((await app.handlers.get('pensieve:get-model-config')(app.event(model))).ok, false);
+});
+
+test('a pending model operation blocks concurrent mutation and restart', async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const app = harness('win32', { testModel: () => pending });
+  app.createModelWindow();
+  const event = app.event(app.windows[0]);
+  const first = app.handlers.get('pensieve:test-model-config')(event, app.config);
+  const second = await app.handlers.get('pensieve:save-model-config')(event, app.config);
+  assert.equal(second.ok, false);
+  assert.match(second.error, /正在进行/);
+  app.handlers.get('pensieve:restart')(event);
+  assert.equal(app.calls.relaunch, 0);
+  release();
+  assert.equal((await first).ok, true);
+  assert.equal((await app.handlers.get('pensieve:save-model-config')(event, app.config)).ok, true);
+});
+
+test('workspace preload exposes no model or generic IPC access and filters commands', () => {
+  let bridge;
+  const ipc = new EventEmitter();
+  const sends = [];
+  ipc.send = (...args) => sends.push(args);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workspace-preload.js'), 'utf8'), {
+    require: name => {
+      assert.equal(name, 'electron');
+      return { contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'pensieveWorkspace'); bridge = value; } }, ipcRenderer: ipc };
+    },
+  });
+  assert.deepEqual(Object.keys(bridge).sort(), ['onCommand', 'setTheme']);
+  bridge.setTheme('dark');
+  assert.deepEqual(sends, [['pensieve:theme', 'dark']]);
+  const commands = [];
+  const unsubscribe = bridge.onCommand(command => commands.push(command));
+  const allowed = ['search', 'focus', 'navigate:write', 'navigate:answer', 'navigate:more', 'navigate:inbox'];
+  for (const command of [...allowed, 'navigate:/inbox', 'navigate:https://evil.example/', 'get-model-config', { apiKey: 'ignored' }, null]) ipc.emit('pensieve:command', { sender: 'hidden' }, command);
+  assert.deepEqual(commands, allowed);
+  unsubscribe();
+  ipc.emit('pensieve:command', {}, 'search');
+  assert.equal(ipc.listenerCount('pensieve:command'), 0);
+  assert.deepEqual(commands, allowed);
+});
+
+test('native local navigation preserves the renderer while remote navigation keeps using its server', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  const local = app.currentWindow();
+  app.buildMenu();
+  const file = app.menu.find(item => item.label === '文件');
+  for (const label of ['思考图谱', '答题', '备份与数据管理', '资料收件箱与导入']) file.submenu.find(item => item.label === label).click();
+  assert.deepEqual(local.webContents.sent, ['write', 'answer', 'more', 'inbox'].map(route => ['pensieve:command', `navigate:${route}`]));
+  assert.equal(local.webContents.getURL(), 'pensieve://app/', 'Menu commands must not reload the local page');
+  await app.createMainWindow('https://example.com/pensieve/');
+  const remote = app.currentWindow();
+  file.submenu.find(item => item.label === '资料收件箱与导入').click();
+  assert.equal(remote.webContents.getURL(), 'https://example.com/pensieve/inbox');
+  assert.deepEqual(remote.webContents.sent, []);
+});
+
+test('blocked refresh and close default to staying and require an explicit leave decision', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  const window = app.currentWindow();
+  window.beforeUnloadBlocked = true;
+  window.webContents.reload();
+  window.close();
+  assert.equal(app.calls.reloads, 0);
+  assert.equal(window.isDestroyed(), false);
+  assert.equal(app.calls.stops, 0);
+  for (const prompt of app.calls.dialogs) {
+    assert.equal(prompt.window, window);
+    assert.equal(prompt.defaultId, 0);
+    assert.equal(prompt.cancelId, 0);
+    assert.deepEqual(prompt.buttons, ['继续留在应用', '放弃未确认内容并离开']);
+  }
+  app.choose(1);
+  window.webContents.reload();
+  assert.equal(app.calls.reloads, 1);
+  window.close();
+  assert.equal(window.isDestroyed(), true);
+});
+
+test('cancelled workspace replacement preserves the active window and configuration until close completes', async () => {
+  const app = harness();
+  await app.createMainWindow('pensieve://app/');
+  const previous = app.currentWindow();
+  previous.beforeUnloadBlocked = true;
+  let commits = 0;
+  await assert.rejects(app.createMainWindow('https://example.com/', () => { commits++; }), /已取消切换/);
+  assert.equal(commits, 0);
+  assert.equal(previous.isDestroyed(), false);
+  assert.equal(app.windows[1].isDestroyed(), true);
+  assert.equal(app.currentWindow(), previous);
+  assert.equal(app.currentURL(), 'pensieve://app/');
+  assert.equal(previous.webContents.listenerCount('will-prevent-unload'), 1, 'Cancelled switch must remove its temporary listener');
+  app.choose(1);
+  previous.delayClose = true;
+  const switching = app.createMainWindow('https://example.com/', () => { commits++; });
+  await tick();
+  assert.equal(commits, 0, 'Approving unload is not the same as the old window having closed');
+  assert.equal(app.currentWindow(), previous);
+  previous.completeClose();
+  await switching;
+  assert.equal(commits, 1);
+  assert.equal(app.currentWindow(), app.windows[2]);
+  assert.equal(app.currentURL(), 'https://example.com/');
+  assert.equal(app.calls.stops, 0);
+});
+
+test('cancelled quit keeps the service alive; confirmed quit closes windows before stopping it', async () => {
+  let releaseStop;
+  const stopping = new Promise(resolve => { releaseStop = resolve; });
+  const app = harness('win32', { lifecycle: true, stopService: () => stopping });
+  await app.ready();
+  const window = app.currentWindow();
+  assert.ok(window && app.calls.serviceAlive);
+  window.beforeUnloadBlocked = true;
+  app.nativeApp.quit();
+  assert.equal(window.isDestroyed(), false);
+  assert.equal(app.calls.stops, 0);
+  assert.equal(app.calls.serviceAlive, true);
+  assert.equal(app.calls.exited, 0);
+  assert.equal(app.calls.timeline.includes('will-quit'), false);
+
+  app.choose(1);
+  app.nativeApp.quit();
+  assert.equal(window.isDestroyed(), true);
+  assert.equal(app.calls.stops, 1);
+  assert.ok(app.calls.timeline.indexOf('closed:0') < app.calls.timeline.indexOf('stop'));
+  assert.equal(app.calls.exited, 0);
+  app.nativeApp.emit('activate');
+  app.nativeApp.quit(); // Another quit during asynchronous cleanup cannot skip it.
+  assert.equal(app.windows.length, 1);
+  assert.equal(app.calls.stops, 1);
+  assert.equal(app.calls.exited, 0);
+  releaseStop();
+  await tick();
+  assert.equal(app.calls.serviceAlive, false);
+  assert.equal(app.calls.exited, 1);
+  assert.ok(app.calls.timeline.indexOf('stop-complete') < app.calls.timeline.indexOf('quit'));
+});
+
+test('closing the last Windows workspace stops the backend only after leave is approved', async () => {
+  const app = harness('win32', { lifecycle: true });
+  await app.ready();
+  const window = app.currentWindow();
+  window.beforeUnloadBlocked = true;
+  window.close();
+  assert.equal(app.calls.stops, 0);
+  assert.equal(app.calls.exited, 0);
+  app.choose(1);
+  window.close();
+  await tick();
+  assert.equal(app.calls.stops, 1);
+  assert.equal(app.calls.exited, 1);
+  assert.ok(app.calls.timeline.indexOf('closed:0') < app.calls.timeline.indexOf('stop'));
+});
+
+test('cancelling a model-settings restart does not schedule a later relaunch', async () => {
+  const app = harness('win32', { lifecycle: true });
+  await app.ready();
+  const workspace = app.currentWindow();
+  workspace.beforeUnloadBlocked = true;
+  app.createModelWindow();
+  app.handlers.get('pensieve:restart')(app.event(app.windows[1]));
+  assert.equal(workspace.isDestroyed(), false);
+  assert.equal(app.calls.relaunch, 0);
+  assert.equal(app.calls.stops, 0);
+  app.choose(1);
+  app.nativeApp.quit();
+  await tick();
+  assert.equal(app.calls.exited, 1);
+  assert.equal(app.calls.relaunch, 0);
+
+  const accepted = harness('win32', { lifecycle: true, choice: 1 });
+  await accepted.ready();
+  accepted.currentWindow().beforeUnloadBlocked = true;
+  accepted.createModelWindow();
+  accepted.handlers.get('pensieve:restart')(accepted.event(accepted.windows[1]));
+  await tick();
+  assert.equal(accepted.calls.stops, 1);
+  assert.equal(accepted.calls.relaunch, 1);
+  assert.equal(accepted.calls.exited, 1);
+});

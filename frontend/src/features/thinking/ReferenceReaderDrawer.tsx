@@ -1,0 +1,231 @@
+import { useEffect, useRef, useState } from 'react';
+import { fetchReferenceDetail } from './api';
+import type { ReferenceDetailRecord } from './types';
+
+export interface ReferenceHighlightSpan {
+  start: number;
+  end: number;
+  quote: string;
+}
+
+export interface ReferenceReaderDrawerProps {
+  docId: string | null;
+  highlight: ReferenceHighlightSpan | null;
+  parentNodeId: string | null;
+  onClose: () => void;
+  onSpawnFromSelection: (params: {
+    docId: string;
+    title: string;
+    quote: string;
+    start: number;
+    end: number;
+    parentNodeId: string | null;
+  }) => Promise<void>;
+}
+
+export function ReferenceReaderDrawer({
+  docId,
+  highlight,
+  parentNodeId,
+  onClose,
+  onSpawnFromSelection,
+}: ReferenceReaderDrawerProps) {
+  const [detail, setDetail] = useState<ReferenceDetailRecord | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectionQuote, setSelectionQuote] = useState<{
+    quote: string;
+    start: number;
+    end: number;
+  } | null>(null);
+  const [spawning, setSpawning] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const markRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!docId) {
+      setDetail(null);
+      setSelectionQuote(null);
+      return;
+    }
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    setSelectionQuote(null);
+    void fetchReferenceDetail(docId, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setDetail(res);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : '读取参考文献失败');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [docId]);
+
+  useEffect(() => {
+    if (!docId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [docId, onClose]);
+
+  useEffect(() => {
+    if (markRef.current) {
+      markRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [detail, highlight]);
+
+  if (!docId) return null;
+
+  const handleTextMouseUp = () => {
+    if (!detail) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) {
+      setSelectionQuote(null);
+      return;
+    }
+    const selectedText = sel.toString().trim();
+    if (selectedText.length < 6) {
+      setSelectionQuote(null);
+      return;
+    }
+    if (
+      contentRef.current &&
+      sel.anchorNode &&
+      !contentRef.current.contains(sel.anchorNode)
+    ) {
+      return;
+    }
+    const exactIdx = detail.content.indexOf(selectedText);
+    if (exactIdx < 0) {
+      setSelectionQuote(null);
+      return;
+    }
+    setSelectionQuote({
+      quote: selectedText.slice(0, 400),
+      start: exactIdx,
+      end: exactIdx + Math.min(selectedText.length, 400),
+    });
+  };
+
+  const handleSpawnClick = async () => {
+    if (!detail || !selectionQuote || spawning) return;
+    setSpawning(true);
+    try {
+      await onSpawnFromSelection({
+        docId: detail.doc_id,
+        title: detail.title,
+        quote: selectionQuote.quote,
+        start: selectionQuote.start,
+        end: selectionQuote.end,
+        parentNodeId,
+      });
+      setSelectionQuote(null);
+      window.getSelection()?.removeAllRanges();
+    } finally {
+      setSpawning(false);
+    }
+  };
+
+  const renderDocumentBody = () => {
+    if (!detail) return null;
+    const text = detail.content;
+    if (
+      highlight &&
+      highlight.start >= 0 &&
+      highlight.end > highlight.start &&
+      highlight.end <= text.length
+    ) {
+      return (
+        <>
+          {text.slice(0, highlight.start)}
+          <mark ref={markRef} className="tg-ref-reader-mark">
+            {text.slice(highlight.start, highlight.end)}
+          </mark>
+          {text.slice(highlight.end)}
+        </>
+      );
+    }
+    return text;
+  };
+
+  return (
+    <aside
+      className="tg-ref-reader-drawer"
+      aria-label="参考文献原文阅读器"
+    >
+      <div className="tg-ref-reader-header">
+        <div className="tg-ref-reader-title-wrap">
+          <span className="tg-ref-reader-badge">📚 参考文献原文</span>
+          <h3>{detail?.title ?? '正在加载…'}</h3>
+          {detail ? (
+            <p className="tg-ref-reader-meta">
+              {detail.chars.toLocaleString()} 字 · {detail.chunks.length} 个检索块 · 划选任意段落可新建子源节点深挖
+            </p>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className="tg-icon-btn"
+          aria-label="关闭文献阅读器"
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </div>
+
+      {selectionQuote ? (
+        <div className="tg-ref-selection-bar" role="status">
+          <span className="tg-ref-selection-preview">
+            已划选：“{selectionQuote.quote.slice(0, 34)}
+            {selectionQuote.quote.length > 34 ? '…' : ''}”
+          </span>
+          <button
+            type="button"
+            className="tg-focus-btn-primary"
+            disabled={spawning}
+            onClick={() => void handleSpawnClick()}
+          >
+            {spawning ? '正在生成源节点…' : '🌱 作为子源节点深挖'}
+          </button>
+        </div>
+      ) : null}
+
+      {detail && detail.outline.length > 0 ? (
+        <div className="tg-ref-outline-strip" aria-label="文献目录">
+          {detail.outline.slice(0, 8).map((item, idx) => (
+            <span key={`${item.char_start}-${idx}`} className="tg-ref-outline-chip">
+              {item.heading}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div
+        ref={contentRef}
+        className="tg-ref-reader-body"
+        onMouseUp={handleTextMouseUp}
+      >
+        {loading ? (
+          <p className="tg-ref-hint">正在读取文献原文与偏移索引…</p>
+        ) : error ? (
+          <p className="tg-error-strip" role="alert">
+            {error}
+          </p>
+        ) : (
+          <pre className="tg-ref-reader-pre">{renderDocumentBody()}</pre>
+        )}
+      </div>
+    </aside>
+  );
+}

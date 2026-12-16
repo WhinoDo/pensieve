@@ -1,0 +1,45 @@
+diff --git a/experiments/test_jev_open_source/text_jev_train/scripts/train.py b/experiments/test_jev_open_source/text_jev_train/scripts/train.py
+index 7bb0650..5693d2f 100644
+--- a/experiments/test_jev_open_source/text_jev_train/scripts/train.py
++++ b/experiments/test_jev_open_source/text_jev_train/scripts/train.py
+@@ -53,21 +53,21 @@ def tokenize(rows, tok):
+     return rows
+ 
+ 
+-def batch(rows, pad):
++def batch(rows, pad, device="cuda:0"):
+     paths = [seq for r in rows for seq in r["paths"]]
+     length = max(map(len, paths))
+     cmax = max(len(r["target"]) for r in rows)
+-    ids = torch.full((len(paths), length), pad, dtype=torch.long, device="cuda:0")
++    ids = torch.full((len(paths), length), pad, dtype=torch.long, device=device)
+     att = torch.zeros_like(ids)
+-    mask = torch.zeros(len(rows), cmax, dtype=torch.bool, device="cuda:0")
+-    targets = torch.zeros(len(rows), cmax, device="cuda:0")
++    mask = torch.zeros(len(rows), cmax, dtype=torch.bool, device=device)
++    targets = torch.zeros(len(rows), cmax, device=device)
+     qi, ci, ends = [], [], []
+     p = 0
+     for i, r in enumerate(rows):
+         mask[i, : len(r["target"])] = True
+-        targets[i, : len(r["target"])] = torch.tensor(r["target"], device="cuda:0")
++        targets[i, : len(r["target"])] = torch.tensor(r["target"], device=device)
+         for j, seq in enumerate(r["paths"]):
+-            ids[p, : len(seq)] = torch.tensor(seq, device="cuda:0")
++            ids[p, : len(seq)] = torch.tensor(seq, device=device)
+             att[p, : len(seq)] = 1
+             qi.append(i)
+             ci.append(j)
+@@ -78,9 +78,9 @@ def batch(rows, pad):
+         "attention_mask": att,
+         "cand_mask": mask,
+         "target": targets,
+-        "q_index": torch.tensor(qi, device="cuda:0"),
+-        "cand_index": torch.tensor(ci, device="cuda:0"),
+-        "cand_end_pos": torch.tensor(ends, device="cuda:0"),
++        "q_index": torch.tensor(qi, device=device),
++        "cand_index": torch.tensor(ci, device=device),
++        "cand_end_pos": torch.tensor(ends, device=device),
+     }
+ 
+ 

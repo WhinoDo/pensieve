@@ -1,0 +1,1783 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Pensieve judgment contract (components only)",
+    "version": "1.0.0"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "AnswerEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "source_type": {
+            "const": "answer",
+            "title": "Source Type",
+            "type": "string"
+          },
+          "answer_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Answer Id",
+            "type": "string"
+          },
+          "answer_version": {
+            "minimum": 1,
+            "title": "Answer Version",
+            "type": "integer"
+          },
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "quote": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Quote",
+            "type": "string"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_type",
+          "answer_id",
+          "answer_version",
+          "question_id",
+          "question_version",
+          "quote",
+          "content_hash"
+        ],
+        "title": "AnswerEvidence",
+        "type": "object"
+      },
+      "Context": {
+        "additionalProperties": false,
+        "properties": {
+          "time_of_day": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time Of Day"
+          },
+          "available_minutes": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Minutes"
+          },
+          "energy": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Energy"
+          },
+          "goal": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal"
+          },
+          "constraints": {
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "title": "Constraints",
+            "type": "array"
+          }
+        },
+        "required": [
+          "time_of_day",
+          "available_minutes",
+          "energy",
+          "goal",
+          "constraints"
+        ],
+        "title": "Context",
+        "type": "object"
+      },
+      "Evidence": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "segment_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Segment Id",
+            "type": "string"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "start": {
+            "minimum": 0,
+            "title": "Start",
+            "type": "integer"
+          },
+          "end": {
+            "minimum": 1,
+            "title": "End",
+            "type": "integer"
+          },
+          "quote": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Quote",
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "user",
+              "ai_assisted",
+              "transcription"
+            ],
+            "title": "Origin",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision_id",
+          "segment_id",
+          "content_hash",
+          "start",
+          "end",
+          "quote",
+          "origin"
+        ],
+        "title": "Evidence",
+        "type": "object"
+      },
+      "Label": {
+        "additionalProperties": false,
+        "properties": {
+          "label_version": {
+            "minimum": 1,
+            "title": "Label Version",
+            "type": "integer"
+          },
+          "answer_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Answer Id",
+            "type": "string"
+          },
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "options_version": {
+            "minimum": 1,
+            "title": "Options Version",
+            "type": "integer"
+          },
+          "option_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Option Id",
+            "type": "string"
+          },
+          "source": {
+            "const": "user",
+            "title": "Source",
+            "type": "string"
+          },
+          "label_mode": {
+            "enum": [
+              "reported_behavior",
+              "retrospective_endorsement",
+              "prospective_choice"
+            ],
+            "title": "Label Mode",
+            "type": "string"
+          },
+          "label_observed_at": {
+            "format": "date-time",
+            "title": "Label Observed At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label_version",
+          "answer_id",
+          "question_id",
+          "question_version",
+          "options_version",
+          "option_id",
+          "source",
+          "label_mode",
+          "label_observed_at"
+        ],
+        "title": "Label",
+        "type": "object"
+      },
+      "Option": {
+        "additionalProperties": false,
+        "properties": {
+          "option_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Option Id",
+            "type": "string"
+          },
+          "text": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Text",
+            "type": "string"
+          },
+          "duration_minutes": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Minutes"
+          },
+          "origin": {
+            "enum": [
+              "source",
+              "answer",
+              "model_proposal"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "confirmed": {
+            "title": "Confirmed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "option_id",
+          "text",
+          "duration_minutes",
+          "origin",
+          "confirmed"
+        ],
+        "title": "Option",
+        "type": "object"
+      },
+      "Question": {
+        "additionalProperties": false,
+        "properties": {
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "options_version": {
+            "minimum": 1,
+            "title": "Options Version",
+            "type": "integer"
+          },
+          "type": {
+            "const": "choice",
+            "title": "Type",
+            "type": "string"
+          },
+          "task": {
+            "enum": [
+              "predict_observed_action",
+              "predict_endorsed_action"
+            ],
+            "title": "Task",
+            "type": "string"
+          },
+          "prompt": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_id",
+          "question_version",
+          "options_version",
+          "type",
+          "task",
+          "prompt"
+        ],
+        "title": "Question",
+        "type": "object"
+      },
+      "Usage": {
+        "additionalProperties": false,
+        "properties": {
+          "assistance": {
+            "title": "Assistance",
+            "type": "boolean"
+          },
+          "training": {
+            "title": "Training",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assistance",
+          "training"
+        ],
+        "title": "Usage",
+        "type": "object"
+      },
+      "JudgmentCase": {
+        "additionalProperties": false,
+        "properties": {
+          "schema_version": {
+            "const": "pensieve-judgment/1",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "case_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Case Id",
+            "type": "string"
+          },
+          "case_version": {
+            "minimum": 1,
+            "title": "Case Version",
+            "type": "integer"
+          },
+          "owner_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Owner Id",
+            "type": "string"
+          },
+          "episode_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Episode Id",
+            "type": "string"
+          },
+          "lineage_group_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Lineage Group Id",
+            "type": "string"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "occurred_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred At"
+          },
+          "information_cutoff": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Information Cutoff"
+          },
+          "time_precision": {
+            "enum": [
+              "minute",
+              "hour",
+              "half_day",
+              "day",
+              "month",
+              "unknown"
+            ],
+            "title": "Time Precision",
+            "type": "string"
+          },
+          "context": {
+            "$ref": "#/components/schemas/Context"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/Option"
+            },
+            "maxItems": 255,
+            "minItems": 2,
+            "title": "Options",
+            "type": "array"
+          },
+          "question": {
+            "$ref": "#/components/schemas/Question"
+          },
+          "observed_option_id": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed Option Id"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Label"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "field_evidence": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Evidence"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AnswerEvidence"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Field Evidence",
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "draft",
+              "needs_clarification",
+              "deferred",
+              "needs_review",
+              "approved",
+              "rejected",
+              "source_stale",
+              "revoked",
+              "superseded"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "blocking_reasons": {
+            "items": {
+              "enum": [
+                "draft_version_conflict",
+                "source_changed",
+                "case_version_conflict",
+                "needs_user_label",
+                "unknown_required_by_legacy",
+                "upstream_contract_unverified",
+                "partition_conflict",
+                "export_preview_stale",
+                "provider_timeout",
+                "provider_unavailable",
+                "model_output_invalid",
+                "training_input_too_long"
+              ],
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "memory_context": {
+            "const": "none",
+            "title": "Memory Context",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "case_id",
+          "case_version",
+          "owner_id",
+          "episode_id",
+          "lineage_group_id",
+          "recorded_at",
+          "occurred_at",
+          "information_cutoff",
+          "time_precision",
+          "context",
+          "options",
+          "question",
+          "observed_option_id",
+          "outcome",
+          "label",
+          "field_evidence",
+          "status",
+          "usage",
+          "blocking_reasons",
+          "memory_context"
+        ],
+        "title": "JudgmentCase",
+        "type": "object"
+      },
+      "ClarifyAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_case_version": {
+            "minimum": 1,
+            "title": "Expected Case Version",
+            "type": "integer"
+          },
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "options_version": {
+            "minimum": 1,
+            "title": "Options Version",
+            "type": "integer"
+          },
+          "action": {
+            "const": "clarify",
+            "title": "Action",
+            "type": "string"
+          },
+          "free_text": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Free Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_case_version",
+          "question_id",
+          "question_version",
+          "options_version",
+          "action",
+          "free_text"
+        ],
+        "title": "ClarifyAnswer",
+        "type": "object"
+      },
+      "DeferAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_case_version": {
+            "minimum": 1,
+            "title": "Expected Case Version",
+            "type": "integer"
+          },
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "options_version": {
+            "minimum": 1,
+            "title": "Options Version",
+            "type": "integer"
+          },
+          "action": {
+            "enum": [
+              "skip",
+              "uncertain",
+              "need_more_information"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_case_version",
+          "question_id",
+          "question_version",
+          "options_version",
+          "action"
+        ],
+        "title": "DeferAnswer",
+        "type": "object"
+      },
+      "SelectAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_case_version": {
+            "minimum": 1,
+            "title": "Expected Case Version",
+            "type": "integer"
+          },
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "question_version": {
+            "minimum": 1,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "options_version": {
+            "minimum": 1,
+            "title": "Options Version",
+            "type": "integer"
+          },
+          "action": {
+            "const": "select",
+            "title": "Action",
+            "type": "string"
+          },
+          "option_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Option Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_case_version",
+          "question_id",
+          "question_version",
+          "options_version",
+          "action",
+          "option_id"
+        ],
+        "title": "SelectAnswer",
+        "type": "object"
+      },
+      "AnswerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "discriminator": {
+              "mapping": {
+                "clarify": "#/components/schemas/ClarifyAnswer",
+                "need_more_information": "#/components/schemas/DeferAnswer",
+                "select": "#/components/schemas/SelectAnswer",
+                "skip": "#/components/schemas/DeferAnswer",
+                "uncertain": "#/components/schemas/DeferAnswer"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SelectAnswer"
+              },
+              {
+                "$ref": "#/components/schemas/DeferAnswer"
+              },
+              {
+                "$ref": "#/components/schemas/ClarifyAnswer"
+              }
+            ],
+            "title": "Answer"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "title": "AnswerRequest",
+        "type": "object"
+      },
+      "ReviewRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {
+            "minimum": 1,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "action": {
+            "enum": [
+              "approve",
+              "reject",
+              "revoke"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        },
+        "required": [
+          "expected_version",
+          "action",
+          "usage"
+        ],
+        "title": "ReviewRequest",
+        "type": "object"
+      },
+      "ContractError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "enum": [
+              "draft_version_conflict",
+              "source_changed",
+              "case_version_conflict",
+              "needs_user_label",
+              "unknown_required_by_legacy",
+              "upstream_contract_unverified",
+              "partition_conflict",
+              "export_preview_stale",
+              "provider_timeout",
+              "provider_unavailable",
+              "model_output_invalid",
+              "training_input_too_long"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "title": "ContractError",
+        "type": "object"
+      },
+      "AcceptedSpan": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "minimum": 0,
+            "title": "Start",
+            "type": "integer"
+          },
+          "end": {
+            "minimum": 0,
+            "title": "End",
+            "type": "integer"
+          },
+          "text": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Text",
+            "type": "string"
+          },
+          "suggestion_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Suggestion Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text",
+          "suggestion_id"
+        ],
+        "title": "AcceptedSpan",
+        "type": "object"
+      },
+      "CaptureRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "maxLength": 50000,
+            "minLength": 1,
+            "title": "Body",
+            "type": "string"
+          },
+          "capture_mode": {
+            "enum": [
+              "freeform",
+              "template"
+            ],
+            "title": "Capture Mode",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "accepted_spans": {
+            "items": {
+              "$ref": "#/components/schemas/AcceptedSpan"
+            },
+            "maxItems": 100,
+            "title": "Accepted Spans",
+            "type": "array"
+          }
+        },
+        "required": [
+          "body",
+          "capture_mode",
+          "expected_version",
+          "idempotency_key",
+          "accepted_spans"
+        ],
+        "title": "CaptureRequest",
+        "type": "object"
+      },
+      "ProcessingResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "revision_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "recipe_version": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Recipe Version",
+            "type": "string"
+          },
+          "input_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Input Hash",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "saved",
+              "queued",
+              "extracting",
+              "validating",
+              "preview_ready",
+              "retryable_failed",
+              "terminal_failed",
+              "cancelled",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "run_id",
+          "revision_id",
+          "recipe_version",
+          "input_hash",
+          "state",
+          "error"
+        ],
+        "title": "ProcessingResponse",
+        "type": "object"
+      },
+      "CaptureResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "revision_no": {
+            "minimum": 1,
+            "title": "Revision No",
+            "type": "integer"
+          },
+          "draft_version": {
+            "minimum": 1,
+            "title": "Draft Version",
+            "type": "integer"
+          },
+          "save_state": {
+            "const": "saved",
+            "title": "Save State",
+            "type": "string"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ProcessingResponse"
+          }
+        },
+        "required": [
+          "revision_id",
+          "revision_no",
+          "draft_version",
+          "save_state",
+          "processing"
+        ],
+        "title": "CaptureResponse",
+        "type": "object"
+      },
+      "CaseRef": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Case Id",
+            "type": "string"
+          },
+          "case_version": {
+            "minimum": 1,
+            "title": "Case Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "case_id",
+          "case_version"
+        ],
+        "title": "CaseRef",
+        "type": "object"
+      },
+      "InsightEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "episode_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Episode Id",
+            "type": "string"
+          },
+          "summary": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Summary",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "title": "Evidence",
+            "type": "array"
+          }
+        },
+        "required": [
+          "episode_id",
+          "summary",
+          "evidence"
+        ],
+        "title": "InsightEvent",
+        "type": "object"
+      },
+      "InsightsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "source_version": {
+            "minimum": 1,
+            "title": "Source Version",
+            "type": "integer"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ProcessingResponse"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/InsightEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "case_refs": {
+            "items": {
+              "$ref": "#/components/schemas/CaseRef"
+            },
+            "title": "Case Refs",
+            "type": "array"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Question"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question_case": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CaseRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unknowns": {
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "title": "Unknowns",
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision_id",
+          "source_version",
+          "processing",
+          "summary",
+          "events",
+          "case_refs",
+          "question",
+          "question_case",
+          "unknowns"
+        ],
+        "title": "InsightsResponse",
+        "type": "object"
+      },
+      "EncodedQuestion": {
+        "additionalProperties": false,
+        "properties": {
+          "question_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Question Id",
+            "type": "string"
+          },
+          "task": {
+            "enum": [
+              "predict_observed_action",
+              "predict_endorsed_action"
+            ],
+            "title": "Task",
+            "type": "string"
+          },
+          "text": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Text",
+            "type": "string"
+          },
+          "option_ids": {
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "title": "Option Ids",
+            "type": "array"
+          },
+          "candidates": {
+            "items": {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "required": [
+          "question_id",
+          "task",
+          "text",
+          "option_ids",
+          "candidates",
+          "target"
+        ],
+        "title": "EncodedQuestion",
+        "type": "object"
+      },
+      "ModelInput": {
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "State",
+            "type": "string"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/EncodedQuestion"
+            },
+            "title": "Questions",
+            "type": "array"
+          },
+          "adapter_version": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Adapter Version",
+            "type": "string"
+          },
+          "trainer_revision": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Trainer Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "questions",
+          "adapter_version",
+          "trainer_revision"
+        ],
+        "title": "ModelInput",
+        "type": "object"
+      },
+      "CasePreviewResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "case": {
+            "$ref": "#/components/schemas/JudgmentCase"
+          },
+          "target_format": {
+            "enum": [
+              "pensieve-judgment/1",
+              "decision-v2",
+              "agentjev"
+            ],
+            "title": "Target Format",
+            "type": "string"
+          },
+          "model_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blocking_reasons": {
+            "items": {
+              "enum": [
+                "draft_version_conflict",
+                "source_changed",
+                "case_version_conflict",
+                "needs_user_label",
+                "unknown_required_by_legacy",
+                "upstream_contract_unverified",
+                "partition_conflict",
+                "export_preview_stale",
+                "provider_timeout",
+                "provider_unavailable",
+                "model_output_invalid",
+                "training_input_too_long"
+              ],
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          }
+        },
+        "required": [
+          "case",
+          "target_format",
+          "model_input",
+          "blocking_reasons"
+        ],
+        "title": "CasePreviewResponse",
+        "type": "object"
+      },
+      "ExportFilters": {
+        "additionalProperties": false,
+        "properties": {
+          "case_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Ids"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "enum": [
+                  "predict_observed_action",
+                  "predict_endorsed_action"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          }
+        },
+        "required": [
+          "case_ids",
+          "task"
+        ],
+        "title": "ExportFilters",
+        "type": "object"
+      },
+      "ExportPreviewRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "filters": {
+            "$ref": "#/components/schemas/ExportFilters"
+          },
+          "target_format": {
+            "enum": [
+              "pensieve-judgment/1",
+              "decision-v2",
+              "agentjev"
+            ],
+            "title": "Target Format",
+            "type": "string"
+          },
+          "partition_protocol": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Partition Protocol",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filters",
+          "target_format",
+          "partition_protocol"
+        ],
+        "title": "ExportPreviewRequest",
+        "type": "object"
+      },
+      "ExcludedCase": {
+        "additionalProperties": false,
+        "properties": {
+          "case": {
+            "$ref": "#/components/schemas/CaseRef"
+          },
+          "reasons": {
+            "items": {
+              "enum": [
+                "draft_version_conflict",
+                "source_changed",
+                "case_version_conflict",
+                "needs_user_label",
+                "unknown_required_by_legacy",
+                "upstream_contract_unverified",
+                "partition_conflict",
+                "export_preview_stale",
+                "provider_timeout",
+                "provider_unavailable",
+                "model_output_invalid",
+                "training_input_too_long"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Reasons",
+            "type": "array"
+          }
+        },
+        "required": [
+          "case",
+          "reasons"
+        ],
+        "title": "ExcludedCase",
+        "type": "object"
+      },
+      "PartitionCount": {
+        "additionalProperties": false,
+        "properties": {
+          "cases": {
+            "minimum": 0,
+            "title": "Cases",
+            "type": "integer"
+          },
+          "questions": {
+            "minimum": 0,
+            "title": "Questions",
+            "type": "integer"
+          },
+          "lineage_groups": {
+            "minimum": 0,
+            "title": "Lineage Groups",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cases",
+          "questions",
+          "lineage_groups"
+        ],
+        "title": "PartitionCount",
+        "type": "object"
+      },
+      "PartitionCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "train": {
+            "$ref": "#/components/schemas/PartitionCount"
+          },
+          "dev": {
+            "$ref": "#/components/schemas/PartitionCount"
+          },
+          "calibration": {
+            "$ref": "#/components/schemas/PartitionCount"
+          },
+          "test": {
+            "$ref": "#/components/schemas/PartitionCount"
+          }
+        },
+        "required": [
+          "train",
+          "dev",
+          "calibration",
+          "test"
+        ],
+        "title": "PartitionCounts",
+        "type": "object"
+      },
+      "ExportPreviewResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "membership_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Membership Hash",
+            "type": "string"
+          },
+          "eligibility_version": {
+            "minimum": 1,
+            "title": "Eligibility Version",
+            "type": "integer"
+          },
+          "partition_protocol": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Partition Protocol",
+            "type": "string"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/PartitionCounts"
+          },
+          "exclusions": {
+            "items": {
+              "$ref": "#/components/schemas/ExcludedCase"
+            },
+            "title": "Exclusions",
+            "type": "array"
+          },
+          "preview_samples": {
+            "items": {
+              "$ref": "#/components/schemas/CasePreviewResponse"
+            },
+            "title": "Preview Samples",
+            "type": "array"
+          }
+        },
+        "required": [
+          "membership_hash",
+          "eligibility_version",
+          "partition_protocol",
+          "counts",
+          "exclusions",
+          "preview_samples"
+        ],
+        "title": "ExportPreviewResponse",
+        "type": "object"
+      },
+      "ExportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "membership_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Membership Hash",
+            "type": "string"
+          },
+          "expected_eligibility_version": {
+            "minimum": 1,
+            "title": "Expected Eligibility Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "membership_hash",
+          "expected_eligibility_version"
+        ],
+        "title": "ExportRequest",
+        "type": "object"
+      },
+      "ExportResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "export_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Export Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "validating",
+              "building",
+              "ready",
+              "failed",
+              "invalidated"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "manifest_ref": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Ref"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContractError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "export_id",
+          "state",
+          "manifest_ref",
+          "error"
+        ],
+        "title": "ExportResponse",
+        "type": "object"
+      },
+      "JudgmentBatchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "recipe_version": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Recipe Version",
+            "type": "string"
+          },
+          "input_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Input Hash",
+            "type": "string"
+          },
+          "case_refs": {
+            "items": {
+              "$ref": "#/components/schemas/CaseRef"
+            },
+            "title": "Case Refs",
+            "type": "array"
+          },
+          "offset": {
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "read_instance": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Instance"
+          }
+        },
+        "required": [
+          "revision_id",
+          "recipe_version",
+          "input_hash",
+          "case_refs",
+          "offset",
+          "read_instance"
+        ],
+        "title": "JudgmentBatchRequest",
+        "type": "object"
+      },
+      "JudgmentBatchResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "processing": {
+            "$ref": "#/components/schemas/ProcessingResponse"
+          },
+          "manifest_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Hash",
+            "type": "string"
+          },
+          "read_instance": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Read Instance",
+            "type": "string"
+          },
+          "offset": {
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total_count": {
+            "minimum": 0,
+            "title": "Total Count",
+            "type": "integer"
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Offset"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "cases": {
+            "items": {
+              "$ref": "#/components/schemas/JudgmentCase"
+            },
+            "maxItems": 20,
+            "title": "Cases",
+            "type": "array"
+          }
+        },
+        "required": [
+          "processing",
+          "manifest_hash",
+          "read_instance",
+          "offset",
+          "total_count",
+          "next_offset",
+          "complete",
+          "cases"
+        ],
+        "title": "JudgmentBatchResponse",
+        "type": "object"
+      },
+      "JudgmentBatchError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "enum": [
+              "not_found",
+              "source_changed",
+              "case_version_conflict",
+              "read_identity_changed",
+              "invalid_request",
+              "stored_result_invalid"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "const": false,
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "title": "JudgmentBatchError",
+        "type": "object"
+      },
+      "JudgmentBatchErrorEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/JudgmentBatchError"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "JudgmentBatchErrorEnvelope",
+        "type": "object"
+      }
+    }
+  }
+}

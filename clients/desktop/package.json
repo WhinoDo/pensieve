@@ -1,0 +1,88 @@
+{
+  "name": "pensieve-desktop",
+  "productName": "Pensieve",
+  "version": "0.1.0",
+  "description": "Pensieve 本地优先实时思考图谱与可溯源个人判断数据集桌面客户端（Windows / macOS）",
+  "main": "main.js",
+  "private": true,
+  "author": "Pensieve Contributors",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "build:resources": "python ../../tools/build_desktop.py",
+    "pack": "python ../../tools/build_desktop.py --pack",
+    "dist:win": "python ../../tools/build_desktop.py --platform win32 --dist",
+    "dist:mac": "python ../../tools/build_desktop.py --platform darwin --dist",
+    "dist": "python ../../tools/build_desktop.py --dist"
+  },
+  "devDependencies": {
+    "electron": "^44.4.5",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "org.pensieve.desktop",
+    "productName": "Pensieve",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "local-service.js",
+      "policy.js",
+      "preload.js",
+      "first-run.js",
+      "first-run.html",
+      "model-settings.js",
+      "model-settings.html",
+      "model-settings-window.js",
+      "workspace-state.js",
+      "workspace-preload.js"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/backend",
+        "to": "backend"
+      },
+      {
+        "from": "resources/frontend",
+        "to": "frontend"
+      },
+      {
+        "from": "resources/seed",
+        "to": "seed"
+      },
+      {
+        "from": "resources/agent-runtime",
+        "to": "agent-runtime"
+      },
+      {
+        "from": "resources/agent-runtime/node_modules",
+        "to": "agent-runtime/node_modules"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon.png",
+      "category": "public.app-category.productivity",
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    }
+  }
+}

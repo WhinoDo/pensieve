@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Pensieve · 模型设置</title>
+<style>
+:root{color-scheme:light dark;font:13.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}body{margin:0;padding:24px;background:light-dark(#f7f8f6,#1d201f);color:light-dark(#303432,#e4e6e3)}
+main{max-width:520px;margin:auto}main>small{display:block;margin-top:10px}h1{font-size:19px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}p{margin:0 0 18px;font-size:12.5px;color:light-dark(#626963,#aeb5af)}
+form{display:grid;gap:12px}label{display:grid;gap:5px;font-size:12.5px;font-weight:550}input{width:100%;padding:8px 10px;border:1px solid light-dark(#dedfda,#393e3a);border-radius:7px;background:light-dark(#ffffff,#252827);color:inherit;font:inherit;transition:border-color 140ms ease}
+input:focus{outline:none;border-color:light-dark(#5d50a5,#cac4f8);box-shadow:0 0 0 2px light-dark(rgba(93,80,165,.24),rgba(202,196,248,.3))}
+small{font-weight:400;font-size:11.5px;color:light-dark(#626963,#aeb5af)}button{padding:7px 13px;border:1px solid light-dark(#dedfda,#393e3a);border-radius:7px;background:light-dark(#ffffff,#252827);color:inherit;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color 140ms ease,filter 140ms ease}
+button:hover:not(:disabled){border-color:light-dark(#5d50a5,#cac4f8)}
+button.primary{background:light-dark(#5d50a5,#cac4f8);color:light-dark(#ffffff,#15141f);border-color:transparent;font-weight:600}button.primary:hover:not(:disabled){filter:brightness(1.06)}button:disabled{opacity:.5;cursor:not-allowed}button:focus-visible,input:focus-visible{outline:2px solid light-dark(#5d50a5,#cac4f8);outline-offset:2px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}.actions #clear{margin-left:auto}#status{min-height:40px;margin:14px 0 8px;font-size:12.5px;white-space:pre-line}#status[data-error=true]{color:light-dark(#dc2626,#f87171)}[hidden]{display:none!important}
+fieldset{border:1px solid light-dark(#dedfda,#393e3a);border-radius:11px;padding:12px 14px;margin:2px 0 0;background:light-dark(#ffffff,#252827);display:grid;gap:11px}
+legend{padding:0 6px;font-size:11.5px;font-weight:600;color:light-dark(#5d50a5,#cac4f8)}
+</style>
+</head>
+<body>
+<main>
+  <h1>模型设置</h1>
+  <p>用于本机 AI 辅助和整理。写作与保存无需配置模型。</p>
+  <form id="form">
+    <label>API 地址（主生成端点）<input id="base-url" type="url" required placeholder="http://127.0.0.1:30000/v1" autocomplete="off" spellcheck="false"><small>填写兼容 OpenAI / SGLang 的主生成基础地址，不包含 /chat/completions。</small></label>
+    <label>模型名称<input id="model" type="text" required autocomplete="off" spellcheck="false" maxlength="256" placeholder="Qwen4-35B-A3B"></label>
+    <label>API 密钥<input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"><small id="key-note">本地 SGLang 可填 EMPTY；密钥由系统加密保存，不写入日记或备份。</small></label>
+    <fieldset>
+      <legend>SGLang 实时思考门控端点（可选 · 双端口模式）</legend>
+      <label>决策端点地址<input id="decision-base-url" type="url" placeholder="http://127.0.0.1:30001" autocomplete="off" spellcheck="false"><small>留空保持单端点兼容模式；填写后启用 /v1/decisions 零输出毫秒级门控。</small></label>
+      <label>决策模型名称<input id="decision-model" type="text" placeholder="Qwen/Qwen3-0.6B" autocomplete="off" spellcheck="false" maxlength="256"></label>
+    </fieldset>
+    <fieldset>
+      <legend>外部广域知识大模型 API（可选 · 节点级「广域深推」增强）</legend>
+      <label>广域大模型 API 地址<input id="deep-base-url" type="url" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false"><small>留空保持 100% 纯本地离线模式；仅当在节点上主动开启「广域深推」时调用。</small></label>
+      <label>广域大模型名称<input id="deep-model" type="text" placeholder="deepseek-reasoner / qwen-max" autocomplete="off" spellcheck="false" maxlength="256"></label>
+      <label>广域大模型 API 密钥<input id="deep-api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"><small>与本地主端点密钥隔离加密存储，未配置或断网时自动平滑回退本地模型。</small></label>
+    </fieldset>
+    <div class="actions">
+      <button id="test" type="button">测试连接</button>
+      <button id="save" type="submit" class="primary">保存设置</button>
+      <button id="clear" type="button">清除已保存设置</button>
+    </div>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <button id="restart" type="button" hidden>重启应用并应用设置</button>
+  <small>保存后重启生效。连接测试只发送一条简短测试消息，不发送日记。</small>
+</main>
+<script src="model-settings-window.js"></script>
+</body>
+</html>

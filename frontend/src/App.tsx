@@ -1,0 +1,340 @@
+import { errorMessage } from './ui/errors';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom';
+import { motion, MotionConfig } from 'motion/react';
+import { login, me } from './api/client';
+import { LabelStoreProvider } from './hooks/useLabelStore';
+import { AuroraBackdrop } from './features/writing/AuroraBackdrop';
+import { WritePage } from './features/writing/WritePage';
+import { isLocalDesktop } from './api/base';
+import { DesktopWorkspace } from './desktop/DesktopWorkspace';
+import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
+const AnswerPage = lazy(() => import('./features/answering/AnswerPage').then(m => ({ default: m.AnswerPage })));
+const MorePage = lazy(() => import('./features/data/MorePage').then(m => ({ default: m.MorePage })));
+const InboxPage = lazy(() => import('./features/imports/InboxPage').then(m => ({ default: m.InboxPage })));
+const GeneratePage = lazy(() => import('./pages/GeneratePage').then(m => ({ default: m.GeneratePage })));
+const LabelPage = lazy(() => import('./pages/LabelPage').then(m => ({ default: m.LabelPage })));
+
+type Theme = 'light' | 'dark' | 'system';
+
+/** 主题循环次序：light → dark → system → light。 */
+const NEXT_THEME: Record<Theme, Theme> = { light: 'dark', dark: 'system', system: 'light' };
+
+/** 主题图标与中文标签集中一处，避免图标/文案两套映射各自漂移。 */
+const THEME_META: Record<Theme, { icon: string; label: string }> = {
+  light: { icon: '☀', label: '浅色' },
+  dark: { icon: '☾', label: '深色' },
+  system: { icon: '◐', label: '跟随系统' },
+};
+
+const WEB_NAV_ITEMS = [
+  { to: '/write', label: '思考图谱' },
+  { to: '/answer', label: '核对' },
+  { to: '/inbox', label: '资料库' },
+  { to: '/more', label: '数据' },
+] as const;
+
+/** 受限 / 隐私模式下 Storage 访问可能抛错：读取失败按缺失处理。 */
+function readStorage(storage: Storage, key: string): string | null {
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** 受限 / 隐私模式下 Storage 访问可能抛错：写入失败仅损失记忆能力，不影响功能。 */
+function writeStorage(storage: Storage, key: string, value: string): void {
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // 无存储可用时忽略。
+  }
+}
+
+function resolveTheme(theme: Theme): 'light' | 'dark' {
+  if (theme === 'system') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return theme;
+}
+
+function useTheme() {
+  const [theme, setTheme] = useState<Theme>(() => {
+    const stored = readStorage(localStorage, 'pensieve-theme');
+    return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system';
+  });
+
+  useEffect(() => {
+    const apply = () => {
+      const resolved = resolveTheme(theme);
+      document.documentElement.dataset.theme = resolved;
+      if (isLocalDesktop) window.pensieveWorkspace?.setTheme(resolved);
+    };
+    apply();
+    writeStorage(localStorage, 'pensieve-theme', theme);
+    if (theme !== 'system') return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    media.addEventListener('change', apply);
+    return () => media.removeEventListener('change', apply);
+  }, [theme]);
+
+  const cycle = useCallback(() => {
+    setTheme((prev) => NEXT_THEME[prev]);
+  }, []);
+
+  return { theme, cycle };
+}
+
+function LoginGate({ onAuthed }: { onAuthed: () => void }) {
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError('');
+    try {
+      await login({ password });
+      writeStorage(sessionStorage, 'pensieve-session-known', 'true');
+      onAuthed();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="login-wrap">
+      <motion.form
+        className="login-card stack"
+        initial={{ opacity: 0, y: 8, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+        onSubmit={(event) => void handleSubmit(event)}
+      >
+        <div className="brand">
+          <BrandMark size={28} />
+          <strong>Pensieve</strong>
+          <span className="sub">思考与个人数据</span>
+        </div>
+        <p className="login-card-desc">输入访问密码，继续在当前设备上写作、核对与管理个人数据。</p>
+        <label>
+          密码
+          <input
+            type="password"
+            className="ps-input"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+          />
+        </label>
+        {error ? (
+          <p className="ps-banner ps-banner--error" role="alert">{error}</p>
+        ) : null}
+        <button className="ps-btn ps-btn--primary" type="submit" disabled={submitting}>
+          {submitting ? '正在验证…' : '登录'}
+        </button>
+      </motion.form>
+    </div>
+  );
+}
+
+function ThemeButton({ theme, onCycle }: { theme: Theme; onCycle: () => void }) {
+  const meta = THEME_META[theme];
+  return (
+    <button
+      type="button"
+      className="theme-toggle"
+      onClick={onCycle}
+      title={`主题：${meta.label}（点击切换）`}
+      aria-label={`当前主题 ${meta.label}，点击切换`}
+    >
+      {meta.icon}
+    </button>
+  );
+}
+
+export function App() {
+  const location = useLocation();
+  const writing = location.pathname === '/write' || location.pathname === '/';
+  const inInbox = location.pathname === '/inbox';
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const { theme, cycle } = useTheme();
+  const [focusMode, setFocusMode] = useState(false);
+  const [editorExpanded, setEditorExpanded] = useState(true);
+  const toggleEditor = useCallback(() => {
+    setEditorExpanded((prev) => !prev);
+  }, []);
+  const [diaryRevision, setDiaryRevision] = useState(0);
+  const [inboxOpened, setInboxOpened] = useState(inInbox);
+  const diaryReady = useCallback(() => setDiaryRevision(value => value + 1), []);
+  const themeButton = <ThemeButton theme={theme} onCycle={cycle} />;
+
+  useEffect(() => {
+    if (inInbox) setInboxOpened(true);
+  }, [inInbox]);
+
+  useEffect(() => {
+    if (!authed || !writing) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey) return;
+      if ((event.metaKey || event.ctrlKey) && event.key === '\\') {
+        event.preventDefault();
+        toggleEditor();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authed, writing, toggleEditor]);
+
+  useEffect(() => {
+    let alive = true;
+    me()
+      .then((ok) => {
+        if (alive) {
+          setAuthed(ok);
+          writeStorage(sessionStorage, 'pensieve-session-known', String(ok));
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        // 认证门宁可关闭：本地会话标记可被用户改写，不能单独当作已登录凭证。
+        // 仅在真离线（me 请求根本发不出去）时沿用最近一次验证过的会话。
+        const offline = navigator.onLine === false;
+        setAuthed(offline && readStorage(sessionStorage, 'pensieve-session-known') === 'true');
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (!authed) {
+    const gate = authed === null ? <p className="muted center-note">正在检查会话…</p> : <LoginGate onAuthed={() => setAuthed(true)} />;
+    return (
+      <MotionConfig reducedMotion="user">
+        {isLocalDesktop ? (
+          <DesktopWorkspace
+            authenticated={false}
+            themeButton={themeButton}
+            focused={false}
+            onFocusChange={setFocusMode}
+            diaryRevision={diaryRevision}
+          >
+            {gate}
+          </DesktopWorkspace>
+        ) : (
+          gate
+        )}
+      </MotionConfig>
+    );
+  }
+
+  const stageKey = writing ? '/write' : location.pathname;
+
+  const content = (
+    <>
+      {/* 保持未确认的资料库草稿在跨页切换或后退时存活于内存 */}
+      {inboxOpened && (
+        <motion.div
+          hidden={!inInbox}
+          className="ps-stage"
+          initial={false}
+          animate={inInbox ? { opacity: 1, y: 0 } : { opacity: 0, y: 4 }}
+          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+        >
+          <Suspense fallback={<p className="center-note muted" role="status">正在加载资料库…</p>}>
+            <InboxPage />
+          </Suspense>
+        </motion.div>
+      )}
+      {!inInbox && (
+        <StageTransition stageKey={stageKey} className={writing ? 'ps-stage--full' : undefined}>
+          <Suspense fallback={<p className="center-note muted" role="status">正在加载页面…</p>}>
+            <Routes>
+              <Route
+                path="/write"
+                element={
+                  <WritePage
+                    focusMode={isLocalDesktop && focusMode}
+                    editorExpanded={editorExpanded}
+                    onToggleEditor={toggleEditor}
+                    onSetEditorExpanded={setEditorExpanded}
+                    onDiaryReady={isLocalDesktop ? diaryReady : undefined}
+                  />
+                }
+              />
+              <Route path="/answer" element={<AnswerPage />} />
+              <Route path="/inbox" element={null} />
+              <Route path="/diary" element={<Navigate to="/write" replace />} />
+              <Route path="/label" element={<Navigate to="/answer" replace />} />
+              <Route path="/label-legacy" element={<LabelStoreProvider><LabelPage /></LabelStoreProvider>} />
+              <Route path="/generate" element={<LabelStoreProvider><GeneratePage /></LabelStoreProvider>} />
+              <Route path="/more" element={<MorePage onDiariesChanged={isLocalDesktop ? diaryReady : undefined} />} />
+              <Route path="*" element={<Navigate to="/write" replace />} />
+            </Routes>
+          </Suspense>
+        </StageTransition>
+      )}
+    </>
+  );
+
+  if (isLocalDesktop) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <DesktopWorkspace
+          themeButton={themeButton}
+          focused={writing && focusMode}
+          onFocusChange={setFocusMode}
+          editorExpanded={editorExpanded}
+          onToggleEditor={toggleEditor}
+          diaryRevision={diaryRevision}
+        >
+          {content}
+        </DesktopWorkspace>
+      </MotionConfig>
+    );
+  }
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className={`app-layout${writing ? ' app-layout--writing' : ''}`}>
+        {writing && <AuroraBackdrop />}
+        <header className="app-header">
+          <div className="brand">
+            <BrandMark size={24} />
+            <strong>Pensieve</strong>
+            <span className="sub">思考与个人数据</span>
+          </div>
+          <nav className="top-tabs" aria-label="主导航">
+            {WEB_NAV_ITEMS.map((item) => {
+              const active = item.to === '/write' ? writing : location.pathname === item.to;
+              return (
+                <NavLink key={item.to} to={item.to} className={active ? 'active' : undefined}>
+                  {active ? (
+                    <motion.span
+                      layoutId="web-nav-pill"
+                      className="top-tabs-pill"
+                      transition={PILL_SPRING}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span className="top-tabs-text">{item.label}</span>
+                </NavLink>
+              );
+            })}
+          </nav>
+          <div className="header-actions">
+            <ThemeButton theme={theme} onCycle={cycle} />
+          </div>
+        </header>
+        <main className="shell-main">
+          {content}
+        </main>
+      </div>
+    </MotionConfig>
+  );
+}

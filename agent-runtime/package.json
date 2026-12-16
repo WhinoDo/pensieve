@@ -1,0 +1,10 @@
+{
+  "name": "pensieve-agent-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": { "test": "node --test runtime.test.mjs" },
+  "dependencies": { "@earendil-works/pi-agent-core": "0.87.1", "@earendil-works/pi-ai": "0.87.1" }
+}

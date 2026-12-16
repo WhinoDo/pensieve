@@ -1,0 +1,273 @@
+"""Build desktop resources and optionally package them on the target OS/CPU."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DESKTOP = ROOT / "clients" / "desktop"
+
+
+def validate_target(target_platform: str | None, target_arch: str | None) -> tuple[str, str]:
+    host_arch = {"x86_64": "x64", "amd64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(
+        platform.machine().lower()
+    )
+    if sys.platform not in {"darwin", "win32"} or host_arch is None or struct.calcsize("P") != 8:
+        raise ValueError("Desktop builds require macOS or Windows with x64 or arm64 Python.")
+    target_platform = target_platform or sys.platform
+    target_arch = target_arch or host_arch
+    if (target_platform, target_arch) != (sys.platform, host_arch):
+        raise ValueError("Build on the target OS with matching Python and Node architecture; cross-compiling is unsupported.")
+    return target_platform, target_arch
+
+
+def directory(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise ValueError(f"Expected a regular build directory: {path}")
+
+
+def tree_hash(path: Path, boundary: Path, *, source: bool = False) -> str:
+    """Hash names, contents and permissions, without following external symlinks."""
+    digest = hashlib.sha256()
+    entries = [path, *sorted(path.rglob("*"))] if path.is_dir() and not path.is_symlink() else [path]
+    for entry in entries:
+        relative = entry.relative_to(path) if entry != path else Path(".")
+        if source and ("__pycache__" in relative.parts or entry.suffix in {".pyc", ".pyo"} or entry.name == ".DS_Store"):
+            continue
+        digest.update(str(relative).replace("\\", "/").encode())
+        digest.update(b"\0")
+        if entry.is_symlink():
+            if source:
+                raise ValueError(f"Build source must not be a symlink: {entry}")
+            resolved = entry.resolve(strict=True)
+            if not resolved.is_relative_to(boundary.resolve()):
+                raise ValueError(f"Build input or resource symlink escapes its directory: {entry}")
+            digest.update(b"link\0" + os.readlink(entry).encode())
+        elif entry.is_file():
+            digest.update(f"file\0{entry.stat().st_mode & 0o777}\0".encode())
+            with entry.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        elif entry.is_dir():
+            digest.update(b"directory")
+        else:
+            raise ValueError(f"Missing or unsupported build input: {entry}")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch: str) -> dict[str, str]:
+    tools = {
+        "platform": target_platform, "arch": target_arch, "os": platform.platform(),
+        "node": subprocess.check_output([node, "--version"], text=True).strip(),
+        "npm": subprocess.check_output([npm, "--version"], text=True).strip(),
+        # Store only a digest, never environment values (which may include registry credentials).
+        "environment": {name: value for name, value in os.environ.items()
+                        if name.startswith(("VITE_", "npm_config_", "NPM_CONFIG_"))
+                        or name in {"NODE_ENV", "NODE_OPTIONS", "PENSIEVE_MOUNT", "PENSIEVE_API_TARGET"}},
+    }
+    python = {
+        "platform": target_platform, "arch": target_arch, "os": platform.platform(),
+        "python": sys.version, "executable": str(Path(sys.executable).resolve()),
+        "packages": sorted((dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions()),
+        "environment": {name: os.environ.get(name) for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE")},
+    }
+    frontend = ROOT / "frontend"
+    inputs = {
+        "frontend": ([frontend / name for name in ("src", "public", "scripts", "index.html")]
+                     + [path for path in sorted(frontend.iterdir())
+                        if path.is_file() and (path.suffix in {".json", ".ts"} or path.name.startswith(".env") or path.name == ".npmrc")], tools),
+        "backend": ([ROOT / "server", ROOT / "requirements.txt", ROOT / "tools" / "desktop_entry.py",
+                     DESKTOP / "requirements-build.txt"], python),
+        "agent-runtime": ([ROOT / "agent-runtime" / name for name in ("runtime.mjs", "package.json", "package-lock.json")]
+                          + [DESKTOP / "package-lock.json"], tools),
+        "seed": ([ROOT / "seed" / name for name in ("demo_cases.json", "life_cases.json")], {}),
+    }
+    result = {}
+    for name, (paths, environment) in inputs.items():
+        paths.append(ROOT / "tools" / "build_desktop.py")
+        data = {"inputs": {str(path.relative_to(ROOT)): tree_hash(path, ROOT, source=True) for path in paths},
+                "tools": environment}
+        result[name] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return result
+
+
+def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
+    target = staged / name
+    if name == "frontend":
+        subprocess.run([npm, "ci"], cwd=ROOT / "frontend", check=True)
+        subprocess.run([npm, "run", "build"], cwd=ROOT / "frontend", check=True)
+        shutil.copytree(ROOT / "frontend" / "dist", target, symlinks=True)
+    elif name == "backend":
+        subprocess.run([
+            sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
+            "--name", "pensieve-backend", "--paths", str(ROOT),
+            "--collect-submodules", "uvicorn", "--exclude-module", "pytest",
+            "--distpath", str(work / "dist"), "--workpath", str(work / "pyinstaller"),
+            "--specpath", str(work), str(ROOT / "tools" / "desktop_entry.py"),
+        ], cwd=ROOT, check=True)
+        shutil.copytree(work / "dist" / "pensieve-backend", target, symlinks=True)
+    else:
+        target.mkdir()
+        # Only explicit public fixtures and runtime source enter the bundle, never data or .env.
+        files = ("demo_cases.json", "life_cases.json") if name == "seed" else ("runtime.mjs", "package.json", "package-lock.json")
+        for filename in files:
+            shutil.copy2(ROOT / name / filename, target / filename)
+        if name == "agent-runtime":
+            subprocess.run([npm, "ci", "--omit=dev"], cwd=target, check=True)
+
+
+def build_resources(npm: str, node: str, target_platform: str, target_arch: str) -> None:
+    work, resources = DESKTOP / ".build", DESKTOP / "resources"
+    directory(work)
+    directory(resources)
+    work.mkdir(exist_ok=True)
+    fingerprints = resource_fingerprints(npm, node, target_platform, target_arch)
+    try:
+        manifest = json.loads((resources / ".build-manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            manifest = {}
+    except (OSError, ValueError):
+        manifest = {}
+    reusable = set()
+    for name, fingerprint in fingerprints.items():
+        cached = manifest.get(name)
+        if isinstance(cached, dict) and cached.get("input") == fingerprint:
+            try:
+                directory(resources / name)
+                if cached.get("output") == tree_hash(resources / name, resources / name):
+                    reusable.add(name)
+            except (OSError, ValueError):
+                pass
+    if len(reusable) != len(fingerprints):
+        with tempfile.TemporaryDirectory(prefix="resources-", dir=work) as temporary:
+            temporary = Path(temporary)
+            staged = temporary / "resources"
+            staged.mkdir()
+            updated = {}
+            for name, fingerprint in fingerprints.items():
+                if name in reusable:
+                    shutil.copytree(resources / name, staged / name, symlinks=True)
+                else:
+                    print(f"Building desktop resource: {name}", flush=True)
+                    build_resource(name, staged, temporary, npm)
+                updated[name] = {"input": fingerprint, "output": tree_hash(staged / name, staged / name)}
+            if resource_fingerprints(npm, node, target_platform, target_arch) != fingerprints:
+                raise ValueError("Build inputs changed during compilation; retry after edits finish.")
+            (staged / ".build-manifest.json").write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            previous = work / "previous-resources"
+            if previous.exists() or previous.is_symlink():
+                raise ValueError(f"Previous build recovery directory already exists: {previous}")
+            if resources.exists():
+                resources.rename(previous)
+            try:
+                staged.rename(resources)
+            except OSError:
+                if previous.exists():
+                    try:
+                        previous.rename(resources)
+                    except OSError as exc:
+                        raise OSError(f"Previous resources preserved for recovery: {previous}") from exc
+                raise
+            if previous.exists():
+                shutil.rmtree(previous)
+    print(f"Desktop resources ready: {resources} (reused: {', '.join(sorted(reusable)) or 'none'})", flush=True)
+
+
+def prune_installers(release: Path, current_version: str) -> list[str]:
+    """Keep the current and newest other version; never recurse into apps or backups."""
+    directory(release)
+    if not re.fullmatch(r"\d+\.\d+\.\d+", current_version):
+        return []
+    pattern = re.compile(r"Pensieve-(?:(\d+\.\d+\.\d+)-(?:arm64|x64)\.(?:dmg|zip)"
+                         r"|Setup-(\d+\.\d+\.\d+)-(?:arm64|x64)\.exe)(?:\.blockmap)?")
+    artifacts: dict[str, list[Path]] = {}
+    for path in release.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match and path.is_file() and not path.is_symlink():
+            artifacts.setdefault(match[1] or match[2], []).append(path)
+    if not any(path.suffix != ".blockmap" for path in artifacts.get(current_version, [])):
+        return []
+    keep = {current_version}
+    other = sorted((version for version in artifacts if version != current_version),
+                   key=lambda version: tuple(map(int, version.split("."))), reverse=True)
+    keep.update(other[:1])
+    removed = []
+    for version, paths in artifacts.items():
+        if version not in keep:
+            for path in paths:
+                path.unlink()
+                removed.append(path.name)
+    return removed
+
+
+def verify_package(target_platform: str, target_arch: str) -> None:
+    suffix = "" if target_arch == "x64" else f"-{target_arch}"
+    if target_platform == "darwin":
+        app = DESKTOP / "release" / f"mac{suffix}" / "Pensieve.app" / "Contents"
+        executable = app / "MacOS" / "Pensieve"
+        resources = app / "Resources"
+    else:
+        app = DESKTOP / "release" / f"win{suffix}-unpacked"
+        executable = app / "Pensieve.exe"
+        resources = app / "resources"
+    env = {name: os.environ[name] for name in (
+        "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR",
+    ) if name in os.environ}
+    env.update(ELECTRON_RUN_AS_NODE="1", PENSIEVE_RUNTIME_UNDER_TEST=(resources / "agent-runtime" / "runtime.mjs").as_uri())
+    # Exercise the shipped dependencies with the shipped Node runtime, using only a local mock provider.
+    subprocess.run([str(executable), "--test", str(ROOT / "agent-runtime" / "runtime.test.mjs")],
+                   cwd=app, env=env, check=True, timeout=180)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("darwin", "win32"), help="Defaults to the current OS")
+    parser.add_argument("--arch", choices=("x64", "arm64"), help="Defaults to the current Python architecture")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--pack", action="store_true", help="Also build an unpacked Electron application")
+    action.add_argument("--dist", action="store_true", help="Also build DMG/ZIP or NSIS installers")
+    args = parser.parse_args()
+    try:
+        target_platform, target_arch = validate_target(args.platform, args.arch)
+    except ValueError as exc:
+        parser.error(str(exc))
+    npm, node = shutil.which("npm"), shutil.which("node")
+    if not npm or not node:
+        parser.error("Install Node.js 22.19+ and npm before building.")
+    node_arch = subprocess.check_output([node, "-p", "process.arch"], text=True).strip()
+    if node_arch != target_arch:
+        parser.error(f"Node architecture {node_arch} does not match Python architecture {target_arch}.")
+    try:
+        build_resources(npm, node, target_platform, target_arch)
+        if args.pack or args.dist:
+            command = [node, str(DESKTOP / "node_modules" / "electron-builder" / "cli.js")]
+            command += ["--mac" if target_platform == "darwin" else "--win", f"--{target_arch}", "--publish", "never"]
+            if args.pack:
+                command.append("--dir")
+            subprocess.run(command, cwd=DESKTOP, check=True)
+            verify_package(target_platform, target_arch)
+            if args.dist:
+                version = json.loads((DESKTOP / "package.json").read_text(encoding="utf-8"))["version"]
+                removed = prune_installers(DESKTOP / "release", version)
+                if removed:
+                    print(f"Removed {len(removed)} old installer files; kept two versions.", flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Desktop build failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

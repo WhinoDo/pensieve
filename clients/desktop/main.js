@@ -1,0 +1,431 @@
+'use strict';
+
+const { app, BrowserWindow, Menu, shell, session, ipcMain, protocol, dialog, screen, safeStorage } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { normalizeServerUrl, sameAppURL } = require('./policy');
+const { startLocalService, proxyLocalRequest } = require('./local-service');
+const { validateModelConfig, loadModelConfig, saveModelConfig, testModelConnection } = require('./model-settings');
+const { restoreWindowBounds, normalizeLastDiaryPath } = require('./workspace-state');
+
+const SMOKE = process.env.PENSIEVE_SMOKE === '1';
+const LOCAL_URL = 'pensieve://app/';
+const SETUP_FILE = path.join(__dirname, 'first-run.html');
+const SETUP_URL = pathToFileURL(SETUP_FILE).href;
+const MODEL_FILE = path.join(__dirname, 'model-settings.html');
+const MODEL_URL = pathToFileURL(MODEL_FILE).href;
+if (process.env.PENSIEVE_USER_DATA) app.setPath('userData', path.resolve(process.env.PENSIEVE_USER_DATA));
+protocol.registerSchemesAsPrivileged([{ scheme: 'pensieve', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
+
+let mainWindow;
+let setupWindow;
+let modelWindow;
+let localService;
+let localStarting;
+let activeURL;
+let quitting = false;
+let relaunchRequested = false;
+let connecting = false;
+let starting = false;
+let modelBusy = false;
+let workspaceState = {};
+let stateTimer;
+const localWindows = new WeakSet();
+
+function modelConfigPath() { return path.join(app.getPath('userData'), 'model-config.json'); }
+function workspaceStatePath() { return path.join(app.getPath('userData'), 'desktop-state.json'); }
+
+function saveWorkspaceState(immediate = false) {
+  clearTimeout(stateTimer);
+  const write = () => {
+    try {
+      const file = workspaceStatePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(workspaceState), { mode: 0o600 });
+      fs.renameSync(`${file}.tmp`, file);
+    } catch { /* Layout preferences must not prevent writing or quitting. */ }
+  };
+  if (immediate) write(); else stateTimer = setTimeout(write, 300);
+}
+
+function rememberWindow(win) {
+  if (win !== mainWindow || win.isDestroyed() || win.isMinimized()) return;
+  workspaceState.bounds = win.getNormalBounds();
+  workspaceState.maximized = win.isMaximized();
+  saveWorkspaceState();
+}
+
+function rememberDiary(raw) {
+  try {
+    const url = new URL(raw);
+    if (!sameAppURL(raw, LOCAL_URL) || url.pathname !== '/write') return;
+    const date = url.searchParams.get('date') || new Date().toLocaleDateString('sv-SE');
+    const location = normalizeLastDiaryPath(`write?date=${date}`);
+    if (location) { workspaceState.lastDiary = location; saveWorkspaceState(); }
+  } catch { /* Only bundled dated diary locations are persisted. */ }
+}
+
+function trustedWindow(event, win, url) {
+  return win && !win.isDestroyed() && event.sender === win.webContents &&
+    event.senderFrame === event.sender.mainFrame && event.senderFrame.url.split('?')[0] === url;
+}
+
+function createModelWindow() {
+  if (modelWindow && !modelWindow.isDestroyed()) { modelWindow.focus(); return; }
+  modelWindow = new BrowserWindow({
+    width: 560, height: 760, minWidth: 500, minHeight: 680, title: 'Pensieve · 模型设置',
+    ...(mainWindow && !mainWindow.isDestroyed() ? { parent: mainWindow, modal: true } : {}),
+    backgroundColor: workspaceState.theme === 'dark' ? '#282b29' : '#f4f4f3',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  modelWindow.setMenuBarVisibility(false);
+  modelWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  modelWindow.webContents.on('will-navigate', event => event.preventDefault());
+  modelWindow.on('closed', () => { modelWindow = null; });
+  void modelWindow.loadFile(MODEL_FILE, { query: { theme: workspaceState.theme === 'dark' ? 'dark' : 'light' } });
+}
+
+function configPath() {
+  return process.env.PENSIEVE_CONFIG_PATH || path.join(app.getPath('userData'), 'pensieve-config.json');
+}
+
+function loadConfig() {
+  try {
+    const value = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
+    return { mode: value.mode === 'local' ? 'local' : value.serverUrl ? 'remote' : 'local', serverUrl: value.serverUrl ? normalizeServerUrl(value.serverUrl) : '' };
+  } catch { return { mode: 'local', serverUrl: '' }; }
+}
+
+function saveConfig(config) {
+  const file = configPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(config, null, 2), { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+function denyPermissions(ses) {
+  ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+}
+
+async function openExternal(raw) {
+  try {
+    const url = new URL(raw);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) await shell.openExternal(url.href);
+  } catch { /* 非网页链接和系统拒绝均不再导航。 */ }
+}
+
+function restrictNavigation(win, base) {
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (sameAppURL(url, base)) void win.loadURL(url).catch(() => {});
+    else void openExternal(url);
+    return { action: 'deny' };
+  });
+  for (const eventName of ['will-navigate', 'will-redirect']) {
+    win.webContents.on(eventName, (event, url) => {
+      if (sameAppURL(url, base)) return;
+      event.preventDefault();
+      void openExternal(url);
+    });
+  }
+  win.webContents.on('will-attach-webview', event => event.preventDefault());
+}
+
+function createSetupWindow(error = '') {
+  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.focus(); return; }
+  setupWindow = new BrowserWindow({
+    width: 520, height: 610, minWidth: 440, minHeight: 540,
+    title: 'Pensieve · 数据位置', backgroundColor: '#f5f7fa',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  setupWindow.setMenuBarVisibility(false);
+  setupWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  setupWindow.webContents.on('will-navigate', event => event.preventDefault());
+  setupWindow.on('closed', () => { setupWindow = null; });
+  void setupWindow.loadFile(SETUP_FILE, { query: { error } });
+}
+
+async function getLocalService() {
+  if (localService) return localService;
+  if (!localStarting) {
+    localStarting = (async () => {
+      let modelEnv;
+      try {
+        const config = await loadModelConfig(modelConfigPath(), safeStorage);
+        modelEnv = {
+          PENSIEVE_LLM_BASE_URL: config.baseUrl,
+          PENSIEVE_LLM_API_KEY: config.apiKey,
+          PENSIEVE_LLM_MODEL: config.model,
+          ...(config.decisionBaseUrl
+            ? { PENSIEVE_DECISION_BASE_URL: config.decisionBaseUrl, PENSIEVE_DECISION_MODEL: config.decisionModel || 'Qwen/Qwen3-0.6B' }
+            : {}),
+          ...(config.deepBaseUrl
+            ? {
+                PENSIEVE_DEEP_LLM_BASE_URL: config.deepBaseUrl,
+                PENSIEVE_DEEP_LLM_MODEL: config.deepModel,
+                PENSIEVE_DEEP_LLM_API_KEY: config.deepApiKey,
+              }
+            : {}),
+        };
+      } catch {
+        // A locked credential store must leave local writing available.
+        modelEnv = { PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '', LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '' };
+      }
+      return startLocalService({ app, modelEnv, onExit: () => {
+        localService = null;
+        if (!quitting) dialog.showErrorBox('本地服务已停止', '本地草稿仍保存在此设备。请退出并重新打开应用。');
+      } });
+    })().then(service => { localService = service; return service; }).finally(() => { localStarting = null; });
+  }
+  return localStarting;
+}
+
+function closeWorkspace(win) {
+  if (!win || win.isDestroyed()) return Promise.resolve(true);
+  const contents = win.webContents;
+  return new Promise(resolve => {
+    const finish = closed => {
+      win.removeListener('closed', onClosed);
+      contents.removeListener('will-prevent-unload', onPreventUnload);
+      resolve(closed);
+    };
+    const onClosed = () => finish(true);
+    // The confirmation handler was registered first and has already made its decision.
+    const onPreventUnload = event => { if (!event.defaultPrevented) finish(false); };
+    win.once('closed', onClosed);
+    contents.on('will-prevent-unload', onPreventUnload);
+    win.close();
+  });
+}
+
+async function createMainWindow(url, commit = () => {}) {
+  const local = url === LOCAL_URL;
+  if (local) await getLocalService();
+  const previous = mainWindow;
+  const bounds = restoreWindowBounds(workspaceState.bounds, screen.getAllDisplays());
+  const maximized = workspaceState.maximized === true;
+  const dark = workspaceState.theme === 'dark';
+  const win = new BrowserWindow({
+    ...bounds, minWidth: Math.min(620, bounds.width), minHeight: Math.min(480, bounds.height), show: false,
+    title: local ? 'Pensieve · 本机数据' : 'Pensieve · 服务器数据', backgroundColor: local ? (dark ? '#282b29' : '#f4f4f3') : '#f5f7fa',
+    // Only the bundled workspace reserves space for native window controls.
+    ...(local && process.platform === 'darwin' ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 14, y: 15 } } : {}),
+    ...(local && process.platform === 'win32' ? { titleBarStyle: 'hidden', titleBarOverlay: { height: 44, color: dark ? '#282b29' : '#f4f4f3', symbolColor: dark ? '#e4e6e3' : '#303432' } } : {}),
+    autoHideMenuBar: process.platform === 'win32',
+    webPreferences: { partition: local ? 'persist:pensieve-local' : 'persist:pensieve', contextIsolation: true, nodeIntegration: false, sandbox: true,
+      ...(local ? { preload: path.join(__dirname, 'workspace-preload.js') } : {}) },
+  });
+  if (local) localWindows.add(win);
+  restrictNavigation(win, url);
+  win.webContents.on('will-prevent-unload', event => {
+    const leave = dialog.showMessageBoxSync(win, {
+      type: 'question', title: '离开 Pensieve？', message: '尚有未确认的内容，离开后将丢失。',
+      buttons: ['继续留在应用', '放弃未确认内容并离开'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (leave === 1) event.preventDefault();
+    else relaunchRequested = false;
+  });
+  win.on('page-title-updated', event => event.preventDefault());
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
+  try {
+    const lastDiary = local && normalizeLastDiaryPath(workspaceState.lastDiary);
+    await win.loadURL(lastDiary ? new URL(lastDiary, LOCAL_URL).href : url);
+    if (!await closeWorkspace(previous)) throw new Error('已取消切换，未确认内容仍保留在当前窗口。');
+    commit();
+    mainWindow = win;
+    activeURL = url;
+    if (local) rememberDiary(win.webContents.getURL());
+    if (maximized) win.maximize();
+    win.show();
+    rememberWindow(win);
+    if (setupWindow && !setupWindow.isDestroyed()) setupWindow.close();
+    for (const event of ['resize', 'move', 'maximize', 'unmaximize']) win.on(event, () => rememberWindow(win));
+    win.on('close', () => { rememberWindow(win); saveWorkspaceState(true); });
+    if (local) {
+      win.webContents.on('did-navigate', (_event, location) => rememberDiary(location));
+      win.webContents.on('did-navigate-in-page', (_event, location, isMainFrame) => {
+        if (isMainFrame) rememberDiary(location);
+      });
+    }
+    win.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+      if (isMainFrame && code !== -3 && !quitting) createSetupWindow('页面加载失败，请检查连接或切换到本机数据。');
+    });
+    if (SMOKE) {
+      const ok = await win.webContents.executeJavaScript("fetch(new URL('api/health', location.href)).then(r => r.ok)");
+      if (!ok) throw new Error('API smoke failed');
+      console.log(`PENSIEVE_SMOKE_OK ${url}`);
+      app.quit();
+    }
+  } catch (error) {
+    win.destroy();
+    throw error;
+  }
+}
+
+async function checkHealth(serverUrl) {
+  const response = await fetch(new URL('api/health', serverUrl), { signal: AbortSignal.timeout(8000), redirect: 'error' });
+  if (!response.ok || (await response.json()).ok !== true) throw new Error('无法连接 Pensieve 服务器，请检查地址与网络');
+}
+
+function buildMenu() {
+  const navigate = route => {
+    if (!mainWindow || mainWindow.isDestroyed() || !activeURL) return;
+    if (activeURL === LOCAL_URL) command(`navigate:${route}`);
+    else void mainWindow.loadURL(new URL(route, activeURL).href).catch(() => createSetupWindow('页面加载失败，请检查连接。'));
+  };
+  const command = value => {
+    if (mainWindow && !mainWindow.isDestroyed() && activeURL === LOCAL_URL) mainWindow.webContents.send('pensieve:command', value);
+  };
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
+    { label: '文件', submenu: [
+      { label: '思考图谱', accelerator: 'CmdOrCtrl+1', click: () => navigate('write') },
+      { label: '答题', accelerator: 'CmdOrCtrl+2', click: () => navigate('answer') },
+      { label: '备份与数据管理', accelerator: 'CmdOrCtrl+3', click: () => navigate('more') },
+      { label: '资料收件箱与导入', accelerator: 'CmdOrCtrl+4', click: () => navigate('inbox') },
+      { label: '搜索日记…', accelerator: 'CmdOrCtrl+K', click: () => command('search') },
+      { label: '切换专注模式', accelerator: 'CmdOrCtrl+Shift+F', click: () => command('focus') },
+      { type: 'separator' },
+      { label: '模型设置…', accelerator: 'CmdOrCtrl+,', click: createModelWindow },
+      { label: '选择本机或服务器…', accelerator: 'CmdOrCtrl+U', click: () => createSetupWindow() },
+      { label: '打开本机数据文件夹', click: async () => {
+        const folder = path.join(app.getPath('userData'), 'local');
+        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        const error = await shell.openPath(folder);
+        if (error) dialog.showErrorBox('无法打开数据文件夹', error);
+      } },
+      ...(process.platform === 'darwin' ? [] : [{ role: 'quit' }]),
+    ] },
+    { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
+  ]));
+}
+
+function trustedSetup(event) {
+  return trustedWindow(event, setupWindow, SETUP_URL);
+}
+
+ipcMain.on('pensieve:theme', (event, theme) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || !localWindows.has(win) ||
+      event.senderFrame !== event.sender.mainFrame || !sameAppURL(event.senderFrame.url, LOCAL_URL) || !['light', 'dark'].includes(theme)) return;
+  workspaceState.theme = theme;
+  saveWorkspaceState();
+  if (process.platform === 'win32') win.setTitleBarOverlay({
+    height: 44, color: theme === 'dark' ? '#282b29' : '#f4f4f3', symbolColor: theme === 'dark' ? '#e4e6e3' : '#303432',
+  });
+});
+
+ipcMain.handle('pensieve:get-model-config', async event => {
+  if (!trustedWindow(event, modelWindow, MODEL_URL)) return { ok: false, error: '设置请求来源不受信任' };
+  try {
+    const config = await loadModelConfig(modelConfigPath(), safeStorage);
+    return {
+      ok: true,
+      baseUrl: config.baseUrl,
+      model: config.model,
+      hasKey: !!config.apiKey,
+      ...(config.decisionBaseUrl
+        ? { decisionBaseUrl: config.decisionBaseUrl, decisionModel: config.decisionModel || 'Qwen/Qwen3-0.6B' }
+        : {}),
+      ...(config.deepBaseUrl
+        ? { deepBaseUrl: config.deepBaseUrl, deepModel: config.deepModel, hasDeepKey: !!config.deepApiKey }
+        : {}),
+      source: config.source,
+    };
+  } catch (error) { return { ok: false, error: error.message }; }
+});
+for (const action of ['save', 'test', 'clear']) ipcMain.handle(`pensieve:${action}-model-config`, async (event, value) => {
+  if (!trustedWindow(event, modelWindow, MODEL_URL)) return { ok: false, error: '设置请求来源不受信任' };
+  if (modelBusy) return { ok: false, error: '模型设置操作正在进行，请稍候' };
+  modelBusy = true;
+  try {
+    if (action === 'clear') await fs.promises.rm(modelConfigPath(), { force: true });
+    else {
+      let previous = {};
+      try { previous = await loadModelConfig(modelConfigPath(), safeStorage); } catch { /* A newly entered key can replace an unreadable one. */ }
+      const config = validateModelConfig(value, previous);
+      if (action === 'save') await saveModelConfig(modelConfigPath(), config, safeStorage);
+      else await testModelConnection(config);
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.code ? '设置未能保存，请检查本机数据目录的访问权限' : error.message };
+  } finally { modelBusy = false; }
+});
+ipcMain.handle('pensieve:restart', event => {
+  if (!trustedWindow(event, modelWindow, MODEL_URL) || modelBusy) return;
+  relaunchRequested = true;
+  app.quit();
+});
+
+ipcMain.handle('pensieve:get-config', event => trustedSetup(event) ? loadConfig() : {});
+ipcMain.handle('pensieve:connect', async (event, selection) => {
+  if (!trustedSetup(event)) return { ok: false, error: '连接请求来源不受信任' };
+  if (connecting) return { ok: false, error: '正在打开，请稍候' };
+  connecting = true;
+  try {
+    if (!selection || !['local', 'remote'].includes(selection.mode)) throw new Error('请选择数据位置');
+    const config = loadConfig();
+    config.mode = selection.mode;
+    if (selection.mode === 'remote') {
+      config.serverUrl = normalizeServerUrl(selection.serverUrl);
+      await checkHealth(config.serverUrl);
+    }
+    await createMainWindow(config.mode === 'local' ? LOCAL_URL : config.serverUrl, () => saveConfig(config));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.message.startsWith('ERR_') ? '连接失败，请检查地址与网络后重试' : error.message };
+  } finally { connecting = false; }
+});
+
+async function start() {
+  if (starting) return;
+  starting = true;
+  try {
+    const config = loadConfig();
+    const url = process.env.PENSIEVE_SERVER_URL ? normalizeServerUrl(process.env.PENSIEVE_SERVER_URL) : config.mode === 'remote' ? config.serverUrl : LOCAL_URL;
+    await createMainWindow(url);
+  } catch (error) {
+    if (SMOKE) { console.error(`PENSIEVE_SMOKE_FAIL ${error.message}`); process.exitCode = 1; app.quit(); }
+    else createSetupWindow('启动失败，请重试本机数据，或检查服务器地址。');
+  } finally { starting = false; }
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => {
+    const win = mainWindow || setupWindow;
+    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  });
+  app.whenReady().then(() => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(workspaceStatePath(), 'utf8'));
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) workspaceState = saved;
+    } catch { /* New or damaged layout preferences use visible defaults. */ }
+    for (const partition of ['persist:pensieve', 'persist:pensieve-local']) denyPermissions(session.fromPartition(partition));
+    denyPermissions(session.defaultSession);
+    session.fromPartition('persist:pensieve-local').protocol.handle('pensieve', async request => {
+      if (!localService) return new Response('本地服务未启动', { status: 503 });
+      return proxyLocalRequest(request, localService);
+    });
+    buildMenu();
+    return start();
+  }).catch(error => { dialog.showErrorBox('无法启动 Pensieve', error.message); app.quit(); });
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !starting && !connecting) app.quit(); });
+  app.on('activate', () => { if (!quitting && BrowserWindow.getAllWindows().length === 0) void start(); });
+  app.on('before-quit', () => saveWorkspaceState(true));
+  app.on('will-quit', event => {
+    if (!localService && !localStarting) {
+      if (relaunchRequested) { relaunchRequested = false; app.relaunch(); }
+      return;
+    }
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    void (async () => {
+      try { const service = localService || await localStarting; if (service) await service.stop(); }
+      finally { localService = null; localStarting = null; app.quit(); }
+    })();
+  });
+}

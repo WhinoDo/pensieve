@@ -1,0 +1,220 @@
+{
+  "datasets": {
+    "D1": {
+      "files": {
+        "cases.jsonl": {
+          "bytes": 89708,
+          "sha256": "f74f8fb790772e0c0ae519c5bd141240fe07a5d5f585f82775017c8258498649"
+        },
+        "diaries.jsonl": {
+          "bytes": 188010,
+          "sha256": "c48cbd257fc1956d2ac3c6eb63dbcb29068078e002deb959539058cda5febc24"
+        }
+      },
+      "kind": "dataset",
+      "package_sha256": "7828700a394e42c8c37b33cd71d69823288b0218994727e0a67667f1213d78bf",
+      "params": {
+        "cases": 300,
+        "date_start": "2024-01-01",
+        "diaries": 100,
+        "diary_code_points": 1000
+      },
+      "purpose": "普通 CI 默认档：编辑器、案例列表、证据边界的快速回归",
+      "seed": 20261015,
+      "totals": {
+        "case_quote_code_points": 33829,
+        "case_quote_utf16_units": 34116,
+        "cases": 300,
+        "combining_evidence_cases": 53,
+        "diaries": 100,
+        "diary_code_points": 100000,
+        "diary_utf16_units": 100899,
+        "end_boundary_cases": 30,
+        "long_evidence_cases": 10,
+        "newline_evidence_cases": 172,
+        "start_boundary_cases": 5,
+        "surrogate_evidence_cases": 70
+      }
+    },
+    "D2": {
+      "files": {
+        "cases.jsonl": {
+          "bytes": 9013089,
+          "sha256": "8b1cebd05e44410e5e65c57ad64679cd7b289d18c389237cae13baa434139aab"
+        },
+        "diaries.jsonl": {
+          "bytes": 13117012,
+          "sha256": "159e874199b9638b16178deade6df617279c5fe65674299bf44bd409e587a985"
+        }
+      },
+      "kind": "dataset",
+      "package_sha256": "1aa0998d7ef295a7cdd6249dd1f607b7e6ea7d40dca31b88e831cac078b4da7c",
+      "params": {
+        "cases": 30000,
+        "date_start": "2016-08-01",
+        "diaries": 3650,
+        "diary_code_points": 2000
+      },
+      "purpose": "中端真机主验收数据：分页、缓存、稳态内存",
+      "seed": 20261016,
+      "totals": {
+        "case_quote_code_points": 3430989,
+        "case_quote_utf16_units": 3455563,
+        "cases": 30000,
+        "combining_evidence_cases": 6045,
+        "diaries": 3650,
+        "diary_code_points": 7300000,
+        "diary_utf16_units": 7357125,
+        "end_boundary_cases": 1616,
+        "long_evidence_cases": 1043,
+        "newline_evidence_cases": 15791,
+        "start_boundary_cases": 329,
+        "surrogate_evidence_cases": 6366
+      }
+    },
+    "D3": {
+      "files": {
+        "cases.jsonl": {
+          "bytes": 30043895,
+          "sha256": "c94948ce8f5063c416d437b3cc7f1828362e306eea9efa0bf988055bd20234c4"
+        },
+        "diaries.jsonl": {
+          "bytes": 35860642,
+          "sha256": "5c87d4b29001bb173a9e50af80d564e795573bd90002e01fb4741032c1c29995"
+        }
+      },
+      "kind": "dataset",
+      "package_sha256": "ac00264c00daec9c6430c0fdf6886ef45e568f3f91a3480b147a9b24e0f95edf",
+      "params": {
+        "cases": 100000,
+        "date_start": "1996-01-01",
+        "diaries": 10000,
+        "diary_code_points": 2000
+      },
+      "purpose": "按需生成：分页、同步与迁移压力",
+      "seed": 20261017,
+      "totals": {
+        "case_quote_code_points": 11434992,
+        "case_quote_utf16_units": 11516244,
+        "cases": 100000,
+        "combining_evidence_cases": 20264,
+        "diaries": 10000,
+        "diary_code_points": 20000000,
+        "diary_utf16_units": 20156535,
+        "end_boundary_cases": 5554,
+        "long_evidence_cases": 3417,
+        "newline_evidence_cases": 52451,
+        "start_boundary_cases": 1081,
+        "surrogate_evidence_cases": 21171
+      }
+    },
+    "E1": {
+      "files": {
+        "text.txt": {
+          "bytes": 2121,
+          "sha256": "111f4fb5adee1089de2b594ac3922caa1c72ded409e7c0d15ccb4c21f93f34d8"
+        }
+      },
+      "kind": "text",
+      "package_sha256": "89c904cb1adf7e1fc3b22df50fae45b484110f4c300f8d300980dd613614b208",
+      "params": {
+        "code_points": 1000
+      },
+      "purpose": "短正文输入延迟",
+      "seed": 20261021,
+      "server_submittable": true,
+      "totals": {
+        "code_points": 1000,
+        "combining_marks": 2,
+        "newlines": 7,
+        "surrogate_pairs": 17,
+        "utf16_units": 1017
+      }
+    },
+    "E2": {
+      "files": {
+        "text.txt": {
+          "bytes": 16963,
+          "sha256": "5fdc0bb4fdd0486de78416b37f971bf5829cfb9915f756bc7de2aac6e06938f5"
+        }
+      },
+      "kind": "text",
+      "package_sha256": "509f10314cd69616dcb34bd17e15d49d5469e1747e6dd4934413a9dec7083fc9",
+      "params": {
+        "code_points": 10000
+      },
+      "purpose": "中正文输入延迟",
+      "seed": 20261022,
+      "server_submittable": true,
+      "totals": {
+        "code_points": 10000,
+        "combining_marks": 18,
+        "newlines": 55,
+        "surrogate_pairs": 127,
+        "utf16_units": 10127
+      }
+    },
+    "E3": {
+      "files": {
+        "text.txt": {
+          "bytes": 82540,
+          "sha256": "deb0927d9d839454b329f7e983fe635caacfe08cc4ce2e89b4f290a8a122bb1d"
+        }
+      },
+      "kind": "text",
+      "package_sha256": "b7f0615819eb10ac1be2b1e98c7a633be68aa7cefbf20185737c62c409cf84f1",
+      "params": {
+        "code_points": 50000
+      },
+      "purpose": "业务上限正文（恰好 50000 code points，仅长度合规）",
+      "seed": 20261023,
+      "server_submittable": true,
+      "totals": {
+        "code_points": 50000,
+        "combining_marks": 63,
+        "newlines": 254,
+        "surrogate_pairs": 443,
+        "utf16_units": 50443
+      }
+    },
+    "E4": {
+      "files": {
+        "text.txt": {
+          "bytes": 172036,
+          "sha256": "269c7e08e55fda16612615a1e52ed48f516140d7d37d511a886e7bdf8196b619"
+        }
+      },
+      "kind": "text",
+      "package_sha256": "4c8d01504be4cd0439b6c9890be933559339ef050a41d978f8d09c707bd8fcf6",
+      "params": {
+        "code_points": 100000
+      },
+      "purpose": "超过业务上限：仅本地编辑/恢复/导出压力测试，禁止作为服务端成功 fixture",
+      "seed": 20261024,
+      "server_submittable": false,
+      "totals": {
+        "code_points": 100000,
+        "combining_marks": 140,
+        "newlines": 543,
+        "surrogate_pairs": 970,
+        "utf16_units": 100970
+      }
+    }
+  },
+  "generator": "tools/android/generate_fixtures.py",
+  "hash_algorithm": "sha256",
+  "long_evidence_min_code_points": 700,
+  "manifest_sha256": "b6409812648e6efaa3eff95a0dcb72b5e6503a959f8804ba88ee558ec6bed10c",
+  "max_server_code_points": 50000,
+  "notes": [
+    "所有内容均为生成器构造的合成文本，不含真实日记；生成器不读取 data/pensieve.db、.env、备份或导出数据。",
+    "package_sha256 = sha256(按文件名字典序拼接 name + NUL + 该文件 sha256 原始字节 + 换行)。",
+    "manifest_sha256 = sha256(datasets 的规范 JSON：ensure_ascii=False, sort_keys=True, separators=(',',':'))。",
+    "D 档 diaries.jsonl/cases.jsonl 是性能测试中间格式，字段不是业务 API 契约或导入格式。",
+    "E1–E3 的 server_submittable 仅表示长度不超过 50000 code points（长度合规），未经业务 API/导入适配验证，不是完整合法的业务 fixture。",
+    "E4 = 100000 code points 超过业务上限 50000，仅用于本地编辑/恢复/导出压力测试，不是可提交服务端的成功 fixture。",
+    "每个记录都带 synthetic=true；D2/D3 按需生成，普通 CI 只使用 D1。"
+  ],
+  "schema": "pensieve.android-fixtures/1",
+  "synthetic": true
+}

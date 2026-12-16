@@ -1,0 +1,1196 @@
+import './writing-scene.css';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { motion } from 'motion/react';
+import { isApiAvailable, isLocalDesktop } from '../../api/base';
+import { useTouchInput } from '../../hooks/useTouchInput';
+import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
+import { CheckpointTimeline } from '../thinking/CheckpointTimeline';
+import { NodeFocusBar } from '../thinking/NodeFocusBar';
+import { PersonalProfileDrawer } from '../thinking/PersonalProfileDrawer';
+import {
+  ReferenceReaderDrawer,
+  type ReferenceHighlightSpan,
+} from '../thinking/ReferenceReaderDrawer';
+import { SidecarReferencePopover } from '../thinking/SidecarReferencePopover';
+import {
+  ThinkingGraphPane,
+  type CollapsingNodePhantom,
+  type ViewportSafeInsets,
+} from '../thinking/ThinkingGraphPane';
+import { fetchKnowledgeDocuments, fetchPersonalProfile } from '../thinking/api';
+import { useThinkingSession } from '../thinking/useThinkingSession';
+import {
+  utf16OffsetToCodePoint,
+  verifyCodePointEvidence,
+  type Point2D,
+  type RagHintItem,
+  type ThinkingNode,
+} from '../thinking/types';
+import { FloatingEditorPod } from './FloatingEditorPod';
+import { JudgmentPanel } from './JudgmentPanel';
+import { writingDraftKey } from './storageKeys';
+import { ensureDiary, getTodayDiary, getJob, saveDiaryState, saveDraft, submitDiary, openEventStream, retryJob,
+  type ConflictError, type Draft, type AcceptedSpan } from './api';
+
+type LocalDraft = {
+  body: string;
+  baseBody: string;
+  version: number | null;
+  diaryId: string | null;
+  spans: AcceptedSpan[];
+  jobId: string | null;
+  mood?: string | null;
+  energy?: string | null;
+};
+
+const MOOD_OPTIONS = ['不错', '平静', '专注', '疲惫', '焦虑'] as const;
+const ENERGY_OPTIONS = ['高', '中', '低'] as const;
+type SaveState = 'loading' | 'dirty' | 'saving' | 'saved' | 'offline' | 'conflict' | 'error' | 'storage-error';
+type GhostFlightState = {
+  id: string;
+  label: string;
+  skeleton: string;
+  insertAt: number;
+  from: Point2D;
+  to: Point2D;
+};
+function localDate() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function readLocal(key: string): LocalDraft | null {
+  try { return JSON.parse(localStorage.getItem(key) ?? 'null') as LocalDraft | null; } catch { return null; }
+}
+
+/** 轻量离线镜像计算 <textarea> 指定字符偏移处的视口坐标（仅用于虚线盲点卡飞入终点定位）。 */
+function measureTextareaCaretPoint(el: HTMLTextAreaElement, offset: number): Point2D {
+  const rect = el.getBoundingClientRect();
+  const style = window.getComputedStyle(el);
+  const mirror = document.createElement('div');
+  mirror.style.position = 'fixed';
+  mirror.style.visibility = 'hidden';
+  mirror.style.pointerEvents = 'none';
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.wordWrap = 'break-word';
+  mirror.style.overflowWrap = 'break-word';
+  mirror.style.left = `${rect.left}px`;
+  mirror.style.top = `${rect.top}px`;
+  mirror.style.width = `${el.clientWidth}px`;
+  mirror.style.fontFamily = style.fontFamily;
+  mirror.style.fontSize = style.fontSize;
+  mirror.style.lineHeight = style.lineHeight;
+  mirror.style.letterSpacing = style.letterSpacing;
+  mirror.style.paddingTop = style.paddingTop;
+  mirror.style.paddingRight = style.paddingRight;
+  mirror.style.paddingBottom = style.paddingBottom;
+  mirror.style.paddingLeft = style.paddingLeft;
+  mirror.style.boxSizing = style.boxSizing;
+
+  const before = el.value.slice(0, Math.max(0, Math.min(el.value.length, offset)));
+  mirror.textContent = before;
+  const marker = document.createElement('span');
+  marker.textContent = '\u200b';
+  mirror.appendChild(marker);
+  document.body.appendChild(mirror);
+  const markerRect = marker.getBoundingClientRect();
+  document.body.removeChild(mirror);
+
+  const clampedY = Math.min(
+    rect.bottom - 24,
+    Math.max(rect.top + 8, markerRect.top - el.scrollTop),
+  );
+  const clampedX = Math.min(
+    rect.right - 120,
+    Math.max(rect.left + 8, markerRect.left),
+  );
+  return { x: clampedX, y: clampedY };
+}
+
+type WritePageProps = {
+  focusMode?: boolean;
+  editorExpanded?: boolean;
+  onToggleEditor?: () => void;
+  onSetEditorExpanded?: (open: boolean) => void;
+  onDiaryReady?: () => void;
+};
+
+export function WritePage({
+  focusMode = false,
+  editorExpanded = true,
+  onToggleEditor,
+  onSetEditorExpanded,
+  onDiaryReady,
+}: WritePageProps = {}) {
+  const [params] = useSearchParams();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date')! : localDate();
+  return (
+    <Editor
+      key={date}
+      date={date}
+      focusMode={focusMode}
+      editorExpanded={editorExpanded}
+      onToggleEditor={onToggleEditor}
+      onSetEditorExpanded={onSetEditorExpanded}
+      onDiaryReady={onDiaryReady}
+    />
+  );
+}
+
+function Editor({
+  date,
+  editorExpanded = true,
+  onToggleEditor,
+  onSetEditorExpanded,
+  onDiaryReady,
+}: { date: string } & WritePageProps) {
+  const cacheKey = writingDraftKey(date);
+  const cached = useMemo(() => readLocal(cacheKey), [cacheKey]);
+  const initial = cached?.body ?? '';
+  const [text, setText] = useState(initial);
+  const [mood, setMood] = useState<string | null>(cached?.mood ?? null);
+  const [energy, setEnergy] = useState<string | null>(cached?.energy ?? null);
+  const [statePickerOpen, setStatePickerOpen] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>('loading');
+  const [ready, setReady] = useState(false);
+  const [conflict, setConflict] = useState<Draft | null>(null);
+  const [merging, setMerging] = useState(false);
+  const [online, setOnline] = useState(navigator.onLine);
+  const [message, setMessage] = useState('');
+  const [validationShown, setValidationShown] = useState(false);
+  const [jobSucceeded, setJobSucceeded] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(cached?.jobId ?? null);
+  const [jobFailed, setJobFailed] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const [undo, setUndo] = useState<{ before: string; after: string; spans: AcceptedSpan[] } | null>(null);
+  const [windowActive, setWindowActive] = useState(() => !document.hidden && document.hasFocus());
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
+  const [internalExpanded, setInternalExpanded] = useState(true);
+  const podExpanded = onSetEditorExpanded ? editorExpanded : internalExpanded;
+  const setPodExpanded = useCallback(
+    (next: boolean) => {
+      if (onSetEditorExpanded) onSetEditorExpanded(next);
+      else setInternalExpanded(next);
+    },
+    [onSetEditorExpanded],
+  );
+  const togglePodExpanded = useCallback(() => {
+    if (onToggleEditor) onToggleEditor();
+    else setInternalExpanded((prev) => !prev);
+  }, [onToggleEditor]);
+  const [safeInsets, setSafeInsets] = useState<ViewportSafeInsets>({
+    top: 76,
+    right: 36,
+    bottom: 108,
+    left: 440,
+  });
+  const [dockFitNonce, setDockFitNonce] = useState(0);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [cursorMatchedNodeId, setCursorMatchedNodeId] = useState<string | null>(null);
+  const [previewCkptId, setPreviewCkptId] = useState<string | null>(null);
+  const [editorScrollTop, setEditorScrollTop] = useState(0);
+  const [freshInsertSpan, setFreshInsertSpan] = useState<{ start: number; end: number } | null>(null);
+  const [ghostFlight, setGhostFlight] = useState<GhostFlightState | null>(null);
+  const [collapsingNodes, setCollapsingNodes] = useState<CollapsingNodePhantom[]>([]);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const podExpandedRef = useRef(podExpanded);
+  podExpandedRef.current = podExpanded;
+  const freshInsertTimerRef = useRef<number | null>(null);
+  const collapseTimerRef = useRef<number | null>(null);
+  const thinkingDiaryId = `diary-${date}`;
+  // 触屏没有 Tab / Esc / ⌘↵，提示改为点击说明；快捷键本身仍可用于外接键盘。
+  const touch = useTouchInput();
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const alive = useRef(true);
+  const blocked = useRef(false);
+  const current = useRef<LocalDraft>(cached ?? { body: initial, baseBody: initial, version: null, diaryId: null, spans: [], jobId: null, mood: null, energy: null });
+  const inFlight = useRef<Promise<void> | null>(null);
+  const stateSyncRef = useRef<Promise<void> | null>(null);
+  const stateDirtyRef = useRef(false);
+  const mergeStartBody = useRef<string | null>(null);
+  const persist = useCallback(() => {
+    try { localStorage.setItem(cacheKey, JSON.stringify(current.current)); return true; }
+    catch { setSaveState('storage-error'); return false; }
+  }, [cacheKey]);
+  const acceptServerDraft = useCallback((diaryId: string, server: Draft) => {
+    const local = current.current;
+    const dirty = local.body !== local.baseBody;
+    local.diaryId = diaryId;
+    // A diary may have been created elsewhere since this editor first read an empty day.
+    if (dirty && local.body !== server.body && local.version !== server.draft_version && local.baseBody !== server.body) {
+      blocked.current = true; setConflict(server); setSaveState('conflict');
+    } else {
+      if (!dirty) { local.body = server.body; setText(server.body); }
+      local.version = server.draft_version; local.baseBody = server.body;
+      if (persist()) setSaveState(local.body === server.body ? 'saved' : 'dirty');
+    }
+  }, [persist]);
+
+  const change = useCallback((value: string, spans?: AcceptedSpan[]) => {
+    const old = current.current.body;
+    if (!spans) {
+      // Preserve unchanged accepted text through a single editing operation.
+      let start = 0;
+      while (start < old.length && start < value.length && old[start] === value[start]) start++;
+      let suffix = 0;
+      while (suffix < old.length - start && suffix < value.length - start && old[old.length - 1 - suffix] === value[value.length - 1 - suffix]) suffix++;
+      const end = old.length - suffix;
+      const delta = value.length - old.length;
+      // 与本次编辑重叠的补全不再整段丢弃：保留未被编辑的前后段并同步其文本
+      //（服务端会校验 span.text 与正文一致），只让被编辑到的部分失去来源。
+      spans = current.current.spans.flatMap(s => {
+        if (s.end <= start) return [s];
+        if (s.start >= end) return [{ ...s, start: s.start + delta, end: s.end + delta }];
+        const parts: AcceptedSpan[] = [];
+        if (s.start < start) parts.push({ ...s, end: start, text: s.text.slice(0, start - s.start) });
+        if (s.end > end) parts.push({ ...s, start: end + delta, end: s.end + delta, text: s.text.slice(end - s.start) });
+        return parts;
+      });
+    }
+    current.current.body = value;
+    current.current.spans = spans;
+    setText(value); setJobSucceeded(false); setValidationShown(false);
+    if (!current.current.jobId) setMessage('');
+    if (persist()) setSaveState(blocked.current ? 'conflict' : isApiAvailable() ? 'dirty' : 'offline');
+  }, [persist]);
+
+  const updateDiaryState = useCallback((nextMood: string | null, nextEnergy: string | null) => {
+    current.current.mood = nextMood;
+    current.current.energy = nextEnergy;
+    stateDirtyRef.current = true;
+    setMood(nextMood);
+    setEnergy(nextEnergy);
+    persist();
+    if (!isApiAvailable()) return;
+    const prevSync = stateSyncRef.current;
+    const task = (async () => {
+      if (prevSync) await prevSync.catch(() => {});
+      while (inFlight.current) { await inFlight.current.catch(() => {}); }
+      if (!alive.current) return;
+      let targetDiaryId = current.current.diaryId;
+      if (!targetDiaryId) {
+        try {
+          const diary = await ensureDiary(date);
+          if (!alive.current) return;
+          if (diary.draft) acceptServerDraft(diary.id, diary.draft);
+          else current.current.diaryId = diary.id;
+          targetDiaryId = diary.id;
+        } catch {
+          return;
+        }
+      }
+      if (!targetDiaryId) return;
+      try {
+        await saveDiaryState(targetDiaryId, {
+          mood: current.current.mood ?? null,
+          energy: current.current.energy ?? null,
+        });
+        stateDirtyRef.current = false;
+      } catch {
+        // 状态保存失败不阻断正文写作，本地 localStorage 已保留
+      }
+    })();
+    stateSyncRef.current = task;
+  }, [date, persist, acceptServerDraft]);
+
+  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
+  const [profileSummary, setProfileSummary] = useState({ profileEnabled: false, contextKbCount: 0 });
+  const [attachDialogState, setAttachDialogState] = useState<{
+    open: boolean;
+    targetNode: ThinkingNode | null;
+  }>({ open: false, targetNode: null });
+  const [readerState, setReaderState] = useState<{
+    docId: string | null;
+    highlight: ReferenceHighlightSpan | null;
+    parentNodeId: string | null;
+  }>({ docId: null, highlight: null, parentNodeId: null });
+  const [synthesizing, setSynthesizing] = useState(false);
+
+  useEffect(() => {
+    if (!isApiAvailable()) return;
+    const controller = new AbortController();
+    void Promise.all([
+      fetchPersonalProfile(controller.signal),
+      fetchKnowledgeDocuments(controller.signal),
+    ])
+      .then(([profile, kb]) => {
+        if (controller.signal.aborted) return;
+        setProfileSummary({
+          profileEnabled: profile.configured && profile.enabled && Boolean(profile.compiled_preview),
+          contextKbCount: kb.counts.context,
+        });
+      })
+      .catch(() => {
+        // 离线或尚未配置时不阻断写作
+      });
+    return () => controller.abort();
+  }, []);
+
+  const thinking = useThinkingSession({
+    diaryId: thinkingDiaryId,
+    diaryDate: date,
+    text,
+    enabled: true,
+    ready,
+    composing,
+    windowActive,
+    mood,
+    energy,
+    onRestoreBody: (restoredBody) => {
+      change(restoredBody, []);
+    },
+  });
+
+  useEffect(() => {
+    const updateActive = () => setWindowActive(!document.hidden && document.hasFocus());
+    updateActive();
+    document.addEventListener('visibilitychange', updateActive);
+    window.addEventListener('focus', updateActive);
+    window.addEventListener('blur', updateActive);
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onMotion = () => setReducedMotion(media.matches);
+    media.addEventListener('change', onMotion);
+    return () => {
+      document.removeEventListener('visibilitychange', updateActive);
+      window.removeEventListener('focus', updateActive);
+      window.removeEventListener('blur', updateActive);
+      media.removeEventListener('change', onMotion);
+      if (freshInsertTimerRef.current !== null) {
+        window.clearTimeout(freshInsertTimerRef.current);
+      }
+      if (collapseTimerRef.current !== null) {
+        window.clearTimeout(collapseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || composing || event.repeat) return;
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void thinking.saveCheckpointNow();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [composing, thinking]);
+
+  const syncCursorToGraph = useCallback(() => {
+    const el = textarea.current;
+    if (!el || !thinking.graph.nodes.length) {
+      setCursorMatchedNodeId(null);
+      return;
+    }
+    const cpOffset = utf16OffsetToCodePoint(current.current.body, el.selectionStart ?? 0);
+    let matched: string | null = null;
+    for (const node of thinking.graph.nodes) {
+      if (node.kind === 'ghost_question' || !node.evidence) continue;
+      const verified = verifyCodePointEvidence(current.current.body, node.evidence);
+      if (verified && cpOffset >= verified.cpStart && cpOffset <= verified.cpEnd) {
+        matched = node.id;
+        break;
+      }
+    }
+    setCursorMatchedNodeId(matched);
+  }, [thinking.graph.nodes]);
+
+  const handleSelectGraphNode = useCallback((node: ThinkingNode) => {
+    setSelectedNodeId(node.id);
+    if (!node.evidence) return;
+    const verified = verifyCodePointEvidence(current.current.body, node.evidence);
+    if (!verified) return;
+    const scrollToEvidence = () => {
+      const el = textarea.current;
+      if (!el) return;
+      // 不抢夺 <textarea> 光标焦点，仅平滑滚动到对应段落所在高度
+      const beforeLines = current.current.body.slice(0, verified.utf16Start).split('\n').length - 1;
+      const lineHeight = parseFloat(window.getComputedStyle(el).lineHeight) || 28;
+      const targetTop = Math.max(0, beforeLines * lineHeight - el.clientHeight * 0.35);
+      el.scrollTo({
+        top: targetTop,
+        behavior: reducedMotion ? 'instant' : 'smooth',
+      });
+    };
+    if (!podExpandedRef.current) {
+      setPodExpanded(true);
+      requestAnimationFrame(() => requestAnimationFrame(scrollToEvidence));
+      return;
+    }
+    scrollToEvidence();
+  }, [reducedMotion, setPodExpanded]);
+
+  const commitGhostInsert = useCallback((nodeId: string, skeleton: string, insertAt: number) => {
+    if (composing) return;
+    const before = current.current.body;
+    const safeAt = Math.max(0, Math.min(before.length, insertAt));
+    const needsLeadNewline = safeAt > 0 && before[safeAt - 1] !== '\n';
+    const insertion = `${needsLeadNewline ? '\n' : ''}${skeleton}`;
+    const priorSpans = [...current.current.spans];
+    const after = before.slice(0, safeAt) + insertion + before.slice(safeAt);
+    const delta = insertion.length;
+    const shifted = priorSpans.map((span) =>
+      span.start >= safeAt
+        ? { ...span, start: span.start + delta, end: span.end + delta }
+        : span,
+    );
+    change(after, shifted);
+    setUndo({ before, after, spans: priorSpans });
+    thinking.removeNodeLocal(nodeId);
+    setFreshInsertSpan({ start: safeAt, end: safeAt + insertion.length });
+    if (freshInsertTimerRef.current !== null) {
+      window.clearTimeout(freshInsertTimerRef.current);
+    }
+    freshInsertTimerRef.current = window.setTimeout(() => {
+      setFreshInsertSpan(null);
+      freshInsertTimerRef.current = null;
+    }, 620);
+    requestAnimationFrame(() => {
+      textarea.current?.focus();
+      textarea.current?.setSelectionRange(safeAt + insertion.length, safeAt + insertion.length);
+    });
+  }, [composing, change, thinking]);
+
+  const handleAcceptGhost = useCallback((node: ThinkingNode, fromRect: DOMRect) => {
+    if (composing) return;
+    const cleanTopic = node.label.replace(/^待思考[:：]\s*/, '').trim();
+    const skeleton = (node.insert_skeleton ?? '').trim() || `关于「${cleanTopic}」，我的判断是：`;
+    const launch = () => {
+      const el = textarea.current;
+      const insertAt = el ? (el.selectionStart ?? current.current.body.length) : current.current.body.length;
+      if (reducedMotion || !el) {
+        commitGhostInsert(node.id, skeleton, insertAt);
+        return;
+      }
+      const targetPt = measureTextareaCaretPoint(el, insertAt);
+      setGhostFlight({
+        id: node.id,
+        label: node.label,
+        skeleton,
+        insertAt,
+        from: { x: fromRect.left, y: fromRect.top },
+        to: targetPt,
+      });
+    };
+    // 悬浮写作舱处于最小化胶囊态时先自动展开，下一帧完成光标定位后飞入
+    if (!podExpandedRef.current) {
+      setPodExpanded(true);
+      requestAnimationFrame(() => requestAnimationFrame(launch));
+      return;
+    }
+    launch();
+  }, [composing, reducedMotion, commitGhostInsert, setPodExpanded]);
+
+  const activeSpotlight = useMemo<{ start: number; end: number; fresh: boolean } | null>(() => {
+    if (freshInsertSpan && freshInsertSpan.end <= text.length) {
+      return { start: freshInsertSpan.start, end: freshInsertSpan.end, fresh: true };
+    }
+    const focusNodeId = hoveredNodeId ?? selectedNodeId;
+    if (!focusNodeId) return null;
+    const target = thinking.graph.nodes.find((n) => n.id === focusNodeId);
+    if (!target?.evidence) return null;
+    const verified = verifyCodePointEvidence(text, target.evidence);
+    if (!verified) return null;
+    return { start: verified.utf16Start, end: verified.utf16End, fresh: false };
+  }, [freshInsertSpan, hoveredNodeId, selectedNodeId, thinking.graph.nodes, text]);
+
+  const { previewDimmedNodeIds, previewTargetNodeIds } = useMemo<{
+    previewDimmedNodeIds: ReadonlySet<string>;
+    previewTargetNodeIds: ReadonlySet<string>;
+  }>(() => {
+    if (!previewCkptId) {
+      return { previewDimmedNodeIds: new Set(), previewTargetNodeIds: new Set() };
+    }
+    const target = thinking.checkpoints.find((c) => c.ckpt_id === previewCkptId);
+    if (!target) {
+      return { previewDimmedNodeIds: new Set(), previewTargetNodeIds: new Set() };
+    }
+    const kept = new Set(target.graph.nodes.map((n) => n.id));
+    const dimmed = new Set<string>();
+    const keptInCurrent = new Set<string>();
+    for (const node of thinking.graph.nodes) {
+      if (!kept.has(node.id)) dimmed.add(node.id);
+      else keptInCurrent.add(node.id);
+    }
+    return { previewDimmedNodeIds: dimmed, previewTargetNodeIds: keptInCurrent };
+  }, [previewCkptId, thinking.checkpoints, thinking.graph.nodes]);
+
+  const handleRollbackWithCollapse = useCallback(
+    async (targetCkptId: string, archiveNote?: string) => {
+      const target = thinking.checkpoints.find((c) => c.ckpt_id === targetCkptId);
+      const keptIds = new Set(target?.graph.nodes.map((n) => n.id) ?? []);
+      const departing: CollapsingNodePhantom[] = thinking.graph.nodes
+        .filter((n) => !keptIds.has(n.id))
+        .map((n) => ({ id: n.id, label: n.label, kind: n.kind }));
+
+      const res = await thinking.rollbackTo(targetCkptId, archiveNote);
+      if (res && departing.length > 0 && !reducedMotion) {
+        setCollapsingNodes(departing);
+        if (collapseTimerRef.current !== null) {
+          window.clearTimeout(collapseTimerRef.current);
+        }
+        collapseTimerRef.current = window.setTimeout(() => {
+          setCollapsingNodes([]);
+          collapseTimerRef.current = null;
+        }, 480);
+      }
+      return res;
+    },
+    [thinking, reducedMotion],
+  );
+
+  const renderSidecarBadge = useCallback(
+    (_nodeId: string, hints: RagHintItem[]) => (
+      <SidecarReferencePopover
+        hints={hints}
+        pinnedRefIds={thinking.pinnedRefIds}
+        onDismiss={thinking.dismissSidecarHint}
+        onPin={thinking.pinSidecarHint}
+        reducedMotion={reducedMotion}
+      />
+    ),
+    [thinking.pinnedRefIds, thinking.dismissSidecarHint, thinking.pinSidecarHint, reducedMotion],
+  );
+
+  const focusedNode = useMemo(
+    () =>
+      thinking.focusedNodeId
+        ? thinking.graph.nodes.find((n) => n.id === thinking.focusedNodeId) ?? null
+        : null,
+    [thinking.focusedNodeId, thinking.graph.nodes],
+  );
+
+  const handleFocusDivergeNode = useCallback(
+    (node: ThinkingNode) => {
+      thinking.setFocusedNodeId(node.id);
+      const childIds = thinking.graph.nodes
+        .filter((n) => n.parent_id === node.id && !thinking.collapsedNodeIds.has(node.id))
+        .slice(0, 4)
+        .map((n) => n.id);
+      thinking.requestNodeFocus(node.id, childIds, true);
+      if (!podExpandedRef.current) {
+        setPodExpanded(true);
+      }
+    },
+    [thinking, setPodExpanded],
+  );
+
+  const handleQuickDivergeNode = useCallback(
+    (node: ThinkingNode, mode: 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore') => {
+      thinking.setFocusedNodeId(node.id);
+      void thinking.divergeNode({
+        targetNodeId: node.id,
+        mode,
+        userPrompt: '',
+        engineTier: 'local',
+        autoCommit: false,
+      });
+    },
+    [thinking],
+  );
+
+  const effectiveSafeInsets = useMemo<ViewportSafeInsets>(() => {
+    if (!readerState.docId) return safeInsets;
+    const stageW =
+      stageRef.current?.clientWidth ??
+      (typeof window !== 'undefined' ? window.innerWidth : 1360);
+    const maxRight = Math.max(36, stageW - safeInsets.left - 280);
+    return {
+      ...safeInsets,
+      right: Math.max(safeInsets.right, Math.min(484, maxRight)),
+    };
+  }, [safeInsets, readerState.docId]);
+
+  const handleOpenAttachDialog = useCallback((node: ThinkingNode | null) => {
+    setAttachDialogState({ open: true, targetNode: node });
+  }, []);
+
+  const handleOpenReferenceReader = useCallback(
+    (docId: string, highlight?: ReferenceHighlightSpan) => {
+      const parentId =
+        thinking.focusedNodeId ??
+        selectedNodeId ??
+        thinking.graph.nodes.find((n) => n.ref_doc_ids?.includes(docId))?.id ??
+        null;
+      setReaderState({
+        docId,
+        highlight: highlight ?? null,
+        parentNodeId: parentId,
+      });
+    },
+    [thinking.focusedNodeId, selectedNodeId, thinking.graph.nodes],
+  );
+
+  const handleAdoptCandidate = useCallback(
+    async (node: ThinkingNode, continueDiverge: boolean) => {
+      await thinking.adoptCandidateNodes({
+        adoptIds: [node.id],
+        focusNodeId: node.parent_id,
+        dismissSiblings: false,
+      });
+      if (continueDiverge) {
+        thinking.setFocusedNodeId(node.id);
+        if (!podExpandedRef.current) setPodExpanded(true);
+        await thinking.divergeNode({
+          targetNodeId: node.id,
+          mode: 'drill_down',
+          userPrompt: '',
+          engineTier: 'local',
+          autoCommit: false,
+        });
+      }
+    },
+    [thinking, setPodExpanded],
+  );
+
+  const handleSynthesizeToDiary = useCallback(async () => {
+    if (synthesizing || !isApiAvailable()) return;
+    setSynthesizing(true);
+    try {
+      const res = await thinking.synthesizeToMarkdown(true);
+      if (!res.markdown.trim()) {
+        setMessage('画布中暂无已采纳的个人思考节点可供汇编（纯外部文献与待确认候选已自动隔离）。');
+        return;
+      }
+      const before = current.current.body;
+      const after = before.trim()
+        ? `${before.trimEnd()}\n\n---\n\n${res.markdown}`
+        : res.markdown;
+      setUndo({ before, after, spans: [...current.current.spans] });
+      change(after, [...current.current.spans]);
+      thinking.setFocusedNodeId(null);
+      if (!podExpandedRef.current) setPodExpanded(true);
+      setMessage(
+        `已按拓扑汇编 ${res.included_node_ids.length} 张个人思考卡到正文` +
+          (res.excluded_reference_count > 0
+            ? `（已隔离 ${res.excluded_reference_count} 条外部文献摘录）`
+            : ''),
+      );
+    } catch (err: unknown) {
+      setMessage(err instanceof Error ? err.message : '汇编正文失败');
+    } finally {
+      setSynthesizing(false);
+    }
+  }, [synthesizing, thinking, change, setPodExpanded]);
+
+  const flush = useCallback(async (): Promise<void> => {
+    while (inFlight.current) { await inFlight.current; }
+    if (blocked.current || !isApiAvailable()) return;
+    const run = async () => {
+      while (alive.current && !blocked.current && current.current.body !== current.current.baseBody) {
+        const body = current.current.body;
+        setSaveState('saving');
+        try {
+          if (!current.current.diaryId) {
+            const diary = await ensureDiary(date);
+            if (!alive.current) return;
+            if (!diary.draft) throw new Error('未能读取日记草稿，请重试');
+            acceptServerDraft(diary.id, diary.draft);
+            continue;
+          }
+          const draft = await saveDraft(current.current.diaryId!, body, current.current.version);
+          current.current.version = draft.draft_version;
+          current.current.baseBody = body;
+          if (persist()) setSaveState(current.current.body === body ? 'saved' : 'dirty');
+          if (stateDirtyRef.current && current.current.diaryId) {
+            void saveDiaryState(current.current.diaryId, {
+              mood: current.current.mood ?? null,
+              energy: current.current.energy ?? null,
+            })
+              .then(() => {
+                stateDirtyRef.current = false;
+              })
+              .catch(() => {});
+          }
+          onDiaryReady?.();
+        } catch (error) {
+          const err = error as ConflictError;
+          if (err.status === 409) {
+            // 409 一律按冲突暂停自动同步：即使未附带服务器草稿，也不能静默覆盖它
+            blocked.current = true; setSaveState('conflict');
+            if (err.serverDraft) {
+              setConflict(err.serverDraft);
+            } else {
+              setMessage('服务器草稿版本已变化但未能取得其内容，请刷新页面获取最新草稿后再继续。');
+            }
+            return;
+          }
+          // 区分网络中断与其他失败：断网显示“离线”，其余给出明确的失败状态与重试入口
+          setSaveState(!isLocalDesktop && (err.status === 0 || !isApiAvailable()) ? 'offline' : 'error');
+          return;
+        }
+      }
+    };
+    const promise = run(); inFlight.current = promise;
+    try { await promise; } finally { if (inFlight.current === promise) inFlight.current = null; }
+  }, [date, persist, acceptServerDraft, onDiaryReady]);
+
+  useEffect(() => {
+    alive.current = true;
+    let cancelled = false;
+    const connect = async () => {
+      try {
+        const today = await getTodayDiary(date);
+        if (cancelled) return;
+        if (today.state) {
+          const serverMood = today.state.mood ?? null;
+          const serverEnergy = today.state.energy ?? null;
+          if (serverMood !== null || serverEnergy !== null || (!current.current.mood && !current.current.energy)) {
+            current.current.mood = serverMood;
+            current.current.energy = serverEnergy;
+            setMood(serverMood);
+            setEnergy(serverEnergy);
+          }
+        }
+        if (today.diary && today.draft) {
+          acceptServerDraft(today.diary.id, today.draft);
+        } else {
+          // Opening an empty day must leave a new database available for backup restore.
+          const local = current.current;
+          local.diaryId = today.diary?.id ?? null;
+          local.version = null; local.baseBody = '';
+          if (persist()) setSaveState(local.body ? 'dirty' : 'saved');
+        }
+        setReady(true);
+        onDiaryReady?.();
+      } catch { if (!cancelled && persist()) { setSaveState('offline'); setReady(true); } }
+    };
+    void connect();
+    const onOnline = () => { setOnline(true); void connect().then(() => flush()); };
+    const onOffline = () => { setOnline(false); if (!isApiAvailable() && persist()) setSaveState('offline'); };
+    window.addEventListener('online', onOnline); window.addEventListener('offline', onOffline);
+    return () => { cancelled = true; alive.current = false; window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
+  }, [date, flush, persist, acceptServerDraft, onDiaryReady]);
+
+  useEffect(() => {
+    if (!ready || !isApiAvailable() || blocked.current || submitting || composing) return;
+    const timer = window.setTimeout(() => void flush(), 1200);
+    return () => window.clearTimeout(timer);
+  }, [text, ready, online, submitting, composing, flush, conflict]);
+
+  useEffect(() => {
+    if (!jobId) return;
+    let stopped = false;
+    let timer: number;
+    const check = async () => {
+      try {
+        const job = await getJob(jobId);
+        if (stopped) return;
+        if (['succeeded', 'failed', 'stale', 'cancelled'].includes(job.status)) {
+          setMessage(job.status === 'succeeded' ? '整理完成，可以去答题确认结果' : job.error_detail ?? '原文已更新，请重新整理最新记录');
+          setJobFailed(job.status === 'failed');
+          setJobSucceeded(job.status === 'succeeded');
+          if (job.status !== 'failed') { current.current.jobId = null; persist(); setJobId(null); }
+          return;
+        }
+        setMessage('记录已保存，正在整理');
+      } catch { if (!stopped) setMessage('记录已保存，连接恢复后继续查看整理结果'); }
+      if (!stopped) timer = window.setTimeout(() => void check(), 2500);
+    };
+    const events = openEventStream();
+    const onEvent = () => { window.clearTimeout(timer); void check(); };
+    events.addEventListener('job', onEvent);
+    void check();
+    return () => { stopped = true; window.clearTimeout(timer); events.close(); };
+  }, [jobId, persist]);
+
+  async function submit() {
+    if (!ready || submitting) return;
+    if (blocked.current) { setMessage('存在两个版本，请先在下方处理冲突，再完成记录。'); return; }
+    if (!text.trim()) { setValidationShown(true); setMessage(''); return; }
+    setValidationShown(false); setJobSucceeded(false);
+    if (!isApiAvailable()) { setMessage('内容已留在此设备，联网后再完成记录'); return; }
+    setSubmitting(true); setMessage('正在保存记录…');
+    try {
+      await flush();
+      if (blocked.current) { setMessage('存在两个版本，请先处理冲突，再完成记录。'); return; }
+      if (!current.current.diaryId || current.current.body !== current.current.baseBody) { setMessage('同步失败，本次尚未提交。内容已留在此设备，请检查网络后再试。'); return; }
+      if (isLocalDesktop && !navigator.onLine) { setMessage('已保存到本机，联网后再整理'); return; }
+      const result = await submitDiary(
+        current.current.diaryId,
+        current.current.body,
+        current.current.version,
+        current.current.spans,
+        'freeform',
+      );
+      current.current.version = result.draft.draft_version;
+      current.current.baseBody = result.draft.body;
+      current.current.jobId = result.job_id; persist();
+      setJobFailed(false); setJobId(result.job_id); setMessage('记录已保存，正在整理');
+    } catch (error) {
+      const err = error as ConflictError;
+      if (err.status === 409 && err.serverDraft) { blocked.current = true; setConflict(err.serverDraft); setSaveState('conflict'); }
+      const problems = (error as { problems?: string[] }).problems;
+      setMessage(problems?.length ? `暂时无法整理：${problems.join('；')}` : err.message ?? '提交失败，请重试');
+    } finally { setSubmitting(false); }
+  }
+
+  function resolve(loadServer: boolean) {
+    if (!conflict) return;
+    // Keep both original copies before the user explicitly resolves the conflict.
+    try { localStorage.setItem(`${cacheKey}:conflict:${Date.now()}`, JSON.stringify({ local: current.current.body, server: conflict })); }
+    catch { setMessage('无法保存冲突副本，请先复制正文'); return; }
+    if (!loadServer && !merging) { mergeStartBody.current = current.current.body; setMerging(true); return; }
+    if (!loadServer && current.current.body === mergeStartBody.current) {
+      // 二次点击即覆盖服务器草稿：要求用户确实把需要保留的内容合并进正文
+      setMessage('正文尚未改动：请先把服务器副本中需要保留的内容合并进正文，再确认保存。');
+      return;
+    }
+    mergeStartBody.current = null;
+    current.current.version = conflict.draft_version;
+    current.current.baseBody = conflict.body;
+    if (loadServer) change(conflict.body, []);
+    blocked.current = false; setMerging(false); setConflict(null);
+    if (persist()) setSaveState(loadServer ? 'saved' : 'dirty');
+    if (!loadServer) void flush();
+  }
+
+  function submitLabel(): string {
+    if (!ready) return '正在恢复记录…';
+    if (submitting) return '正在保存…';
+    return '完成记录';
+  }
+  const labels: Record<SaveState, string> = { loading: '正在恢复记录', dirty: '已保存到此设备，等待同步', saving: '正在同步', saved: isLocalDesktop ? '已保存到本机' : '已保存', offline: '已保存到此设备，联网后同步', conflict: '存在两个版本，自动同步已暂停', error: '同步失败，内容已留在此设备，请重试', 'storage-error': '本地保存失败，请保持页面打开并复制正文' };
+  const submitKey = `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} ↵`;
+  const podToggleKey = `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}\\`;
+  const wordCount = useMemo(() => Array.from(text.replace(/\s/g, '')).length, [text]);
+  const stateBarNode = (
+    <div className="floating-pod-state-bar" aria-label="今日状态记录">
+      <div className="floating-pod-state-row">
+        <button
+          type="button"
+          className="floating-pod-state-toggle"
+          aria-expanded={statePickerOpen}
+          onClick={() => setStatePickerOpen((open) => !open)}
+        >
+          {mood || energy ? (
+            <>
+              {mood ? <span className="floating-pod-state-badge">心情 · {mood}</span> : null}
+              {energy ? <span className="floating-pod-state-badge">精力 · {energy}</span> : null}
+            </>
+          ) : (
+            <span className="floating-pod-state-placeholder">+ 记录此刻心情 / 精力（可选）</span>
+          )}
+          <span className="floating-pod-state-chevron" aria-hidden="true">
+            {statePickerOpen ? '▴' : '▾'}
+          </span>
+        </button>
+        {(mood || energy) && statePickerOpen ? (
+          <button
+            type="button"
+            className="floating-pod-state-clear"
+            onClick={() => updateDiaryState(null, null)}
+          >
+            清空
+          </button>
+        ) : null}
+      </div>
+      {statePickerOpen ? (
+        <div className="floating-pod-state-picker">
+          <div className="floating-pod-state-group" role="group" aria-label="心情选择">
+            <span className="floating-pod-state-label">心情</span>
+            {MOOD_OPTIONS.map((opt) => {
+              const selected = mood === opt;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  className={`floating-pod-state-chip${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => updateDiaryState(selected ? null : opt, energy)}
+                >
+                  {opt}
+                </button>
+              );
+            })}
+          </div>
+          <div className="floating-pod-state-group" role="group" aria-label="精力选择">
+            <span className="floating-pod-state-label">精力</span>
+            {ENERGY_OPTIONS.map((opt) => {
+              const selected = energy === opt;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  className={`floating-pod-state-chip${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => updateDiaryState(mood, selected ? null : opt)}
+                >
+                  {opt}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+  const conflictNode = conflict ? (
+    <div className="conflict-panel conflict-panel--floating" role="alert">
+      <p>另一台设备保存了不同内容。两个副本都会保留，选择后才继续同步。</p>
+      <details open={merging}><summary>查看服务器副本</summary><pre>{conflict.body}</pre></details>
+      <div className="conflict-actions">
+        <button onClick={() => resolve(false)}>{merging ? '确认合并并保存' : '保留当前副本并手动合并'}</button>
+        <button onClick={() => resolve(true)}>加载服务器版本并保留本地副本</button>
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <div
+      ref={stageRef}
+      className={`write-page thinking-stage${podExpanded ? '' : ' thinking-stage--pod-minimized'}`}
+    >
+      <ThinkingGraphPane
+        fullScreenStage
+        safeViewportInsets={effectiveSafeInsets}
+        graph={thinking.graph}
+        rawText={text}
+        telemetry={thinking.telemetry}
+        pinnedPositions={thinking.pinnedPositions}
+        onPinPosition={thinking.pinPosition}
+        onUnlockPin={thinking.unlockPin}
+        hoveredNodeId={hoveredNodeId}
+        onHoverNode={setHoveredNodeId}
+        cursorMatchedNodeId={cursorMatchedNodeId}
+        onSelectNode={handleSelectGraphNode}
+        onAcceptGhost={handleAcceptGhost}
+        focusedNodeId={thinking.focusedNodeId}
+        generationFocus={thinking.generationFocus}
+        diverging={thinking.diverging}
+        collapsedNodeIds={thinking.collapsedNodeIds}
+        nodeReferences={thinking.nodeReferences}
+        onFocusDiverge={handleFocusDivergeNode}
+        onQuickDiverge={handleQuickDivergeNode}
+        onAttachReference={handleOpenAttachDialog}
+        onOpenReference={handleOpenReferenceReader}
+        onToggleCollapse={thinking.toggleCollapseNode}
+        onAddManualNode={thinking.addManualChildNode}
+        onAdoptCandidate={(node, cont) => void handleAdoptCandidate(node, cont)}
+        onDismissCandidate={thinking.dismissCandidateNode}
+        onDeleteNode={(nodeId, options) => {
+          setHoveredNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
+          setSelectedNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
+          void thinking.deleteNode(nodeId, options);
+        }}
+        onSynthesizeToDiary={() => void handleSynthesizeToDiary()}
+        synthesizing={synthesizing}
+        previewDimmedNodeIds={previewDimmedNodeIds}
+        previewTargetNodeIds={previewTargetNodeIds}
+        collapsingNodes={collapsingNodes}
+        sidecarHints={thinking.sidecarHints}
+        renderSidecarBadge={renderSidecarBadge}
+        timelineSlot={
+          <CheckpointTimeline
+            checkpoints={thinking.checkpoints}
+            activeCkptId={thinking.activeCkptId}
+            previewCkptId={previewCkptId}
+            currentBody={text}
+            onPreviewChange={setPreviewCkptId}
+            onRollback={handleRollbackWithCollapse}
+            rollingBack={thinking.rollingBack}
+            reducedMotion={reducedMotion}
+          />
+        }
+        onSaveCheckpoint={() => void thinking.saveCheckpointNow()}
+        savingCheckpoint={thinking.savingCheckpoint}
+        onOpenProfileDrawer={() => setProfileDrawerOpen(true)}
+        profileEnabled={profileSummary.profileEnabled}
+        contextKbCount={profileSummary.contextKbCount}
+        fitViewNonce={thinking.fitViewNonce + dockFitNonce}
+        windowActive={windowActive}
+        reducedMotion={reducedMotion}
+      />
+
+      <PersonalProfileDrawer
+        open={profileDrawerOpen}
+        onClose={() => setProfileDrawerOpen(false)}
+        hasDiaryText={text.trim().length > 0}
+        activeKb={thinking.telemetry.activeKb}
+        reducedMotion={reducedMotion}
+        onProfileSummaryChange={setProfileSummary}
+        onApplyToCurrentDiary={() => void thinking.reanalyzeWithFreshProfile()}
+      />
+
+      <AttachReferenceDialog
+        open={attachDialogState.open}
+        targetNode={attachDialogState.targetNode}
+        onClose={() => setAttachDialogState({ open: false, targetNode: null })}
+        onSubmit={async (params) => {
+          const res = await thinking.attachReference(params);
+          const createdSourceOp = res.ops.find(
+            (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
+              op.op === 'upsert_node' && op.kind === 'source',
+          );
+          if (createdSourceOp) {
+            thinking.setFocusedNodeId(createdSourceOp.id);
+            if (!podExpandedRef.current) setPodExpanded(true);
+          }
+        }}
+      />
+
+      <ReferenceReaderDrawer
+        docId={readerState.docId}
+        highlight={readerState.highlight}
+        parentNodeId={readerState.parentNodeId}
+        onClose={() => setReaderState({ docId: null, highlight: null, parentNodeId: null })}
+        onSpawnFromSelection={async ({ docId, quote, start, end, parentNodeId }) => {
+          const res = await thinking.attachReference({
+            parent_node_id: parentNodeId,
+            doc_id: docId,
+            role: 'source_node',
+            create_source_node: true,
+            anchor_quote: quote,
+            anchor_start: start,
+            anchor_end: end,
+          });
+          const createdSourceOp = res.ops.find(
+            (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
+              op.op === 'upsert_node' && op.kind === 'source',
+          );
+          if (createdSourceOp) {
+            thinking.setFocusedNodeId(createdSourceOp.id);
+            if (!podExpandedRef.current) setPodExpanded(true);
+          }
+        }}
+      />
+
+      <div className="thinking-stage-foreground">
+        <FloatingEditorPod
+          stageRef={stageRef}
+          date={date}
+          isToday={date === localDate()}
+          saveState={saveState}
+          saveStateLabel={labels[saveState]}
+          wordCount={wordCount}
+          expanded={podExpanded}
+          toggleShortcut={podToggleKey}
+          hasTimeline={thinking.checkpoints.length > 0}
+          onToggleExpanded={togglePodExpanded}
+          onSafeInsetsChange={setSafeInsets}
+          onDockPresetChange={() => setDockFitNonce((v) => v + 1)}
+          stateBarSlot={focusedNode ? null : stateBarNode}
+          conflictSlot={conflictNode}
+        >
+          {focusedNode ? (
+            <NodeFocusBar
+              graph={thinking.graph}
+              focusedNode={focusedNode}
+              nodeReferences={thinking.nodeReferences}
+              capabilities={thinking.capabilities}
+              diverging={thinking.diverging}
+              lastDivergeMeta={thinking.lastDivergeMeta}
+              onExitFocus={() => thinking.setFocusedNodeId(null)}
+              onSelectFocusNode={(id) => {
+                thinking.setFocusedNodeId(id);
+                thinking.requestNodeFocus(id);
+              }}
+              onDiverge={thinking.divergeNode}
+              onAttachReference={(n) => handleOpenAttachDialog(n)}
+              onOpenReference={(did) => handleOpenReferenceReader(did)}
+              onAdoptAllCandidates={async (ids) => {
+                await thinking.adoptCandidateNodes({
+                  adoptIds: ids,
+                  focusNodeId: focusedNode.id,
+                  dismissSiblings: false,
+                });
+              }}
+              onDismissAllCandidates={(ids) => {
+                for (const cid of ids) thinking.dismissCandidateNode(cid);
+              }}
+            />
+          ) : null}
+
+          <div className="write-editor glass-surface" hidden={Boolean(focusedNode)}>
+            <label className="sr-only" htmlFor="diary-body">日记正文</label>
+            <div className="editor-spotlight-wrap">
+              <div className="editor-spotlight-backdrop" aria-hidden="true">
+                <div className="editor-spotlight-inner" style={{ transform: `translateY(${-editorScrollTop}px)` }}>
+                  {activeSpotlight ? (
+                    <>
+                      {text.slice(0, activeSpotlight.start)}
+                      <mark className={`editor-spotlight-mark${activeSpotlight.fresh ? ' editor-spotlight-mark--fresh' : ''}`}>
+                        {text.slice(activeSpotlight.start, activeSpotlight.end)}
+                      </mark>
+                      {text.slice(activeSpotlight.end)}
+                    </>
+                  ) : text}
+                  {'\n'}
+                </div>
+              </div>
+              <textarea id="diary-body" ref={textarea} className="diary-input" value={text}
+                placeholder="直接写下今天的进展、想法或纠结的事，停笔自动梳理脉络…"
+                onChange={e => { change(e.target.value); setSelectedNodeId(null); }}
+                onScroll={e => setEditorScrollTop(e.currentTarget.scrollTop)}
+                onSelect={syncCursorToGraph}
+                onKeyUp={syncCursorToGraph}
+                onClick={syncCursorToGraph}
+                onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing || composing) return;
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void submit(); }
+                }}
+                rows={12} spellCheck={false} />
+            </div>
+            {undo && undo.after === text && <button className="link-btn" onClick={() => { change(undo.before, undo.spans); setUndo(null); }}>撤销上次补全</button>}
+            {validationShown && !text.trim() && <div className="submit-banner editor-feedback validation-feedback" role="alert">
+              <span>还没有正文，直接写下今天的想法、进展或纠结的事即可。</span>
+            </div>}
+            {message && <div className="submit-banner editor-feedback" role="status" aria-live="polite">{message}{jobSucceeded && <Link to="/answer">去答题确认</Link>}{jobFailed && jobId && <button onClick={() => {
+              void retryJob(jobId).then(() => { setJobFailed(false); setJobId(null); window.setTimeout(() => setJobId(jobId), 0); }).catch((e: Error) => setMessage(e.message));
+            }}>重新整理</button>}</div>}
+            <div className="editor-footer">
+              <div className="editor-meta">
+                <span className={`save-indicator save-indicator--${saveState}`} role="status">{labels[saveState]}</span>
+                {saveState === 'error' && <button className="link-btn" onClick={() => void flush()}>重试同步</button>}
+                <button className="link-btn" onClick={() => handleOpenAttachDialog(null)}>📚 文献起步</button>
+              </div>
+              <button className="primary" disabled={!ready || submitting} onClick={() => void submit()}
+                title={touch ? undefined : `在正文中按 ${submitKey} 也可完成记录`}>{submitLabel()}</button>
+            </div>
+          </div>
+        </FloatingEditorPod>
+
+        <div className="floating-judgment-dock">
+          <JudgmentPanel date={date} ready={ready && !submitting} prepare={async () => {
+            if (blocked.current) throw new Error('请先处理草稿版本冲突');
+            if (!current.current.body.trim()) throw new Error('请先写下今天的经历');
+            await flush();
+            const draft = current.current;
+            if (blocked.current || !draft.diaryId || draft.version === null || draft.body !== draft.baseBody) throw new Error('草稿尚未同步，请联网后重试');
+            if (isLocalDesktop && !navigator.onLine) throw new Error('已保存到本机，联网后再整理');
+            return { diary: draft.diaryId, request: { body: draft.body, capture_mode: 'freeform', expected_version: draft.version,
+              idempotency_key: crypto.randomUUID(), accepted_spans: draft.spans } };
+          }} />
+        </div>
+      </div>
+
+      {ghostFlight ? (
+        <motion.div
+          key={`${ghostFlight.id}-${ghostFlight.insertAt}`}
+          className="tg-ghost-flight"
+          initial={{ x: ghostFlight.from.x, y: ghostFlight.from.y, scale: 1, opacity: 0.96 }}
+          animate={{
+            x: [ghostFlight.from.x, (ghostFlight.from.x + ghostFlight.to.x) / 2, ghostFlight.to.x],
+            y: [ghostFlight.from.y, Math.min(ghostFlight.from.y, ghostFlight.to.y) - 22, ghostFlight.to.y],
+            scale: [1, 1.03, 0.86],
+            opacity: [0.96, 1, 0.2],
+          }}
+          transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+          onAnimationComplete={() => {
+            const flight = ghostFlight;
+            setGhostFlight(null);
+            commitGhostInsert(flight.id, flight.skeleton, flight.insertAt);
+          }}
+          aria-hidden="true"
+        >
+          💭 {ghostFlight.skeleton}
+        </motion.div>
+      ) : null}
+    </div>
+  );
+}
