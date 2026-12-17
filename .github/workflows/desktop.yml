@@ -25,7 +25,61 @@ permissions:
   contents: read
 
 jobs:
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches desktop package version
+        run: |
+          python3 -c "import json, os; tag = os.environ['GITHUB_REF_NAME'].lstrip('v'); ver = json.load(open('clients/desktop/package.json', encoding='utf-8'))['version']; assert tag == ver, f'Tag {tag!r} != clients/desktop/package.json version {ver!r}'; print(f'Verified tag v{tag} == package.json {ver}')"
+      - name: Build release notes from CHANGELOG
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, changelog)
+          section = match.group(1).strip() if match else ""
+
+          install_guide = (
+              "### Desktop Installers\n\n"
+              f"- **Windows (x64)**: `Pensieve-Setup-{ver}-x64.exe`\n"
+              f"- **macOS (Apple Silicon / M1–M4)**: `Pensieve-{ver}-arm64.dmg` (or `.zip`)\n"
+              f"- **macOS (Intel)**: `Pensieve-{ver}-x64.dmg` (or `.zip`)\n"
+              "- **Checksums**: `SHA256SUMS.txt`\n\n"
+              "> **Upgrade note**: Install directly over your previous Pensieve desktop app. "
+              "Your local SQLite diary database and OS-encrypted model settings are stored in the user data directory and preserved automatically.\n"
+          )
+          notes = f"{section}\n\n{install_guide}" if section else install_guide
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Pensieve $TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" --draft --title "Pensieve $TAG" --notes-file release-notes.md
+          fi
+
   build:
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -55,10 +109,6 @@ jobs:
         with:
           python-version: "3.14"
           architecture: ${{ matrix.arch }}
-      - name: Verify release tag matches desktop package version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          python -c "import json, os, sys; tag = os.environ['GITHUB_REF_NAME'].lstrip('v'); ver = json.load(open('clients/desktop/package.json', encoding='utf-8'))['version']; assert tag == ver, f'Tag {tag!r} != clients/desktop/package.json version {ver!r}'; print(f'Verified tag v{tag} == package.json {ver}')"
       - run: python -m pip install -r requirements.txt -r clients/desktop/requirements-build.txt
       - run: npm ci --prefix clients/desktop
       - run: npm test --prefix clients/desktop
@@ -69,9 +119,54 @@ jobs:
           PENSIEVE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/${{ matrix.appPath }}
           PENSIEVE_DISABLE_UPDATE_CHECK: "1"
       - name: Generate SHA256 checksums
+        shell: python
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          python -c "import hashlib, pathlib; rel = pathlib.Path('clients/desktop/release'); files = sorted(p for p in rel.iterdir() if p.is_file() and p.suffix in {'.dmg', '.zip', '.exe'}); lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}' for p in files]; assert lines, 'No installer artifacts found'; (rel / 'SHA256SUMS-${{ matrix.platform }}-${{ matrix.arch }}.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')"
+          import hashlib
+          import os
+          import pathlib
+
+          rel = pathlib.Path("clients/desktop/release")
+          files = sorted(p for p in rel.iterdir() if p.is_file() and p.suffix in {".dmg", ".zip", ".exe"})
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files]
+          assert lines, "No installer artifacts found"
+          out = rel / f"SHA256SUMS-{os.environ['MATRIX_PLATFORM']}-{os.environ['MATRIX_ARCH']}.txt"
+          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+      - name: Upload installers directly to GitHub Release (bypasses Actions artifact storage quota)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import time
+
+          rel = pathlib.Path("clients/desktop/release")
+          files = sorted(
+              str(p)
+              for p in rel.iterdir()
+              if p.is_file() and (p.suffix in {".dmg", ".zip", ".exe"} or p.name.startswith("SHA256SUMS-"))
+          )
+          assert files, "No release files found to upload"
+          gh = shutil.which("gh") or "gh"
+          cmd = [gh, "release", "upload", os.environ["TAG"], *files, "--clobber"]
+          for attempt in range(1, 4):
+              try:
+                  subprocess.run(cmd, check=True)
+                  break
+              except subprocess.CalledProcessError:
+                  if attempt == 3:
+                      raise
+                  time.sleep(5 * attempt)
       - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         with:
           name: pensieve-${{ matrix.platform }}-${{ matrix.arch }}
           if-no-files-found: error
@@ -81,65 +176,35 @@ jobs:
             clients/desktop/release/*.exe
             clients/desktop/release/SHA256SUMS-*.txt
 
-  release:
-    needs: build
+  publish-release:
+    needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pensieve-*
-          merge-multiple: true
-          path: release-assets
-      - name: Consolidate SHA256SUMS and build release notes
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import re
-
-          tag = os.environ["TAG"]
-          ver = tag.lstrip("v")
-          assets_dir = pathlib.Path("release-assets")
-          sum_lines = []
-          for part in sorted(assets_dir.glob("SHA256SUMS-*.txt")):
-              for line in part.read_text(encoding="utf-8").splitlines():
-                  if line.strip():
-                      sum_lines.append(line.strip())
-              part.unlink()
-          if sum_lines:
-              (assets_dir / "SHA256SUMS.txt").write_text("\n".join(sorted(set(sum_lines))) + "\n", encoding="utf-8")
-
-          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
-          match = re.search(pattern, changelog)
-          section = match.group(1).strip() if match else ""
-
-          install_guide = (
-              "### Desktop Installers\n\n"
-              f"- **macOS (Apple Silicon / M1–M4)**: `Pensieve-{ver}-arm64.dmg` (or `.zip`)\n"
-              f"- **macOS (Intel)**: `Pensieve-{ver}-x64.dmg` (or `.zip`)\n"
-              f"- **Windows (x64)**: `Pensieve-Setup-{ver}-x64.exe`\n"
-              "- **Checksums**: `SHA256SUMS.txt`\n\n"
-              "> **Upgrade note**: Install directly over your previous Pensieve desktop app. "
-              "Your local SQLite diary database and OS-encrypted model settings are stored in the user data directory and preserved automatically.\n"
-          )
-          notes = f"{section}\n\n{install_guide}" if section else install_guide
-          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
-          PY
-      - name: Publish GitHub Release
+      - name: Consolidate SHA256SUMS and publish Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "Pensieve $TAG" --notes-file release-notes.md
-          else
-            gh release create "$TAG" release-assets/* --title "Pensieve $TAG" --notes-file release-notes.md
-          fi
+          mkdir -p checksums
+          gh release download "$TAG" --pattern "SHA256SUMS-*.txt" --dir checksums --clobber
+          python3 - <<'PY'
+          import pathlib
+
+          parts = sorted(pathlib.Path("checksums").glob("SHA256SUMS-*.txt"))
+          lines = []
+          for part in parts:
+              for line in part.read_text(encoding="utf-8").splitlines():
+                  if line.strip():
+                      lines.append(line.strip())
+          assert lines, "No checksum entries collected"
+          pathlib.Path("SHA256SUMS.txt").write_text("\n".join(sorted(set(lines))) + "\n", encoding="utf-8")
+          PY
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          for part in checksums/SHA256SUMS-*.txt; do
+            gh release delete-asset "$TAG" "$(basename "$part")" --yes || true
+          done
+          gh release edit "$TAG" --draft=false --latest

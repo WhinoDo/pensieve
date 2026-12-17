@@ -598,6 +598,8 @@ async function main() {
       page.getByRole('button', { name: /模型与 API Key/ }).click(),
     ]);
     await settings.waitForLoadState('domcontentloaded');
+    await settings.getByRole('button', { name: '测试连接' }).waitFor();
+    await settings.waitForFunction(() => !document.getElementById('test').disabled);
     assert.equal(await settings.title(), 'Pensieve · 模型设置');
     // Verify selecting a built-in provider preset auto-fills official endpoint + default model + recommendation chips.
     await settings.locator('#provider-preset').selectOption('deepseek');
