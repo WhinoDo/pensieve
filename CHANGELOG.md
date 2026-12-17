@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-17
+
+First published tri-platform desktop release bundling all `v0.2.0`–`v0.2.2` features:
+- **Cloud OpenAI-Compatible API & Local Proxy Support**: Automatic dialect routing (`qwen4_sglang` / `qwen3_sglang` / `openai_cloud`), `json_schema` 3-tier capability caching, `:30001` zero-latency short-circuit in cloud mode, adaptive `1.2s / 2.0s` debounce, and hardened node divergence streaming.
+- **Visible「模型与 API Key」Entry Points & 15 Built-In Provider Presets**: Sidebar footer button + top-bar settings button, 15 curated official/local endpoints (DeepSeek, DashScope, Volcengine Ark, Zhipu GLM, Moonshot, MiniMax, SiliconFlow, OpenAI, Google Gemini, Anthropic Claude, xAI Grok, OpenRouter, SGLang, Ollama, LM Studio), non-`/v1` official endpoint compatibility, and Pensieve frosted-glass model settings sheet.
+- **Signature-Free Update Notifications**: Silent startup version check (strictly skipped under `PENSIEVE_OFFLINE=1`) plus `文件 -> 检查更新…` menu item matching macOS `arm64`/`x64` and Windows `x64` GitHub Release installers.
+
+### Fixed
+
+- **Windows Smoke Test Background Thinking Request Isolation**: Filtered `modelFixture` assertions in `clients/desktop/test/smoke.cjs` to the explicit `"Reply with OK."` connection probes (while verifying the decrypted key is re-sent after restart) so legitimate post-restart real-time thinking-graph requests on slower Windows runners no longer cause a false count mismatch.
+
 ## [0.2.2] - 2026-12-17
 
 Includes all `v0.2.0`–`v0.2.1` desktop highlights (cloud OpenAI-compatible API dual-track routing, 15 built-in provider presets, visible「模型与 API Key」entry points, frosted-glass model settings sheet, non-`/v1` official endpoint fix, and signature-free desktop update notifications).
