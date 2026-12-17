@@ -193,8 +193,17 @@ test('local startup passes saved model values or disables both environment alias
     assert.equal(loads, 1);
     assert.equal(starts, 1);
     assert.deepEqual({ ...modelEnv }, decryptFails
-      ? { PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '', LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '' }
-      : { PENSIEVE_LLM_BASE_URL: config.baseUrl, PENSIEVE_LLM_API_KEY: config.apiKey, PENSIEVE_LLM_MODEL: config.model });
+      ? {
+          PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '',
+          LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '',
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
+        }
+      : {
+          PENSIEVE_LLM_BASE_URL: config.baseUrl, PENSIEVE_LLM_API_KEY: config.apiKey, PENSIEVE_LLM_MODEL: config.model,
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
+        });
   }
 });
 
@@ -425,4 +434,15 @@ test('optional third external deep LLM API encrypts key independently, rejects u
     deepApiKey: 'sk-deep-secret-999',
   });
   assert.equal(deepHit, true);
+});
+
+test('model settings UI exposes three CSP-safe runtime mode presets', async () => {
+  const html = await fs.readFile(path.join(__dirname, '../model-settings.html'), 'utf8');
+  const script = await fs.readFile(path.join(__dirname, '../model-settings-window.js'), 'utf8');
+  assert.match(html, /id="preset-local"/);
+  assert.match(html, /id="preset-hybrid"/);
+  assert.match(html, /id="preset-cloud"/);
+  assert.doesNotMatch(html, /\sonclick=/i);
+  assert.match(script, /applyPreset/);
+  assert.match(script, /inferPreset/);
 });

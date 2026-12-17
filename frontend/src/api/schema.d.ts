@@ -3898,6 +3898,28 @@ export interface components {
             embedding_model_id: string;
             /** Mock Mode */
             mock_mode: boolean;
+            /**
+             * Runtime Mode
+             * @default local_sglang
+             * @enum {string}
+             */
+            runtime_mode: "local_sglang" | "hybrid" | "cloud_api" | "mock";
+            /**
+             * Gate Mode
+             * @default sglang_decisions
+             * @enum {string}
+             */
+            gate_mode: "sglang_decisions" | "heuristic_only" | "mock";
+            /**
+             * Primary Is Local
+             * @default true
+             */
+            primary_is_local: boolean;
+            /**
+             * Recommended Debounce Ms
+             * @default 420
+             */
+            recommended_debounce_ms: number;
         };
         /** ThinkingStreamRequest */
         ThinkingStreamRequest: {

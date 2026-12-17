@@ -157,20 +157,20 @@ async function getLocalService() {
           PENSIEVE_LLM_BASE_URL: config.baseUrl,
           PENSIEVE_LLM_API_KEY: config.apiKey,
           PENSIEVE_LLM_MODEL: config.model,
-          ...(config.decisionBaseUrl
-            ? { PENSIEVE_DECISION_BASE_URL: config.decisionBaseUrl, PENSIEVE_DECISION_MODEL: config.decisionModel || 'Qwen/Qwen3-0.6B' }
-            : {}),
-          ...(config.deepBaseUrl
-            ? {
-                PENSIEVE_DEEP_LLM_BASE_URL: config.deepBaseUrl,
-                PENSIEVE_DEEP_LLM_MODEL: config.deepModel,
-                PENSIEVE_DEEP_LLM_API_KEY: config.deepApiKey,
-              }
-            : {}),
+          PENSIEVE_DECISION_BASE_URL: config.decisionBaseUrl || '',
+          PENSIEVE_DECISION_MODEL: config.decisionBaseUrl ? (config.decisionModel || 'Qwen/Qwen3-0.6B') : '',
+          PENSIEVE_DEEP_LLM_BASE_URL: config.deepBaseUrl || '',
+          PENSIEVE_DEEP_LLM_MODEL: config.deepBaseUrl ? (config.deepModel || '') : '',
+          PENSIEVE_DEEP_LLM_API_KEY: config.deepBaseUrl ? (config.deepApiKey || '') : '',
         };
       } catch {
         // A locked credential store must leave local writing available.
-        modelEnv = { PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '', LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '' };
+        modelEnv = {
+          PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '',
+          LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '',
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
+        };
       }
       return startLocalService({ app, modelEnv, onExit: () => {
         localService = null;

@@ -144,12 +144,19 @@ export interface DivergeMetaPayload {
   chunk_hits: number;
 }
 
+export type ThinkingRuntimeMode = 'local_sglang' | 'hybrid' | 'cloud_api' | 'mock';
+export type ThinkingGateMode = 'sglang_decisions' | 'heuristic_only' | 'mock';
+
 export interface ThinkingCapabilities {
   deep_api_configured: boolean;
   deep_model: string | null;
   embedding_available: boolean;
   embedding_model_id: string;
   mock_mode: boolean;
+  runtime_mode?: ThinkingRuntimeMode;
+  gate_mode?: ThinkingGateMode;
+  primary_is_local?: boolean;
+  recommended_debounce_ms?: number;
 }
 
 export interface ReferenceOutlineItem {

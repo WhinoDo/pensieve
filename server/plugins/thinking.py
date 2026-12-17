@@ -47,6 +47,7 @@ from ..thinking_graph import (
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
     create_checkpoint,
+    describe_engine_runtime,
     extract_active_sentence,
     extract_node_ancestor_path,
     get_ancestor_chain,
@@ -1098,6 +1099,10 @@ class ThinkingCapabilitiesResponse(BaseModel):
     embedding_available: bool
     embedding_model_id: str
     mock_mode: bool
+    runtime_mode: Literal["local_sglang", "hybrid", "cloud_api", "mock"] = "local_sglang"
+    gate_mode: Literal["sglang_decisions", "heuristic_only", "mock"] = "sglang_decisions"
+    primary_is_local: bool = True
+    recommended_debounce_ms: int = 420
 
 
 class ReferenceOutlineItem(BaseModel):
@@ -1285,13 +1290,18 @@ def get_thinking_capabilities(
     engine = _resolve_engine(request)
     deep_client = getattr(engine, "deep_stream_client", None)
     embedder = OptionalOnnxEmbedder()
+    runtime = describe_engine_runtime(engine)
+    deep_active = bool(runtime["deep_api_active"])
     return {
-        "deep_api_configured": deep_client is not None,
-        "deep_model": getattr(deep_client, "model", None) if deep_client is not None else None,
+        "deep_api_configured": deep_active,
+        "deep_model": getattr(deep_client, "model", None) if (deep_active and deep_client is not None) else None,
         "embedding_available": embedder.available,
         "embedding_model_id": embedder.model_id,
-        "mock_mode": os.environ.get("PENSIEVE_THINKING_MOCK") == "1"
-        or isinstance(engine.stream_client, MockThinkingEngine),
+        "mock_mode": runtime["runtime_mode"] == "mock",
+        "runtime_mode": runtime["runtime_mode"],
+        "gate_mode": runtime["gate_mode"],
+        "primary_is_local": runtime["primary_is_local"],
+        "recommended_debounce_ms": runtime["recommended_debounce_ms"],
     }
 
 

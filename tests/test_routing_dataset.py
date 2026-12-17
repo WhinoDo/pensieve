@@ -1389,3 +1389,35 @@ def test_noise_prune_anti_poisoning_30s_retraction_and_drawer_disambiguation(aut
     after_adopt = auth_client.get("/api/thinking/routing-cases", params={"diary_id": diary["id"], "status": "revoked"}).json()
     assert any(c["case_id"] == recap_adopt_id and c["retract_reason"] == "auto_retracted_rewrite" for c in after_adopt["cases"])
 
+
+def test_fallback_gate_prediction_uses_default_disagreement_score():
+    """纯云端或启发式兜底（fallback=True）产生的常量 gate_prediction 不计算虚假纠偏分，默认回归 0.50。"""
+    from server.routing_dataset import DEFAULT_DISAGREEMENT_SCORE, compute_disagreement_score
+
+    questions = {
+        "complexity": {
+            "type": "score",
+            "instructions": "评估复杂度",
+            "criteria": ["1", "2", "3", "4", "5"],
+        }
+    }
+    gold = {
+        "complexity": {
+            "answer": 4,
+            "probabilities": {"0": 0.02, "1": 0.05, "2": 0.13, "3": 0.32, "4": 0.48},
+        }
+    }
+    real_score = compute_disagreement_score(
+        questions,
+        gold,
+        {"complexity": 1, "label_mass": 0.96, "fallback": False},
+    )
+    fallback_score = compute_disagreement_score(
+        questions,
+        gold,
+        {"complexity": 1, "label_mass": 0.96, "fallback": True},
+    )
+    assert real_score > 0.85
+    assert fallback_score == DEFAULT_DISAGREEMENT_SCORE
+
+
