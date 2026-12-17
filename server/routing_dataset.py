@@ -640,9 +640,10 @@ def compute_disagreement_score(
 ) -> float:
     """计算与 :30001 原始预测的一范数纠偏价值分 d(p, p_hat) = 0.5 * sum |p_k - p_hat_k| ∈ [0, 1]。
 
-    多题案例取各题纠偏分的最大值以置顶最严重误判；无原始预测时按 Spec 默认返回 0.50。
+    多题案例取各题纠偏分的最大值以置顶最严重误判；无原始预测或预测来自启发式兜底（fallback=True，如纯云端模式）时，
+    按 Spec 默认返回 0.50，既保留本人 gold 软标签用于 0.6B 微调，又避免假常数干扰纠偏置顶排序。
     """
-    if not isinstance(gate_prediction, dict) or not gate_prediction:
+    if not isinstance(gate_prediction, dict) or not gate_prediction or gate_prediction.get("fallback") is True:
         return DEFAULT_DISAGREEMENT_SCORE
     scores: list[float] = []
     for qid, question in questions.items():

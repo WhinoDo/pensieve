@@ -15,6 +15,11 @@ small{font-weight:400;font-size:11.5px;color:light-dark(#626963,#aeb5af)}button{
 button:hover:not(:disabled){border-color:light-dark(#5d50a5,#cac4f8)}
 button.primary{background:light-dark(#5d50a5,#cac4f8);color:light-dark(#ffffff,#15141f);border-color:transparent;font-weight:600}button.primary:hover:not(:disabled){filter:brightness(1.06)}button:disabled{opacity:.5;cursor:not-allowed}button:focus-visible,input:focus-visible{outline:2px solid light-dark(#5d50a5,#cac4f8);outline-offset:2px}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}.actions #clear{margin-left:auto}#status{min-height:40px;margin:14px 0 8px;font-size:12.5px;white-space:pre-line}#status[data-error=true]{color:light-dark(#dc2626,#f87171)}[hidden]{display:none!important}
+.presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 14px}
+.preset-btn{display:grid;gap:2px;text-align:left;padding:8px 10px;border-radius:9px;background:light-dark(#ffffff,#252827)}
+.preset-btn strong{font-size:12px;font-weight:600}
+.preset-btn span{font-size:11px;font-weight:400;color:light-dark(#626963,#aeb5af)}
+.preset-btn[data-active=true]{border-color:light-dark(#5d50a5,#cac4f8);background:light-dark(rgba(93,80,165,.07),rgba(202,196,248,.12))}
 fieldset{border:1px solid light-dark(#dedfda,#393e3a);border-radius:11px;padding:12px 14px;margin:2px 0 0;background:light-dark(#ffffff,#252827);display:grid;gap:11px}
 legend{padding:0 6px;font-size:11.5px;font-weight:600;color:light-dark(#5d50a5,#cac4f8)}
 </style>
@@ -22,7 +27,12 @@ legend{padding:0 6px;font-size:11.5px;font-weight:600;color:light-dark(#5d50a5,#
 <body>
 <main>
   <h1>模型设置</h1>
-  <p>用于本机 AI 辅助和整理。写作与保存无需配置模型。</p>
+  <p>用于本机 AI 辅助和整理。写作与保存无需配置模型；支持本地 SGLang 双模型、混合模式与纯云端 API 开箱即用。</p>
+  <div class="presets" role="group" aria-label="快捷模式预设">
+    <button id="preset-local" type="button" class="preset-btn" data-preset="local"><strong>本地 SGLang 双模型</strong><span>20ms 门控 · 纯离线推荐</span></button>
+    <button id="preset-hybrid" type="button" class="preset-btn" data-preset="hybrid"><strong>本地实时 + 云端深推</strong><span>200ms 跟手 + 按需深推</span></button>
+    <button id="preset-cloud" type="button" class="preset-btn" data-preset="cloud"><strong>纯云端 API 开箱即用</strong><span>无独显单 Key · 1.2s 防抖</span></button>
+  </div>
   <form id="form">
     <label>API 地址（主生成端点）<input id="base-url" type="url" required placeholder="http://127.0.0.1:30000/v1" autocomplete="off" spellcheck="false"><small>填写兼容 OpenAI / SGLang 的主生成基础地址，不包含 /chat/completions。</small></label>
     <label>模型名称<input id="model" type="text" required autocomplete="off" spellcheck="false" maxlength="256" placeholder="Qwen4-35B-A3B"></label>

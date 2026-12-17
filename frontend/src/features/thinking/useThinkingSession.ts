@@ -17,6 +17,10 @@ import {
   type AttachReferenceParams,
 } from './api';
 import {
+  computeThinkingDebounceMs,
+  shouldDeferCloudIncrementalSync,
+} from './debounce';
+import {
   capturePrunedTombstones,
   detectTextDeletion,
   hasMatchingPrunedTombstone,
@@ -71,10 +75,10 @@ export interface UseThinkingSessionParams {
   onRestoreBody?: (body: string) => void;
 }
 
-const DEBOUNCE_CLOSED_MS = 420;
-const DEBOUNCE_OPEN_CLAUSE_MS = 1200;
 const NOISE_PRUNE_CONFIRM_DELAY_MS = 3000;
 const NOISE_PRUNE_RETRACT_WINDOW_MS = 30_000;
+
+export { computeThinkingDebounceMs };
 
 interface GatePredictionSnapshot extends Record<string, unknown> {
   should_update: boolean;
@@ -83,6 +87,7 @@ interface GatePredictionSnapshot extends Record<string, unknown> {
   need_rag: boolean;
   label_mass: number;
   effort: string;
+  fallback: boolean;
 }
 
 interface PendingNoisePrune {
@@ -107,41 +112,6 @@ export interface WeighedIssueSelection {
   selectedOptionId: string;
   confidenceTier: PreferenceTier;
   primaryProb: number | null;
-}
-const SENTENCE_END_RE = /[。！？!?；;\n]$/;
-const CLAUSE_SPLIT_RE = /[，,、。！？!?；;\n]+/;
-const OPEN_TRAIL_PHRASES = [
-  '包括', '如何', '怎么', '怎样', '借助', '通过', '利用', '使用', '采用',
-  '关于', '对于', '针对', '围绕', '基于', '以及', '并且', '或者', '还是',
-  '如果', '假如', '要是', '虽然', '尽管', '因为', '由于', '所以', '因此',
-  '但是', '然而', '不过', '比如', '例如', '像是', '是否', '能否',
-  '准备', '打算', '正在', '需要', '想要', '希望', '以便', '为了',
-];
-const OPEN_TRAIL_SINGLE_RE = /[把将与和及对向从在被让由或且的地得（([【「『《“"]$/;
-
-/**
- * 双速自适应停笔防抖：
- * - 句末已闭合（。！？；换行）或刚写完较长分句后补逗号：420ms 极速触发；
- * - 句中无标点且处于较短/悬空引导词半句（如「包括如何借助」）：1200ms 缓冲等待续写，防止半句抢跑拆成碎卡。
- */
-export function computeThinkingDebounceMs(text: string): number {
-  const trimmed = text.trimEnd();
-  if (!trimmed) return 350;
-  if (SENTENCE_END_RE.test(trimmed)) return DEBOUNCE_CLOSED_MS;
-  if (/[，,]$/.test(trimmed)) {
-    const beforeComma = trimmed.slice(0, -1).split(CLAUSE_SPLIT_RE).pop()?.trim() ?? '';
-    return nonWhitespaceLength(beforeComma) >= 10 ? DEBOUNCE_CLOSED_MS : DEBOUNCE_OPEN_CLAUSE_MS;
-  }
-  const trailingClause = trimmed.split(CLAUSE_SPLIT_RE).pop()?.trim() ?? '';
-  const compact = trailingClause.replace(/\s+/g, '');
-  if (
-    nonWhitespaceLength(compact) < 12 ||
-    OPEN_TRAIL_SINGLE_RE.test(compact) ||
-    OPEN_TRAIL_PHRASES.some((phrase) => compact.endsWith(phrase))
-  ) {
-    return DEBOUNCE_OPEN_CLAUSE_MS;
-  }
-  return DEBOUNCE_CLOSED_MS;
 }
 
 const INITIAL_TELEMETRY: ThinkingTelemetry = {
@@ -189,6 +159,10 @@ export function useThinkingSession({
     embedding_available: false,
     embedding_model_id: 'none',
     mock_mode: false,
+    runtime_mode: 'local_sglang',
+    gate_mode: 'sglang_decisions',
+    primary_is_local: true,
+    recommended_debounce_ms: 420,
   });
   const [nodeReferences, setNodeReferences] = useState<NodeReferenceItem[]>([]);
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(
@@ -213,6 +187,8 @@ export function useThinkingSession({
   const graphRef = useRef<ThinkingGraphState>(graph);
   const pinnedRef = useRef<PinnedPositionMap>(pinnedPositions);
   const collapsedRef = useRef<ReadonlySet<string>>(collapsedNodeIds);
+  const capabilitiesRef = useRef<ThinkingCapabilities>(capabilities);
+  capabilitiesRef.current = capabilities;
   const checkpointsRef = useRef<CheckpointRecord[]>(checkpoints);
   const activeCkptRef = useRef<string | null>(activeCkptId);
   const moodRef = useRef<string | null>(mood);
@@ -350,7 +326,10 @@ export function useThinkingSession({
     const controller = new AbortController();
     void fetchThinkingCapabilities(controller.signal)
       .then((cap) => {
-        if (!controller.signal.aborted) setCapabilities(cap);
+        if (!controller.signal.aborted) {
+          capabilitiesRef.current = cap;
+          setCapabilities(cap);
+        }
       })
       .catch(() => {});
     void fetchNodeReferences(diaryId, controller.signal)
@@ -595,6 +574,23 @@ export function useThinkingSession({
       return;
     }
 
+    const runtimeHint = {
+      runtimeMode: capabilitiesRef.current.runtime_mode,
+      primaryIsLocal: capabilitiesRef.current.primary_is_local,
+    };
+    if (
+      shouldDeferCloudIncrementalSync({
+        text,
+        addedChars: deletionDiff.addedChars,
+        hasExistingNodes: currentGraph.nodes.length > 0,
+        hasRemovalOrEdit: bodyHasRemovalOrEdit,
+        canRestoreTombstone,
+        hint: runtimeHint,
+      })
+    ) {
+      return;
+    }
+
     if (isApiAvailable()) {
       setTelemetry((prev) => ({
         ...prev,
@@ -607,7 +603,7 @@ export function useThinkingSession({
     const debounceMs =
       deletionDiff.pureDeletion || canRestoreTombstone
         ? 350
-        : computeThinkingDebounceMs(text);
+        : computeThinkingDebounceMs(text, runtimeHint);
     const timer = window.setTimeout(() => {
       if (requestSeq !== latestSeqRef.current) return;
 
@@ -804,6 +800,7 @@ export function useThinkingSession({
               need_rag: gate.need_rag,
               label_mass: gate.label_mass,
               effort: gate.effort,
+              fallback: gate.fallback,
             };
             setTelemetry((prev) => ({
               ...prev,
@@ -1232,6 +1229,7 @@ export function useThinkingSession({
               need_rag: gate.need_rag,
               label_mass: gate.label_mass,
               effort: gate.effort,
+              fallback: gate.fallback,
             };
             setTelemetry((prev) => ({
               ...prev,

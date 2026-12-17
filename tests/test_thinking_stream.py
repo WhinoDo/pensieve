@@ -2045,6 +2045,251 @@ def test_backend_origin_hard_guard_blocks_llm_from_removing_non_body_nodes_on_re
         assert surviving_ids == {"n1", "n_manual", "n_source", "n_new_local"}
 
 
+def test_cloud_openai_dialect_strips_sglang_fields_and_caches_unsupported_schema(tmp_path):
+    """验证公网商业 API 自动剔除 SGLang 专属字段，且不支持 oneOf Schema 时首次降级后记忆直发（1 RTT）。"""
+    import asyncio
+    from server.thinking_graph import (
+        classify_llm_dialect,
+        clear_schema_capability_cache,
+        is_schema_unsupported,
+    )
+
+    clear_schema_capability_cache()
+    try:
+        # 1) 方言分类：本地保留 Qwen4 / Qwen3 SGLang 协议，公网一律走标准 openai_cloud
+        assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen4-35B-A3B") == "qwen4_sglang"
+        assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen/Qwen3-4B-FP8") == "qwen3_sglang"
+        assert classify_llm_dialect("https://api.openai.com/v1", "gpt-4o-mini") == "openai_cloud"
+        assert classify_llm_dialect("https://api.deepseek.com/v1", "deepseek-chat") == "openai_cloud"
+        assert classify_llm_dialect("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-32b") == "openai_cloud"
+
+        # 2) 公网请求体字段清洗：不带 top_k / presence_penalty / chat_template_kwargs / 非标 off 或 xhigh
+        sample_msgs = [{"role": "user", "content": "梳理一下方案利弊。"}]
+        cloud_client = ThinkingStreamClient(
+            base_url="https://api.openai.com/v1",
+            model="gpt-4o-mini",
+            api_key="sk-test-cloud",
+        )
+        p_off = cloud_client.build_request_payload(messages=sample_msgs, profile=select_reasoning_profile(1, 0.95))
+        assert "top_k" not in p_off
+        assert "presence_penalty" not in p_off
+        assert "chat_template_kwargs" not in p_off
+        assert "reasoning_effort" not in p_off
+
+        p_xhigh = cloud_client.build_request_payload(
+            messages=sample_msgs,
+            profile=select_reasoning_profile(5, 0.40, allow_xhigh=True),
+        )
+        assert "top_k" not in p_xhigh
+        assert "reasoning_effort" not in p_xhigh
+
+        # OpenAI 推理系列仅在 high/xhigh 档发标准 "high"，绝不发 "off"/"xhigh"
+        o3_client = ThinkingStreamClient(
+            base_url="https://api.openai.com/v1",
+            model="o3-mini",
+            api_key="sk-test-cloud",
+        )
+        assert "reasoning_effort" not in o3_client.build_request_payload(
+            messages=sample_msgs, profile=select_reasoning_profile(1, 0.95)
+        )
+        o3_high = o3_client.build_request_payload(
+            messages=sample_msgs, profile=select_reasoning_profile(5, 0.40, allow_xhigh=True)
+        )
+        assert o3_high["reasoning_effort"] == "high"
+        assert "top_k" not in o3_high
+
+        # GLM-5.3 云端兼容保留标准 low / high
+        glm_client = ThinkingStreamClient(
+            base_url="https://open.bigmodel.cn/api/paas/v4",
+            model="glm-5.3-flash",
+            api_key="sk-test-glm",
+        )
+        assert glm_client.build_request_payload(
+            messages=sample_msgs, profile=select_reasoning_profile(1, 0.95)
+        )["reasoning_effort"] == "low"
+        assert glm_client.build_request_payload(
+            messages=sample_msgs, profile=select_reasoning_profile(5, 0.90)
+        )["reasoning_effort"] == "high"
+
+        # 3) 模拟严格云端点：遇到 top_k / 非标 reasoning_effort 报 400，遇到复杂 json_schema 报 400
+        seen_bodies: list[dict[str, Any]] = []
+
+        def strict_cloud_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if "top_k" in body or "chat_template_kwargs" in body:
+                return httpx.Response(400, json={"error": "unrecognized parameter top_k"})
+            if body.get("reasoning_effort") in ("off", "xhigh"):
+                return httpx.Response(400, json={"error": "invalid reasoning_effort"})
+            if "response_format" in body:
+                return httpx.Response(400, json={"error": "oneOf json_schema not supported"})
+            sse_line = '{"op":"upsert_node","id":"n_cloud","kind":"issue","label":"云端开箱即用验证","parent_id":null}\n'
+            sse = (
+                f"data: {json.dumps({'choices': [{'delta': {'content': sse_line}}]}, ensure_ascii=False)}\n\n"
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+        stream_client = ThinkingStreamClient(
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-chat",
+            api_key="sk-test-ds",
+            transport=httpx.MockTransport(strict_cloud_handler),
+        )
+
+        async def _collect_once() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            async for op, _tps in stream_client.stream_graph_ops(
+                messages=sample_msgs,
+                profile=select_reasoning_profile(1, 0.95),
+                raw_text="云端开箱即用验证。",
+                current_graph={"nodes": [], "edges": []},
+            ):
+                out.append(op)
+            return out
+
+        # 第 1 次请求：先试带 json_schema（400）→ 自动降级无 schema 成功（共 2 次 POST），并写入端点能力记忆
+        ops_turn1 = asyncio.run(_collect_once())
+        assert len(ops_turn1) == 1 and ops_turn1[0]["id"] == "n_cloud"
+        assert len(seen_bodies) == 2
+        assert "response_format" in seen_bodies[0]
+        assert "response_format" not in seen_bodies[1]
+        assert is_schema_unsupported("https://api.deepseek.com/v1", "deepseek-chat") is True
+
+        # 第 2 次请求：命中能力记忆，直接跳过 json_schema 单次往返（总请求数仅 +1）
+        ops_turn2 = asyncio.run(_collect_once())
+        assert len(ops_turn2) == 1
+        assert len(seen_bodies) == 3
+        assert "response_format" not in seen_bodies[2]
+
+        # 节点发散同样命中能力记忆，不再白费 400 往返
+        async def _collect_diverge() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            async for op, _tps in stream_client.stream_diverge_ops(
+                messages=sample_msgs,
+                profile=select_reasoning_profile(4, 0.85),
+                target_node_id="n_cloud",
+            ):
+                out.append(op)
+            return out
+
+        div_ops = asyncio.run(_collect_diverge())
+        assert len(div_ops) == 1
+        assert len(seen_bodies) == 4
+        assert "response_format" not in seen_bodies[3]
+    finally:
+        clear_schema_capability_cache()
+
+
+def test_cloud_api_mode_short_circuits_decision_gate_and_exposes_runtime_capabilities(tmp_path, monkeypatch):
+    """验证纯云端模式 0ms 短路 :30001、能力接口准确下发三态运行模式、以及 PENSIEVE_OFFLINE=1 物理断网锁。"""
+    import asyncio
+    from server.thinking_graph import build_default_thinking_engine, describe_engine_runtime
+
+    monkeypatch.delenv("PENSIEVE_THINKING_MOCK", raising=False)
+    monkeypatch.delenv("PENSIEVE_OFFLINE", raising=False)
+    monkeypatch.delenv("PENSIEVE_DECISION_BASE_URL", raising=False)
+    monkeypatch.delenv("PENSIEVE_DEEP_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("PENSIEVE_DEEP_LLM_MODEL", raising=False)
+    monkeypatch.delenv("PENSIEVE_DEEP_LLM_API_KEY", raising=False)
+
+    # 1) 纯云端 API Key 模式（未填 :30001）：自动短路 gate，runtime_mode="cloud_api", debounce=1200ms
+    monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("PENSIEVE_LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "sk-test-only")
+    cloud_engine = build_default_thinking_engine()
+    assert cloud_engine.gate_client.enabled is False
+
+    gate_hits = 0
+
+    def fail_if_gate_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal gate_hits
+        gate_hits += 1
+        raise AssertionError("纯云端模式下不应请求 127.0.0.1:30001")
+
+    cloud_engine.gate_client._transport = httpx.MockTransport(fail_if_gate_called)
+    gate_decision = asyncio.run(
+        cloud_engine.gate_client.evaluate_turn(
+            body="对比两个架构方案的长期维护代价。",
+            prev_body="",
+            graph_summary='{"nodes":[],"edges":[]}',
+        )
+    )
+    assert gate_hits == 0
+    assert gate_decision.fallback is True
+    assert gate_decision.gate_ms == 0.0
+    assert (
+        asyncio.run(
+            cloud_engine.gate_client.reconcile_deletion_candidates(
+                body="剩余正文",
+                deleted_text="删减内容",
+                candidates=[{"id": "n1", "kind": "fact", "label": "旧约束"}],
+            )
+        )
+        is None
+    )
+    assert gate_hits == 0
+
+    app = create_app(db_path=tmp_path / "cloud-cap.db", auth_password="pw")
+    app.state.thinking_engine = cloud_engine
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        cap = client.get("/api/thinking/capabilities").json()
+        assert cap["runtime_mode"] == "cloud_api"
+        assert cap["gate_mode"] == "heuristic_only"
+        assert cap["primary_is_local"] is False
+        assert cap["recommended_debounce_ms"] == 1200
+
+    # 2) 本地实时 + 云端深推混合模式：runtime_mode="hybrid", primary_is_local=True, debounce=420ms
+    monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "http://127.0.0.1:30000/v1")
+    monkeypatch.setenv("PENSIEVE_LLM_MODEL", "Qwen4-35B-A3B")
+    monkeypatch.setenv("PENSIEVE_DEEP_LLM_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("PENSIEVE_DEEP_LLM_MODEL", "deepseek-reasoner")
+    monkeypatch.setenv("PENSIEVE_DEEP_LLM_API_KEY", "sk-deep-test")
+    hybrid_engine = build_default_thinking_engine()
+    assert hybrid_engine.gate_client.enabled is True
+    assert hybrid_engine.deep_stream_client is not None
+    hybrid_runtime = describe_engine_runtime(hybrid_engine)
+    assert hybrid_runtime["runtime_mode"] == "hybrid"
+    assert hybrid_runtime["gate_mode"] == "sglang_decisions"
+    assert hybrid_runtime["primary_is_local"] is True
+    assert hybrid_runtime["recommended_debounce_ms"] == 420
+
+    # 3) 赛场断网锁 PENSIEVE_OFFLINE=1：即使残留公网 DEEP 配置，物理锁定 local_sglang 且 deep_api_configured=False
+    monkeypatch.setenv("PENSIEVE_OFFLINE", "1")
+    offline_engine = build_default_thinking_engine()
+    assert offline_engine.deep_stream_client is None
+    app_off = create_app(db_path=tmp_path / "offline-cap.db", auth_password="pw")
+    app_off.state.thinking_engine = offline_engine
+    with TestClient(app_off) as client:
+        app_off.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        cap_off = client.get("/api/thinking/capabilities").json()
+        assert cap_off["runtime_mode"] == "local_sglang"
+        assert cap_off["deep_api_configured"] is False
+        assert cap_off["primary_is_local"] is True
+        assert cap_off["recommended_debounce_ms"] == 420
+
+    # 4) 单端口本地模式下 :30001 连接拒绝后进入 30s 冷却期，避免每轮停笔重复撞死端口
+    monkeypatch.delenv("PENSIEVE_OFFLINE", raising=False)
+    connect_attempts = 0
+
+    async def fake_post_connect_error(self, *args, **kwargs):
+        nonlocal connect_attempts
+        connect_attempts += 1
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post_connect_error)
+    cooling_gate = DecisionGateClient(base_url="http://127.0.0.1:30001", cooldown_seconds=30.0)
+    d1 = asyncio.run(cooling_gate.evaluate_turn(body="测试首轮断连。", prev_body="", graph_summary='{"nodes":[],"edges":[]}'))
+    d2 = asyncio.run(cooling_gate.evaluate_turn(body="测试冷却期跳过。", prev_body="", graph_summary='{"nodes":[],"edges":[]}'))
+    assert d1.fallback is True and d2.fallback is True
+    assert connect_attempts == 1
+    assert d2.gate_ms == 0.0
+
+
+
 
 
 

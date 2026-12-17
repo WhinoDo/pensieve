@@ -42,6 +42,9 @@ DivergeMode = Literal["free_prompt", "drill_down", "challenge", "actionize", "br
 EngineTier = Literal["local", "deep_api", "auto"]
 EdgeKind = Literal["tree", "reference_link"]
 RagRelation = Literal["similar_case", "view_shift", "archived_attempt"]
+LlmDialect = Literal["qwen4_sglang", "qwen3_sglang", "openai_cloud"]
+RuntimeMode = Literal["local_sglang", "hybrid", "cloud_api", "mock"]
+GateMode = Literal["sglang_decisions", "heuristic_only", "mock"]
 
 VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "low", "high", "xhigh"})
 VALID_THINKING_MOVES: frozenset[str] = frozenset({"framing", "branching", "weighing", "concluding"})
@@ -62,6 +65,19 @@ DEFAULT_LLM_BASE_URL = "http://127.0.0.1:30000/v1"
 DEFAULT_LLM_MODEL = "Qwen4-35B-A3B"
 DEFAULT_DECISION_BASE_URL = "http://127.0.0.1:30001"
 DEFAULT_DECISION_MODEL = "Qwen/Qwen3-0.6B"
+DEFAULT_LOCAL_DEBOUNCE_MS = 420
+DEFAULT_CLOUD_DEBOUNCE_MS = 1200
+DECISION_GATE_COOLDOWN_SECONDS = 30.0
+_SCHEMA_CAPABILITY_CACHE_MAX = 64
+_SCHEMA_UNSUPPORTED_ENDPOINTS: set[tuple[str, str]] = set()
+_CLOUD_REASONING_EFFORT_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+_EXTENDED_REQUEST_FIELDS: tuple[str, ...] = (
+    "response_format",
+    "top_k",
+    "presence_penalty",
+    "reasoning_effort",
+    "chat_template_kwargs",
+)
 
 THINKING_SYSTEM_PROMPT = (
     "你是 Pensieve 的实时语义推演助手。根据用户自由写作的思考内容，先判断本轮聚焦意图 intent、当前聚焦主题 active_topic 以及是否开启了独立新主题 is_new_topic，"
@@ -2514,8 +2530,12 @@ class DecisionGateClient:
         api_key: str | None = None,
         timeout: float = 2.5,
         transport: httpx.AsyncBaseTransport | None = None,
+        enabled: bool = True,
+        cooldown_seconds: float = DECISION_GATE_COOLDOWN_SECONDS,
     ) -> None:
-        raw_base = (base_url or os.environ.get("PENSIEVE_DECISION_BASE_URL") or DEFAULT_DECISION_BASE_URL).rstrip("/")
+        env_decision_url = (os.environ.get("PENSIEVE_DECISION_BASE_URL") or "").strip()
+        self.explicitly_configured = bool((base_url or "").strip() or env_decision_url)
+        raw_base = (base_url or env_decision_url or DEFAULT_DECISION_BASE_URL).rstrip("/")
         if raw_base.endswith("/v1"):
             raw_base = raw_base[:-3]
         self.base_url = raw_base
@@ -2523,12 +2543,29 @@ class DecisionGateClient:
         self.api_key = api_key if api_key is not None else os.environ.get("PENSIEVE_DECISION_API_KEY", "")
         self.timeout = timeout
         self._transport = transport
+        self.enabled = enabled
+        self._cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._unreachable_until: float = 0.0
 
     def _headers(self) -> dict[str, str]:
         headers = {"content-type": "application/json"}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
         return headers
+
+    def _should_short_circuit(self) -> bool:
+        if not self.enabled:
+            return True
+        if self._transport is None and self._unreachable_until > 0.0 and time.monotonic() < self._unreachable_until:
+            return True
+        return False
+
+    def _record_connect_failure(self) -> None:
+        if self._transport is None and self._cooldown_seconds > 0.0:
+            self._unreachable_until = time.monotonic() + self._cooldown_seconds
+
+    def _record_reachable(self) -> None:
+        self._unreachable_until = 0.0
 
     async def evaluate_turn(
         self,
@@ -2537,6 +2574,8 @@ class DecisionGateClient:
         prev_body: str,
         graph_summary: str,
     ) -> GateDecision:
+        if self._should_short_circuit():
+            return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=0.0)
         started = time.perf_counter()
         deletion = analyze_body_deletion(prev_body, body)
         has_nodes = _graph_summary_has_nodes(graph_summary)
@@ -2579,6 +2618,7 @@ class DecisionGateClient:
             data = response.json()
             if not isinstance(data, dict):
                 return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
+            self._record_reachable()
             decision = self._parse_turn_response(
                 data,
                 gate_ms=gate_ms,
@@ -2601,6 +2641,10 @@ class DecisionGateClient:
                     entry_mode=decision.entry_mode,
                 )
             return decision
+        except httpx.ConnectError:
+            self._record_connect_failure()
+            gate_ms = (time.perf_counter() - started) * 1000.0
+            return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
         except Exception:
             gate_ms = (time.perf_counter() - started) * 1000.0
             return _heuristic_gate_decision(body, prev_body, graph_summary, gate_ms=gate_ms)
@@ -2696,6 +2740,8 @@ class DecisionGateClient:
         if not candidates:
             return []
         top5 = candidates[:5]
+        if self._should_short_circuit():
+            return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
         questions = build_sglang_sidecar_questions(top5)
         try:
             async with httpx.AsyncClient(
@@ -2717,6 +2763,7 @@ class DecisionGateClient:
             data = response.json()
             if not isinstance(data, dict):
                 return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
+            self._record_reachable()
             hints: list[SidecarHint] = []
             for idx, cand in enumerate(top5):
                 rel_entry = _extract_decision_entry(data, f"rel_{idx}", idx * 2)
@@ -2744,6 +2791,9 @@ class DecisionGateClient:
                 )
             hints.sort(key=lambda h: h.confidence, reverse=True)
             return hints[:2]
+        except httpx.ConnectError:
+            self._record_connect_failure()
+            return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
         except Exception:
             return self._fallback_sidecar_hints(top5, target_node_id=target_node_id)
 
@@ -2792,6 +2842,8 @@ class DecisionGateClient:
         eligible = [n for n in candidates if not is_non_body_origin_node(n) and n.get("id")][:12]
         if not eligible:
             return ReconcileDecisionResult(remove_node_ids=[], reconcile_ms=0.0, checked_count=0)
+        if self._should_short_circuit():
+            return None
         started = time.perf_counter()
         questions = build_sglang_deletion_reconcile_questions(eligible)
         input_text = (
@@ -2819,6 +2871,7 @@ class DecisionGateClient:
             data = response.json()
             if not isinstance(data, dict):
                 return None
+            self._record_reachable()
             remove_ids: list[str] = []
             for idx, node in enumerate(eligible):
                 entry = _extract_decision_entry_strict(data, f"keep_{idx}")
@@ -2841,6 +2894,9 @@ class DecisionGateClient:
                 checked_count=len(eligible),
                 source="decision_gate",
             )
+        except httpx.ConnectError:
+            self._record_connect_failure()
+            return None
         except Exception:
             return None
 
@@ -2851,8 +2907,65 @@ def is_qwen3_model(model_name: str) -> bool:
     return "qwen3" in lowered and "qwen4" not in lowered
 
 
+def classify_llm_dialect(base_url: str, model_name: str) -> LlmDialect:
+    """按目标端点与模型系列判定请求体方言：本地/内网 SGLang 保持 Qwen4/Qwen3 满血协议，公网商业 API 走标准 OpenAI 协议。"""
+    from .agent_runtime import is_local_or_private_url
+
+    if is_local_or_private_url(base_url):
+        if is_qwen3_model(model_name):
+            return "qwen3_sglang"
+        return "qwen4_sglang"
+    return "openai_cloud"
+
+
+def _schema_cache_key(base_url: str, model: str) -> tuple[str, str]:
+    return (base_url.rstrip("/").lower(), model.strip().lower())
+
+
+def is_schema_unsupported(base_url: str, model: str) -> bool:
+    """查询指定 (base_url, model) 是否已被记忆为不支持复杂 oneOf json_schema。"""
+    return _schema_cache_key(base_url, model) in _SCHEMA_UNSUPPORTED_ENDPOINTS
+
+
+def mark_schema_unsupported(base_url: str, model: str) -> None:
+    """将不支持 json_schema 的端点记入进程级有界缓存，避免后续每次停笔都白费一次 400/422 往返。"""
+    if len(_SCHEMA_UNSUPPORTED_ENDPOINTS) >= _SCHEMA_CAPABILITY_CACHE_MAX:
+        _SCHEMA_UNSUPPORTED_ENDPOINTS.clear()
+    _SCHEMA_UNSUPPORTED_ENDPOINTS.add(_schema_cache_key(base_url, model))
+
+
+def clear_schema_capability_cache() -> None:
+    """清空 json_schema 端点兼容记忆缓存（主要用于单测隔离与配置热切换）。"""
+    _SCHEMA_UNSUPPORTED_ENDPOINTS.clear()
+
+
+def _supports_cloud_reasoning_effort(model_name: str) -> bool:
+    """判断公网云端模型是否明确支持标准 OpenAI reasoning_effort 字段。"""
+    lowered = (model_name or "").strip().lower()
+    if not lowered:
+        return False
+    return any(lowered.startswith(prefix) or f"/{prefix}" in lowered for prefix in _CLOUD_REASONING_EFFORT_PREFIXES)
+
+
+def _build_fallback_attempts(request_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """构造 400/422 多级降级重试队列：先剥离 json_schema，若仍被拒再剥离全部非标准扩展采样/思考字段。"""
+    attempts: list[dict[str, Any]] = [request_payload]
+    if "response_format" in request_payload:
+        without_schema = copy.deepcopy(request_payload)
+        without_schema.pop("response_format", None)
+        attempts.append(without_schema)
+    last_attempt = attempts[-1]
+    if any(field in last_attempt for field in _EXTENDED_REQUEST_FIELDS):
+        minimal = copy.deepcopy(last_attempt)
+        for field in _EXTENDED_REQUEST_FIELDS:
+            minimal.pop(field, None)
+        if minimal != last_attempt:
+            attempts.append(minimal)
+    return attempts
+
+
 class ThinkingStreamClient:
-    """SGLang :30000 主模型流式 NDJSON 图谱生成客户端（原生支持 Qwen4，兼容 Qwen3 平替）。"""
+    """实时思考图谱流式 NDJSON 生成客户端（原生支持本地 SGLang Qwen4/Qwen3，自动兼容公网 OpenAI 协议 API）。"""
 
     def __init__(
         self,
@@ -2863,6 +2976,8 @@ class ThinkingStreamClient:
         timeout: float = 45.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        from .agent_runtime import is_local_or_private_url
+
         raw_base = (
             base_url
             or os.environ.get("PENSIEVE_LLM_BASE_URL")
@@ -2886,6 +3001,8 @@ class ThinkingStreamClient:
         )
         self.timeout = timeout
         self._transport = transport
+        self.is_local_endpoint = is_local_or_private_url(self.base_url)
+        self.dialect: LlmDialect = classify_llm_dialect(self.base_url, self.model)
         self.use_structured_output = os.environ.get("PENSIEVE_STRUCTURED_OUTPUT", "1").strip().lower() not in (
             "0",
             "false",
@@ -2903,24 +3020,30 @@ class ThinkingStreamClient:
         allow_remove: bool = False,
         structured_output: bool | None = None,
     ) -> dict[str, Any]:
-        """构造 /v1/chat/completions 请求体，启用 SGLang XGrammar json_schema 强约束并自动区分 Qwen4/Qwen3。"""
+        """构造 /v1/chat/completions 请求体：本地 SGLang 保留 XGrammar 与 Qwen4/Qwen3 专属字段，公网云端点自动清洗非标字段。"""
         if profile.effort not in VALID_REASONING_EFFORTS:
             raise ValueError(f"非法 reasoning_effort：{profile.effort!r}")
 
+        dialect = classify_llm_dialect(self.base_url, self.model)
         request_payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "temperature": profile.temperature,
             "top_p": profile.top_p,
-            "top_k": profile.top_k,
-            "presence_penalty": profile.presence_penalty,
             "max_tokens": 1024,
         }
-        enable_schema = self.use_structured_output if structured_output is None else structured_output
+        enable_schema = (
+            (self.use_structured_output and not is_schema_unsupported(self.base_url, self.model))
+            if structured_output is None
+            else structured_output
+        )
         if enable_schema:
             request_payload["response_format"] = build_thinking_response_format(allow_remove=allow_remove)
-        if is_qwen3_model(self.model):
+
+        if dialect == "qwen3_sglang":
+            request_payload["top_k"] = profile.top_k
+            request_payload["presence_penalty"] = profile.presence_penalty
             # Qwen3 平替模型仅有布尔开关 enable_thinking，没有 Qwen4 的短思考 "low" 预算：
             # off / low 均关闭 <think> 保持 ~1s 极速直出，仅 high / xhigh 开启深度思考；
             # 且不传 Qwen4 的 reasoning_effort（避免 "off"/"xhigh" 在 Qwen3 模板下触发 400/422）。
@@ -2931,8 +3054,20 @@ class ThinkingStreamClient:
             if enable_thinking:
                 # Qwen3 开启深度思考时会先产出数百 token 的 <think>，预留充足输出预算避免截断 JSON
                 request_payload["max_tokens"] = 2048
-        else:
+        elif dialect == "qwen4_sglang":
+            request_payload["top_k"] = profile.top_k
+            request_payload["presence_penalty"] = profile.presence_penalty
             request_payload["reasoning_effort"] = profile.effort
+        else:
+            # 公网 OpenAI 兼容商业 API：严禁传非标准 top_k / presence_penalty=1.5 / Qwen4 专属 "off"/"xhigh"
+            lowered_model = self.model.strip().lower()
+            if lowered_model.startswith("glm-5.3"):
+                request_payload["reasoning_effort"] = "high" if profile.effort in ("high", "xhigh") else "low"
+                if profile.effort in ("high", "xhigh"):
+                    request_payload["max_tokens"] = 2048
+            elif profile.effort in ("high", "xhigh") and _supports_cloud_reasoning_effort(self.model):
+                request_payload["reasoning_effort"] = "high"
+                request_payload["max_tokens"] = 2048
         return request_payload
 
     async def stream_graph_ops(
@@ -2944,7 +3079,7 @@ class ThinkingStreamClient:
         current_graph: dict[str, Any],
         allow_remove: bool = False,
     ) -> AsyncIterator[tuple[dict[str, Any], float]]:
-        """流式输出 (validated_graph_op, tok_per_sec)；优先使用 SGLang XGrammar 强约束，不兼容端点自动降级。"""
+        """流式输出 (validated_graph_op, tok_per_sec)；优先使用 SGLang XGrammar 强约束，不兼容端点自动降级并记忆。"""
         request_payload = self.build_request_payload(
             messages=messages,
             profile=profile,
@@ -2963,11 +3098,8 @@ class ThinkingStreamClient:
             headers["authorization"] = f"Bearer {self.api_key}"
 
         self.last_cache_hit = None
-        attempts: list[dict[str, Any]] = [request_payload]
-        if "response_format" in request_payload:
-            fallback_payload = copy.deepcopy(request_payload)
-            fallback_payload.pop("response_format", None)
-            attempts.append(fallback_payload)
+        had_schema_initially = "response_format" in request_payload
+        attempts = _build_fallback_attempts(request_payload)
 
         async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -2985,11 +3117,13 @@ class ThinkingStreamClient:
                     json=payload,
                 ) as response:
                     if response.status_code in (400, 422) and attempt_idx + 1 < len(attempts):
-                        # 第三方 OpenAI 兼容服务若暂不支持 json_schema，静默降级重试无约束流式输出
+                        # 第三方 OpenAI 兼容服务若暂不支持 json_schema 或扩展字段，静默逐级降级重试
                         await response.aread()
                         self.last_request_payload = copy.deepcopy(attempts[attempt_idx + 1])
                         continue
                     response.raise_for_status()
+                    if had_schema_initially and "response_format" not in payload:
+                        mark_schema_unsupported(self.base_url, self.model)
                     async for raw_line in response.aiter_lines():
                         line = raw_line.strip()
                         if not line or not line.startswith("data:"):
@@ -3047,7 +3181,7 @@ class ThinkingStreamClient:
             allow_remove=False,
             structured_output=False,
         )
-        if self.use_structured_output:
+        if self.use_structured_output and not is_schema_unsupported(self.base_url, self.model):
             request_payload["response_format"] = build_divergence_response_format(max_items=max_cards * 2)
         self.last_request_payload = copy.deepcopy(request_payload)
 
@@ -3055,11 +3189,8 @@ class ThinkingStreamClient:
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
 
-        attempts: list[dict[str, Any]] = [request_payload]
-        if "response_format" in request_payload:
-            fallback_payload = copy.deepcopy(request_payload)
-            fallback_payload.pop("response_format", None)
-            attempts.append(fallback_payload)
+        had_schema_initially = "response_format" in request_payload
+        attempts = _build_fallback_attempts(request_payload)
 
         emitted_nodes = 0
         batch_prefix = f"d_{uuid.uuid4().hex[:6]}"
@@ -3142,6 +3273,8 @@ class ThinkingStreamClient:
                         self.last_request_payload = copy.deepcopy(attempts[attempt_idx + 1])
                         continue
                     response.raise_for_status()
+                    if had_schema_initially and "response_format" not in payload:
+                        mark_schema_unsupported(self.base_url, self.model)
                     async for raw_line in response.aiter_lines():
                         line = raw_line.strip()
                         if not line or not line.startswith("data:"):
@@ -3157,6 +3290,9 @@ class ThinkingStreamClient:
                         if not choices or not isinstance(choices[0], dict):
                             continue
                         delta = choices[0].get("delta") or {}
+                        reasoning_part = delta.get("reasoning_content")
+                        if isinstance(reasoning_part, str) and reasoning_part:
+                            approx_tokens += max(1, len(reasoning_part) // 2)
                         content = delta.get("content")
                         if not isinstance(content, str) or not content:
                             continue
@@ -4135,13 +4271,71 @@ def resolve_divergence_client(
     engine_tier: EngineTier = "local",
     mode: DivergeMode = "drill_down",
 ) -> tuple[Any, Literal["local", "deep_api"], bool]:
-    """按用户显式档位选择发散执行客户端：未配置外部 API 时自动无缝回退本地引擎（fallback=True）。"""
+    """按用户显式档位选择发散执行客户端：未配置外部 API 或离线断网时自动无缝回退本地引擎（fallback=True）。"""
+    from .agent_runtime import is_local_or_private_url, is_offline_mode
+
     wants_deep = engine_tier == "deep_api" or (engine_tier == "auto" and mode == "broad_explore")
     if wants_deep:
-        if engine.deep_stream_client is not None:
-            return engine.deep_stream_client, "deep_api", False
+        deep_client = engine.deep_stream_client
+        if deep_client is not None:
+            deep_base = str(getattr(deep_client, "base_url", "") or "").strip()
+            if not (is_offline_mode() and deep_base and not is_local_or_private_url(deep_base)):
+                return deep_client, "deep_api", False
         return engine.stream_client, "local", True
     return engine.stream_client, "local", False
+
+
+def describe_engine_runtime(engine: ThinkingEngineBundle) -> dict[str, Any]:
+    """综合离线开关、主端点归属与决策网关配置，判定当前思考引擎运行态与推荐停笔防抖时长。"""
+    from .agent_runtime import is_local_or_private_url, is_offline_mode
+
+    mock_mode = os.environ.get("PENSIEVE_THINKING_MOCK") == "1" or isinstance(
+        engine.stream_client, MockThinkingEngine
+    )
+    if mock_mode:
+        return {
+            "runtime_mode": "mock",
+            "gate_mode": "mock",
+            "primary_is_local": True,
+            "recommended_debounce_ms": DEFAULT_LOCAL_DEBOUNCE_MS,
+            "deep_api_active": engine.deep_stream_client is not None,
+        }
+
+    offline = is_offline_mode()
+    primary_base = str(getattr(engine.stream_client, "base_url", "") or "").strip()
+    primary_is_local = is_local_or_private_url(primary_base) if primary_base else True
+
+    gate_enabled = bool(getattr(engine.gate_client, "enabled", True))
+    gate_short_circuit = bool(
+        getattr(engine.gate_client, "_should_short_circuit", lambda: not gate_enabled)()
+    )
+    gate_mode: GateMode = (
+        "sglang_decisions" if (gate_enabled and not gate_short_circuit) else "heuristic_only"
+    )
+
+    deep_client = getattr(engine, "deep_stream_client", None)
+    deep_base = str(getattr(deep_client, "base_url", "") or "").strip() if deep_client is not None else ""
+    deep_api_active = deep_client is not None and not (
+        offline and deep_base and not is_local_or_private_url(deep_base)
+    )
+
+    if offline:
+        runtime_mode: RuntimeMode = "local_sglang"
+    elif primary_is_local:
+        runtime_mode = "hybrid" if deep_api_active else "local_sglang"
+    else:
+        runtime_mode = "hybrid" if gate_enabled else "cloud_api"
+
+    recommended_debounce_ms = (
+        DEFAULT_LOCAL_DEBOUNCE_MS if (primary_is_local or offline) else DEFAULT_CLOUD_DEBOUNCE_MS
+    )
+    return {
+        "runtime_mode": runtime_mode,
+        "gate_mode": gate_mode,
+        "primary_is_local": primary_is_local,
+        "recommended_debounce_ms": recommended_debounce_ms,
+        "deep_api_active": deep_api_active,
+    }
 
 
 def build_default_thinking_engine() -> ThinkingEngineBundle:
@@ -4154,8 +4348,13 @@ def build_default_thinking_engine() -> ThinkingEngineBundle:
             stream_client=mock,
             deep_stream_client=deep_client,
         )
+    stream_client = ThinkingStreamClient()
+    gate_client = DecisionGateClient()
+    if not stream_client.is_local_endpoint and not gate_client.explicitly_configured:
+        # 纯云端 API Key 模式且未显式配置本地 :30001 网关：直接 0ms 短路启发式门控，避免每轮空连 127.0.0.1:30001
+        gate_client.enabled = False
     return ThinkingEngineBundle(
-        gate_client=DecisionGateClient(),
-        stream_client=ThinkingStreamClient(),
+        gate_client=gate_client,
+        stream_client=stream_client,
         deep_stream_client=deep_client,
     )
