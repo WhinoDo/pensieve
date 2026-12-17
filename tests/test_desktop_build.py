@@ -372,7 +372,7 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     assert primary_script.is_file()
     assert script.is_file()
     for candidate in (primary_script, script):
-        syntax = subprocess.run([bash_bin, "-n", str(candidate)], capture_output=True, text=True)
+        syntax = subprocess.run([bash_bin, "-n", str(candidate)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert syntax.returncode == 0, syntax.stderr
 
     # AMD Radeon PRO W7900D (ROCm, RAM < 36GB): 启用 EAGLE + --ple-offload-backend file，严禁 flashinfer / fp8_e4m3 / --enable-mis
@@ -382,7 +382,7 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         "PENSIEVE_AVAIL_RAM_GB": "28",
         "PENSIEVE_THINKING_MOCK": "0",
     }
-    rocm_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=rocm_env, capture_output=True, text=True)
+    rocm_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=rocm_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert rocm_out.returncode == 0, rocm_out.stderr
     assert "--speculative-algorithm EAGLE" in rocm_out.stdout
     assert "--mem-fraction-static 0.74" in rocm_out.stdout
@@ -401,7 +401,7 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         "PENSIEVE_GPU_VRAM_GB": "140",
         "PENSIEVE_THINKING_MOCK": "0",
     }
-    cuda_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=cuda_env, capture_output=True, text=True)
+    cuda_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=cuda_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert cuda_out.returncode == 0, cuda_out.stderr
     assert "--qsa-indexer-dtype fp8_e4m3" in cuda_out.stdout
     assert "--attention-backend flashinfer" in cuda_out.stdout
@@ -423,6 +423,8 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         env=local12g_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert local12g_out.returncode == 0, local12g_out.stderr
     assert "--model-path Qwen/Qwen3-0.6B" in local12g_out.stdout
@@ -454,7 +456,7 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         "PENSIEVE_AVAIL_RAM_GB": "18",
         "PENSIEVE_THINKING_MOCK": "0",
     }
-    auto12g_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=auto12g_env, capture_output=True, text=True)
+    auto12g_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=auto12g_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert auto12g_out.returncode == 0, auto12g_out.stderr
     assert "--model-path Qwen/Qwen3-4B-FP8" in auto12g_out.stdout
     assert "--reasoning-parser qwen3" in auto12g_out.stdout
@@ -476,7 +478,7 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
         "PENSIEVE_THINKING_MOCK": "0",
     }
-    qwen3_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=qwen3_main_env, capture_output=True, text=True)
+    qwen3_out = subprocess.run([bash_bin, str(script), "--dry-run"], env=qwen3_main_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert qwen3_out.returncode == 0, qwen3_out.stderr
     assert "--served-model-name Qwen/Qwen3-8B-AWQ" in qwen3_out.stdout
     assert "--served-model-name Qwen/Qwen3-0.6B" in qwen3_out.stdout
@@ -490,9 +492,9 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     # 4) WSL2 4070S 一键部署与验收脚本语法及 --dry-run 检查
     wsl_script = Path(__file__).resolve().parents[1] / "scripts" / "setup_wsl_4070s.sh"
     assert wsl_script.is_file()
-    wsl_syntax = subprocess.run([bash_bin, "-n", str(wsl_script)], capture_output=True, text=True)
+    wsl_syntax = subprocess.run([bash_bin, "-n", str(wsl_script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert wsl_syntax.returncode == 0, wsl_syntax.stderr
-    wsl_dry = subprocess.run([bash_bin, str(wsl_script), "--dry-run"], capture_output=True, text=True)
+    wsl_dry = subprocess.run([bash_bin, str(wsl_script), "--dry-run"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert wsl_dry.returncode == 0, wsl_dry.stderr
     assert "--served-model-name Qwen/Qwen3-0.6B" in wsl_dry.stdout
     assert "--served-model-name Qwen/Qwen3-4B-FP8" in wsl_dry.stdout
@@ -512,6 +514,8 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
         env=secret_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert secret_dry.returncode == 0, secret_dry.stderr
     assert "super-secret-admin-key-12345" not in secret_dry.stdout
