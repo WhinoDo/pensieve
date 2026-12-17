@@ -41,9 +41,11 @@ def build_repo(tmp_path, monkeypatch):
         "frontend/src/app.ts", "frontend/public/icon.svg", "frontend/scripts/check.mjs",
         "frontend/index.html", "frontend/package.json", "frontend/package-lock.json", "frontend/vite.config.ts",
         "server/main.py", "requirements.txt", "tools/desktop_entry.py", "tools/build_desktop.py",
+        "tools/finetune_decision_gateway.py",
         "clients/desktop/requirements-build.txt", "clients/desktop/package-lock.json",
         "agent-runtime/runtime.mjs", "agent-runtime/package.json", "agent-runtime/package-lock.json",
         "seed/demo_cases.json", "seed/life_cases.json",
+        "data/seed/gateway_anchor_cases.jsonl",
     ):
         path = tmp_path / filename
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,10 +75,12 @@ def run_resources():
     ("frontend/package-lock.json", "frontend"),
     ("frontend/.env.production", "frontend"),
     ("server/main.py", "backend"),
+    ("tools/finetune_decision_gateway.py", "backend"),
     ("clients/desktop/requirements-build.txt", "backend"),
     ("agent-runtime/package-lock.json", "agent-runtime"),
     ("clients/desktop/package-lock.json", "agent-runtime"),
     ("seed/demo_cases.json", "seed"),
+    ("data/seed/gateway_anchor_cases.jsonl", "seed"),
 ])
 def test_resources_reuse_verified_outputs_and_rebuild_only_changed_inputs(build_repo, changed, component):
     root, built = build_repo
@@ -448,10 +452,25 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     assert "--served-model-name Qwen/Qwen3-0.6B" in wsl_dry.stdout
     assert "--served-model-name Qwen/Qwen3-4B-FP8" in wsl_dry.stdout
     assert "--mem-fraction-static 0.15" in wsl_dry.stdout
-    assert "--mem-fraction-static 0.65" in wsl_dry.stdout
+    assert "--mem-fraction-static 0.62" in wsl_dry.stdout
     assert "--reasoning-parser qwen3" in wsl_dry.stdout
     assert "--qsa-indexer-dtype" not in wsl_dry.stdout
     assert "--ple-offload-backend" not in wsl_dry.stdout
+
+    # 5) M3 回归：--dry-run 日志必须脱敏 --admin-api-key，严禁明文打印密钥
+    secret_env = {
+        **local12g_env,
+        "PENSIEVE_SGLANG_ADMIN_API_KEY": "super-secret-admin-key-12345",
+    }
+    secret_dry = subprocess.run(
+        ["bash", str(primary_script), "--profile", "local-12g", "--dry-run"],
+        env=secret_env,
+        capture_output=True,
+        text=True,
+    )
+    assert secret_dry.returncode == 0, secret_dry.stderr
+    assert "super-secret-admin-key-12345" not in secret_dry.stdout
+    assert "--admin-api-key <REDACTED>" in secret_dry.stdout
 
 
 

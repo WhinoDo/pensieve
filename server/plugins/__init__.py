@@ -10,6 +10,7 @@ from .inbox import module as inbox_plugin
 from .meta import module as meta_plugin
 from .mobile_sync import module as mobile_sync_plugin
 from .review import module as review_plugin
+from .routing_dataset import module as routing_dataset_plugin
 from .thinking import module as thinking_plugin
 from .writing import module as writing_plugin
 
@@ -26,4 +27,5 @@ DEFAULT_PLUGINS = (
     imports_plugin,
     inbox_plugin,
     thinking_plugin,
+    routing_dataset_plugin,
 )

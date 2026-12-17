@@ -741,7 +741,7 @@ def test_migration_15_backfills_facts_and_restart_keeps_them(tmp_path, monkeypat
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(15, 22))
+        assert db.migrations_applied == list(range(15, 23))
         rows = _expectation_rows(db)
         assert rows
         assert all(int(row["expected_version"]) == int(row["entity_version"]) for row in rows)
@@ -802,7 +802,7 @@ def test_migration_15_interrupted_backfill_rolls_back_and_retries(tmp_path, monk
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(15, 22))
+        assert db.migrations_applied == list(range(15, 23))
         rows = _expectation_rows(db)
         assert rows and all(int(row["expected_version"]) == int(row["entity_version"])
                             for row in rows)
@@ -828,7 +828,7 @@ def test_restore_rebuilds_detail_expectations_atomically(tmp_path, monkeypatch):
         expected = [(row["entity_type"], row["entity_id"])
                     for row in _expectation_rows(source)]
         package = source.full_backup()
-        assert package["version"] == 13
+        assert package["version"] == 14
         # 运行时派生事实不进完整备份：v8 形状不变。
         assert "sync_detail_expectations" not in package
     finally:

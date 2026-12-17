@@ -245,7 +245,7 @@ def test_backup_includes_diaries_and_revisions(client: TestClient):
     client.post(f"/api/diaries/{diary['id']}/submit", json={"body": SAMPLE, "expected_version": diary["draft"]["draft_version"]})
     res = client.get("/api/backup")
     payload = json.loads(res.content)
-    assert payload["version"] == 13
+    assert payload["version"] == 14
     assert payload["diaries"]
     assert payload["diary_revisions"]
     assert payload["jobs"]

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { IbisWeighingStrip } from './IbisWeighingStrip';
+import { findWeighableIssueContext } from './routingSampling';
 import {
   CARD_META,
   DIVERGE_MODE_LABELS,
@@ -6,10 +8,13 @@ import {
   type DivergeMode,
   type EngineTier,
   type NodeReferenceItem,
+  type PreferenceTier,
+  type RoutingCaseItem,
   type ThinkingCapabilities,
   type ThinkingGraphState,
   type ThinkingNode,
 } from './types';
+import type { WeighedIssueSelection } from './useThinkingSession';
 
 export interface NodeFocusBarProps {
   graph: ThinkingGraphState;
@@ -31,6 +36,14 @@ export interface NodeFocusBarProps {
   onOpenReference: (docId: string) => void;
   onAdoptAllCandidates: (candidateIds: string[]) => Promise<void>;
   onDismissAllCandidates: (candidateIds: string[]) => void;
+  weighedIssueSelections?: Record<string, WeighedIssueSelection>;
+  onCaptureIbisWeighing?: (params: {
+    issueNodeId: string;
+    selectedOptionId: string;
+    confidenceTier: PreferenceTier;
+    primaryProb?: number | null;
+  }) => Promise<RoutingCaseItem | null>;
+  reducedMotion?: boolean;
 }
 
 const MODE_BUTTONS: DivergeMode[] = ['drill_down', 'challenge', 'actionize', 'broad_explore'];
@@ -49,6 +62,9 @@ export function NodeFocusBar({
   onOpenReference,
   onAdoptAllCandidates,
   onDismissAllCandidates,
+  weighedIssueSelections,
+  onCaptureIbisWeighing,
+  reducedMotion = false,
 }: NodeFocusBarProps) {
   const [mode, setMode] = useState<DivergeMode>('drill_down');
   const [prompt, setPrompt] = useState('');
@@ -93,6 +109,12 @@ export function NodeFocusBar({
         (n) => n.parent_id === focusedNode.id && n.stage === 'candidate',
       ),
     [graph.nodes, focusedNode.id],
+  );
+
+  // 若当前聚焦的是含 >= 2 个已确认个人 option 的 issue（或其下属 option），展示轻量 IBIS 拍板倾向条
+  const weighableContext = useMemo(
+    () => findWeighableIssueContext(graph, focusedNode),
+    [graph, focusedNode],
   );
 
   const handleRunDiverge = async (autoCommit: boolean) => {
@@ -173,6 +195,16 @@ export function NodeFocusBar({
           + 挂载参考文献
         </button>
       </div>
+
+      {weighableContext && onCaptureIbisWeighing ? (
+        <IbisWeighingStrip
+          context={weighableContext}
+          savedSelection={weighedIssueSelections?.[weighableContext.issueNode.id]}
+          onCapture={onCaptureIbisWeighing}
+          reducedMotion={reducedMotion}
+          compact
+        />
+      ) : null}
 
       <div className="tg-focus-mode-row" role="group" aria-label="发散方向">
         {MODE_BUTTONS.map((key) => {

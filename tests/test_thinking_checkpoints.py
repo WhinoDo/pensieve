@@ -14,6 +14,7 @@ from server.backup import DIARY_STATE_TABLES, PROFILE_KB_TABLES, THINKING_TABLES
 from server.db import Database
 from server.memory.sidecar_rag import SidecarHistoryRetriever
 from server.schema import SchemaError
+from server.thinking_graph import create_checkpoint, pin_reference_to_checkpoint
 
 
 def _sign(backup: dict) -> dict:
@@ -116,7 +117,7 @@ def test_migration_18_creates_thought_checkpoints_and_rolls_back_on_error(tmp_pa
     # 正常升级应用迁移 18、19、20，再次打开幂等跳过
     upgraded = Database(path)
     try:
-        assert upgraded.migrations_applied == [18, 19, 20, 21]
+        assert upgraded.migrations_applied == [18, 19, 20, 21, 22]
         idx = upgraded._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_thought_ckpts_diary'"
         ).fetchone()
@@ -137,8 +138,8 @@ def test_backup_v10_roundtrip_and_v9_compat_restore(tmp_path, monkeypatch):
         diary = source.insert_diary("2026-12-14", "测试 Checkpoint 备份往返。")
         _seed_checkpoints(source, diary["id"])
         backup = source.full_backup()
-        assert backup["version"] == VERSION == 13
-        assert backup["schema_version"] == 13
+        assert backup["version"] == VERSION == 14
+        assert backup["schema_version"] == 14
         assert len(backup["thought_checkpoints"]) == 2
     finally:
         source.close()
@@ -191,7 +192,7 @@ def test_backup_v10_roundtrip_and_v9_compat_restore(tmp_path, monkeypatch):
         counts = target_v10.restore_backup(v9_pkg)
         assert all(counts[t] == 0 for t in THINKING_TABLES)
         assert target_v10.get_diary(d_old["id"]) is not None
-        assert target_v10.full_backup()["version"] == 13
+        assert target_v10.full_backup()["version"] == 14
         assert target_v10.full_backup()["thought_checkpoints"] == []
         assert all(target_v10.full_backup()[t] == [] for t in PROFILE_KB_TABLES)
         assert all(target_v10.full_backup()[t] == [] for t in DIARY_STATE_TABLES)
@@ -476,7 +477,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
 
     upgraded = Database(v10_path)
     try:
-        assert upgraded.migrations_applied == [19, 20, 21]
+        assert upgraded.migrations_applied == [19, 20, 21, 22]
         # 2) 写入个人画像、知识库文档模式与检查点 profile_snapshot，校验 v11 完整备份往返
         save_personal_profile(
             upgraded,
@@ -507,7 +508,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
                 ("角色与工作背景：系统架构师",),
             )
         backup_v11 = upgraded.full_backup()
-        assert backup_v11["version"] == VERSION == 13
+        assert backup_v11["version"] == VERSION == 14
         assert len(backup_v11["personal_profiles"]) == 1
         assert len(backup_v11["knowledge_document_meta"]) == 1
 
@@ -537,7 +538,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
         assert counts_v10["thought_checkpoints"] == 2
         assert all(counts_v10[t] == 0 for t in PROFILE_KB_TABLES)
         after_v10 = restored_v10.full_backup()
-        assert after_v10["version"] == 13
+        assert after_v10["version"] == 14
         assert all(c["profile_snapshot"] is None for c in after_v10["thought_checkpoints"])
     finally:
         restored_v10.close()
@@ -599,14 +600,14 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
 
     upgraded = Database(v11_path)
     try:
-        assert upgraded.migrations_applied == [20, 21]
+        assert upgraded.migrations_applied == [20, 21, 22]
         saved = upgraded.save_diary_state(d11["id"], mood="不错", energy="高")
         assert saved["diary_id"] == d11["id"]
         assert saved["mood"] == "不错"
         assert saved["energy"] == "高"
         assert saved["updated_at"]
         backup_v12 = upgraded.full_backup()
-        assert backup_v12["version"] == VERSION == 13
+        assert backup_v12["version"] == VERSION == 14
         assert len(backup_v12["diary_states"]) == 1
     finally:
         upgraded.close()
@@ -626,7 +627,7 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
     try:
         counts_v11 = restored_v11.restore_backup(v11_pkg)
         assert all(counts_v11[t] == 0 for t in DIARY_STATE_TABLES)
-        assert restored_v11.full_backup()["version"] == 13
+        assert restored_v11.full_backup()["version"] == 14
     finally:
         restored_v11.close()
 
@@ -644,5 +645,48 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
                 bad_db.restore_backup(bad)
         finally:
             bad_db.close()
+
+
+def test_pin_reference_updates_relation_idempotently(tmp_path):
+    """已引入的旁路参考切换关系胶囊时，应原地更新 pinned_rag.relation 且不产生重复项。"""
+    db = Database(tmp_path / "pin-rel.db")
+    try:
+        ckpt = create_checkpoint(
+            db,
+            diary_id="diary-pin-rel",
+            parent_ckpt_id=None,
+            diary_body_snapshot="测试旁路参考关系切换。",
+            graph={"nodes": [{"id": "n1", "kind": "issue", "label": "议题", "parent_id": None}], "edges": []},
+        )
+        first = pin_reference_to_checkpoint(
+            db,
+            ckpt_id=ckpt["ckpt_id"],
+            reference={
+                "ref_id": "doc-1",
+                "source_type": "inbox_document",
+                "title": "旧笔记",
+                "snippet": "之前认为显存不足",
+                "relation": "similar_case",
+            },
+        )
+        assert len(first["pinned_rag"]) == 1
+        assert first["pinned_rag"][0]["relation"] == "similar_case"
+
+        updated = pin_reference_to_checkpoint(
+            db,
+            ckpt_id=ckpt["ckpt_id"],
+            reference={
+                "ref_id": "doc-1",
+                "source_type": "inbox_document",
+                "title": "旧笔记",
+                "snippet": "之前认为显存不足",
+                "relation": "view_shift",
+            },
+        )
+        assert len(updated["pinned_rag"]) == 1
+        assert updated["pinned_rag"][0]["relation"] == "view_shift"
+    finally:
+        db.close()
+
 
 

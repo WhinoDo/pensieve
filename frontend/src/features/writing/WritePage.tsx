@@ -6,12 +6,14 @@ import { isApiAvailable, isLocalDesktop } from '../../api/base';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
 import { CheckpointTimeline } from '../thinking/CheckpointTimeline';
+import { IbisWeighingStrip } from '../thinking/IbisWeighingStrip';
 import { NodeFocusBar } from '../thinking/NodeFocusBar';
 import { PersonalProfileDrawer } from '../thinking/PersonalProfileDrawer';
 import {
   ReferenceReaderDrawer,
   type ReferenceHighlightSpan,
 } from '../thinking/ReferenceReaderDrawer';
+import { findWeighableIssueContext } from '../thinking/routingSampling';
 import { SidecarReferencePopover } from '../thinking/SidecarReferencePopover';
 import {
   ThinkingGraphPane,
@@ -544,16 +546,24 @@ function Editor({
   );
 
   const renderSidecarBadge = useCallback(
-    (_nodeId: string, hints: RagHintItem[]) => (
+    (nodeId: string, hints: RagHintItem[]) => (
       <SidecarReferencePopover
+        nodeId={nodeId}
         hints={hints}
         pinnedRefIds={thinking.pinnedRefIds}
-        onDismiss={thinking.dismissSidecarHint}
-        onPin={thinking.pinSidecarHint}
+        pinnedRelations={thinking.pinnedRelations}
+        onDismiss={(hint) => thinking.dismissSidecarHint(hint, nodeId)}
+        onPin={(hint, relation) => thinking.pinSidecarHint(hint, { nodeId, relation })}
         reducedMotion={reducedMotion}
       />
     ),
-    [thinking.pinnedRefIds, thinking.dismissSidecarHint, thinking.pinSidecarHint, reducedMotion],
+    [
+      thinking.pinnedRefIds,
+      thinking.pinnedRelations,
+      thinking.dismissSidecarHint,
+      thinking.pinSidecarHint,
+      reducedMotion,
+    ],
   );
 
   const focusedNode = useMemo(
@@ -563,6 +573,31 @@ function Editor({
         : null,
     [thinking.focusedNodeId, thinking.graph.nodes],
   );
+
+  const selectedGraphNode = useMemo(
+    () =>
+      selectedNodeId
+        ? thinking.graph.nodes.find((n) => n.id === selectedNodeId) ?? null
+        : null,
+    [selectedNodeId, thinking.graph.nodes],
+  );
+
+  // 未进入局部发散栏时，若用户选中含 >= 2 个已确认个人 option 的 issue/option 节点，在画布底部弹出轻量拍板倾向条
+  const canvasWeighableContext = useMemo(
+    () => (focusedNode ? null : findWeighableIssueContext(thinking.graph, selectedGraphNode)),
+    [focusedNode, thinking.graph, selectedGraphNode],
+  );
+
+  // 已在当前会话标为主选倾向的 option 节点集合（用于卡片头部轻量 ★ 已倾向 标识）
+  const weighedOptionNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sel of Object.values(thinking.weighedIssueSelections)) {
+      const raw = sel.selectedOptionId;
+      ids.add(raw);
+      if (raw.startsWith('opt_')) ids.add(raw.slice(4));
+    }
+    return ids;
+  }, [thinking.weighedIssueSelections]);
 
   const handleFocusDivergeNode = useCallback(
     (node: ThinkingNode) => {
@@ -977,6 +1012,7 @@ function Editor({
           setSelectedNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
           void thinking.deleteNode(nodeId, options);
         }}
+        weighedOptionNodeIds={weighedOptionNodeIds}
         onSynthesizeToDiary={() => void handleSynthesizeToDiary()}
         synthesizing={synthesizing}
         previewDimmedNodeIds={previewDimmedNodeIds}
@@ -1102,6 +1138,9 @@ function Editor({
               onDismissAllCandidates={(ids) => {
                 for (const cid of ids) thinking.dismissCandidateNode(cid);
               }}
+              weighedIssueSelections={thinking.weighedIssueSelections}
+              onCaptureIbisWeighing={thinking.captureIbisWeighing}
+              reducedMotion={reducedMotion}
             />
           ) : null}
 
@@ -1155,17 +1194,37 @@ function Editor({
           </div>
         </FloatingEditorPod>
 
+        {canvasWeighableContext ? (
+          <div className="tg-canvas-weigh-dock">
+            <IbisWeighingStrip
+              context={canvasWeighableContext}
+              savedSelection={thinking.weighedIssueSelections[canvasWeighableContext.issueNode.id]}
+              onCapture={thinking.captureIbisWeighing}
+              reducedMotion={reducedMotion}
+              compact
+              onClose={() => setSelectedNodeId(null)}
+            />
+          </div>
+        ) : null}
+
         <div className="floating-judgment-dock">
-          <JudgmentPanel date={date} ready={ready && !submitting} prepare={async () => {
-            if (blocked.current) throw new Error('请先处理草稿版本冲突');
-            if (!current.current.body.trim()) throw new Error('请先写下今天的经历');
-            await flush();
-            const draft = current.current;
-            if (blocked.current || !draft.diaryId || draft.version === null || draft.body !== draft.baseBody) throw new Error('草稿尚未同步，请联网后重试');
-            if (isLocalDesktop && !navigator.onLine) throw new Error('已保存到本机，联网后再整理');
-            return { diary: draft.diaryId, request: { body: draft.body, capture_mode: 'freeform', expected_version: draft.version,
-              idempotency_key: crypto.randomUUID(), accepted_spans: draft.spans } };
-          }} />
+          <JudgmentPanel
+            date={date}
+            ready={ready && !submitting}
+            routingDiaryId={thinkingDiaryId}
+            routingRefreshNonce={thinking.routingCasesVersion}
+            reducedMotion={reducedMotion}
+            prepare={async () => {
+              if (blocked.current) throw new Error('请先处理草稿版本冲突');
+              if (!current.current.body.trim()) throw new Error('请先写下今天的经历');
+              await flush();
+              const draft = current.current;
+              if (blocked.current || !draft.diaryId || draft.version === null || draft.body !== draft.baseBody) throw new Error('草稿尚未同步，请联网后重试');
+              if (isLocalDesktop && !navigator.onLine) throw new Error('已保存到本机，联网后再整理');
+              return { diary: draft.diaryId, request: { body: draft.body, capture_mode: 'freeform', expected_version: draft.version,
+                idempotency_key: crypto.randomUUID(), accepted_spans: draft.spans } };
+            }}
+          />
         </div>
       </div>
 

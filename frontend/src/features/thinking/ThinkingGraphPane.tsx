@@ -142,7 +142,8 @@ export interface ThinkingGraphPaneProps {
   onAddManualNode?: (input: ManualAddNodeInput) => Promise<unknown> | void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
   onDismissCandidate?: (nodeId: string) => void;
-  onDeleteNode?: (nodeId: string, options?: { cascade?: boolean }) => void;
+  onDeleteNode?: (nodeId: string, options?: { cascade?: boolean; fromWheel?: boolean }) => void;
+  weighedOptionNodeIds?: ReadonlySet<string>;
   onSynthesizeToDiary?: () => void;
   synthesizing?: boolean;
   previewDimmedNodeIds?: ReadonlySet<string>;
@@ -466,6 +467,7 @@ export function ThinkingGraphPane({
   onAdoptCandidate,
   onDismissCandidate,
   onDeleteNode,
+  weighedOptionNodeIds,
   onSynthesizeToDiary,
   synthesizing = false,
   previewDimmedNodeIds,
@@ -789,6 +791,7 @@ export function ThinkingGraphPane({
           isPreviewTarget: Boolean(previewTargetNodeIds?.has(node.id)),
           isDeletePreview: deletePreviewIds.has(node.id),
           isPromotePreview: promotePreviewIds.has(node.id),
+          isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
           hasVerifiedEvidence: verified,
           hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
           isCollapsed: effectiveCollapsed.has(node.id),
@@ -833,6 +836,7 @@ export function ThinkingGraphPane({
     previewTargetNodeIds,
     deletePreviewIds,
     promotePreviewIds,
+    weighedOptionNodeIds,
     childrenCountByNode,
     effectiveCollapsed,
     hiddenDescendantCount,
@@ -1366,9 +1370,9 @@ export function ThinkingGraphPane({
 
       if (actionId === 'delete_node') {
         if (subActionId === 'delete_branch') {
-          onDeleteNode?.(latestNode.id, { cascade: true });
+          onDeleteNode?.(latestNode.id, { cascade: true, fromWheel: true });
         } else {
-          onDeleteNode?.(latestNode.id, { cascade: false });
+          onDeleteNode?.(latestNode.id, { cascade: false, fromWheel: true });
         }
         return;
       }

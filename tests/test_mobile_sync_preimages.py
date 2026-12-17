@@ -183,7 +183,7 @@ def test_migration_14_keeps_legacy_materialized_rows_and_rolls_back_on_failure(
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(14, 22))
+        assert db.migrations_applied == list(range(14, 23))
         legacy = db._conn.execute(
             "SELECT storage_kind, status FROM sync_snapshots WHERE snapshot_id='snap-legacy'"
         ).fetchone()
@@ -199,7 +199,7 @@ def test_migration_14_keeps_legacy_materialized_rows_and_rolls_back_on_failure(
         assert page["items"] and page["items"][0]["entity_id"] == "d-legacy"
         # 运行时副本不进完整备份，持久格式仍是 v8。
         backup = db.full_backup()
-        assert backup["version"] == 13 and "sync_snapshot_preimages" not in backup
+        assert backup["version"] == 14 and "sync_snapshot_preimages" not in backup
         restored = Database(tmp_path / "restored.db")
         try:
             restored.restore_backup(backup)

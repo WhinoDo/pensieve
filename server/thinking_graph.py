@@ -1015,7 +1015,7 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class BodyDeletionAnalysis:
-    """对比上轮与本轮正文，识别显著删减并提取被删片段与新增片段。"""
+    """对比上轮与本轮正文，识别显著删减或原地替换，并提取被删片段与新增片段。"""
 
     is_significant: bool
     deleted_text: str
@@ -1023,10 +1023,81 @@ class BodyDeletionAnalysis:
     prev_non_ws_len: int
     curr_non_ws_len: int
     net_removed_chars: int
+    removed_chars: int = 0
+    is_replacement: bool = False
 
 
 def _non_ws_len(text: str) -> int:
     return len(re.sub(r"\s+", "", text or ""))
+
+
+def _normalize_for_quote_match(text: str) -> str:
+    if not text:
+        return ""
+    return re.sub(r"[\s\W_]+", "", text.lower())
+
+
+def is_non_body_origin_node(node: dict[str, Any]) -> bool:
+    """判断节点是否属于非主正文来源（节点发散、手写笔记、文献源/派生或未采纳候选）。
+
+    受 Spec v2 不变量 #1 保护，严禁被正文删减对账自动移除。
+    """
+    if node.get("kind") == "source":
+        return True
+    if node.get("stage") == "candidate":
+        return True
+    origin = node.get("origin")
+    if isinstance(origin, str) and origin and origin != "body":
+        return True
+    ev = node.get("evidence")
+    if isinstance(ev, dict) and ev.get("source_type") in ("inbox_doc", "node_note"):
+        return True
+    return False
+
+
+def _is_body_quote_supported(raw_text: str, quote: str) -> bool:
+    """判断带正文 evidence.quote 的卡片是否仍被当前正文明确支撑（与前端 prune.ts 对齐）。"""
+    if not (raw_text or "").strip():
+        return False
+    if not quote:
+        return True
+    if quote in raw_text:
+        return True
+    norm_text = _normalize_for_quote_match(raw_text)
+    norm_quote = _normalize_for_quote_match(quote)
+    if not norm_text:
+        return False
+    if not norm_quote:
+        return True
+    if norm_quote in norm_text:
+        return True
+    q_len = len(norm_quote)
+    if q_len >= 6:
+        core_len = min(8, max(5, (q_len + 1) // 2))
+        for idx in range(0, q_len - core_len + 1):
+            if norm_quote[idx : idx + core_len] in norm_text:
+                return True
+    return False
+
+
+def collect_reconcile_candidate_nodes(
+    graph: dict[str, Any],
+    current_body: str,
+) -> list[dict[str, Any]]:
+    """筛出正文删改后仍需语义对账的 body 节点（排除非正文节点、盲点卡与仍被原文强支撑的带引用卡）。"""
+    state = normalize_graph_state(graph)
+    candidates: list[dict[str, Any]] = []
+    for node in state["nodes"]:
+        if is_non_body_origin_node(node):
+            continue
+        if node.get("kind") == "ghost_question":
+            continue
+        ev = node.get("evidence")
+        quote = str(ev.get("quote") or "").strip() if isinstance(ev, dict) else ""
+        if quote and _is_body_quote_supported(current_body, quote):
+            continue
+        candidates.append(node)
+    return candidates
 
 
 def _graph_summary_has_nodes(graph_summary: str) -> bool:
@@ -1036,12 +1107,12 @@ def _graph_summary_has_nodes(graph_summary: str) -> bool:
 
 
 def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletionAnalysis:
-    """检测正文相对上轮是否明显缩短，并精确提取「本轮删减内容」与「本轮新增片段」。
+    """检测正文相对上轮是否存在显著删减或原地替换，并精确提取「本轮删减内容」与「本轮新增片段」。
 
-    判定阈值：
-    - 净删减非空白字符数 >= 8（覆盖长文档中删掉单句/单个论点）；或
-    - 净删减 >= 4 且删减占比 >= 15%（覆盖短随笔删去关键半句）；
-    同时确保仅修改 1-3 个错字或纯排版空格不会误触发删减同步。
+    判定阈值（基于真实被删/被替换的非空白字符数 ``removed_chars``，同时覆盖「净缩短」与「删 A 写 B 等长/变长替换」）：
+    - ``removed_chars >= 8``（覆盖长文档中删掉或整句替换单个论点）；或
+    - ``removed_chars >= 4`` 且 ``removed_chars / prev_non_ws_len >= 0.15``（覆盖短随笔删改关键半句）；
+    同时确保仅修改 1-3 个错字或纯排版空格不会误触发删减对账。
     """
     prev = previous_text or ""
     curr = current_text or ""
@@ -1056,6 +1127,8 @@ def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletion
             prev_non_ws_len=prev_len,
             curr_non_ws_len=curr_len,
             net_removed_chars=net_removed,
+            removed_chars=0,
+            is_replacement=False,
         )
 
     # 先线性剥离公共前后缀，单处删除/插入零 SequenceMatcher 开销
@@ -1085,22 +1158,31 @@ def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletion
     elif prev_mid and curr_mid:
         if len(prev_mid) <= 4000 and len(curr_mid) <= 4000:
             matcher = difflib.SequenceMatcher(None, prev_mid, curr_mid, autojunk=False)
-            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-                if tag == "delete":
-                    seg = prev_mid[i1:i2].strip()
-                    if seg:
-                        deleted_chunks.append(seg)
-                elif tag == "insert":
-                    seg = curr_mid[j1:j2].strip()
-                    if seg:
-                        added_chunks.append(seg)
-                elif tag == "replace":
-                    old_seg = prev_mid[i1:i2].strip()
-                    new_seg = curr_mid[j1:j2].strip()
-                    if old_seg and (_non_ws_len(old_seg) > _non_ws_len(new_seg) or _non_ws_len(old_seg) >= 4):
-                        deleted_chunks.append(old_seg)
-                    if new_seg:
-                        added_chunks.append(new_seg)
+            if matcher.ratio() < 0.45 and _non_ws_len(prev_mid) >= 4:
+                # 整句/整段大幅原地改写：避免因单个汉字偶然碰撞（如「用」「端」）把旧句与新句切碎
+                old_whole = prev_mid.strip()
+                new_whole = curr_mid.strip()
+                if old_whole:
+                    deleted_chunks.append(old_whole)
+                if new_whole:
+                    added_chunks.append(new_whole)
+            else:
+                for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                    if tag == "delete":
+                        seg = prev_mid[i1:i2].strip()
+                        if seg:
+                            deleted_chunks.append(seg)
+                    elif tag == "insert":
+                        seg = curr_mid[j1:j2].strip()
+                        if seg:
+                            added_chunks.append(seg)
+                    elif tag == "replace":
+                        old_seg = prev_mid[i1:i2].strip()
+                        new_seg = curr_mid[j1:j2].strip()
+                        if old_seg and (_non_ws_len(old_seg) > _non_ws_len(new_seg) or _non_ws_len(old_seg) >= 4):
+                            deleted_chunks.append(old_seg)
+                        if new_seg:
+                            added_chunks.append(new_seg)
         else:
             prev_lines = prev_mid.splitlines()
             curr_lines = curr_mid.splitlines()
@@ -1117,13 +1199,15 @@ def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletion
 
     deleted_text = "\n".join(deleted_chunks)[:1200]
     added_text = "\n".join(added_chunks)[:1200]
+    removed_chars = _non_ws_len("".join(deleted_chunks))
+    added_chars = _non_ws_len("".join(added_chunks))
     is_significant = (
         prev_len > 0
-        and net_removed > 0
+        and removed_chars > 0
         and bool(deleted_text.strip())
         and (
-            net_removed >= 8
-            or (net_removed >= 4 and (net_removed / prev_len) >= 0.15)
+            removed_chars >= 8
+            or (removed_chars >= 4 and (removed_chars / prev_len) >= 0.15)
         )
     )
     return BodyDeletionAnalysis(
@@ -1133,6 +1217,8 @@ def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletion
         prev_non_ws_len=prev_len,
         curr_non_ws_len=curr_len,
         net_removed_chars=net_removed,
+        removed_chars=removed_chars,
+        is_replacement=is_significant and added_chars > 0,
     )
 
 
@@ -1401,6 +1487,8 @@ def _canonical_graph_summary(graph: dict[str, Any]) -> str:
         ev = n.get("evidence")
         if isinstance(ev, dict) and isinstance(ev.get("quote"), str) and ev["quote"].strip():
             item["quote"] = ev["quote"].strip()[:64]
+        if is_non_body_origin_node(n):
+            item["origin"] = str(n.get("origin") or ("reference" if n.get("kind") == "source" else "node_input"))
         compact_nodes.append(item)
     compact_edges = [
         {
@@ -1660,10 +1748,10 @@ def build_prefix_aligned_messages(
         if kb_lines:
             live_lines.extend(kb_lines)
         live_lines.append(
-            "本轮检测到正文相对上轮明显缩短。请按结构化 Schema 输出 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，"
-            "逐一核对当前画布中的已有卡片（尤其是没有原文引用的归纳/总结型卡片及虚线盲点），对不再被当前最新正文支撑的卡片输出 "
-            "{\"op\":\"remove_node\",\"id\":\"...\"}；仍被正文支撑的卡片保持不变。"
-            "若同时有新增实质思考内容，可一并增量输出 upsert_node / upsert_edge；若无需任何变更则输出空 ops。"
+            "本轮检测到正文相对上轮存在显著删减或原地替换。请按结构化 Schema 输出 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，"
+            "逐一核对当前画布中源自正文的已有卡片（尤其是没有原文引用的归纳/总结型卡片及虚线盲点），对不再被当前最新正文支撑的卡片输出 "
+            "{\"op\":\"remove_node\",\"id\":\"...\"}；仍被正文支撑的卡片保持不变，严禁移除标记为非正文来源（origin 为 node_input/reference/ai_diverged 或 kind=source）的卡片。"
+            "若同时有新增或改写后的实质思考内容，可一并增量输出 upsert_node / upsert_edge；若无需任何变更则输出空 ops。"
         )
         live_prompt = "\n".join(live_lines)
     else:
@@ -1969,8 +2057,22 @@ def pin_reference_to_checkpoint(
         if row is None:
             raise ThinkingCheckpointNotFound(f"检查点 {ckpt_id} 不存在")
         pinned: list[dict[str, Any]] = json.loads(row["pinned_rag_json"] or "[]")
-        if not any(isinstance(item, dict) and item.get("ref_id") == ref_id for item in pinned):
+        existing_idx = next(
+            (i for i, item in enumerate(pinned) if isinstance(item, dict) and item.get("ref_id") == ref_id),
+            None,
+        )
+        if existing_idx is None:
             pinned.append(normalized_ref)
+            db._conn.execute(
+                "UPDATE thought_checkpoints SET pinned_rag_json = ? WHERE ckpt_id = ?",
+                (json.dumps(pinned, ensure_ascii=False), ckpt_id),
+            )
+        elif (
+            pinned[existing_idx].get("relation") != normalized_ref["relation"]
+            or pinned[existing_idx].get("title") != normalized_ref["title"]
+            or pinned[existing_idx].get("snippet") != normalized_ref["snippet"]
+        ):
+            pinned[existing_idx] = {**pinned[existing_idx], **normalized_ref}
             db._conn.execute(
                 "UPDATE thought_checkpoints SET pinned_rag_json = ? WHERE ckpt_id = ?",
                 (json.dumps(pinned, ensure_ascii=False), ckpt_id),
@@ -1998,7 +2100,8 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
             )
             move: ThinkingMove = "weighing"
         else:
-            complexity = 2 if deletion.net_removed_chars <= 60 else 3
+            effective_removed = max(deletion.net_removed_chars, deletion.removed_chars)
+            complexity = 2 if effective_removed <= 60 else 3
             need_rag = False
             move = "weighing"
         mass = 0.88
@@ -2085,6 +2188,24 @@ def _extract_decision_entry(payload: dict[str, Any], key: str, index: int) -> di
     return {}
 
 
+def _extract_decision_entry_strict(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """严格按键名提取 SGLang /v1/decisions 条目（不做下标兜底，避免误读无关门控响应）。"""
+    decisions = (
+        payload.get("answers")
+        or payload.get("decisions")
+        or payload.get("results")
+        or payload.get("outputs")
+    )
+    if isinstance(decisions, dict):
+        entry = decisions.get(key)
+        return entry if isinstance(entry, dict) else None
+    if isinstance(decisions, list):
+        for item in decisions:
+            if isinstance(item, dict) and (item.get("id") == key or item.get("name") == key):
+                return item
+    return None
+
+
 def _parse_yes_no_entry(entry: dict[str, Any], *, default: bool) -> tuple[bool, float]:
     """解析 SGLang yes_no 决策条目，返回 (判定布尔值, 正向置信度)。"""
     if "value" in entry or "answer" in entry:
@@ -2104,18 +2225,282 @@ def _parse_yes_no_entry(entry: dict[str, Any], *, default: bool) -> tuple[bool, 
 
 
 def _should_trust_env(base_url: str) -> bool:
-    """本机、局域网与 Tailscale 内网 SGLang 端点默认直连，避免被系统代理或 IPv6 NO_PROXY 解析异常中断。"""
-    try:
-        host = (urlparse(base_url).hostname or "").strip().lower()
-    except Exception:
-        return True
-    if not host or host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+    """本机、局域网、Tailscale 与离线模式默认直连，统一复用 agent_runtime 代理绕过判定。"""
+    from .agent_runtime import should_trust_env
+
+    return should_trust_env(base_url)
+
+
+# ———————————————————— 训推共享 :30001 认知门控与旁路参考题型常量 ————————————————————
+# 线上 DecisionGateClient 发给 :30001/v1/decisions 的问题文案、选项键名与评分档位描述，
+# 与离线个人数据集（thinking_routing_cases / AgentJev 导出）严格共用本组常量，杜绝训推漂移。
+
+GATE_QUESTION_ORDER: tuple[str, ...] = (
+    "should_update",
+    "thinking_move",
+    "complexity",
+    "need_rag",
+    "entry_mode",
+)
+
+GATE_THINKING_MOVE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("framing", "界定核心议题或摆事实约束"),
+    ("branching", "展开新的备选方案或路径分叉"),
+    ("weighing", "权衡方案的支撑理由或潜在风险代价"),
+    ("concluding", "收敛取舍或形成阶段性结论"),
+)
+
+GATE_COMPLEXITY_LEVELS: tuple[str, ...] = (
+    "极简短句、闲聊、单一日常记录或顺延补充（1-2张卡即可，无需深度思考）",
+    "清晰的单点想法、简单计划或局部事实补充",
+    "包含多个备选方案对比或明确优缺点分析",
+    "多维约束条件与较复杂的利弊权衡",
+    "高度复杂的系统性决策，含多重隐含前提与尖锐价值冲突",
+)
+
+GATE_ENTRY_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("daily_plan", "日常工作进展、开发记录、打算或待办计划（如今天做什么、晚上学什么）"),
+    ("decision", "多方案对比、架构选型或明确的优缺点权衡取舍"),
+    ("reflection", "会议纪要、流程梳理、概念思考或经历复盘"),
+)
+
+GATE_QUESTION_SPECS: dict[str, dict[str, Any]] = {
+    "should_update": {
+        "id": "should_update",
+        "sglang_type": "yes_no",
+        "agentjev_type": "noul",
+        "question": "新增或删减文本是否引入了新的完整事实、议题、备选方案、利弊论据、明显转折，或删去了既有论点（若仅为措辞微调、引导词或未写完半句如“包括如何借助”则选 no）？",
+        "yes": "引入了新的完整实质思考内容或删去了既有观点，需要增量更新或对账思考图谱",
+        "no": "仅措辞微调、引导词停顿或未写完半句，无需更新图谱",
+    },
+    "thinking_move": {
+        "id": "thinking_move",
+        "sglang_type": "choice",
+        "agentjev_type": "choice",
+        "question": "识别当前思考推进动作：",
+        "options": GATE_THINKING_MOVE_OPTIONS,
+    },
+    "complexity": {
+        "id": "complexity",
+        "sglang_type": "score",
+        "agentjev_type": "score",
+        "question": "这段新增文本的思维推理复杂度有多高？短句和日常随笔选低分，多方案冲突与隐含前提选高分。",
+        "levels": GATE_COMPLEXITY_LEVELS,
+    },
+    "need_rag": {
+        "id": "need_rag",
+        "sglang_type": "yes_no",
+        "agentjev_type": "noul",
+        "question": "当前段落是否涉及个人过往经验、长期约束或需要对照历史资料？",
+        "yes": "需要检索历史日记、复盘经验或已收集资料作旁路参考",
+        "no": "纯当下新话题，无需检索历史资料",
+    },
+    "entry_mode": {
+        "id": "entry_mode",
+        "sglang_type": "choice",
+        "agentjev_type": "choice",
+        "question": "优先根据【本轮新增片段】（无新增时看当前正文）判断当前这一段的写作场景类型：",
+        "options": GATE_ENTRY_MODE_OPTIONS,
+    },
+}
+
+SIDECAR_SNIPPET_MAX_CHARS = 160
+SIDECAR_REL_QUESTION_TEMPLATE = "历史记录「{title}：{snippet}」对当前思考是否具备直接参考价值？"
+SIDECAR_REL_YES_DESC = "与当前议题、方案或约束直接相关，值得做旁路参考"
+SIDECAR_REL_NO_DESC = "无关或参考价值低"
+SIDECAR_TAG_QUESTION_TEMPLATE = "判断历史记录「{title}」与当前思考的关系类型："
+SIDECAR_TAG_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("similar_case", "相似经历或同类经验"),
+    ("view_shift", "与过往观点或偏好发生变化"),
+    ("archived_attempt", "曾放弃或归档过的尝试"),
+)
+
+
+def build_sglang_gate_questions() -> list[dict[str, Any]]:
+    """构造发送给 :30001/v1/decisions 的标准门控问题列表（与离线训练共享常量）。"""
+    result: list[dict[str, Any]] = []
+    for qid in GATE_QUESTION_ORDER:
+        spec = GATE_QUESTION_SPECS[qid]
+        qtype = spec["sglang_type"]
+        if qtype == "yes_no":
+            result.append(
+                {
+                    "id": qid,
+                    "type": "yes_no",
+                    "question": spec["question"],
+                    "yes": spec["yes"],
+                    "no": spec["no"],
+                }
+            )
+        elif qtype == "choice":
+            result.append(
+                {
+                    "id": qid,
+                    "type": "choice",
+                    "question": spec["question"],
+                    "options": [
+                        {"name": name, "description": desc}
+                        for name, desc in spec["options"]
+                    ],
+                }
+            )
+        elif qtype == "score":
+            result.append(
+                {
+                    "id": qid,
+                    "type": "score",
+                    "question": spec["question"],
+                    "levels": list(spec["levels"]),
+                }
+            )
+    return result
+
+
+def build_agentjev_gate_question(question_id: str) -> dict[str, Any]:
+    """按训推共享常量构造 AgentJev 离线训练问题定义（choice / score / noul）。"""
+    spec = GATE_QUESTION_SPECS.get(question_id)
+    if spec is None:
+        raise ValueError(f"未知的思考网关问题标识：{question_id!r}")
+    qtype = spec["agentjev_type"]
+    if qtype == "noul":
+        return {
+            "type": "noul",
+            "instructions": spec["question"],
+        }
+    if qtype == "choice":
+        return {
+            "type": "choice",
+            "instructions": spec["question"],
+            "criteria": {name: desc for name, desc in spec["options"]},
+        }
+    if qtype == "score":
+        return {
+            "type": "score",
+            "instructions": spec["question"],
+            "criteria": list(spec["levels"]),
+        }
+    raise ValueError(f"不支持的门控问题类型：{qtype!r}")
+
+
+RECONCILE_KEEP_QUESTION_TEMPLATE = (
+    "思考卡片「[{kind}] {label}」是否仍被【当前剩余正文】实质支撑"
+    "（若其依据已出现在【本轮删减内容】中且当前剩余正文不再提及，则选 no）？"
+)
+RECONCILE_KEEP_YES_DESC = "当前剩余正文仍实质支撑该卡片内容，应保留"
+RECONCILE_KEEP_NO_DESC = "支撑依据已删改且当前剩余正文不再提及，应移除"
+
+
+@dataclass(frozen=True)
+class ReconcileDecisionResult:
+    """0.6B 决策网关零输出逐卡删减对账结果。"""
+
+    remove_node_ids: list[str]
+    reconcile_ms: float
+    checked_count: int
+    source: Literal["decision_gate", "mock_lexical"] = "decision_gate"
+
+
+def build_sglang_deletion_reconcile_questions(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """构造发送给 :30001/v1/decisions 的逐卡保留判别问题（共享正文前缀，单次 Prefill 零输出）。"""
+    questions: list[dict[str, Any]] = []
+    for idx, node in enumerate(nodes):
+        kind = str(node.get("kind") or "fact")
+        label = str(node.get("label") or "").strip()[:120]
+        ev = node.get("evidence")
+        quote = str(ev.get("quote") or "").strip()[:80] if isinstance(ev, dict) else ""
+        desc = f"{label}（原引用：{quote}）" if quote else label
+        questions.append(
+            {
+                "id": f"keep_{idx}",
+                "type": "yes_no",
+                "question": RECONCILE_KEEP_QUESTION_TEMPLATE.format(kind=kind, label=desc),
+                "yes": RECONCILE_KEEP_YES_DESC,
+                "no": RECONCILE_KEEP_NO_DESC,
+            }
+        )
+    return questions
+
+
+def _lexical_should_remove_node(
+    node: dict[str, Any],
+    *,
+    raw_text: str,
+    deleted_text: str,
+) -> bool:
+    """本地词法 2-gram 支撑度判别（供 MockThinkingEngine 与离线回退使用，严格跳过非正文节点）。"""
+    if is_non_body_origin_node(node) or node.get("kind") == "ghost_question":
         return False
-    try:
-        ip = ipaddress.ip_address(host)
-        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network("100.64.0.0/10"))
-    except ValueError:
+    ev = node.get("evidence")
+    probe = (
+        str(ev.get("quote") or "")
+        if isinstance(ev, dict) and ev.get("quote")
+        else str(node.get("label") or "")
+    )
+    norm_probe = _normalize_for_quote_match(probe)
+    if not norm_probe:
+        return False
+    norm_raw = _normalize_for_quote_match(raw_text)
+    if not norm_raw:
         return True
+    if norm_probe in norm_raw:
+        return False
+    norm_del = _normalize_for_quote_match(deleted_text)
+    grams = [norm_probe[i : i + 2] for i in range(max(1, len(norm_probe) - 1))]
+    raw_hits = sum(1 for g in grams if g in norm_raw)
+    del_hits = sum(1 for g in grams if g in norm_del)
+    raw_ratio = raw_hits / len(grams)
+    del_ratio = del_hits / len(grams)
+    return raw_ratio < 0.35 and (del_ratio >= 0.35 or len(norm_raw) < 6)
+
+
+def build_sglang_sidecar_questions(candidates: list[SidecarCandidate]) -> list[dict[str, Any]]:
+    """构造发送给 :30001/v1/decisions 的旁路参考相关性与关系标签问题列表。"""
+    questions: list[dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        questions.append(
+            {
+                "id": f"rel_{idx}",
+                "type": "yes_no",
+                "question": SIDECAR_REL_QUESTION_TEMPLATE.format(
+                    title=cand.title,
+                    snippet=cand.snippet[:SIDECAR_SNIPPET_MAX_CHARS],
+                ),
+                "yes": SIDECAR_REL_YES_DESC,
+                "no": SIDECAR_REL_NO_DESC,
+            }
+        )
+        questions.append(
+            {
+                "id": f"tag_{idx}",
+                "type": "choice",
+                "question": SIDECAR_TAG_QUESTION_TEMPLATE.format(title=cand.title),
+                "options": [
+                    {"name": name, "description": desc}
+                    for name, desc in SIDECAR_TAG_OPTIONS
+                ],
+            }
+        )
+    return questions
+
+
+def build_agentjev_sidecar_rel_question(title: str, snippet: str) -> dict[str, Any]:
+    """按训推共享常量构造旁路参考相关性（rel）AgentJev 是非题定义。"""
+    return {
+        "type": "noul",
+        "instructions": SIDECAR_REL_QUESTION_TEMPLATE.format(
+            title=title,
+            snippet=snippet[:SIDECAR_SNIPPET_MAX_CHARS],
+        ),
+    }
+
+
+def build_agentjev_sidecar_tag_question(title: str) -> dict[str, Any]:
+    """按训推共享常量构造旁路参考关系类型（tag）AgentJev 选择题定义。"""
+    return {
+        "type": "choice",
+        "instructions": SIDECAR_TAG_QUESTION_TEMPLATE.format(title=title),
+        "criteria": {name: desc for name, desc in SIDECAR_TAG_OPTIONS},
+    }
 
 
 class DecisionGateClient:
@@ -2175,55 +2560,7 @@ class DecisionGateClient:
         request_payload = {
             "model": self.model,
             "input": gate_input,
-            "questions": [
-                {
-                    "id": "should_update",
-                    "type": "yes_no",
-                    "question": "新增或删减文本是否引入了新的完整事实、议题、备选方案、利弊论据、明显转折，或删去了既有论点（若仅为措辞微调、引导词或未写完半句如“包括如何借助”则选 no）？",
-                    "yes": "引入了新的完整实质思考内容或删去了既有观点，需要增量更新或对账思考图谱",
-                    "no": "仅措辞微调、引导词停顿或未写完半句，无需更新图谱",
-                },
-                {
-                    "id": "thinking_move",
-                    "type": "choice",
-                    "question": "识别当前思考推进动作：",
-                    "options": [
-                        {"name": "framing", "description": "界定核心议题或摆事实约束"},
-                        {"name": "branching", "description": "展开新的备选方案或路径分叉"},
-                        {"name": "weighing", "description": "权衡方案的支撑理由或潜在风险代价"},
-                        {"name": "concluding", "description": "收敛取舍或形成阶段性结论"},
-                    ],
-                },
-                {
-                    "id": "complexity",
-                    "type": "score",
-                    "question": "这段新增文本的思维推理复杂度有多高？短句和日常随笔选低分，多方案冲突与隐含前提选高分。",
-                    "levels": [
-                        "极简短句、闲聊、单一日常记录或顺延补充（1-2张卡即可，无需深度思考）",
-                        "清晰的单点想法、简单计划或局部事实补充",
-                        "包含多个备选方案对比或明确优缺点分析",
-                        "多维约束条件与较复杂的利弊权衡",
-                        "高度复杂的系统性决策，含多重隐含前提与尖锐价值冲突",
-                    ],
-                },
-                {
-                    "id": "need_rag",
-                    "type": "yes_no",
-                    "question": "当前段落是否涉及个人过往经验、长期约束或需要对照历史资料？",
-                    "yes": "需要检索历史日记、复盘经验或已收集资料作旁路参考",
-                    "no": "纯当下新话题，无需检索历史资料",
-                },
-                {
-                    "id": "entry_mode",
-                    "type": "choice",
-                    "question": "优先根据【本轮新增片段】（无新增时看当前正文）判断当前这一段的写作场景类型：",
-                    "options": [
-                        {"name": "daily_plan", "description": "日常工作进展、开发记录、打算或待办计划（如今天做什么、晚上学什么）"},
-                        {"name": "decision", "description": "多方案对比、架构选型或明确的优缺点权衡取舍"},
-                        {"name": "reflection", "description": "会议纪要、流程梳理、概念思考或经历复盘"},
-                    ],
-                },
-            ],
+            "questions": build_sglang_gate_questions(),
         }
         try:
             async with httpx.AsyncClient(
@@ -2359,29 +2696,7 @@ class DecisionGateClient:
         if not candidates:
             return []
         top5 = candidates[:5]
-        questions: list[dict[str, Any]] = []
-        for idx, cand in enumerate(top5):
-            questions.append(
-                {
-                    "id": f"rel_{idx}",
-                    "type": "yes_no",
-                    "question": f"历史记录「{cand.title}：{cand.snippet[:160]}」对当前思考是否具备直接参考价值？",
-                    "yes": "与当前议题、方案或约束直接相关，值得做旁路参考",
-                    "no": "无关或参考价值低",
-                }
-            )
-            questions.append(
-                {
-                    "id": f"tag_{idx}",
-                    "type": "choice",
-                    "question": f"判断历史记录「{cand.title}」与当前思考的关系类型：",
-                    "options": [
-                        {"name": "similar_case", "description": "相似经历或同类经验"},
-                        {"name": "view_shift", "description": "与过往观点或偏好发生变化"},
-                        {"name": "archived_attempt", "description": "曾放弃或归档过的尝试"},
-                    ],
-                }
-            )
+        questions = build_sglang_sidecar_questions(top5)
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -2462,6 +2777,72 @@ class DecisionGateClient:
                 )
             )
         return hints
+
+    async def reconcile_deletion_candidates(
+        self,
+        *,
+        body: str,
+        deleted_text: str,
+        candidates: list[dict[str, Any]],
+    ) -> ReconcileDecisionResult | None:
+        """用 :30001 /v1/decisions 对受删改影响的 body 归纳/失配卡做单次 Prefill 零输出逐卡判别。
+
+        若网关不可用或响应未包含预期的 ``keep_*`` 题目，返回 ``None`` 以便上层无缝回退至 :30000 主模型。
+        """
+        eligible = [n for n in candidates if not is_non_body_origin_node(n) and n.get("id")][:12]
+        if not eligible:
+            return ReconcileDecisionResult(remove_node_ids=[], reconcile_ms=0.0, checked_count=0)
+        started = time.perf_counter()
+        questions = build_sglang_deletion_reconcile_questions(eligible)
+        input_text = (
+            f"【当前剩余正文】\n{(body or '')[-2000:]}\n\n"
+            f"【本轮删减内容】\n{(deleted_text or '')[-800:]}"
+        )
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                trust_env=_should_trust_env(self.base_url),
+            ) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/decisions",
+                    headers=self._headers(),
+                    json={
+                        "model": self.model,
+                        "input": input_text,
+                        "questions": questions,
+                    },
+                )
+            reconcile_ms = (time.perf_counter() - started) * 1000.0
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                return None
+            remove_ids: list[str] = []
+            for idx, node in enumerate(eligible):
+                entry = _extract_decision_entry_strict(data, f"keep_{idx}")
+                if entry is None:
+                    return None
+                probs = entry.get("probabilities")
+                if isinstance(probs, dict) and any(k in probs for k in ("yes", "Yes", "no", "No")):
+                    yes_p = float(probs.get("yes", probs.get("Yes", 0.0)) or 0.0)
+                    no_p = float(probs.get("no", probs.get("No", max(0.0, 1.0 - yes_p))) or 0.0)
+                    still_supported = yes_p >= no_p
+                    no_conf = no_p
+                else:
+                    still_supported, conf = _parse_yes_no_entry(entry, default=True)
+                    no_conf = conf if not still_supported else max(0.0, 1.0 - conf)
+                if not still_supported and no_conf >= 0.55:
+                    remove_ids.append(str(node["id"]))
+            return ReconcileDecisionResult(
+                remove_node_ids=remove_ids,
+                reconcile_ms=reconcile_ms,
+                checked_count=len(eligible),
+                source="decision_gate",
+            )
+        except Exception:
+            return None
 
 
 def is_qwen3_model(model_name: str) -> bool:
@@ -3257,6 +3638,30 @@ class MockThinkingEngine:
             )
         return hints
 
+    async def reconcile_deletion_candidates(
+        self,
+        *,
+        body: str,
+        deleted_text: str,
+        candidates: list[dict[str, Any]],
+    ) -> ReconcileDecisionResult:
+        started = time.perf_counter()
+        if self.step_delay_ms > 0:
+            await asyncio.sleep(min(0.02, self.step_delay_ms / 1000.0))
+        eligible = [n for n in candidates if not is_non_body_origin_node(n) and n.get("id")]
+        remove_ids = [
+            str(node["id"])
+            for node in eligible
+            if _lexical_should_remove_node(node, raw_text=body, deleted_text=deleted_text)
+        ]
+        reconcile_ms = max(8.0, (time.perf_counter() - started) * 1000.0)
+        return ReconcileDecisionResult(
+            remove_node_ids=remove_ids,
+            reconcile_ms=reconcile_ms,
+            checked_count=len(eligible),
+            source="mock_lexical",
+        )
+
     async def stream_graph_ops(
         self,
         *,
@@ -3303,31 +3708,11 @@ class MockThinkingEngine:
 
         removed_node_ids: set[str] = set()
         if deleted_section:
-            norm_raw = re.sub(r"[\s\W_]+", "", raw_text.lower())
-            norm_del = re.sub(r"[\s\W_]+", "", deleted_section.lower())
             for node in existing_nodes:
                 nid = str(node.get("id") or "")
-                if not nid or node.get("kind") == "ghost_question":
+                if not nid or is_non_body_origin_node(node) or node.get("kind") == "ghost_question":
                     continue
-                # 优先检查 evidence.quote，无 evidence 的归纳型卡片则对比 label 与正文/删减段重叠度
-                ev = node.get("evidence")
-                probe = str(ev.get("quote") or "") if isinstance(ev, dict) and ev.get("quote") else str(node.get("label") or "")
-                norm_probe = re.sub(r"[\s\W_]+", "", probe.lower())
-                if not norm_probe:
-                    continue
-                if not norm_raw:
-                    removed_node_ids.add(nid)
-                    ops_to_emit.append({"op": "remove_node", "id": nid})
-                    continue
-                if norm_probe in norm_raw:
-                    continue
-                # 按 2-gram 比较卡片文案在剩余正文与被删内容中的支撑度
-                grams = [norm_probe[i : i + 2] for i in range(max(1, len(norm_probe) - 1))]
-                raw_hits = sum(1 for g in grams if g in norm_raw)
-                del_hits = sum(1 for g in grams if g in norm_del)
-                raw_ratio = raw_hits / len(grams)
-                del_ratio = del_hits / len(grams)
-                if raw_ratio < 0.35 and (del_ratio >= 0.35 or len(norm_raw) < 6):
+                if _lexical_should_remove_node(node, raw_text=raw_text, deleted_text=deleted_section):
                     removed_node_ids.add(nid)
                     ops_to_emit.append({"op": "remove_node", "id": nid})
 
@@ -3715,10 +4100,15 @@ class MockThinkingEngine:
 
 
 def build_deep_stream_client() -> ThinkingStreamClient | None:
-    """构造可选的外部广域知识大模型 API 客户端（未配置时返回 None，严格保证纯离线零报错）。"""
+    """构造可选的外部广域知识大模型 API 客户端（未配置或离线外网时返回 None，严格保证纯离线零报错）。"""
+    from .agent_runtime import is_local_or_private_url, is_offline_mode
+
     base_url = (os.environ.get("PENSIEVE_DEEP_LLM_BASE_URL") or "").strip()
     model = (os.environ.get("PENSIEVE_DEEP_LLM_MODEL") or "").strip()
     if not base_url or not model:
+        return None
+    if is_offline_mode() and not is_local_or_private_url(base_url):
+        # 断网离线模式下外部公网 API 不可达，直接平滑回退本地主模型，不抛错阻断思考。
         return None
     api_key = (os.environ.get("PENSIEVE_DEEP_LLM_API_KEY") or "").strip()
     return ThinkingStreamClient(

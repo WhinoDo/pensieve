@@ -55,7 +55,7 @@ def test_case_storage_journey(tmp_path):
         assert repo.get_case(case['case_id'], owner_id='pensieve')['source_state'] == 'current'
         assert not db.source_is_current(revision['id'])
         backup = db.full_backup()
-        assert backup['version'] == 13
+        assert backup['version'] == 14
         for mutate in [
             lambda b: b['judgment_dependencies'].pop(),
             lambda b: b['judgment_case_versions'][0].update(content_hash='0' * 64),
@@ -136,7 +136,7 @@ def test_v3_upgrade_and_restore(tmp_path, monkeypatch):
         assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 3
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='judgment_case_versions'").fetchone()
     report = dry_run(path)
-    assert report['applied'] == list(range(4, 22)) and report['before'] == report['after']
+    assert report['applied'] == list(range(4, 23)) and report['before'] == report['after']
     assert report['restore']['content_verified']
     target = Database(tmp_path / 'restored.db')
     try:

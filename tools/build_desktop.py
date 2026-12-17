@@ -89,10 +89,11 @@ def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch
                      + [path for path in sorted(frontend.iterdir())
                         if path.is_file() and (path.suffix in {".json", ".ts"} or path.name.startswith(".env") or path.name == ".npmrc")], tools),
         "backend": ([ROOT / "server", ROOT / "requirements.txt", ROOT / "tools" / "desktop_entry.py",
-                     DESKTOP / "requirements-build.txt"], python),
+                     ROOT / "tools" / "finetune_decision_gateway.py", DESKTOP / "requirements-build.txt"], python),
         "agent-runtime": ([ROOT / "agent-runtime" / name for name in ("runtime.mjs", "package.json", "package-lock.json")]
                           + [DESKTOP / "package-lock.json"], tools),
-        "seed": ([ROOT / "seed" / name for name in ("demo_cases.json", "life_cases.json")], {}),
+        "seed": ([ROOT / "seed" / name for name in ("demo_cases.json", "life_cases.json")]
+                 + [ROOT / "data" / "seed" / "gateway_anchor_cases.jsonl"], {}),
     }
     result = {}
     for name, (paths, environment) in inputs.items():
@@ -113,17 +114,22 @@ def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
             "--name", "pensieve-backend", "--paths", str(ROOT),
-            "--collect-submodules", "uvicorn", "--exclude-module", "pytest",
+            "--collect-submodules", "uvicorn",
+            "--hidden-import", "tools.finetune_decision_gateway",
+            "--exclude-module", "pytest",
             "--distpath", str(work / "dist"), "--workpath", str(work / "pyinstaller"),
             "--specpath", str(work), str(ROOT / "tools" / "desktop_entry.py"),
         ], cwd=ROOT, check=True)
         shutil.copytree(work / "dist" / "pensieve-backend", target, symlinks=True)
     else:
         target.mkdir()
-        # Only explicit public fixtures and runtime source enter the bundle, never data or .env.
+        # Only explicit public fixtures and runtime source enter the bundle, never private data or .env.
         files = ("demo_cases.json", "life_cases.json") if name == "seed" else ("runtime.mjs", "package.json", "package-lock.json")
         for filename in files:
             shutil.copy2(ROOT / name / filename, target / filename)
+        if name == "seed":
+            # Explicitly copy the whitelisted public synthetic anchor seed for offline 0.6B gateway tuning.
+            shutil.copy2(ROOT / "data" / "seed" / "gateway_anchor_cases.jsonl", target / "gateway_anchor_cases.jsonl")
         if name == "agent-runtime":
             subprocess.run([npm, "ci", "--omit=dev"], cwd=target, check=True)
 

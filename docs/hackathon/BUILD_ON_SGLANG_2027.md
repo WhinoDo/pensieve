@@ -1,6 +1,6 @@
 # Build on SGLang 2027 黑客松开源基线与离线评测指南
 
-本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**赛期 5 天新增功能与 Commit 对照记录表**。
+本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**赛期 5 天新增功能与 Commit 对照记录表**（赛前演练与分级测试排期详见 [开发与分级测试推进计划](DEVELOPMENT_PLAN.md)）。
 
 ---
 

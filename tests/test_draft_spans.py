@@ -314,7 +314,7 @@ def test_backup_v8_roundtrip_v7_default_and_invalid_spans(tmp_path):
         backup = source.full_backup()
     finally:
         source.close()
-    assert backup["version"] == VERSION == 13
+    assert backup["version"] == VERSION == 14
     assert json.loads(backup["diary_drafts"][0]["accepted_spans_json"]) == [span]
 
     roundtrip = Database(tmp_path / "restored.db")

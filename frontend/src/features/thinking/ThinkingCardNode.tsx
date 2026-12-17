@@ -34,6 +34,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isPreviewTarget: boolean;
   isDeletePreview?: boolean;
   isPromotePreview?: boolean;
+  isWeighedSelected?: boolean;
   hasVerifiedEvidence: boolean;
   hasChildren?: boolean;
   isCollapsed?: boolean;
@@ -54,7 +55,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onStartWheelHold?: (node: ThinkingNode, clientPt: Point2D) => void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
   onDismissCandidate?: (nodeId: string) => void;
-  onDeleteNode?: (nodeId: string, options?: { cascade?: boolean }) => void;
+  onDeleteNode?: (nodeId: string, options?: { cascade?: boolean; fromWheel?: boolean }) => void;
   onToggleExpand?: (nodeId: string) => void;
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
 }
@@ -98,6 +99,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isPreviewTarget,
     isDeletePreview = false,
     isPromotePreview = false,
+    isWeighedSelected = false,
     hasVerifiedEvidence,
     hasChildren = false,
     isCollapsed = false,
@@ -336,6 +338,11 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </span>
 
           <div className="tg-card-tools">
+            {isWeighedSelected ? (
+              <span className="tg-weighed-chip" title="已暂存为当前议题的主选倾向">
+                ★ 已倾向
+              </span>
+            ) : null}
             {isPreviewDimmed ? (
               <span className="tg-archive-preview-chip">将归档</span>
             ) : null}

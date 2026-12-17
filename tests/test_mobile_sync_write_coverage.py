@@ -2712,6 +2712,13 @@ WRITE_ROUTE_EXCLUSIONS = {
     ("POST", "/api/thinking/knowledge/quick-add"): "快速添加思考知识库参考资料（inbox_documents / knowledge_document_meta 本地表）",
     ("PUT", "/api/thinking/knowledge/{doc_id}"): "更新思考知识库文档元数据（knowledge_document_meta 本地表）",
     ("PUT", "/api/thinking/profile"): "更新个人认知画像配置（personal_profiles 本地表，非移动同步实体）",
+    ("POST", "/api/thinking/routing-cases/capture"): "思考图谱微交互伴随采样幂等暂存（thinking_routing_cases 本地思考表，非移动同步实体）",
+    ("POST", "/api/thinking/routing-cases/retract-prune"): "删废卡 30s 交互自抵消撤销刚暂存的未审草稿（thinking_routing_cases 本地思考表，非移动同步实体）",
+    ("PATCH", "/api/thinking/routing-cases/{case_id}"): "思考图谱路由与方案偏好单条校准审核与训练授权（thinking_routing_cases 本地表，乐观锁）",
+    ("POST", "/api/thinking/routing-cases/batch-review"): "思考图谱路由与方案偏好一键批量审核与独立训练授权（thinking_routing_cases 本地表）",
+    ("POST", "/api/thinking/routing-cases/export"): "无持久写副作用的双通道防泄漏 AgentJev 合流导出（只读事务快照）",
+    ("POST", "/api/thinking/gateway-tuning/run"): "0.6B 认知网关本地微调、门禁校验与 :30001 热重载（仅写 Git 忽略的 runs.json，不写 SQLite 同步实体）",
+    ("POST", "/api/thinking/gateway-tuning/rollback"): "0.6B 认知网关原子回退至通用基线权重（仅更新 runs.json，不写 SQLite 同步实体）",
 }
 
 # 读接口里的业务写（T01 §2 第 9 条）：GET today 会补建草稿。
@@ -2776,6 +2783,8 @@ READ_ONLY_ROUTE_CASES = {
     ("GET", "/api/thinking/profile"): "只读个人认知画像配置",
     ("GET", "/api/thinking/references"): "只读思考节点已挂载参考文献列表",
     ("GET", "/api/thinking/references/{doc_id}"): "只读思考参考文献全文与分块索引",
+    ("GET", "/api/thinking/routing-cases"): "只读思考图谱路由与方案偏好待审/已审样本及题型覆盖统计",
+    ("GET", "/api/thinking/gateway-tuning/status"): "只读 0.6B 认知网关进化舱状态、三题型样本覆盖度与最近微调指标",
 }
 
 # 有真实执行用例、但本身不是 HTTP 路由的写入口（后台任务落点 / CLI 运维）。

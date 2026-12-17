@@ -1725,6 +1725,327 @@ def test_mock_thinking_engine_splits_blank_line_paragraphs_into_multi_root_fores
         assert len(single_roots) == 1
 
 
+def test_inplace_replacement_detection_and_zero_llm_fast_path_persists_checkpoint(tmp_path):
+    """验证原地等长/变长替换（删 A 写 B）触发显著删改，且纯删减前端已剪净时 0 次模型调用并落剪枝 Checkpoint 防刷新复活。"""
+    # 1) 原地替换（新句更长，net_removed_chars == 0）：仍判定显著删改并精准提取被替换旧句与新句
+    rep = analyze_body_deletion(
+        "核心问题：部署架构选型。\n方案 A：调用外部云端 API 省事但费用高昂。",
+        "核心问题：部署架构选型。\n方案 B：完全使用本地 SGLang 双端口引擎离线零网络依赖且可控性更强。",
+    )
+    assert rep.is_significant is True
+    assert rep.is_replacement is True
+    assert rep.net_removed_chars == 0
+    assert rep.removed_chars >= 8
+    assert "云端" in rep.deleted_text
+    assert "SGLang" in rep.added_text
+
+    # 改 2 个错字依然不误触
+    typo = analyze_body_deletion(
+        "方案 B：前端按引用即时剪枝配合后端语义对账。",
+        "方案 B：前端按饮用即时剪枝配合后端语意对账。",
+    )
+    assert typo.is_significant is False
+
+    # 2) 快路径 A：纯删减 + 前端已把带 quote 的失效卡剪净 -> 0 次 :30001 / 0 次 :30000 调用，且自动落 Checkpoint
+    gate_calls = 0
+    llm_calls = 0
+
+    def fail_if_gate_called(_req: httpx.Request) -> httpx.Response:
+        nonlocal gate_calls
+        gate_calls += 1
+        raise AssertionError("纯删减已剪净场景不应调用 :30001")
+
+    def fail_if_llm_called(_req: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("纯删减已剪净场景不应调用 :30000 主模型")
+
+    app = create_app(db_path=tmp_path / "fast-prune-ckpt.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(fail_if_gate_called)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(fail_if_llm_called)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        full_body = "核心问题：如何加速图谱同步？\n方案 B：本地双端口流式出图。\n风险是整图重绘会闪烁。"
+        short_body = "核心问题：如何加速图谱同步？\n方案 B：本地双端口流式出图。"
+        full_graph = {
+            "nodes": [
+                {"id": "n1", "kind": "issue", "label": "加速图谱同步", "parent_id": None, "evidence": {"start": 0, "end": 14, "quote": "核心问题：如何加速图谱同步？"}},
+                {"id": "n2", "kind": "option", "label": "本地双端口流式出图", "parent_id": "n1", "evidence": {"start": 15, "end": 29, "quote": "方案 B：本地双端口流式出图。"}},
+                {"id": "n3", "kind": "con", "label": "整图重绘会闪烁", "parent_id": "n2", "evidence": {"start": 30, "end": 41, "quote": "风险是整图重绘会闪烁。"}},
+            ],
+            "edges": [
+                {"id": "e12", "from": "n1", "to": "n2", "relation": "方案"},
+                {"id": "e23", "from": "n2", "to": "n3", "relation": "风险"},
+            ],
+        }
+        pruned_graph = {
+            "nodes": full_graph["nodes"][:2],
+            "edges": full_graph["edges"][:1],
+        }
+
+        ckpt1 = client.post(
+            "/api/thinking/checkpoints",
+            json={"diary_id": "d-fast", "diary_body_snapshot": full_body, "graph": full_graph},
+        ).json()
+
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-fast",
+                "parent_ckpt_id": ckpt1["ckpt_id"],
+                "body": short_body,
+                "prev_body": full_body,
+                "current_graph": pruned_graph,
+                "pruned_locally": True,
+                "seq": 2,
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        assert gate_calls == 0
+        assert llm_calls == 0
+
+        ckpt_evs = [d["checkpoint"] for n, d in events if n == "checkpoint"]
+        assert len(ckpt_evs) == 1
+        assert [n["id"] for n in ckpt_evs[0]["graph"]["nodes"]] == ["n1", "n2"]
+        done_ev = next(d for n, d in events if n == "done")
+        assert done_ev["skipped"] is False
+        assert done_ev["ckpt_id"] == ckpt_evs[0]["ckpt_id"]
+
+        # 验证数据库最新活跃 Checkpoint 已更新为剪枝后状态，刷新页面不会“诈尸”复活 n3
+        ckpts_resp = client.get("/api/thinking/checkpoints", params={"diary_id": "d-fast"}).json()
+        assert ckpts_resp["active_ckpt_id"] == ckpt_evs[0]["ckpt_id"]
+        assert len(ckpts_resp["checkpoints"]) == 2
+
+
+def test_decision_gate_zero_output_reconcile_skips_main_llm_and_enforces_origin_guard(tmp_path):
+    """验证快路径 B：纯删减用 :30001 0.6B /v1/decisions 单次 Prefill 逐卡判别（0 次 :30000 调用），
+    低置信度保守不误删，且后端硬守卫严防误删非正文来源节点（node_input/reference/ai_diverged/source/candidate）。
+    """
+    gate_payloads: list[dict[str, Any]] = []
+    llm_calls = 0
+
+    def gate_reconcile_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        gate_payloads.append(payload)
+        q_ids = [q["id"] for q in payload.get("questions", [])]
+        assert q_ids == ["keep_0", "keep_1", "keep_2"]
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    # keep_0 (n_inductive_stale): 明确高置信 no -> 移除
+                    "keep_0": {"answer": "no", "probabilities": {"yes": 0.07, "no": 0.93}},
+                    # keep_1 (n_inductive_keep): yes -> 保留
+                    "keep_1": {"answer": "yes", "probabilities": {"yes": 0.89, "no": 0.11}},
+                    # keep_2 (n_inductive_borderline): 低置信 boundary (no=0.52 < 0.55) -> 保守保留不误删
+                    "keep_2": {"answer": "no", "probabilities": {"yes": 0.48, "no": 0.52}},
+                }
+            },
+        )
+
+    def fail_llm(_req: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("0.6B 零输出逐卡判别命中时不应唤醒 :30000 主模型")
+
+    app = create_app(db_path=tmp_path / "gate-reconcile.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(gate_reconcile_handler)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(fail_llm)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        full_body = "核心问题：如何让桌面端离线稳定运行？另外担心云端费用过高且断网不可用。"
+        short_body = "核心问题：如何让桌面端离线稳定运行？"
+        graph = {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "issue",
+                    "label": "桌面端离线稳定运行",
+                    "parent_id": None,
+                    "evidence": {"start": 0, "end": 18, "quote": "核心问题：如何让桌面端离线稳定运行？"},
+                },
+                {"id": "n_inductive_stale", "kind": "con", "label": "外部云端存在成本与断网风险", "parent_id": "n1"},
+                {"id": "g_child", "kind": "ghost_question", "label": "预算上限是多少？", "parent_id": "n_inductive_stale"},
+                {"id": "n_inductive_keep", "kind": "fact", "label": "目标是本地离线稳定", "parent_id": "n1"},
+                {"id": "n_inductive_borderline", "kind": "fact", "label": "桌面架构复杂度边界", "parent_id": "n1"},
+                # 受 Spec v2 不变量 #1 保护的非正文来源节点：绝不送入候选池，也绝不被删
+                {"id": "n_manual", "kind": "fact", "label": "手写补充约束", "parent_id": "n1", "origin": "node_input"},
+                {"id": "n_source", "kind": "source", "label": "架构设计白皮书", "parent_id": "n1", "origin": "reference"},
+                {"id": "n_diverged", "kind": "option", "label": "发散出的备选方案", "parent_id": "n1", "origin": "ai_diverged"},
+                {"id": "n_cand", "kind": "pro", "label": "未采纳候选卡", "parent_id": "n1", "origin": "body", "stage": "candidate"},
+            ],
+            "edges": [
+                {"id": "e1", "from": "n1", "to": "n_inductive_stale", "relation": "顾虑"},
+                {"id": "e2", "from": "n_inductive_stale", "to": "g_child", "relation": "追问"},
+                {"id": "e3", "from": "n1", "to": "n_inductive_keep", "relation": "事实"},
+                {"id": "e4", "from": "n1", "to": "n_inductive_borderline", "relation": "事实"},
+                {"id": "e5", "from": "n1", "to": "n_manual", "relation": "补充"},
+                {"id": "e6", "from": "n1", "to": "n_source", "relation": "文献"},
+                {"id": "e7", "from": "n1", "to": "n_diverged", "relation": "发散"},
+                {"id": "e8", "from": "n1", "to": "n_cand", "relation": "候选"},
+            ],
+        }
+
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-gate-rec",
+                "body": short_body,
+                "prev_body": full_body,
+                "current_graph": graph,
+                "seq": 1,
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        assert len(gate_payloads) == 1
+        assert llm_calls == 0
+
+        ops = [d["op"] for n, d in events if n == "graph_op"]
+        assert ops == [{"op": "remove_node", "id": "n_inductive_stale"}]
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        surviving_ids = {n["id"] for n in ckpt["graph"]["nodes"]}
+        assert surviving_ids == {
+            "n1",
+            "n_inductive_keep",
+            "n_inductive_borderline",
+            "n_manual",
+            "n_source",
+            "n_diverged",
+            "n_cand",
+        }
+
+
+def test_backend_origin_hard_guard_blocks_llm_from_removing_non_body_nodes_on_replacement(tmp_path):
+    """验证删改并存（删 A 写 B）时：0.6B 先秒清失效归纳卡、主模型增量生成新卡，
+    且后端硬守卫拦截主模型试图对非正文来源节点发出的 remove_node。
+    """
+    llm_payloads: list[dict[str, Any]] = []
+
+    def gate_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        q_ids = [q["id"] for q in payload.get("questions", [])]
+        if q_ids and q_ids[0].startswith("keep_"):
+            return httpx.Response(
+                200,
+                json={"answers": {"keep_0": {"answer": "no", "probabilities": {"yes": 0.05, "no": 0.95}}}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "decisions": [
+                    {"name": "should_update", "value": "yes", "label_mass": 0.94},
+                    {"name": "thinking_move", "value": "branching", "label_mass": 0.91},
+                    {"name": "complexity", "value": 2, "label_mass": 0.90},
+                    {"name": "need_rag", "value": "no", "label_mass": 0.92},
+                ]
+            },
+        )
+
+    def llm_tries_to_delete_non_body(request: httpx.Request) -> httpx.Response:
+        llm_payloads.append(json.loads(request.content.decode("utf-8")))
+        content = json.dumps(
+            {
+                "intent": "decision",
+                "active_topic": "改用本地 SGLang 引擎",
+                "is_new_topic": False,
+                "ops": [
+                    # 模拟主模型误试图删除非正文节点与已被 0.6B 清理的节点
+                    {"op": "remove_node", "id": "n_manual"},
+                    {"op": "remove_node", "id": "n_source"},
+                    {"op": "remove_node", "id": "n_stale_ind"},
+                    {
+                        "op": "upsert_node",
+                        "id": "n_new_local",
+                        "kind": "option",
+                        "label": "改用本地 SGLang 双端口部署",
+                        "parent_id": "n1",
+                        "quote": "方案 B：改用本地 SGLang 双端口部署并支持断网离线。",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "origin-guard.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(gate_handler)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(llm_tries_to_delete_non_body)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        prev_body = "核心问题：部署架构选型。\n方案 A：调用外部云端接口省事但成本很高。"
+        new_body = "核心问题：部署架构选型。\n方案 B：改用本地 SGLang 双端口部署并支持断网离线。"
+        graph = {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "issue",
+                    "label": "部署架构选型",
+                    "parent_id": None,
+                    "evidence": {"start": 0, "end": 12, "quote": "核心问题：部署架构选型。"},
+                },
+                {"id": "n_stale_ind", "kind": "con", "label": "外部云端接口成本偏高", "parent_id": "n1"},
+                {"id": "n_manual", "kind": "fact", "label": "显存预算 12GB", "parent_id": "n1", "origin": "node_input"},
+                {"id": "n_source", "kind": "source", "label": "SGLang 部署手册", "parent_id": "n1", "origin": "reference"},
+            ],
+            "edges": [
+                {"id": "e1", "from": "n1", "to": "n_stale_ind", "relation": "顾虑"},
+                {"id": "e2", "from": "n1", "to": "n_manual", "relation": "约束"},
+                {"id": "e3", "from": "n1", "to": "n_source", "relation": "文献"},
+            ],
+        }
+
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-replace",
+                "body": new_body,
+                "prev_body": prev_body,
+                "current_graph": graph,
+                "seq": 1,
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        ops = [d["op"] for n, d in events if n == "graph_op"]
+        # 1) 0.6B 先移除失效归纳卡，主模型重复 remove_node 被去重，非正文节点 remove_node 被硬拦截
+        assert ops[0] == {"op": "remove_node", "id": "n_stale_ind"}
+        assert all(not (o["op"] == "remove_node" and o["id"] in ("n_manual", "n_source")) for o in ops)
+        assert any(o["op"] == "upsert_node" and o["id"] == "n_new_local" for o in ops)
+        assert sum(1 for o in ops if o["op"] == "remove_node" and o["id"] == "n_stale_ind") == 1
+
+        # 2) 主模型 Prompt 中清晰标注非正文节点 origin，防模型误删
+        assert len(llm_payloads) == 1
+        live_prompt = llm_payloads[0]["messages"][-1]["content"]
+        assert '"origin":"node_input"' in live_prompt
+        assert '"origin":"reference"' in live_prompt
+
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        surviving_ids = {n["id"] for n in ckpt["graph"]["nodes"]}
+        assert surviving_ids == {"n1", "n_manual", "n_source", "n_new_local"}
+
+
+
 
 
 

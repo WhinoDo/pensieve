@@ -19,7 +19,10 @@ clients/desktop/resources/
 clients/desktop/.build/
 
 # Local data, secrets, databases & runtime logs
-/data/
+/data/*
+!/data/seed/
+/data/seed/*
+!/data/seed/gateway_anchor_cases.jsonl
 /baseline/
 /.local/
 .env

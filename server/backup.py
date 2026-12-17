@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 from pathlib import Path
 
@@ -30,10 +31,11 @@ from .sync.schema import (
 # 迁移 19 的个人画像表、知识库文档元数据表与检查点画像快照列让完整备份升到 v11；
 # 迁移 20 的轻量日记状态表（diary_states）让完整备份升到 v12；
 # 迁移 21 的文献偏移分块表（knowledge_document_chunks）、节点文献挂载表（thinking_node_references）
-# 及检查点/知识库元数据扩展列让完整备份升到 v13（派生向量缓存 knowledge_chunk_embeddings 属运行时表，不进备份）。
+# 及检查点/知识库元数据扩展列让完整备份升到 v13（派生向量缓存 knowledge_chunk_embeddings 属运行时表，不进备份）；
+# 迁移 22 的思考图谱路由与方案偏好表（thinking_routing_cases）让完整备份升到 v14。
 # v7 的表集与 v8 相同，差别只在 ``diary_drafts`` 的行形状：v7 包恢复时
 # 为 ``accepted_spans_json`` 显式补 NULL（旧来源未知），不给旧包伪造 span。
-VERSION = 13
+VERSION = 14
 V2_TABLES = ('diaries', 'diary_drafts', 'diary_revisions', 'revision_spans', 'candidates',
              'dataset_items', 'questions_v2', 'answers_v2', 'review_events', 'jobs',
              'memory_links', 'memory_index', 'dataset_exports', 'generation_runs')
@@ -69,7 +71,10 @@ DIARY_STATE_TABLES = ('diary_states',)
 V12_TABLES = V11_TABLES + DIARY_STATE_TABLES
 # 文献偏移分块与节点文献挂载表（迁移 21）进入 v13。
 NODE_REFERENCE_TABLES = ('knowledge_document_chunks', 'thinking_node_references')
-TABLES = V12_TABLES + NODE_REFERENCE_TABLES
+V13_TABLES = V12_TABLES + NODE_REFERENCE_TABLES
+# 思考图谱路由与方案偏好表（迁移 22）进入 v14。
+ROUTING_DATASET_TABLES = ('thinking_routing_cases',)
+TABLES = V13_TABLES + ROUTING_DATASET_TABLES
 # v7 之前没有的同步列：旧包按原 shape 校验后显式补“需 bootstrap”默认值，
 # 不给旧版本伪造历史（read_model_version=0 → 首次读请求重建基线）。
 SYNC_V7_DEFAULTS = {
@@ -135,12 +140,12 @@ def full_backup(db):
 
 
 def _validate_envelope(backup):
-    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}:
+    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
         raise SchemaError('不支持的备份版本')
     version = backup['version']
     tables = {2: (*V2_TABLES, 'records'), 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES,
               6: V6_TABLES, 7: V7_TABLES, 8: V7_TABLES, 9: V9_TABLES, 10: V10_TABLES,
-              11: V11_TABLES, 12: V12_TABLES, 13: TABLES}[version]
+              11: V11_TABLES, 12: V12_TABLES, 13: V13_TABLES, 14: TABLES}[version]
     keys = {'format', 'version', 'created_at', 'editorDraft', 'checksum', *tables}
     if version >= 3:
         keys.add('schema_version')
@@ -524,6 +529,96 @@ def validate_references(db):
             raise SchemaError('备份日记状态引用的日记不存在')
         validate_timestamp(row['updated_at'])
 
+    from .routing_dataset import validate_routing_question_and_gold
+    for row in conn.execute('SELECT * FROM thinking_routing_cases'):
+        case_id = row['case_id']
+        for field, label in (
+            ('case_id', '标识'),
+            ('owner_id', '归属标识'),
+            ('diary_id', '日记标识'),
+            ('group_id', '来源组标识'),
+            ('dedup_key', '去重键'),
+            ('title', '标题'),
+        ):
+            val = row[field]
+            if not isinstance(val, str) or not val.strip() or '\0' in val:
+                raise SchemaError(f'备份路由案例缺少有效{label}')
+        if row['group_id'] != f"diary-{row['diary_id']}":
+            raise SchemaError('备份路由案例来源组与日记标识不一致')
+        for opt_field, label in (('revision_id', '修订标识'), ('ckpt_id', '检查点标识')):
+            opt_val = row[opt_field]
+            if opt_val is not None and (not isinstance(opt_val, str) or not opt_val.strip() or '\0' in opt_val):
+                raise SchemaError(f'备份路由案例{label}不合法')
+        if row['workflow'] not in ('graph_choice', 'thinking_gate', 'sidecar_rag'):
+            raise SchemaError('备份路由案例 workflow 不合法')
+        if row['signal_kind'] not in (
+            'ibis_option_weighing',
+            'wheel_diverge_escalation',
+            'wheel_noise_prune',
+            'sidecar_pin',
+            'sidecar_dismiss',
+        ):
+            raise SchemaError('备份路由案例信号类型不合法')
+        if row['status'] not in ('draft', 'needs_review', 'approved', 'rejected', 'revoked', 'source_stale'):
+            raise SchemaError('备份路由案例状态不合法')
+        if type(row['training_authorized']) is not int or row['training_authorized'] not in (0, 1):
+            raise SchemaError('备份路由案例训练授权字段不合法')
+        if row['training_authorized'] == 1 and row['status'] != 'approved':
+            raise SchemaError('备份未批准路由案例不得开启训练授权')
+        if type(row['case_version']) is not int or row['case_version'] < 1:
+            raise SchemaError('备份路由案例版本号不合法')
+        score = row['disagreement_score']
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)) or not (0.0 <= float(score) <= 1.0):
+            raise SchemaError('备份路由案例纠偏分不合法')
+        try:
+            node_ids = json.loads(row['source_node_ids_json'])
+        except (TypeError, ValueError) as exc:
+            raise SchemaError('备份路由案例节点列表不是合法 JSON') from exc
+        if not isinstance(node_ids, list) or any(not isinstance(nid, str) or not nid.strip() for nid in node_ids):
+            raise SchemaError('备份路由案例节点列表格式不合法')
+        try:
+            evidences = json.loads(row['evidence_json'])
+        except (TypeError, ValueError) as exc:
+            raise SchemaError('备份路由案例证据列表不是合法 JSON') from exc
+        if not isinstance(evidences, list):
+            raise SchemaError('备份路由案例证据必须是 JSON 数组')
+        for ev in evidences:
+            if not isinstance(ev, dict):
+                raise SchemaError('备份路由案例证据条目必须是 JSON 对象')
+            if 'start' in ev or 'end' in ev:
+                if (
+                    type(ev.get('start')) is not int
+                    or type(ev.get('end')) is not int
+                    or ev['start'] < 0
+                    or ev['end'] <= ev['start']
+                ):
+                    raise SchemaError('备份路由案例证据偏移不合法')
+                if isinstance(ev.get('quote'), str) and len(ev['quote']) != ev['end'] - ev['start']:
+                    raise SchemaError('备份路由案例证据长度与偏移不符')
+        _loads_object(row['state_json'], '路由案例状态')
+        questions_obj = _loads_object(row['questions_json'], '路由案例题目')
+        gold_obj = _loads_object(row['gold_json'], '路由案例软标签')
+        validate_routing_question_and_gold(questions_obj, gold_obj, row_id=case_id)
+        if row['gate_prediction_json'] is not None:
+            _loads_object(row['gate_prediction_json'], '路由案例网关预测')
+        gen_model = row['generator_model']
+        if gen_model is not None:
+            if (
+                not isinstance(gen_model, str)
+                or not gen_model.strip()
+                or len(gen_model) > 120
+                or '\0' in gen_model
+                or '\\' in gen_model
+                or gen_model.startswith(('/', '~', '.'))
+                or '..' in gen_model
+                or ':' in gen_model
+                or gen_model.count('/') > 1
+            ):
+                raise SchemaError('备份路由案例生成模型标识不合法或包含本机路径')
+        _loads_object(row['context_meta_json'], '路由案例上下文元数据')
+        validate_timestamp(row['created_at'])
+        validate_timestamp(row['updated_at'])
+
     from .judgments.repository import validate_stored_cases
     validate_stored_cases(db)
     from .judgments.review import validate_answers
@@ -731,6 +826,8 @@ def restore_backup(db, backup):
         try:
             with stage.transaction():
                 for table in TABLES:
+                    if table in ROUTING_DATASET_TABLES and backup['version'] < 14:
+                        continue
                     if table in NODE_REFERENCE_TABLES and backup['version'] < 13:
                         continue
                     if table in DIARY_STATE_TABLES and backup['version'] < 12:

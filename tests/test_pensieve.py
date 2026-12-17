@@ -161,7 +161,7 @@ def test_meta_plugin_registered_by_default():
     with TestClient(create_app()) as client:
         data = client.get("/api/meta").json()
         assert data["name"] == "Pensieve"
-        assert data["plugins"] == ["judgments", "meta", "mobile_sync", "writing", "diary", "review", "export", "imports", "inbox", "thinking"]
+        assert data["plugins"] == ["judgments", "meta", "mobile_sync", "writing", "diary", "review", "export", "imports", "inbox", "thinking", "routing_dataset"]
         assert isinstance(data["uptime_seconds"], float)
 
 

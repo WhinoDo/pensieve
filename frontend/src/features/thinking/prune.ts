@@ -3,14 +3,65 @@ import {
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   type EvidenceSpan,
+  type PinnedPositionMap,
+  type Point2D,
   type ThinkingEdge,
   type ThinkingGraphState,
   type ThinkingNode,
 } from './types.ts';
 
+export const TOMBSTONE_TTL_MS = 20_000;
+export const MAX_TOMBSTONES = 64;
+
 export interface PruneGraphResult {
   graph: ThinkingGraphState;
   removedNodeIds: string[];
+  changed: boolean;
+}
+
+export interface TextDeletionDiff {
+  /** 是否存在任意正文被删或原地修改（非纯新增） */
+  hasRemovalOrEdit: boolean;
+  /** 是否达到显著删改阈值（覆括净缩短与原地替换） */
+  hasSubstantialRemoval: boolean;
+  /** 是否为纯删减（有删除且无新增非空白内容） */
+  pureDeletion: boolean;
+  /** 净缩短的非空白字符数 */
+  netRemovedChars: number;
+  /** 实际被删或被替换掉的非空白字符数 */
+  removedChars: number;
+  /** 实际新增的非空白字符数 */
+  addedChars: number;
+}
+
+export interface PrunedCascadedNode {
+  node: ThinkingNode;
+  pinnedPos?: Point2D;
+  collapsed?: boolean;
+  edges: ThinkingEdge[];
+}
+
+export interface PrunedNodeTombstone {
+  node: ThinkingNode;
+  pinnedPos?: Point2D;
+  collapsed?: boolean;
+  edges: ThinkingEdge[];
+  cascadedNodes: PrunedCascadedNode[];
+  /** 剪枝前正文的归一化文本（用于精准识别 Cmd+Z 撤销与剪切挪段） */
+  sourceBodyNorm: string;
+  /** 是否源自正文清空整批剪枝（Cmd+Z 时可一并恢复无 quote 归纳卡） */
+  clearAllBatch: boolean;
+  prunedAt: number;
+}
+
+export interface RestoreTombstonesResult {
+  graph: ThinkingGraphState;
+  pinnedPositions: PinnedPositionMap;
+  collapsedNodeIds: ReadonlySet<string>;
+  restoredNodeIds: string[];
+  remainingTombstones: PrunedNodeTombstone[];
+  /** 本次恢复是否已完整覆盖正文变化（纯撤销或纯挪段，可跳过后端大模型调用） */
+  fullyCovered: boolean;
   changed: boolean;
 }
 
@@ -24,6 +75,160 @@ export function nonWhitespaceLength(text: string): number {
 export function normalizeForEvidenceMatch(text: string): string {
   if (!text) return '';
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/** 轻量 LCS 长度计算（用于估算原地替换中的真实删改字数）。 */
+function computeLcsLength(a: readonly string[], b: readonly string[]): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0 || n === 0) return 0;
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let i = 1; i <= m; i += 1) {
+    const ac = a[i - 1];
+    curr[0] = 0;
+    for (let j = 1; j <= n; j += 1) {
+      if (ac === b[j - 1]) {
+        curr[j] = (prev[j - 1] ?? 0) + 1;
+      } else {
+        const up = prev[j] ?? 0;
+        const left = curr[j - 1] ?? 0;
+        curr[j] = up >= left ? up : left;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n] ?? 0;
+}
+
+/**
+ * 轻量 Diff 删改检测：通过公共前后缀剥离 + LCS/频次差估算真实被删与新增的非空白字符数，
+ * 同时覆盖「纯删减」与「选中覆盖改写（删 A 写 B 等长/变长替换）」。
+ */
+export function detectTextDeletion(prevText: string, currText: string): TextDeletionDiff {
+  const prevLen = nonWhitespaceLength(prevText);
+  const currLen = nonWhitespaceLength(currText);
+  const netRemovedChars = Math.max(0, prevLen - currLen);
+  if (!prevText || prevText === currText) {
+    return {
+      hasRemovalOrEdit: false,
+      hasSubstantialRemoval: false,
+      pureDeletion: false,
+      netRemovedChars,
+      removedChars: 0,
+      addedChars: !prevText ? currLen : 0,
+    };
+  }
+  if (!currText.trim()) {
+    return {
+      hasRemovalOrEdit: prevLen > 0,
+      hasSubstantialRemoval: prevLen > 0,
+      pureDeletion: prevLen > 0,
+      netRemovedChars: prevLen,
+      removedChars: prevLen,
+      addedChars: 0,
+    };
+  }
+
+  const prevChars = Array.from(prevText);
+  const currChars = Array.from(currText);
+  let start = 0;
+  const limit = Math.min(prevChars.length, currChars.length);
+  while (start < limit && prevChars[start] === currChars[start]) {
+    start += 1;
+  }
+  let endPrev = prevChars.length;
+  let endCurr = currChars.length;
+  while (
+    endPrev > start &&
+    endCurr > start &&
+    prevChars[endPrev - 1] === currChars[endCurr - 1]
+  ) {
+    endPrev -= 1;
+    endCurr -= 1;
+  }
+
+  const prevMidNonWs = prevChars.slice(start, endPrev).filter((ch) => !/\s/.test(ch));
+  const currMidNonWs = currChars.slice(start, endCurr).filter((ch) => !/\s/.test(ch));
+  if (prevMidNonWs.length === 0) {
+    return {
+      hasRemovalOrEdit: false,
+      hasSubstantialRemoval: false,
+      pureDeletion: false,
+      netRemovedChars,
+      removedChars: 0,
+      addedChars: currMidNonWs.length,
+    };
+  }
+  if (currMidNonWs.length === 0) {
+    const removedChars = prevMidNonWs.length;
+    const hasSubstantialRemoval =
+      removedChars >= 8 ||
+      (prevLen > 0 && removedChars >= 4 && removedChars / prevLen >= 0.15);
+    return {
+      hasRemovalOrEdit: true,
+      hasSubstantialRemoval,
+      pureDeletion: true,
+      netRemovedChars,
+      removedChars,
+      addedChars: 0,
+    };
+  }
+
+  let removedChars: number;
+  let addedChars: number;
+  if (prevMidNonWs.length * currMidNonWs.length <= 200_000) {
+    const lcs = computeLcsLength(prevMidNonWs, currMidNonWs);
+    removedChars = prevMidNonWs.length - lcs;
+    addedChars = currMidNonWs.length - lcs;
+  } else {
+    const prevFreq = new Map<string, number>();
+    for (const ch of prevMidNonWs) {
+      prevFreq.set(ch, (prevFreq.get(ch) ?? 0) + 1);
+    }
+    let shared = 0;
+    for (const ch of currMidNonWs) {
+      const remain = prevFreq.get(ch) ?? 0;
+      if (remain > 0) {
+        shared += 1;
+        prevFreq.set(ch, remain - 1);
+      }
+    }
+    removedChars = prevMidNonWs.length - shared;
+    addedChars = currMidNonWs.length - shared;
+  }
+
+  const hasSubstantialRemoval =
+    removedChars >= 8 ||
+    (prevLen > 0 && removedChars >= 4 && removedChars / prevLen >= 0.15);
+
+  return {
+    hasRemovalOrEdit: removedChars > 0,
+    hasSubstantialRemoval,
+    pureDeletion: removedChars > 0 && addedChars === 0,
+    netRemovedChars,
+    removedChars,
+    addedChars,
+  };
+}
+
+/** 判定两段归一化文本是否字符多重集等价（精确覆盖 Cmd+Z 撤销与 Cmd+X → Cmd+V 段落移动）。 */
+export function areNormalizedTextsCharEquivalent(normA: string, normB: string): boolean {
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (normA.length !== normB.length) return false;
+  const counts = new Map<string, number>();
+  for (const ch of normA) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  for (const ch of normB) {
+    const next = (counts.get(ch) ?? 0) - 1;
+    if (next < 0) return false;
+    counts.set(ch, next);
+  }
+  return true;
 }
 
 /**
@@ -140,6 +345,7 @@ function reanchorEvidenceSpan(rawText: string, evidence: EvidenceSpan): Evidence
   }
   const quoteCpLen = Array.from(quote).length;
   return {
+    ...evidence,
     start: bestCpStart,
     end: bestCpStart + quoteCpLen,
     quote,
@@ -319,6 +525,323 @@ export function pruneGraphForText(
   return {
     graph: { nodes: nextNodes, edges: nextEdges },
     removedNodeIds: Array.from(removedIds),
+    changed: true,
+  };
+}
+
+/**
+ * 将本地剪枝刚移除的 body 节点及其坐标/连线/级联悬空子节点写入 20 秒内存墓碑，
+ * 以便用户 Cmd+Z 撤销或剪切粘贴挪段时原 ID、原坐标无缝复活。
+ */
+export function capturePrunedTombstones(params: {
+  existing: readonly PrunedNodeTombstone[];
+  prevGraph: ThinkingGraphState;
+  prevPinned: PinnedPositionMap;
+  prevCollapsed: ReadonlySet<string>;
+  removedNodeIds: readonly string[];
+  prevBody: string;
+  clearAllBatch: boolean;
+  nowMs?: number;
+}): PrunedNodeTombstone[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const activeExisting = params.existing.filter(
+    (entry) => nowMs - entry.prunedAt <= TOMBSTONE_TTL_MS,
+  );
+  if (params.removedNodeIds.length === 0) {
+    return activeExisting;
+  }
+
+  const removedSet = new Set(params.removedNodeIds);
+  const byId = new Map<string, ThinkingNode>(params.prevGraph.nodes.map((n) => [n.id, n]));
+  const sourceBodyNorm = normalizeForEvidenceMatch(params.prevBody);
+
+  const primaryIds = new Set<string>();
+  const cascadedByPrimary = new Map<string, ThinkingNode[]>();
+
+  for (const id of params.removedNodeIds) {
+    const node = byId.get(id);
+    if (!node) continue;
+    const isPrimary =
+      node.kind !== 'ghost_question' &&
+      (Boolean(node.evidence?.quote) || params.clearAllBatch);
+    if (isPrimary) {
+      primaryIds.add(id);
+    }
+  }
+
+  // 把随父节点级联清理的悬空子节点（如 ghost_question）挂载到最近被移除的主条目上
+  const findRemovedPrimaryAncestor = (startParentId: string | null): string | null => {
+    let cursor = startParentId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      if (primaryIds.has(cursor)) return cursor;
+      if (!removedSet.has(cursor)) return null;
+      cursor = byId.get(cursor)?.parent_id ?? null;
+    }
+    return null;
+  };
+
+  for (const id of params.removedNodeIds) {
+    if (primaryIds.has(id)) continue;
+    const node = byId.get(id);
+    if (!node) continue;
+    const owner = findRemovedPrimaryAncestor(node.parent_id);
+    if (owner) {
+      const bucket = cascadedByPrimary.get(owner) ?? [];
+      bucket.push(node);
+      cascadedByPrimary.set(owner, bucket);
+    }
+  }
+
+  const createdEntries: PrunedNodeTombstone[] = [];
+  for (const id of primaryIds) {
+    const node = byId.get(id);
+    if (!node) continue;
+    const relatedEdges = params.prevGraph.edges.filter((e) => e.from === id || e.to === id);
+    const cascadedRaw = cascadedByPrimary.get(id) ?? [];
+    const cascadedNodes: PrunedCascadedNode[] = cascadedRaw.map((child) => ({
+      node: child,
+      pinnedPos: params.prevPinned[child.id],
+      collapsed: params.prevCollapsed.has(child.id) || undefined,
+      edges: params.prevGraph.edges.filter((e) => e.from === child.id || e.to === child.id),
+    }));
+    createdEntries.push({
+      node,
+      pinnedPos: params.prevPinned[id],
+      collapsed: params.prevCollapsed.has(id) || undefined,
+      edges: relatedEdges,
+      cascadedNodes,
+      sourceBodyNorm,
+      clearAllBatch: params.clearAllBatch,
+      prunedAt: nowMs,
+    });
+  }
+
+  if (createdEntries.length === 0) {
+    return activeExisting;
+  }
+
+  const createdIds = new Set(createdEntries.map((e) => e.node.id));
+  const merged = [
+    ...activeExisting.filter((entry) => !createdIds.has(entry.node.id)),
+    ...createdEntries,
+  ];
+  return merged.length > MAX_TOMBSTONES
+    ? merged.slice(merged.length - MAX_TOMBSTONES)
+    : merged;
+}
+
+/** 轻量判断当前正文是否能命中至少一条未过期的墓碑条目（用于加速恢复防抖）。 */
+export function hasMatchingPrunedTombstone(
+  tombstones: readonly PrunedNodeTombstone[],
+  graph: ThinkingGraphState,
+  rawText: string,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!rawText.trim() || tombstones.length === 0) return false;
+  const existingIds = new Set(graph.nodes.map((n) => n.id));
+  const currNorm = normalizeForEvidenceMatch(rawText);
+  for (const entry of tombstones) {
+    if (nowMs - entry.prunedAt > TOMBSTONE_TTL_MS) continue;
+    if (existingIds.has(entry.node.id)) continue;
+    const quote = entry.node.evidence?.quote;
+    if (quote && isEvidenceQuoteSupported(rawText, quote)) {
+      return true;
+    }
+    if (
+      !quote &&
+      entry.clearAllBatch &&
+      areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 尝试从 20 秒内存墓碑中原位复活被删卡片（保持原 ID、手调坐标、折叠态、连线与附属盲点），
+ * 并自动重锚正文偏移；若文本与删前字符多重集等价（纯 Cmd+Z 或剪切挪段），标记 fullyCovered=true 以跳过模型调用。
+ */
+export function restoreGraphFromTombstones(params: {
+  graph: ThinkingGraphState;
+  pinnedPositions: PinnedPositionMap;
+  collapsedNodeIds: ReadonlySet<string>;
+  rawText: string;
+  tombstones: readonly PrunedNodeTombstone[];
+  nowMs?: number;
+}): RestoreTombstonesResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const active = params.tombstones.filter(
+    (entry) => nowMs - entry.prunedAt <= TOMBSTONE_TTL_MS,
+  );
+  if (!params.rawText.trim() || active.length === 0) {
+    return {
+      graph: params.graph,
+      pinnedPositions: params.pinnedPositions,
+      collapsedNodeIds: params.collapsedNodeIds,
+      restoredNodeIds: [],
+      remainingTombstones: active,
+      fullyCovered: false,
+      changed: false,
+    };
+  }
+
+  const currNorm = normalizeForEvidenceMatch(params.rawText);
+  const existingIds = new Set(params.graph.nodes.map((n) => n.id));
+  const existingBodyNormQuotes = new Set<string>();
+  for (const node of params.graph.nodes) {
+    if (isNonBodyOriginNode(node)) continue;
+    const q = node.evidence?.quote;
+    if (q) {
+      const nq = normalizeForEvidenceMatch(q);
+      if (nq) existingBodyNormQuotes.add(nq);
+    }
+  }
+
+  const matched: PrunedNodeTombstone[] = [];
+  const remaining: PrunedNodeTombstone[] = [];
+
+  for (const entry of active) {
+    if (existingIds.has(entry.node.id)) {
+      continue;
+    }
+    const quote = entry.node.evidence?.quote;
+    if (quote) {
+      const normQ = normalizeForEvidenceMatch(quote);
+      if (normQ && existingBodyNormQuotes.has(normQ)) {
+        remaining.push(entry);
+        continue;
+      }
+      if (isEvidenceQuoteSupported(params.rawText, quote)) {
+        matched.push(entry);
+        if (normQ) existingBodyNormQuotes.add(normQ);
+        continue;
+      }
+    } else if (
+      entry.clearAllBatch &&
+      areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)
+    ) {
+      matched.push(entry);
+      continue;
+    }
+    remaining.push(entry);
+  }
+
+  if (matched.length === 0) {
+    return {
+      graph: params.graph,
+      pinnedPositions: params.pinnedPositions,
+      collapsedNodeIds: params.collapsedNodeIds,
+      restoredNodeIds: [],
+      remainingTombstones: remaining,
+      fullyCovered: false,
+      changed: false,
+    };
+  }
+
+  const nextNodes: ThinkingNode[] = params.graph.nodes.map((node) => {
+    if (!node.evidence || isNonBodyOriginNode(node)) return node;
+    const reanchored = reanchorEvidenceSpan(params.rawText, node.evidence);
+    return reanchored !== node.evidence ? { ...node, evidence: reanchored } : node;
+  });
+  const nextPinned: PinnedPositionMap = { ...params.pinnedPositions };
+  const nextCollapsed = new Set<string>(params.collapsedNodeIds);
+  const restoredNodeIds: string[] = [];
+  const addedNodeIdSet = new Set<string>(existingIds);
+  const candidateEdges: ThinkingEdge[] = [];
+
+  for (const entry of matched) {
+    if (!addedNodeIdSet.has(entry.node.id)) {
+      const nextEv = entry.node.evidence
+        ? reanchorEvidenceSpan(params.rawText, entry.node.evidence)
+        : undefined;
+      nextNodes.push({
+        ...entry.node,
+        ...(nextEv ? { evidence: nextEv } : {}),
+        bornAt: nowMs,
+      });
+      addedNodeIdSet.add(entry.node.id);
+      restoredNodeIds.push(entry.node.id);
+      if (entry.pinnedPos) {
+        nextPinned[entry.node.id] = entry.pinnedPos;
+      }
+      if (entry.collapsed) {
+        nextCollapsed.add(entry.node.id);
+      }
+      candidateEdges.push(...entry.edges);
+    }
+    for (const child of entry.cascadedNodes) {
+      if (addedNodeIdSet.has(child.node.id)) continue;
+      nextNodes.push({ ...child.node, bornAt: nowMs });
+      addedNodeIdSet.add(child.node.id);
+      restoredNodeIds.push(child.node.id);
+      if (child.pinnedPos) {
+        nextPinned[child.node.id] = child.pinnedPos;
+      }
+      if (child.collapsed) {
+        nextCollapsed.add(child.node.id);
+      }
+      candidateEdges.push(...child.edges);
+    }
+  }
+
+  // 修正 parent_id（若原父节点也在画布或同批复活则保留，否则回落为 null）
+  const normalizedNodes = nextNodes.map((node) => {
+    if (node.parent_id && !addedNodeIdSet.has(node.parent_id)) {
+      return { ...node, parent_id: null };
+    }
+    return node;
+  });
+
+  const nextEdges: ThinkingEdge[] = [...params.graph.edges];
+  const hasEdge = (from: string, to: string, edgeKind?: string): boolean =>
+    nextEdges.some(
+      (e) =>
+        e.from === from &&
+        e.to === to &&
+        (e.edge_kind ?? 'tree') === (edgeKind ?? 'tree'),
+    );
+
+  for (const edge of candidateEdges) {
+    if (!addedNodeIdSet.has(edge.from) || !addedNodeIdSet.has(edge.to)) continue;
+    if (edge.edge_kind !== 'reference_link') {
+      const dst = normalizedNodes.find((n) => n.id === edge.to);
+      if (dst && dst.parent_id && dst.parent_id !== edge.from) continue;
+    }
+    if (!hasEdge(edge.from, edge.to, edge.edge_kind)) {
+      nextEdges.push({ ...edge, bornAt: nowMs });
+    }
+  }
+  for (const node of normalizedNodes) {
+    if (
+      restoredNodeIds.includes(node.id) &&
+      node.parent_id &&
+      addedNodeIdSet.has(node.parent_id) &&
+      !hasEdge(node.parent_id, node.id, 'tree')
+    ) {
+      nextEdges.push({
+        id: `e_${node.parent_id}_${node.id}`,
+        from: node.parent_id,
+        to: node.id,
+        relation: '',
+        bornAt: nowMs,
+      });
+    }
+  }
+
+  const fullyCovered = matched.some((entry) =>
+    areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm),
+  );
+
+  return {
+    graph: { nodes: normalizedNodes, edges: nextEdges },
+    pinnedPositions: nextPinned,
+    collapsedNodeIds: nextCollapsed,
+    restoredNodeIds,
+    remainingTombstones: remaining,
+    fullyCovered,
     changed: true,
   };
 }

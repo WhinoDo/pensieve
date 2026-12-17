@@ -1,5 +1,9 @@
 import { apiURL } from '../../api/base';
 import type {
+  BatchReviewRoutingCasesPayload,
+  BatchReviewRoutingCasesResponse,
+  CaptureRoutingCasePayload,
+  CaptureRoutingCaseResponse,
   CheckpointMetrics,
   CheckpointRecord,
   ContextEventPayload,
@@ -7,17 +11,29 @@ import type {
   DivergeMode,
   DoneEventPayload,
   EngineTier,
+  ExportRoutingCasesPayload,
+  ExportRoutingCasesResponse,
   GateEventPayload,
+  GatewayTuningStatusResponse,
   GlossaryEntry,
   GraphOp,
   GraphOpEventPayload,
   KbMode,
   KnowledgeDocumentItem,
   NodeReferenceItem,
+  PatchRoutingCasePayload,
   PersonalProfileRecord,
   PinnedReference,
   RagHintItem,
+  RagRelation,
   ReferenceDetailRecord,
+  RetractNoisePrunePayload,
+  RetractNoisePruneResponse,
+  RollbackGatewayTuningResponse,
+  RoutingCaseItem,
+  RoutingCaseListResponse,
+  RunGatewayTuningPayload,
+  RunGatewayTuningResponse,
   SynthesizeResponse,
   ThinkingCapabilities,
   ThinkingGraphState,
@@ -33,6 +49,7 @@ export interface ThinkingStreamParams {
   seq: number;
   auto_checkpoint?: boolean;
   refresh_profile?: boolean;
+  pruned_locally?: boolean;
   mood?: string | null;
   energy?: string | null;
 }
@@ -235,6 +252,9 @@ export async function rollbackCheckpoint(params: {
 export async function pinSidecarReference(params: {
   ckpt_id: string;
   reference: PinnedReference;
+  node_id?: string | null;
+  predicted_relation?: RagRelation | null;
+  gate_prediction?: Record<string, unknown> | null;
 }): Promise<{ checkpoint: CheckpointRecord }> {
   const response = await fetch(apiURL('api/thinking/pin-reference'), {
     method: 'POST',
@@ -641,4 +661,191 @@ export async function synthesizeThinkingGraph(params: {
     throw new Error(`汇编笔记失败（HTTP ${response.status}）`);
   }
   return (await response.json()) as SynthesizeResponse;
+}
+
+// ———————————————————— Spec S2：思考图谱路由与方案偏好采样 API ————————————————————
+
+async function extractRoutingApiError(response: Response, fallback: string): Promise<string> {
+  try {
+    const parsed: unknown = await response.json();
+    if (parsed && typeof parsed === 'object' && 'detail' in parsed) {
+      const detail = (parsed as { detail: unknown }).detail;
+      if (typeof detail === 'string' && detail.trim()) return detail;
+      if (
+        detail &&
+        typeof detail === 'object' &&
+        'message' in detail &&
+        typeof (detail as { message: unknown }).message === 'string'
+      ) {
+        return (detail as { message: string }).message;
+      }
+    }
+  } catch {
+    // 保留默认中文兜底提示
+  }
+  return `${fallback}（HTTP ${response.status}）`;
+}
+
+export async function captureRoutingCase(
+  payload: CaptureRoutingCasePayload,
+): Promise<CaptureRoutingCaseResponse> {
+  const response = await fetch(apiURL('api/thinking/routing-cases/capture'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '暂存认知路由样本失败'));
+  }
+  return (await response.json()) as CaptureRoutingCaseResponse;
+}
+
+export async function retractNoisePrune(
+  payload: RetractNoisePrunePayload,
+): Promise<RetractNoisePruneResponse> {
+  const response = await fetch(apiURL('api/thinking/routing-cases/retract-prune'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '撤销删废卡草稿失败'));
+  }
+  return (await response.json()) as RetractNoisePruneResponse;
+}
+
+export async function fetchRoutingCases(
+  params: {
+    diaryId?: string;
+    status?: string;
+    workflow?: string;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<RoutingCaseListResponse> {
+  const query = new URLSearchParams();
+  if (params.diaryId) query.set('diary_id', params.diaryId);
+  if (params.status) query.set('status', params.status);
+  if (params.workflow) query.set('workflow', params.workflow);
+  if (typeof params.limit === 'number') query.set('limit', String(params.limit));
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  const response = await fetch(apiURL(`api/thinking/routing-cases${suffix}`), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '读取认知校准样本失败'));
+  }
+  return (await response.json()) as RoutingCaseListResponse;
+}
+
+export async function patchRoutingCase(
+  caseId: string,
+  payload: PatchRoutingCasePayload,
+): Promise<RoutingCaseItem> {
+  const response = await fetch(
+    apiURL(`api/thinking/routing-cases/${encodeURIComponent(caseId)}`),
+    {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '更新认知校准样本失败'));
+  }
+  return (await response.json()) as RoutingCaseItem;
+}
+
+export async function batchReviewRoutingCases(
+  payload: BatchReviewRoutingCasesPayload,
+): Promise<BatchReviewRoutingCasesResponse> {
+  const response = await fetch(apiURL('api/thinking/routing-cases/batch-review'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '批量审核认知校准样本失败'));
+  }
+  return (await response.json()) as BatchReviewRoutingCasesResponse;
+}
+
+export async function exportMergedRoutingCases(
+  payload: ExportRoutingCasesPayload = {},
+): Promise<ExportRoutingCasesResponse> {
+  const response = await fetch(apiURL('api/thinking/routing-cases/export'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...payload, response_format: 'json' }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '预览合流训练数据导出失败'));
+  }
+  return (await response.json()) as ExportRoutingCasesResponse;
+}
+
+export async function downloadMergedRoutingExport(
+  format: 'jsonl' | 'zip',
+  payload: Omit<ExportRoutingCasesPayload, 'response_format'> = {},
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(apiURL('api/thinking/routing-cases/export'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...payload, response_format: format }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '下载合流训练包失败'));
+  }
+  const blob = await response.blob();
+  const filename =
+    format === 'zip' ? 'agentjev_merged_export.zip' : 'agentjev_cases.jsonl';
+  return { blob, filename };
+}
+
+export async function fetchGatewayTuningStatus(
+  signal?: AbortSignal,
+): Promise<GatewayTuningStatusResponse> {
+  const response = await fetch(apiURL('api/thinking/gateway-tuning/status'), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '读取 0.6B 网关进化舱状态失败'));
+  }
+  return (await response.json()) as GatewayTuningStatusResponse;
+}
+
+export async function runGatewayTuning(
+  payload: RunGatewayTuningPayload = {},
+): Promise<RunGatewayTuningResponse> {
+  const response = await fetch(apiURL('api/thinking/gateway-tuning/run'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '启动 0.6B 认知网关微调失败'));
+  }
+  return (await response.json()) as RunGatewayTuningResponse;
+}
+
+export async function rollbackGatewayTuning(): Promise<RollbackGatewayTuningResponse> {
+  const response = await fetch(apiURL('api/thinking/gateway-tuning/rollback'), {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '回退基线决策网关失败'));
+  }
+  return (await response.json()) as RollbackGatewayTuningResponse;
 }

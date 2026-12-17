@@ -328,6 +328,61 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(solidCards.first()).toBeVisible({ timeout: 4000 });
   });
 
+  test('删改升级：原地覆盖替换同步、20 秒内存墓碑零模型原位复活与刷新防卡片诈尸', async ({ page }) => {
+    await page.goto('/write?date=2026-12-25');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    const s1 = '核心问题：如何设计离线可用的实时思考同步？';
+    const s2 = '方案 A：调用外部云端接口省事但成本偏高。';
+    const s3 = '风险是每次删字都重绘整图会导致明显闪烁。';
+    await editor.fill(`${s1}\n${s2}\n${s3}`);
+
+    const solidCards = page.locator('.tg-card-shell[data-node-kind]:not([data-node-kind="ghost_question"])');
+    await expect(solidCards).toHaveCount(3, { timeout: 8000 });
+    const ckptDots = page.locator('.tg-ckpt-dot');
+    await expect(ckptDots).toHaveCount(1, { timeout: 8000 });
+
+    const s3Card = page.locator('.tg-card-shell', { hasText: '明显闪烁' });
+    await expect(s3Card).toBeVisible();
+    const originalS3NodeId = await s3Card.getAttribute('data-node-id');
+    expect(originalS3NodeId).toBeTruthy();
+
+    // 1) 剪切 s3 等待 350ms 本地剪枝并落剪枝后 Checkpoint，随后将 s3 粘贴回文档开头 -> 命中 20 秒墓碑原 ID 复活且零 /api/thinking/stream 调用
+    await editor.fill(`${s1}\n${s2}`);
+    await expect(s3Card).toHaveCount(0, { timeout: 1500 });
+    await expect(ckptDots).toHaveCount(2, { timeout: 5000 });
+
+    let streamCallsDuringRestore = 0;
+    await page.route('**/api/thinking/stream', async (route) => {
+      streamCallsDuringRestore += 1;
+      await route.continue();
+    });
+
+    await editor.fill(`${s3}\n${s1}\n${s2}`);
+    const restoredS3Card = page.locator(`.tg-card-shell[data-node-id="${originalS3NodeId}"]`);
+    await expect(restoredS3Card).toBeVisible({ timeout: 1500 });
+    await page.waitForTimeout(550);
+    expect(streamCallsDuringRestore).toBe(0);
+    await page.unroute('**/api/thinking/stream');
+
+    // 2) 原地覆盖替换（删 A 写 B，且新句更长，净字数未缩短）：旧方案 A 卡片立即剪枝，新方案 B 卡片生成
+    const s2Replaced = '方案 B：完全改用本地 SGLang 双端口引擎离线零网络依赖且响应更稳。';
+    await editor.fill(`${s3}\n${s1}\n${s2Replaced}`);
+    await expect(page.locator('.tg-card-shell', { hasText: '外部云端接口' })).toHaveCount(0, { timeout: 2500 });
+    await expect(page.locator('.tg-card-shell', { hasText: 'SGLang' })).toBeVisible({ timeout: 6000 });
+
+    // 3) 再次删去 s3 并等待后端零模型快路径落剪枝 Checkpoint，刷新页面后验证 s3 卡片不会“诈尸”复活
+    await editor.fill(`${s1}\n${s2Replaced}`);
+    await expect(page.locator('.tg-card-shell', { hasText: '明显闪烁' })).toHaveCount(0, { timeout: 1500 });
+    await page.waitForTimeout(700);
+
+    await page.reload();
+    await expect(editor).toBeVisible();
+    await expect(solidCards).toHaveCount(2, { timeout: 6000 });
+    await expect(page.locator('.tg-card-shell', { hasText: '明显闪烁' })).toHaveCount(0);
+  });
+
   test('全屏思考图谱占满主工作区，悬浮写作舱支持停靠切换、自由拖拽与最小化胶囊恢复', async ({ page }) => {
     await page.goto('/write?date=2026-12-21');
     const mainBox = await page.locator('.shell-main').boundingBox();
