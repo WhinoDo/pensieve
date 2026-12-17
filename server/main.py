@@ -96,7 +96,7 @@ def create_app(
     database = Database(db_path or DB_PATH)
     auth = AuthConfig(password=auth_password)
     limiter = LoginRateLimit()
-    app = FastAPI(title="Pensieve", version="0.2.2")
+    app = FastAPI(title="Pensieve", version="0.2.3")
     if os.environ.get('PENSIEVE_MAINTENANCE') == '1':
         @app.middleware('http')
         async def maintenance(request: Request, call_next):
