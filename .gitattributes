@@ -1,2 +1,3 @@
 # Import fixtures exercise exact bytes, including quoted CRLF and PDF xref offsets.
 tests/fixtures/imports/sample.* -text whitespace=cr-at-eol
+*.sh text eol=lf

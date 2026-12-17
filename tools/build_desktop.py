@@ -114,6 +114,7 @@ def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
             "--name", "pensieve-backend", "--paths", str(ROOT),
+            "--add-data", f"{ROOT / 'server' / 'contracts'}{os.pathsep}server/contracts",
             "--collect-submodules", "uvicorn",
             "--hidden-import", "tools.finetune_decision_gateway",
             "--exclude-module", "pytest",
