@@ -7,14 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 ### Added
 
-- **Dual-Track Cloud OpenAI-Compatible API Support & Adaptive Debounce**
-  - Automatic endpoint dialect routing (`qwen4_sglang` / `qwen3_sglang` / `openai_cloud`): local SGLang keeps Qwen4/Qwen3 parameters and XGrammar byte-identical, while public commercial APIs automatically strip non-standard `top_k`, `presence_penalty`, and `off`/`xhigh` effort flags.
+- **Dual-Track Cloud OpenAI-Compatible API Support, Local Proxy Compatibility & Adaptive Debounce**
+  - Automatic endpoint dialect routing (`qwen4_sglang` / `qwen3_sglang` / `openai_cloud`): local SGLang keeps Qwen4/Qwen3 parameters and XGrammar byte-identical, while public commercial APIs and local multi-model proxy gateways (e.g., LiteLLM, One-API, OpenRouter) automatically strip non-standard `top_k`, `presence_penalty`, and `off`/`xhigh` effort flags.
   - Process-level `json_schema` capability memory with 3-tier `400`/`422` fallback across both main graph streaming and node divergence (eliminating repeated 2-RTT penalties on providers without complex `oneOf` Schema support).
+  - Hardened node divergence compatibility for external models: explicit `"op":"upsert_node"` schema examples in `DIVERGENCE_SYSTEM_PROMPT`, op-alias normalization (`add_node` / `create_node`), streaming Markdown ```` ```json ```` fence skipping, minimum `2048`-token output budget to avoid reasoning truncation, and explicit SSE error reporting when zero valid cards are produced.
   - Zero-latency `:30001` decision gate short-circuit in pure cloud API mode, 30s connect-failure cooldown for single-port local setups, and `PENSIEVE_OFFLINE=1` hard offline lock.
-  - Extended `GET /api/thinking/capabilities` with `runtime_mode` / `gate_mode` / `primary_is_local` / `recommended_debounce_ms`, widening frontend typing debounce to `1200ms / 2000ms` (with 4-char incremental throttling) on cloud primary endpoints while keeping `420ms / 1200ms` locally.
+  - Extended `GET /api/thinking/capabilities` with `runtime_mode` / `gate_mode` / `primary_is_local` / `recommended_debounce_ms`, widening frontend typing debounce to `1200ms / 2000ms` (with 4-char incremental throttling) on cloud primary endpoints while keeping `420ms / 1200ms` locally, and switching the top telemetry bar and node focus bar to cloud-aware labels instead of hardcoded `0.6B`.
   - Three CSP-safe quick mode presets (`Local SGLang Dual-Model`, `Hybrid`, `Cloud API Out-of-the-Box`) and explicit stale optional-endpoint env clearing in the Electron desktop client.
+- **Desktop Update Notifications & Automated Tri-Platform GitHub Releases**
+  - Signature-free desktop update checker (`clients/desktop/update-checker.js`): silent startup check (strictly skipped under `PENSIEVE_OFFLINE=1` and smoke runs) plus `File -> 检查更新…` menu item, matching macOS `arm64`/`x64` `.dmg` and Windows `x64` `.exe` assets from GitHub Releases with strict HTTPS host validation.
+  - Automated `v*` tag release pipeline in `.github/workflows/desktop.yml` building macOS `arm64`, macOS `x64`, and Windows `x64` installers, running smoke tests, generating consolidated `SHA256SUMS.txt`, and publishing directly to GitHub Releases.
 - **Companion Routing Dataset Loop (Spec S1/S2) & `0.6B` Gateway Evolution Pod (Spec S3)**
   - SQLite migration `22` (`thinking_routing_cases`) and backup format `v14` (preserving `v2`–`v13` restore compatibility), capturing human-verified soft-label preferences and merging with authorized `JudgmentCase` records into AgentJev training bundles.
   - Built-in zero-`peft` PyTorch LoRA fine-tuning + `merge_and_unload` safetensors export (`tools/finetune_decision_gateway.py`), 240-case public synthetic anchor seed (`data/seed/gateway_anchor_cases.jsonl`), and `:30001` hot-reload orchestration (`server/gateway_tuning.py`).
