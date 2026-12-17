@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-17
+
+Includes all `v0.2.0`–`v0.2.1` desktop highlights (cloud OpenAI-compatible API dual-track routing, 15 built-in provider presets, visible「模型与 API Key」entry points, frosted-glass model settings sheet, non-`/v1` official endpoint fix, and signature-free desktop update notifications).
+
+### Fixed
+
+- **Windows CI UTF-8 Script Output Decoding**: Passed `encoding="utf-8", errors="replace"` to Git Bash `subprocess.run` invocations in `tests/test_desktop_build.py` so Chinese stdout from `start_local_sglang.sh --dry-run` no longer fails under Windows `cp1252`.
+- **Direct GitHub Release Uploads for Tri-Platform Tags**: Updated `.github/workflows/desktop.yml` (`prepare-release` → `build` → `publish-release`) to upload `.exe`/`.dmg`/`.zip` installers and per-platform checksums directly to a Draft GitHub Release on `v*` tags via `gh release upload --clobber`, avoiding GitHub Actions artifact storage quota failures while keeping `SHA256SUMS.txt` consolidation.
+- **Model Settings Smoke Race Guard**: Waited for initial IPC hydration (`!test.disabled`) in `clients/desktop/test/smoke.cjs` before selecting a provider preset so slower CI runners cannot race initial form population.
+
 ## [0.2.1] - 2026-12-17
 
 ### Added
