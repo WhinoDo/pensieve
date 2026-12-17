@@ -9,7 +9,7 @@ import { AuroraBackdrop } from '../features/writing/AuroraBackdrop';
 import { BrandMark, PILL_SPRING } from '../ui/motion';
 import './desktop-workspace.css';
 
-function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answer' | 'inbox' | 'more' | 'file' | 'search' }) {
+function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answer' | 'inbox' | 'more' | 'file' | 'search' | 'settings' }) {
   const paths = {
     sidebar: 'M3 4h18v16H3z M9 4v16',
     focus: 'M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5',
@@ -20,6 +20,7 @@ function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answ
     more: 'M4 7c0 1.66 3.58 3 8 3s8-1.34 8-3-3.58-3-8-3-8 1.34-8 3z M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7 M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3',
     file: 'M14 3H5v18h14V8z M14 3v5h5',
     search: 'M21 21l-5-5 M18 10a8 8 0 1 1-16 0a8 8 0 0 1 16 0',
+    settings: 'M4 6h9 M17 6h3 M13 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 12h3 M11 12h9 M7 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 18h11 M19 18h1 M15 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0',
   };
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[kind]} /></svg>;
 }
@@ -59,6 +60,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const date = new URLSearchParams(location.search).get('date') ?? new Date().toLocaleDateString('sv-SE');
   const pageTitle = writing ? date : location.pathname === '/answer' ? '核对' : location.pathname === '/inbox' ? '资料库' : location.pathname === '/more' ? '数据' : '工作区';
   const shortcut = platform === 'mac' ? '⌘' : 'Ctrl+';
+  const openModelSettings = window.pensieveWorkspace?.openModelSettings;
   const matches = diaries.filter(diary => `${diary.diary_date} ${diary.content_preview}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const activeIndex = Math.min(selected, Math.max(0, matches.length - 1));
 
@@ -190,6 +192,9 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         {authenticated && writing && <button type="button" aria-label={focused ? '退出专注模式' : '进入专注模式'} title={`${focused ? '退出专注模式' : '进入专注模式'}（${shortcut}Shift+F）`}
           aria-keyshortcuts={platform === 'mac' ? 'Meta+Shift+F' : 'Control+Shift+F'}
           aria-pressed={focused} onClick={() => onFocusChange(!focused)}><Icon kind="focus" /></button>}
+        {openModelSettings && <button type="button" aria-label="模型设置" title={`模型设置与 API Key（${shortcut},）`}
+          aria-keyshortcuts={platform === 'mac' ? 'Meta+,' : 'Control+,'}
+          onClick={() => openModelSettings()}><Icon kind="settings" /></button>}
         {themeButton}
       </div>
     </header>
@@ -250,6 +255,18 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
           })}</ul>
         </section>
         <div className="desktop-sidebar-footer">
+          {openModelSettings ? (
+            <button
+              type="button"
+              className="desktop-sidebar-action"
+              onClick={() => openModelSettings()}
+              title={`打开模型设置窗口，配置本地 SGLang 或云端 API Key（${shortcut},）`}
+            >
+              <Icon kind="settings" />
+              <span>模型与 API Key</span>
+              <kbd>{shortcut},</kbd>
+            </button>
+          ) : null}
           <span className="desktop-status-pill"><i aria-hidden="true" />本机离线可写</span>
           <p>切换连接：文件 → 选择本机或服务器</p>
         </div>

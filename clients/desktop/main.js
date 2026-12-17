@@ -78,17 +78,25 @@ function trustedWindow(event, win, url) {
 
 function createModelWindow() {
   if (modelWindow && !modelWindow.isDestroyed()) { modelWindow.focus(); return; }
+  const dark = workspaceState.theme === 'dark';
+  const isMac = process.platform === 'darwin';
   modelWindow = new BrowserWindow({
-    width: 560, height: 760, minWidth: 500, minHeight: 680, title: 'Pensieve · 模型设置',
+    width: 600, height: 820, minWidth: 500, minHeight: 640, title: 'Pensieve · 模型设置',
     ...(mainWindow && !mainWindow.isDestroyed() ? { parent: mainWindow, modal: true } : {}),
-    backgroundColor: workspaceState.theme === 'dark' ? '#282b29' : '#f4f4f3',
+    backgroundColor: isMac ? '#00000000' : (dark ? '#1d201f' : '#f4f4f3'),
+    ...(isMac ? {
+      vibrancy: 'under-window',
+      visualEffectState: 'active',
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 16, y: 15 },
+    } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   modelWindow.setMenuBarVisibility(false);
   modelWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   modelWindow.webContents.on('will-navigate', event => event.preventDefault());
   modelWindow.on('closed', () => { modelWindow = null; });
-  void modelWindow.loadFile(MODEL_FILE, { query: { theme: workspaceState.theme === 'dark' ? 'dark' : 'light' } });
+  void modelWindow.loadFile(MODEL_FILE, { query: { theme: dark ? 'dark' : 'light', platform: process.platform } });
 }
 
 function configPath() {
@@ -413,6 +421,13 @@ ipcMain.on('pensieve:theme', (event, theme) => {
   if (process.platform === 'win32') win.setTitleBarOverlay({
     height: 44, color: theme === 'dark' ? '#282b29' : '#f4f4f3', symbolColor: theme === 'dark' ? '#e4e6e3' : '#303432',
   });
+});
+
+ipcMain.on('pensieve:open-model-settings', event => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || !localWindows.has(win) ||
+      event.senderFrame !== event.sender.mainFrame || !sameAppURL(event.senderFrame.url, LOCAL_URL)) return;
+  createModelWindow();
 });
 
 ipcMain.handle('pensieve:get-model-config', async event => {

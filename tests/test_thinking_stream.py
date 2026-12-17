@@ -2372,6 +2372,25 @@ def test_local_proxy_gateway_cloud_models_use_cloud_dialect_and_short_circuit_ga
     assert parsed_ops[0]["id"] == "d_1"
     assert parsed_ops[0]["kind"] == "con"
 
+    # 5) 端点路径归一化：裸主机自动补 /v1，非 /v1 官方兼容路径（火山方舟 /api/v3、智谱 /api/paas/v4、Gemini /v1beta/openai）原样保留
+    assert ThinkingStreamClient(base_url="http://127.0.0.1:30000").base_url == "http://127.0.0.1:30000/v1"
+    assert ThinkingStreamClient(base_url="https://api.deepseek.com").base_url == "https://api.deepseek.com/v1"
+    assert (
+        ThinkingStreamClient(base_url="https://ark.cn-beijing.volces.com/api/v3", model="doubao-seed-1-6-flash-250615").base_url
+        == "https://ark.cn-beijing.volces.com/api/v3"
+    )
+    assert (
+        ThinkingStreamClient(base_url="https://open.bigmodel.cn/api/paas/v4/", model="glm-4.5-flash").base_url
+        == "https://open.bigmodel.cn/api/paas/v4"
+    )
+    assert (
+        ThinkingStreamClient(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            model="gemini-2.5-flash",
+        ).base_url
+        == "https://generativelanguage.googleapis.com/v1beta/openai"
+    )
+
 
 
 

@@ -225,7 +225,7 @@ async function main() {
       online: navigator.onLine, secure: isSecureContext, node: typeof window.require,
       bridge: typeof window.pensieveDesktop, authenticated: (await fetch('/api/me')).status,
     })), { online: false, secure: true, node: 'undefined', bridge: 'undefined', authenticated: 200 });
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.pensieveWorkspace).sort()), ['onCommand', 'setTheme']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.pensieveWorkspace).sort()), ['onCommand', 'openModelSettings', 'setTheme']);
     assert.deepEqual(await page.evaluate(() => fetch('/api/diaries').then(response => response.json())), { diaries: [] });
     await page.evaluate(() => localStorage.setItem('pensieve-smoke-marker', 'stable workspace'));
     await page.getByRole('textbox', { name: '日记正文' }).fill(body);
@@ -590,7 +590,20 @@ async function main() {
     });
     await new Promise(resolve => modelFixture.listen(0, '127.0.0.1', resolve));
     const modelBase = `http://127.0.0.1:${modelFixture.address().port}/v1`;
-    let settings = await modelSettings();
+    // Verify both visible entry points: top-bar icon button (works with sidebar collapsed) and sidebar footer button.
+    await page.getByRole('button', { name: '模型设置', exact: true }).waitFor();
+    await page.getByRole('button', { name: '展开侧栏' }).click();
+    const [settings] = await Promise.all([
+      app.waitForEvent('window'),
+      page.getByRole('button', { name: /模型与 API Key/ }).click(),
+    ]);
+    await settings.waitForLoadState('domcontentloaded');
+    assert.equal(await settings.title(), 'Pensieve · 模型设置');
+    // Verify selecting a built-in provider preset auto-fills official endpoint + default model + recommendation chips.
+    await settings.locator('#provider-preset').selectOption('deepseek');
+    assert.equal(await settings.locator('#base-url').inputValue(), 'https://api.deepseek.com/v1');
+    assert.equal(await settings.locator('#model').inputValue(), 'deepseek-chat');
+    assert.ok((await settings.locator('#model-chips .model-chip').count()) >= 2);
     await settings.locator('#base-url').fill(modelBase);
     await settings.locator('#model').fill('smoke-model');
     await settings.locator('#api-key').fill('synthetic-smoke-key');
@@ -622,17 +635,17 @@ async function main() {
     page = await launch(route);
     await assertSaved(page);
     assert.deepEqual(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(win => win.webContents.getURL().startsWith('pensieve:')).getNormalBounds()), rememberedBounds);
-    settings = await modelSettings();
-    assert.equal(await settings.locator('#base-url').inputValue(), modelBase);
-    assert.equal(await settings.locator('#api-key').inputValue(), '');
-    assert.match(await settings.locator('#api-key').getAttribute('placeholder'), /已有密钥/);
-    await settings.getByRole('button', { name: '测试连接' }).click();
-    await settings.getByRole('status').filter({ hasText: /^连接成功/ }).waitFor();
+    const reopenSettings = await modelSettings();
+    assert.equal(await reopenSettings.locator('#base-url').inputValue(), modelBase);
+    assert.equal(await reopenSettings.locator('#api-key').inputValue(), '');
+    assert.match(await reopenSettings.locator('#api-key').getAttribute('placeholder'), /已有密钥/);
+    await reopenSettings.getByRole('button', { name: '测试连接' }).click();
+    await reopenSettings.getByRole('status').filter({ hasText: /^连接成功/ }).waitFor();
     assert.equal(modelRequests.length, 2);
-    await settings.getByRole('button', { name: '清除已保存设置' }).click();
-    await settings.getByRole('status').filter({ hasText: /^已清除保存的设置/ }).waitFor();
+    await reopenSettings.getByRole('button', { name: '清除已保存设置' }).click();
+    await reopenSettings.getByRole('status').filter({ hasText: /^已清除保存的设置/ }).waitFor();
     await assert.rejects(fs.access(path.join(userData, 'model-config.json')));
-    await settings.close();
+    await reopenSettings.close();
     console.log('PASS OS encrypted model settings, synthetic connection test, clear, window/diary restore and restart');
   } catch (error) {
     console.error('Smoke assertion failed before cleanup:', error);

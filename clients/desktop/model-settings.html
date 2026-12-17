@@ -6,58 +6,720 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Pensieve · 模型设置</title>
 <style>
-:root{color-scheme:light dark;font:13.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-*{box-sizing:border-box}body{margin:0;padding:24px;background:light-dark(#f7f8f6,#1d201f);color:light-dark(#303432,#e4e6e3)}
-main{max-width:520px;margin:auto}main>small{display:block;margin-top:10px}h1{font-size:19px;font-weight:600;letter-spacing:-.02em;margin:0 0 4px}p{margin:0 0 18px;font-size:12.5px;color:light-dark(#626963,#aeb5af)}
-form{display:grid;gap:12px}label{display:grid;gap:5px;font-size:12.5px;font-weight:550}input{width:100%;padding:8px 10px;border:1px solid light-dark(#dedfda,#393e3a);border-radius:7px;background:light-dark(#ffffff,#252827);color:inherit;font:inherit;transition:border-color 140ms ease}
-input:focus{outline:none;border-color:light-dark(#5d50a5,#cac4f8);box-shadow:0 0 0 2px light-dark(rgba(93,80,165,.24),rgba(202,196,248,.3))}
-small{font-weight:400;font-size:11.5px;color:light-dark(#626963,#aeb5af)}button{padding:7px 13px;border:1px solid light-dark(#dedfda,#393e3a);border-radius:7px;background:light-dark(#ffffff,#252827);color:inherit;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;transition:border-color 140ms ease,filter 140ms ease}
-button:hover:not(:disabled){border-color:light-dark(#5d50a5,#cac4f8)}
-button.primary{background:light-dark(#5d50a5,#cac4f8);color:light-dark(#ffffff,#15141f);border-color:transparent;font-weight:600}button.primary:hover:not(:disabled){filter:brightness(1.06)}button:disabled{opacity:.5;cursor:not-allowed}button:focus-visible,input:focus-visible{outline:2px solid light-dark(#5d50a5,#cac4f8);outline-offset:2px}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}.actions #clear{margin-left:auto}#status{min-height:40px;margin:14px 0 8px;font-size:12.5px;white-space:pre-line}#status[data-error=true]{color:light-dark(#dc2626,#f87171)}[hidden]{display:none!important}
-.presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 14px}
-.preset-btn{display:grid;gap:2px;text-align:left;padding:8px 10px;border-radius:9px;background:light-dark(#ffffff,#252827)}
-.preset-btn strong{font-size:12px;font-weight:600}
-.preset-btn span{font-size:11px;font-weight:400;color:light-dark(#626963,#aeb5af)}
-.preset-btn[data-active=true]{border-color:light-dark(#5d50a5,#cac4f8);background:light-dark(rgba(93,80,165,.07),rgba(202,196,248,.12))}
-fieldset{border:1px solid light-dark(#dedfda,#393e3a);border-radius:11px;padding:12px 14px;margin:2px 0 0;background:light-dark(#ffffff,#252827);display:grid;gap:11px}
-legend{padding:0 6px;font-size:11.5px;font-weight:600;color:light-dark(#5d50a5,#cac4f8)}
+:root {
+  color-scheme: light dark;
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --bg-base: #f5f6f4;
+  --aurora-a: rgba(93, 80, 165, 0.14);
+  --aurora-b: rgba(59, 122, 140, 0.11);
+  --aurora-c: rgba(13, 148, 136, 0.08);
+  --dot-color: rgba(98, 118, 154, 0.16);
+  --shell-bg: rgba(248, 249, 253, 0.78);
+  --shell-border: rgba(255, 255, 255, 0.76);
+  --shell-outline: rgba(48, 52, 50, 0.09);
+  --shell-inset: rgba(255, 255, 255, 0.88);
+  --shell-shadow: 0 22px 54px -22px rgba(24, 24, 48, 0.24), 0 4px 16px -6px rgba(24, 28, 38, 0.08);
+  --panel-bg: rgba(255, 255, 255, 0.74);
+  --panel-border: rgba(48, 52, 50, 0.1);
+  --input-bg: rgba(252, 252, 251, 0.86);
+  --input-border: rgba(48, 52, 50, 0.14);
+  --input-hover: rgba(93, 80, 165, 0.36);
+  --ink: #303432;
+  --ink-secondary: #626963;
+  --ink-tertiary: #737b74;
+  --accent: #5d50a5;
+  --accent-text: #564a97;
+  --accent-soft: rgba(93, 80, 165, 0.11);
+  --accent-border: rgba(93, 80, 165, 0.34);
+  --accent-ring: rgba(93, 80, 165, 0.24);
+  --accent-fg: #ffffff;
+  --chip-bg: rgba(241, 242, 239, 0.9);
+  --ok-bg: rgba(22, 163, 74, 0.11);
+  --ok-ink: #15803d;
+  --err-bg: rgba(220, 38, 38, 0.1);
+  --err-ink: #dc2626;
+  --warn-ink: #b45309;
+  font: 13px/1.55 var(--font-body);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-base: #1c1f1e;
+  --aurora-a: rgba(168, 158, 245, 0.16);
+  --aurora-b: rgba(52, 211, 191, 0.1);
+  --aurora-c: rgba(107, 196, 218, 0.09);
+  --dot-color: rgba(193, 217, 255, 0.12);
+  --shell-bg: rgba(34, 38, 44, 0.72);
+  --shell-border: rgba(220, 233, 255, 0.14);
+  --shell-outline: rgba(0, 0, 0, 0.36);
+  --shell-inset: rgba(220, 233, 255, 0.13);
+  --shell-shadow: 0 28px 64px -22px rgba(0, 0, 0, 0.68), 0 4px 18px -6px rgba(0, 0, 0, 0.42);
+  --panel-bg: rgba(26, 29, 28, 0.58);
+  --panel-border: rgba(220, 233, 255, 0.1);
+  --input-bg: rgba(23, 26, 25, 0.72);
+  --input-border: rgba(220, 233, 255, 0.13);
+  --input-hover: rgba(202, 196, 248, 0.42);
+  --ink: #e4e6e3;
+  --ink-secondary: #aeb5af;
+  --ink-tertiary: #969f98;
+  --accent: #cac4f8;
+  --accent-text: #ded9ff;
+  --accent-soft: rgba(202, 196, 248, 0.15);
+  --accent-border: rgba(202, 196, 248, 0.42);
+  --accent-ring: rgba(202, 196, 248, 0.28);
+  --accent-fg: #161522;
+  --chip-bg: rgba(45, 49, 47, 0.85);
+  --ok-bg: rgba(74, 222, 128, 0.13);
+  --ok-ink: #4ade80;
+  --err-bg: rgba(248, 113, 113, 0.14);
+  --err-ink: #f87171;
+  --warn-ink: #fbbf24;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-base: #1c1f1e;
+    --aurora-a: rgba(168, 158, 245, 0.16);
+    --aurora-b: rgba(52, 211, 191, 0.1);
+    --aurora-c: rgba(107, 196, 218, 0.09);
+    --dot-color: rgba(193, 217, 255, 0.12);
+    --shell-bg: rgba(34, 38, 44, 0.72);
+    --shell-border: rgba(220, 233, 255, 0.14);
+    --shell-outline: rgba(0, 0, 0, 0.36);
+    --shell-inset: rgba(220, 233, 255, 0.13);
+    --shell-shadow: 0 28px 64px -22px rgba(0, 0, 0, 0.68), 0 4px 18px -6px rgba(0, 0, 0, 0.42);
+    --panel-bg: rgba(26, 29, 28, 0.58);
+    --panel-border: rgba(220, 233, 255, 0.1);
+    --input-bg: rgba(23, 26, 25, 0.72);
+    --input-border: rgba(220, 233, 255, 0.13);
+    --input-hover: rgba(202, 196, 248, 0.42);
+    --ink: #e4e6e3;
+    --ink-secondary: #aeb5af;
+    --ink-tertiary: #969f98;
+    --accent: #cac4f8;
+    --accent-text: #ded9ff;
+    --accent-soft: rgba(202, 196, 248, 0.15);
+    --accent-border: rgba(202, 196, 248, 0.42);
+    --accent-ring: rgba(202, 196, 248, 0.28);
+    --accent-fg: #161522;
+    --chip-bg: rgba(45, 49, 47, 0.85);
+    --ok-bg: rgba(74, 222, 128, 0.13);
+    --ok-ink: #4ade80;
+    --err-bg: rgba(248, 113, 113, 0.14);
+    --err-ink: #f87171;
+    --warn-ink: #fbbf24;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  min-height: 100%;
+  margin: 0;
+  color: var(--ink);
+  font: 13px/1.55 var(--font-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  position: relative;
+  padding: 18px 20px 24px;
+  background-color: var(--bg-base);
+  background-image:
+    radial-gradient(620px 360px at 10% -6%, var(--aurora-a), transparent 64%),
+    radial-gradient(500px 340px at 96% 12%, var(--aurora-b), transparent 62%),
+    radial-gradient(480px 320px at 52% 104%, var(--aurora-c), transparent 65%),
+    radial-gradient(circle, var(--dot-color) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 22px 22px;
+  background-attachment: fixed;
+}
+
+:root[data-platform="darwin"] body {
+  padding-top: 38px;
+  background-color: transparent;
+}
+
+.window-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  -webkit-app-region: drag;
+  app-region: drag;
+  z-index: 20;
+  pointer-events: none;
+}
+
+/* L2 单层微玻璃主容器（严禁内部再叠加嵌套 backdrop-filter） */
+main.glass-shell {
+  max-width: 556px;
+  margin: 0 auto;
+  padding: 20px 22px 18px;
+  border-radius: 16px;
+  background: var(--shell-bg);
+  border: 1px solid var(--shell-border);
+  box-shadow:
+    inset 0 1px 0 var(--shell-inset),
+    0 0 0 1px var(--shell-outline),
+    var(--shell-shadow);
+  backdrop-filter: blur(22px) saturate(148%);
+  -webkit-backdrop-filter: blur(22px) saturate(148%);
+}
+
+.sheet-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.sheet-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--accent-fg);
+  flex: 0 0 auto;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.brand-mark svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+h1 {
+  font-size: 16.5px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  margin: 0;
+  line-height: 1.25;
+}
+
+.sheet-sub {
+  margin: 2px 0 0;
+  font-size: 11.8px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.mode-badge i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 14px;
+}
+
+.preset-btn {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.preset-btn strong {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.preset-btn span {
+  font-size: 10.8px;
+  font-weight: 400;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.preset-btn:hover:not(:disabled) {
+  border-color: var(--input-hover);
+}
+
+.preset-btn[data-active="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.preset-btn[data-active="true"] strong {
+  color: var(--accent-text);
+}
+
+form {
+  display: grid;
+  gap: 12px;
+}
+
+.surface-card,
+.adv-section {
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+  background: var(--panel-bg);
+}
+
+.surface-card {
+  padding: 13px 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.adv-section {
+  overflow: hidden;
+}
+
+.adv-section > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  transition: background-color 140ms ease;
+}
+
+.adv-section > summary::-webkit-details-marker { display: none; }
+.adv-section > summary:hover { background: var(--accent-soft); }
+
+.adv-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.adv-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-tertiary);
+  transition: transform 160ms ease;
+  flex: 0 0 auto;
+}
+
+.adv-section[open] .adv-chevron {
+  transform: rotate(90deg);
+  color: var(--accent-text);
+}
+
+.adv-tag {
+  font-size: 10.8px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--ink-secondary);
+  border: 1px solid var(--panel-border);
+  white-space: nowrap;
+}
+
+.adv-tag[data-active="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.adv-body {
+  padding: 2px 14px 13px;
+  border-top: 1px solid var(--panel-border);
+  display: grid;
+  gap: 10px;
+}
+
+label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink);
+}
+
+input,
+select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.8px;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+input:hover:not(:focus),
+select:hover:not(:focus) {
+  border-color: var(--input-hover);
+}
+
+input:focus,
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2.5px var(--accent-ring);
+}
+
+.key-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.key-input-wrap input {
+  padding-right: 54px;
+}
+
+.key-toggle-btn {
+  position: absolute;
+  right: 5px;
+  padding: 3px 8px;
+  min-height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.key-toggle-btn:hover:not(:disabled) {
+  background: var(--chip-bg);
+  border-color: var(--panel-border);
+  color: var(--ink);
+}
+
+small {
+  font-weight: 400;
+  font-size: 11.2px;
+  color: var(--ink-tertiary);
+  line-height: 1.45;
+}
+
+.model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.model-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.4;
+  font-weight: 500;
+  background: var(--chip-bg);
+  border: 1px solid var(--panel-border);
+  color: var(--ink-secondary);
+}
+
+.model-chip:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--ink);
+}
+
+.model-chip[data-active="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button {
+  padding: 7px 13px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, filter 140ms ease, box-shadow 140ms ease;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--accent-border);
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+button.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+button.ghost-danger:hover:not(:disabled) {
+  border-color: var(--err-ink);
+  color: var(--err-ink);
+  background: var(--err-bg);
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.actions #clear {
+  margin-left: auto;
+}
+
+#status {
+  min-height: 36px;
+  margin: 12px 0 6px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  white-space: pre-line;
+}
+
+#status:empty {
+  display: none;
+}
+
+#status[data-error="true"] {
+  border-color: rgba(220, 38, 38, 0.28);
+  background: var(--err-bg);
+  color: var(--err-ink);
+}
+
+#status[data-ok="true"] {
+  border-color: rgba(22, 163, 74, 0.28);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+}
+
+#restart {
+  width: 100%;
+  margin-top: 4px;
+  padding: 9px 14px;
+}
+
+.sheet-footnote {
+  display: block;
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body { background-image: none; background-color: var(--bg-base); }
+  main.glass-shell {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--bg-base);
+    border-color: var(--input-border);
+    box-shadow: none;
+  }
+  .surface-card, .adv-section, .preset-btn, input, select {
+    background: var(--bg-base);
+  }
+}
+
+@media (forced-colors: active) {
+  body, main.glass-shell, .surface-card, .adv-section, .preset-btn, input, select, button {
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
 </style>
 </head>
 <body>
-<main>
-  <h1>模型设置</h1>
-  <p>用于本机 AI 辅助和整理。写作与保存无需配置模型；支持本地 SGLang 双模型、混合模式与纯云端 API 开箱即用。</p>
+<div class="window-drag-strip" aria-hidden="true"></div>
+<main class="glass-shell">
+  <header class="sheet-header">
+    <div class="sheet-title-wrap">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="7" cy="7" r="2.3"></circle>
+          <circle cx="17" cy="7" r="2.3"></circle>
+          <circle cx="12" cy="17.5" r="2.3"></circle>
+          <path d="M9.1 7h5.8M8.1 9l2.9 6.5M15.9 9L13 15.5"></path>
+        </svg>
+      </span>
+      <div>
+        <h1>模型设置</h1>
+        <p class="sheet-sub">选择服务商预设后只需粘贴 API 密钥，支持本地 SGLang 与云端 API。</p>
+      </div>
+    </div>
+    <span id="mode-badge" class="mode-badge" aria-live="polite"><i aria-hidden="true"></i><span id="mode-badge-text">未配置</span></span>
+  </header>
+
   <div class="presets" role="group" aria-label="快捷模式预设">
     <button id="preset-local" type="button" class="preset-btn" data-preset="local"><strong>本地 SGLang 双模型</strong><span>20ms 门控 · 纯离线推荐</span></button>
     <button id="preset-hybrid" type="button" class="preset-btn" data-preset="hybrid"><strong>本地实时 + 云端深推</strong><span>200ms 跟手 + 按需深推</span></button>
-    <button id="preset-cloud" type="button" class="preset-btn" data-preset="cloud"><strong>纯云端 API 开箱即用</strong><span>无独显单 Key · 1.2s 防抖</span></button>
+    <button id="preset-cloud" type="button" class="preset-btn" data-preset="cloud"><strong>纯云端 API 开箱即用</strong><span>选服务商填 Key · 1.2s 防抖</span></button>
   </div>
+
   <form id="form">
-    <label>API 地址（主生成端点）<input id="base-url" type="url" required placeholder="http://127.0.0.1:30000/v1" autocomplete="off" spellcheck="false"><small>填写兼容 OpenAI / SGLang 的主生成基础地址，不包含 /chat/completions。</small></label>
-    <label>模型名称<input id="model" type="text" required autocomplete="off" spellcheck="false" maxlength="256" placeholder="Qwen4-35B-A3B"></label>
-    <label>API 密钥<input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"><small id="key-note">本地 SGLang 可填 EMPTY；密钥由系统加密保存，不写入日记或备份。</small></label>
-    <fieldset>
-      <legend>SGLang 实时思考门控端点（可选 · 双端口模式）</legend>
-      <label>决策端点地址<input id="decision-base-url" type="url" placeholder="http://127.0.0.1:30001" autocomplete="off" spellcheck="false"><small>留空保持单端点兼容模式；填写后启用 /v1/decisions 零输出毫秒级门控。</small></label>
-      <label>决策模型名称<input id="decision-model" type="text" placeholder="Qwen/Qwen3-0.6B" autocomplete="off" spellcheck="false" maxlength="256"></label>
-    </fieldset>
-    <fieldset>
-      <legend>外部广域知识大模型 API（可选 · 节点级「广域深推」增强）</legend>
-      <label>广域大模型 API 地址<input id="deep-base-url" type="url" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false"><small>留空保持 100% 纯本地离线模式；仅当在节点上主动开启「广域深推」时调用。</small></label>
-      <label>广域大模型名称<input id="deep-model" type="text" placeholder="deepseek-reasoner / qwen-max" autocomplete="off" spellcheck="false" maxlength="256"></label>
-      <label>广域大模型 API 密钥<input id="deep-api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"><small>与本地主端点密钥隔离加密存储，未配置或断网时自动平滑回退本地模型。</small></label>
-    </fieldset>
+    <div class="surface-card">
+      <label>模型服务商预设（选定后自动填地址与推荐模型）
+        <select id="provider-preset" aria-label="模型服务商预设">
+          <option value="custom">自定义 OpenAI / SGLang 兼容端点</option>
+        </select>
+        <small id="provider-hint">支持 DeepSeek、阿里云百炼、火山方舟、智谱、Kimi、MiniMax、OpenAI、Gemini、Claude、OpenRouter、Ollama、LM Studio 等。</small>
+      </label>
+      <label>API 地址（主生成端点）
+        <input id="base-url" type="url" required placeholder="http://127.0.0.1:30000/v1" autocomplete="off" spellcheck="false">
+        <small>已随服务商自动填入，也可按需手动修改（不包含 /chat/completions）。</small>
+      </label>
+      <label>模型名称
+        <input id="model" type="text" required autocomplete="off" spellcheck="false" maxlength="256" placeholder="Qwen4-35B-A3B">
+        <div id="model-chips" class="model-chips" role="group" aria-label="常用推荐模型" hidden></div>
+      </label>
+      <label>API 密钥
+        <div class="key-input-wrap">
+          <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+          <button id="toggle-api-key" type="button" class="key-toggle-btn" aria-label="显示或隐藏 API 密钥">显示</button>
+        </div>
+        <small id="key-note">本地 SGLang 可填 EMPTY；密钥由系统加密保存，不写入日记或备份。</small>
+      </label>
+    </div>
+
+    <details id="section-decision" class="adv-section">
+      <summary>
+        <span class="adv-summary-title">
+          <svg class="adv-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+          <span>SGLang 实时思考门控端点（:30001）</span>
+        </span>
+        <span id="decision-tag" class="adv-tag">可选 · 未启用</span>
+      </summary>
+      <div class="adv-body">
+        <label>决策端点地址
+          <input id="decision-base-url" type="url" placeholder="http://127.0.0.1:30001" autocomplete="off" spellcheck="false">
+          <small>留空保持单端点兼容模式；填写后启用 /v1/decisions 零输出毫秒级门控。</small>
+        </label>
+        <label>决策模型名称
+          <input id="decision-model" type="text" placeholder="Qwen/Qwen3-0.6B" autocomplete="off" spellcheck="false" maxlength="256">
+        </label>
+      </div>
+    </details>
+
+    <details id="section-deep" class="adv-section">
+      <summary>
+        <span class="adv-summary-title">
+          <svg class="adv-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+          <span>外部广域知识大模型 API（广域深推）</span>
+        </span>
+        <span id="deep-tag" class="adv-tag">可选 · 未启用</span>
+      </summary>
+      <div class="adv-body">
+        <label>快速填入广域服务商
+          <select id="deep-provider-preset" aria-label="广域大模型服务商预设">
+            <option value="custom">手动填写 / 不启用</option>
+          </select>
+        </label>
+        <label>广域大模型 API 地址
+          <input id="deep-base-url" type="url" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false">
+          <small>留空保持 100% 纯本地离线模式；仅当在节点上主动开启「广域深推」时调用。</small>
+        </label>
+        <label>广域大模型名称
+          <input id="deep-model" type="text" placeholder="deepseek-reasoner / qwen-max" autocomplete="off" spellcheck="false" maxlength="256">
+        </label>
+        <label>广域大模型 API 密钥
+          <div class="key-input-wrap">
+            <input id="deep-api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+            <button id="toggle-deep-key" type="button" class="key-toggle-btn" aria-label="显示或隐藏广域大模型密钥">显示</button>
+          </div>
+          <small>与本地主端点密钥隔离加密存储，未配置或断网时自动平滑回退本地模型。</small>
+        </label>
+      </div>
+    </details>
+
     <div class="actions">
       <button id="test" type="button">测试连接</button>
       <button id="save" type="submit" class="primary">保存设置</button>
-      <button id="clear" type="button">清除已保存设置</button>
+      <button id="clear" type="button" class="ghost-danger">清除已保存设置</button>
     </div>
   </form>
+
   <p id="status" role="status" aria-live="polite"></p>
-  <button id="restart" type="button" hidden>重启应用并应用设置</button>
-  <small>保存后重启生效。连接测试只发送一条简短测试消息，不发送日记。</small>
+  <button id="restart" type="button" class="primary" hidden>重启应用并应用设置</button>
+  <small class="sheet-footnote">保存后重启生效。连接测试只发送一条简短测试消息，不发送日记。</small>
 </main>
+<script src="provider-presets.js"></script>
 <script src="model-settings-window.js"></script>
 </body>
 </html>

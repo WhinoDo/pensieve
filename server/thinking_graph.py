@@ -3031,6 +3031,21 @@ def _build_fallback_attempts(request_payload: dict[str, Any]) -> list[dict[str, 
     return attempts
 
 
+def _normalize_chat_base_url(raw_base: str) -> str:
+    """归一化 OpenAI 兼容主生成基础地址：
+    仅当 URL 路径为空（如 http://127.0.0.1:30000 或 https://api.deepseek.com）时自动补齐 /v1；
+    已包含明确 API 路径（如 /v1、/api/v3、/api/paas/v4、/v1beta/openai）时原样保留，避免误拼 /v1 导致 404。
+    """
+    cleaned = (raw_base or "").strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    path = (parsed.path or "").rstrip("/")
+    if not path:
+        return f"{cleaned}/v1"
+    return cleaned
+
+
 class ThinkingStreamClient:
     """实时思考图谱流式 NDJSON 生成客户端（原生支持本地 SGLang Qwen4/Qwen3，自动兼容公网 OpenAI 协议 API）。"""
 
@@ -3050,11 +3065,8 @@ class ThinkingStreamClient:
             or os.environ.get("PENSIEVE_LLM_BASE_URL")
             or os.environ.get("LLM_BASE_URL")
             or DEFAULT_LLM_BASE_URL
-        ).rstrip("/")
-        # 兼容传 http://127.0.0.1:30000 或 http://127.0.0.1:30000/v1
-        if not raw_base.endswith("/v1"):
-            raw_base = f"{raw_base}/v1"
-        self.base_url = raw_base
+        )
+        self.base_url = _normalize_chat_base_url(raw_base)
         self.model = (
             model
             or os.environ.get("PENSIEVE_LLM_MODEL")
