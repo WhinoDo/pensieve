@@ -436,13 +436,56 @@ test('optional third external deep LLM API encrypts key independently, rejects u
   assert.equal(deepHit, true);
 });
 
-test('model settings UI exposes three CSP-safe runtime mode presets', async () => {
+test('model settings UI exposes three CSP-safe runtime mode presets and curated provider catalog', async () => {
+  const {
+    PROVIDER_PRESET_GROUPS,
+    PROVIDER_PRESETS,
+    findProviderPresetById,
+    matchProviderPresetByUrl,
+  } = require('../provider-presets');
   const html = await fs.readFile(path.join(__dirname, '../model-settings.html'), 'utf8');
   const script = await fs.readFile(path.join(__dirname, '../model-settings-window.js'), 'utf8');
   assert.match(html, /id="preset-local"/);
   assert.match(html, /id="preset-hybrid"/);
   assert.match(html, /id="preset-cloud"/);
-  assert.doesNotMatch(html, /\sonclick=/i);
+  assert.match(html, /id="provider-preset"/);
+  assert.match(html, /id="deep-provider-preset"/);
+  assert.match(html, /src="provider-presets\.js"/);
+  assert.doesNotMatch(html, /\son(click|change|input|submit)=/i);
   assert.match(script, /applyPreset/);
   assert.match(script, /inferPreset/);
+  assert.match(script, /applyProviderPreset/);
+
+  // 校验全部厂商预设合法、ID 唯一、且能通过 validateModelConfig 严格校验
+  assert.ok(PROVIDER_PRESET_GROUPS.length >= 3);
+  assert.ok(PROVIDER_PRESETS.length >= 14);
+  const ids = new Set();
+  for (const preset of PROVIDER_PRESETS) {
+    assert.ok(!ids.has(preset.id), `duplicate preset id: ${preset.id}`);
+    ids.add(preset.id);
+    assert.equal(findProviderPresetById(preset.id)?.id, preset.id);
+    assert.ok(preset.defaultModel && preset.models.includes(preset.defaultModel));
+    if (preset.category === 'cloud') {
+      assert.ok(preset.baseUrl.startsWith('https://'), `${preset.id} must use HTTPS`);
+    }
+    const validated = validateModelConfig({
+      baseUrl: preset.baseUrl,
+      model: preset.defaultModel,
+      apiKey: preset.defaultApiKey || 'sk-synthetic-test-key',
+      decisionBaseUrl: preset.decisionBaseUrl || '',
+      decisionModel: preset.decisionModel || '',
+    });
+    assert.equal(validated.baseUrl, preset.baseUrl);
+    assert.equal(validated.model, preset.defaultModel);
+  }
+
+  // 反向 URL 匹配覆盖主要云厂商（含非 /v1 路径与省略 /v1 写法）及本机网关
+  assert.equal(matchProviderPresetByUrl('https://api.deepseek.com/v1')?.id, 'deepseek');
+  assert.equal(matchProviderPresetByUrl('https://api.deepseek.com')?.id, 'deepseek');
+  assert.equal(matchProviderPresetByUrl('https://dashscope.aliyuncs.com/compatible-mode/v1/')?.id, 'dashscope');
+  assert.equal(matchProviderPresetByUrl('https://ark.cn-beijing.volces.com/api/v3')?.id, 'volcengine-ark');
+  assert.equal(matchProviderPresetByUrl('https://open.bigmodel.cn/api/paas/v4')?.id, 'zhipu');
+  assert.equal(matchProviderPresetByUrl('https://generativelanguage.googleapis.com/v1beta/openai')?.id, 'gemini');
+  assert.equal(matchProviderPresetByUrl('http://127.0.0.1:11434/v1')?.id, 'ollama');
+  assert.equal(matchProviderPresetByUrl('https://custom.example.com/v1'), null);
 });

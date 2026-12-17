@@ -330,9 +330,10 @@ test('workspace preload exposes no model or generic IPC access and filters comma
       return { contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'pensieveWorkspace'); bridge = value; } }, ipcRenderer: ipc };
     },
   });
-  assert.deepEqual(Object.keys(bridge).sort(), ['onCommand', 'setTheme']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['onCommand', 'openModelSettings', 'setTheme']);
   bridge.setTheme('dark');
-  assert.deepEqual(sends, [['pensieve:theme', 'dark']]);
+  bridge.openModelSettings('ignored-arg');
+  assert.deepEqual(sends, [['pensieve:theme', 'dark'], ['pensieve:open-model-settings']]);
   const commands = [];
   const unsubscribe = bridge.onCommand(command => commands.push(command));
   const allowed = ['search', 'focus', 'navigate:write', 'navigate:answer', 'navigate:more', 'navigate:inbox'];
@@ -342,6 +343,31 @@ test('workspace preload exposes no model or generic IPC access and filters comma
   ipc.emit('pensieve:command', {}, 'search');
   assert.equal(ipc.listenerCount('pensieve:command'), 0);
   assert.deepEqual(commands, allowed);
+});
+
+test('pensieve:open-model-settings opens model window only for trusted local main frame', async () => {
+  const app = harness('darwin');
+  await app.createMainWindow('pensieve://app/');
+  const local = app.currentWindow();
+  await app.createMainWindow('https://example.com/pensieve/');
+  const remote = app.currentWindow();
+  const openModel = app.listeners.get('pensieve:open-model-settings');
+  assert.equal(typeof openModel, 'function');
+
+  // Remote window and untrusted subframe must be rejected.
+  openModel(app.event(remote));
+  openModel({ sender: local.webContents, senderFrame: { url: 'pensieve://app/' } });
+  assert.equal(app.windows.filter(win => win.options.title === 'Pensieve · 模型设置').length, 0);
+
+  // Trusted local main frame opens the dedicated model settings window.
+  await app.createMainWindow('pensieve://app/');
+  const activeLocal = app.currentWindow();
+  openModel(app.event(activeLocal));
+  const modelWin = app.windows.find(win => win.options.title === 'Pensieve · 模型设置');
+  assert.ok(modelWin);
+  assert.equal(modelWin.options.webPreferences.contextIsolation, true);
+  assert.equal(modelWin.options.webPreferences.nodeIntegration, false);
+  assert.equal(modelWin.options.webPreferences.sandbox, true);
 });
 
 test('native local navigation preserves the renderer while remote navigation keeps using its server', async () => {
