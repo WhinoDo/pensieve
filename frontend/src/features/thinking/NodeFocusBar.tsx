@@ -259,7 +259,9 @@ export function NodeFocusBar({
           title={
             capabilities.deep_api_configured
               ? `启用外部广域大模型 API（${capabilities.deep_model ?? '已配置'}）`
-              : '尚未配置外部大模型 API，开启后将自动回退本地深度思考档位（high）'
+              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+                ? '当前已直连云端主模型 API，开启后将使用深度思考档位（high）'
+                : '尚未配置外部大模型 API，开启后将自动回退本地深度思考档位（high）'
           }
         >
           <input
@@ -271,8 +273,12 @@ export function NodeFocusBar({
             {useDeepApi
               ? capabilities.deep_api_configured
                 ? '🌐 广域大模型 API'
-                : '🌐 广域深推（离线回退本地）'
-              : '⚡ 本地极速引擎'}
+                : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+                  ? '🌐 深度思考（云端主模型）'
+                  : '🌐 广域深推（离线回退本地）'
+              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+                ? '☁️ 云端主模型'
+                : '⚡ 本地极速引擎'}
           </span>
         </label>
 
@@ -300,8 +306,17 @@ export function NodeFocusBar({
       {lastDivergeMeta && lastDivergeMeta.target_node_id === focusedNode.id ? (
         <div className="tg-focus-meta-strip" role="status">
           <span>
-            上次发散：{lastDivergeMeta.tier_used === 'deep_api' ? '🌐 外部大模型' : '⚡ 本地模型'}
-            {lastDivergeMeta.fallback ? '（已自动回退本地）' : ''}
+            上次发散：
+            {lastDivergeMeta.tier_used === 'deep_api'
+              ? '🌐 外部大模型'
+              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+                ? '☁️ 云端主模型'
+                : '⚡ 本地模型'}
+            {lastDivergeMeta.fallback
+              ? capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+                ? '（已自动使用云端主模型）'
+                : '（已自动回退本地）'
+              : ''}
           </span>
           {lastDivergeMeta.chunk_hits > 0 ? (
             <span>· 命中 {lastDivergeMeta.chunk_hits} 段文献原文</span>

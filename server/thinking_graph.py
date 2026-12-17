@@ -468,6 +468,23 @@ def _clean_text(value: Any, *, max_len: int = 240) -> str:
 _MALFORMED_OFFSET_KEY_RE = re.compile(r'"(start|end):(\d+)"')
 
 
+_GRAPH_OP_ALIASES: dict[str, str] = {
+    "upsert_node": "upsert_node",
+    "add_node": "upsert_node",
+    "create_node": "upsert_node",
+    "insert_node": "upsert_node",
+    "update_node": "upsert_node",
+    "new_node": "upsert_node",
+    "upsert_edge": "upsert_edge",
+    "add_edge": "upsert_edge",
+    "create_edge": "upsert_edge",
+    "link_node": "upsert_edge",
+    "remove_node": "remove_node",
+    "delete_node": "remove_node",
+    "drop_node": "remove_node",
+}
+
+
 def parse_and_validate_graph_op(
     line: str,
     raw_text: str,
@@ -497,7 +514,8 @@ def parse_and_validate_graph_op(
     if not isinstance(payload, dict):
         return None
 
-    op = payload.get("op")
+    raw_op = payload.get("op")
+    op = _GRAPH_OP_ALIASES.get(raw_op.strip().lower(), "") if isinstance(raw_op, str) else ""
     if op == "upsert_node":
         node_id = _clean_text(payload.get("id"), max_len=64)
         kind = payload.get("kind")
@@ -624,6 +642,19 @@ def _find_top_level_ops_array_start(buf: str) -> int:
         i += 1
     if i >= n:
         return -3
+    # 兼容外部云端 API 忽略禁用围栏指令、在 JSON 外包裹 ```json ... ``` 的场景
+    if buf[i] == "`":
+        if buf[i : i + 3] == "```":
+            nl = buf.find("\n", i + 3)
+            if nl < 0:
+                return -3
+            i = nl + 1
+            while i < n and buf[i].isspace():
+                i += 1
+            if i >= n:
+                return -3
+        elif n - i < 3 and "```".startswith(buf[i:]):
+            return -3
     if buf[i] != "{":
         return -1
 
@@ -813,7 +844,7 @@ class NdjsonGraphOpParser:
             rest = self._buffer[probe:]
             self._buffer = ""
             return self._consume_ops_array_text(rest)
-        if probe == -3 and len(self._buffer) < 480:
+        if probe == -3 and len(self._buffer) < 1200:
             return []
         self._mode = "ndjson"
         return self._consume_ndjson_buffer()
@@ -2901,20 +2932,56 @@ class DecisionGateClient:
             return None
 
 
+_CLOUD_GATEWAY_MODEL_PREFIXES: tuple[str, ...] = (
+    "auto/",
+    "group/",
+    "openai/",
+    "anthropic/",
+    "google/",
+    "gemini/",
+    "deepseek/",
+    "openrouter/",
+    "xai/",
+    "volcengine/",
+    "doubao/",
+    "dashscope/",
+    "bailian/",
+    "zhipu/",
+    "moonshot/",
+    "minimax/",
+)
+
+
 def is_qwen3_model(model_name: str) -> bool:
     """判断模型标识或路径是否属于 Qwen3 平替系列（不区分大小写，排除 Qwen4）。"""
     lowered = (model_name or "").strip().lower()
     return "qwen3" in lowered and "qwen4" not in lowered
 
 
+def is_qwen4_model(model_name: str) -> bool:
+    """判断模型标识或路径是否属于 Qwen4 系列（不区分大小写）。"""
+    lowered = (model_name or "").strip().lower()
+    return "qwen4" in lowered
+
+
+def _has_cloud_gateway_prefix(model_name: str) -> bool:
+    """判断模型标识是否带本机多模型代理网关（LiteLLM / One-API / OpenRouter 等）的云端路由前缀。"""
+    lowered = (model_name or "").strip().lower()
+    return any(lowered.startswith(prefix) for prefix in _CLOUD_GATEWAY_MODEL_PREFIXES)
+
+
 def classify_llm_dialect(base_url: str, model_name: str) -> LlmDialect:
-    """按目标端点与模型系列判定请求体方言：本地/内网 SGLang 保持 Qwen4/Qwen3 满血协议，公网商业 API 走标准 OpenAI 协议。"""
+    """按目标端点与模型系列判定请求体方言：
+    仅本地/内网原生 SGLang 的 Qwen4/Qwen3 走满血协议；
+    公网商业 API 或经本机代理网关转发的外部模型一律走标准 OpenAI 协议。
+    """
     from .agent_runtime import is_local_or_private_url
 
-    if is_local_or_private_url(base_url):
+    if is_local_or_private_url(base_url) and not _has_cloud_gateway_prefix(model_name):
         if is_qwen3_model(model_name):
             return "qwen3_sglang"
-        return "qwen4_sglang"
+        if is_qwen4_model(model_name):
+            return "qwen4_sglang"
     return "openai_cloud"
 
 
@@ -3058,16 +3125,21 @@ class ThinkingStreamClient:
             request_payload["top_k"] = profile.top_k
             request_payload["presence_penalty"] = profile.presence_penalty
             request_payload["reasoning_effort"] = profile.effort
+            if profile.effort in ("high", "xhigh"):
+                request_payload["max_tokens"] = 2048
         else:
-            # 公网 OpenAI 兼容商业 API：严禁传非标准 top_k / presence_penalty=1.5 / Qwen4 专属 "off"/"xhigh"
+            # 公网 OpenAI 兼容商业 API（含本机代理转发的外部模型）：严禁传非标准 top_k / presence_penalty=1.5 / Qwen4 专属 "off"/"xhigh"
             lowered_model = self.model.strip().lower()
-            if lowered_model.startswith("glm-5.3"):
+            base_model = lowered_model.rsplit("/", 1)[-1]
+            if base_model.startswith("glm-5.3"):
                 request_payload["reasoning_effort"] = "high" if profile.effort in ("high", "xhigh") else "low"
                 if profile.effort in ("high", "xhigh"):
                     request_payload["max_tokens"] = 2048
-            elif profile.effort in ("high", "xhigh") and _supports_cloud_reasoning_effort(self.model):
-                request_payload["reasoning_effort"] = "high"
+            elif profile.effort in ("high", "xhigh"):
+                # 深度档位统一预留 2048 tokens 输出预算，防止云端推理模型的思考链挤爆 JSON 截断
                 request_payload["max_tokens"] = 2048
+                if _supports_cloud_reasoning_effort(self.model):
+                    request_payload["reasoning_effort"] = "high"
         return request_payload
 
     async def stream_graph_ops(
@@ -3181,6 +3253,8 @@ class ThinkingStreamClient:
             allow_remove=False,
             structured_output=False,
         )
+        # 节点发散含 focus_angle + 2-4 张带 note 依据的卡片，且外部模型可能附带思考链，确保至少 2048 tokens 防截断
+        request_payload["max_tokens"] = max(int(request_payload.get("max_tokens") or 1024), 2048)
         if self.use_structured_output and not is_schema_unsupported(self.base_url, self.model):
             request_payload["response_format"] = build_divergence_response_format(max_items=max_cards * 2)
         self.last_request_payload = copy.deepcopy(request_payload)
@@ -3320,12 +3394,18 @@ DIVERGENCE_SYSTEM_PROMPT = (
     "你是 Pensieve 的深度节点发散助手。用户选中了思考图谱上的一个目标节点，希望围绕它向更深层次、更细颗粒度发散。\n"
     "请严格按 JSON Schema 输出 {\"focus_angle\":\"...\",\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
     "核心规则：\n"
-    "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
-    "2. 卡片标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据。\n"
+    "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），每条节点操作必须使用 \"op\":\"upsert_node\"，全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
+    "2. 卡片 kind 仅限 issue / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据。\n"
     "3. 若上下文提供了【参考文献原文片段】：优先基于文献原文进行开卷深挖，quote 必须逐字摘自所提供文献段落并填对应 source_doc_id，绝不可编造文献未写的数据或结论。\n"
     "4. 若当前处于 challenge 模式，重点揭示隐含前提、边界失效条件与潜在代价（优先 con / fact）；"
     "actionize 模式重点拆出可验证的落地步骤（优先 action）；drill_down 模式逐层拆解核心机制与细分子议题（issue / fact / option）；"
-    "broad_explore 模式补充跨领域视角、替代路线或建议查阅方向（option / fact / ghost_question）。"
+    "broad_explore 模式补充跨领域视角、替代路线或建议查阅方向（option / fact / ghost_question）。\n"
+    "\n"
+    "【输出格式示例】\n"
+    '{"focus_angle":"审视核心前提与边界失效条件","ops":['
+    '{"op":"upsert_node","id":"d_1","kind":"con","label":"弱网与断网场景缺乏本地兜底","parent_id":"n2","note":"仅依赖云端接口在高铁或 API 波动时会直接中断，应补充本地回退验证。"},'
+    '{"op":"upsert_node","id":"d_2","kind":"fact","label":"敏感私密正文需明确脱敏边界","parent_id":"n2","note":"隔离测试库验证不了真实日记上传公网的隐私顾虑，需在选型前界定适用范围。"}'
+    "]}"
 )
 
 
@@ -4303,7 +4383,15 @@ def describe_engine_runtime(engine: ThinkingEngineBundle) -> dict[str, Any]:
 
     offline = is_offline_mode()
     primary_base = str(getattr(engine.stream_client, "base_url", "") or "").strip()
-    primary_is_local = is_local_or_private_url(primary_base) if primary_base else True
+    primary_model = str(getattr(engine.stream_client, "model", "") or "").strip()
+    primary_dialect = getattr(engine.stream_client, "dialect", None) or (
+        classify_llm_dialect(primary_base, primary_model) if primary_base else "qwen4_sglang"
+    )
+    primary_is_local = (
+        is_local_or_private_url(primary_base) and primary_dialect != "openai_cloud"
+        if primary_base
+        else True
+    )
 
     gate_enabled = bool(getattr(engine.gate_client, "enabled", True))
     gate_short_circuit = bool(
@@ -4348,10 +4436,17 @@ def build_default_thinking_engine() -> ThinkingEngineBundle:
             stream_client=mock,
             deep_stream_client=deep_client,
         )
+    from .agent_runtime import is_offline_mode
+
     stream_client = ThinkingStreamClient()
     gate_client = DecisionGateClient()
-    if not stream_client.is_local_endpoint and not gate_client.explicitly_configured:
-        # 纯云端 API Key 模式且未显式配置本地 :30001 网关：直接 0ms 短路启发式门控，避免每轮空连 127.0.0.1:30001
+    if (
+        not is_offline_mode()
+        and (not stream_client.is_local_endpoint or stream_client.dialect == "openai_cloud")
+        and not gate_client.explicitly_configured
+    ):
+        # 纯云端 API Key 或经本机代理网关（LiteLLM / One-API 等）转发云端模型，且未显式配置本地 :30001 网关：
+        # 直接 0ms 短路启发式门控，避免每轮空连 127.0.0.1:30001
         gate_client.enabled = False
     return ThinkingEngineBundle(
         gate_client=gate_client,

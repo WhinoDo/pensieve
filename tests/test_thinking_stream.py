@@ -2289,6 +2289,91 @@ def test_cloud_api_mode_short_circuits_decision_gate_and_exposes_runtime_capabil
     assert d2.gate_ms == 0.0
 
 
+def test_local_proxy_gateway_cloud_models_use_cloud_dialect_and_short_circuit_gate(tmp_path, monkeypatch):
+    """验证经本机代理网关（如 LiteLLM 127.0.0.1:4000 / One-API）转发的外部模型正确归类为 cloud_api：
+    - 走 openai_cloud 方言、清洗 SGLang 专属字段、高思考档自动预留 2048 tokens；
+    - 未显式配置 :30001 时 0ms 短路启发式门控，并下发 1200ms 云端省流防抖；
+    - 不破坏本地 Qwen3 / Qwen4 SGLang 原生方言。
+    """
+    from server.thinking_graph import (
+        NdjsonGraphOpParser,
+        build_default_thinking_engine,
+        classify_llm_dialect,
+        describe_engine_runtime,
+    )
+
+    monkeypatch.delenv("PENSIEVE_THINKING_MOCK", raising=False)
+    monkeypatch.delenv("PENSIEVE_OFFLINE", raising=False)
+    monkeypatch.delenv("PENSIEVE_DECISION_BASE_URL", raising=False)
+    monkeypatch.delenv("PENSIEVE_DEEP_LLM_BASE_URL", raising=False)
+
+    # 1) 本机代理转发外部模型一律走 openai_cloud，即便模型名包含 qwen3 但带外部路由前缀（如 openrouter/qwen3-coder-next）
+    assert classify_llm_dialect("http://127.0.0.1:4000/v1", "auto/deepseek-chat") == "openai_cloud"
+    assert classify_llm_dialect("http://127.0.0.1:4000/v1", "openrouter/qwen3-coder-next") == "openai_cloud"
+    assert classify_llm_dialect("http://127.0.0.1:4000/v1", "deepseek-chat") == "openai_cloud"
+    assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen/Qwen3-4B-FP8") == "qwen3_sglang"
+    assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen4-35B-A3B") == "qwen4_sglang"
+    assert classify_llm_dialect("http://100.64.10.20:30000/v1", "RadixArk/Qwen4-35B-A3B-NVFP4") == "qwen4_sglang"
+
+    # 2) 本机代理 + auto/deepseek-chat：0ms 短路 :30001 + cloud_api + 1200ms 防抖 + high 档 2048 tokens
+    monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "http://127.0.0.1:4000/v1")
+    monkeypatch.setenv("PENSIEVE_LLM_MODEL", "auto/deepseek-chat")
+    monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "sk-proxy-test")
+    proxy_engine = build_default_thinking_engine()
+    assert proxy_engine.gate_client.enabled is False
+    assert proxy_engine.stream_client.dialect == "openai_cloud"
+
+    runtime = describe_engine_runtime(proxy_engine)
+    assert runtime["runtime_mode"] == "cloud_api"
+    assert runtime["gate_mode"] == "heuristic_only"
+    assert runtime["primary_is_local"] is False
+    assert runtime["recommended_debounce_ms"] == 1200
+
+    sample_msgs = [{"role": "user", "content": "测试云端高档位预算。"}]
+    payload_high = proxy_engine.stream_client.build_request_payload(
+        messages=sample_msgs,
+        profile=select_reasoning_profile(5, 0.70),
+    )
+    assert payload_high["max_tokens"] == 2048
+    assert "top_k" not in payload_high
+    assert "presence_penalty" not in payload_high
+    assert "reasoning_effort" not in payload_high
+
+    # 3) 带路由前缀的 glm-5.3 保留标准 low/high reasoning_effort
+    glm_proxy = ThinkingStreamClient(
+        base_url="http://127.0.0.1:4000/v1",
+        model="zhipu/glm-5.3",
+        api_key="sk-proxy-test",
+    )
+    assert glm_proxy.dialect == "openai_cloud"
+    assert glm_proxy.build_request_payload(
+        messages=sample_msgs, profile=select_reasoning_profile(1, 0.95)
+    )["reasoning_effort"] == "low"
+    glm_high = glm_proxy.build_request_payload(
+        messages=sample_msgs, profile=select_reasoning_profile(5, 0.70)
+    )
+    assert glm_high["reasoning_effort"] == "high"
+    assert glm_high["max_tokens"] == 2048
+
+    # 4) 外部模型输出 Markdown ```json 围栏包裹多行 JSON 与 add_node 别名时仍能流式解析
+    parser = NdjsonGraphOpParser("测试围栏与别名兼容。")
+    fenced_chunks = [
+        "```js",
+        'on\n{\n  "focus_angle": "边界校验",\n  "ops": [\n',
+        '    {"op": "add_node", "id": "d_1", "kind": "con", "label": "断网无本地兜底", "parent_id": "n1"}\n',
+        "  ]\n}\n```",
+    ]
+    parsed_ops: list[dict[str, Any]] = []
+    for chunk in fenced_chunks:
+        parsed_ops.extend(parser.feed(chunk))
+    parsed_ops.extend(parser.flush())
+    assert len(parsed_ops) == 1
+    assert parsed_ops[0]["op"] == "upsert_node"
+    assert parsed_ops[0]["id"] == "d_1"
+    assert parsed_ops[0]["kind"] == "con"
+
+
+
 
 
 

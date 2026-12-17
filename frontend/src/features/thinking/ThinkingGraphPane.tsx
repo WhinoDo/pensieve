@@ -65,6 +65,7 @@ import {
   type Point2D,
   type RagHintItem,
   type ReasoningEffort,
+  type ThinkingCapabilities,
   type ThinkingGraphState,
   type ThinkingNode,
   type ThinkingTelemetry,
@@ -121,6 +122,7 @@ export interface ThinkingGraphPaneProps {
   graph: ThinkingGraphState;
   rawText: string;
   telemetry: ThinkingTelemetry;
+  capabilities?: ThinkingCapabilities;
   pinnedPositions: PinnedPositionMap;
   onPinPosition: (nodeId: string, pos: Point2D) => void;
   onUnlockPin: (nodeId: string) => void;
@@ -445,6 +447,7 @@ export function ThinkingGraphPane({
   graph,
   rawText,
   telemetry,
+  capabilities,
   pinnedPositions,
   onPinPosition,
   onUnlockPin,
@@ -1466,6 +1469,11 @@ export function ThinkingGraphPane({
     } as CSSProperties;
   }, [fullScreenStage, safeViewportInsets]);
 
+  const gateMode = capabilities?.gate_mode ?? 'sglang_decisions';
+  const runtimeMode = capabilities?.runtime_mode ?? 'local_sglang';
+  const isHeuristicGate = gateMode === 'heuristic_only';
+  const isCloudApiMode = runtimeMode === 'cloud_api';
+
   return (
     <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
       <section
@@ -1652,7 +1660,10 @@ export function ThinkingGraphPane({
               ) : null}
             </div>
 
-            <div className="tg-metrics" aria-label="SGLang 实时遥测">
+            <div
+              className="tg-metrics"
+              aria-label={isCloudApiMode ? '云端思考流实时遥测' : 'SGLang 实时遥测'}
+            >
               {telemetry.profileActive ? (
                 <span className="tg-profile-active-chip" title="本篇已固化个人认知画像前缀">
                   画像
@@ -1669,16 +1680,35 @@ export function ThinkingGraphPane({
                 </span>
               ) : null}
               {telemetry.cacheHit ? (
-                <span className="tg-cache-chip" title="命中 SGLang RadixAttention 前缀树缓存">
+                <span
+                  className="tg-cache-chip"
+                  title={
+                    isCloudApiMode
+                      ? '命中上下文前缀缓存'
+                      : '命中 SGLang RadixAttention 前缀树缓存'
+                  }
+                >
                   ⚡ 缓存
                 </span>
               ) : null}
-              <span>
-                0.6B{' '}
-                <strong>
-                  {telemetry.gateMs !== null ? `${Math.round(telemetry.gateMs)}ms` : '—'}
-                </strong>
-              </span>
+              {isHeuristicGate ? (
+                <span
+                  title={
+                    isCloudApiMode
+                      ? '纯云端 API 模式 · 已自动跳过本地 0.6B 门控并启用 1.2s 省流防抖'
+                      : '启发式门控 · 未启用本地 0.6B 决策网关'
+                  }
+                >
+                  <strong>{isCloudApiMode ? '云端 API' : '启发门控'}</strong>
+                </span>
+              ) : (
+                <span>
+                  0.6B{' '}
+                  <strong>
+                    {telemetry.gateMs !== null ? `${Math.round(telemetry.gateMs)}ms` : '—'}
+                  </strong>
+                </span>
+              )}
               <span aria-hidden="true">·</span>
               <span>
                 <strong>
@@ -1711,7 +1741,9 @@ export function ThinkingGraphPane({
               <div className="tg-empty-orb" aria-hidden="true" />
               <strong>
                 {telemetry.phase === 'gating'
-                  ? '正在通过 0.6B 门控判断思考动作…'
+                  ? isHeuristicGate
+                    ? '正在整理当前写作语境…'
+                    : '正在通过 0.6B 门控判断思考动作…'
                   : telemetry.phase === 'streaming'
                     ? '正在推演首批思考卡片…'
                     : '边写边长出你的思考脉络'}

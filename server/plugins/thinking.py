@@ -1692,6 +1692,15 @@ async def diverge_thinking_node(
             except Exception:
                 pass
 
+        if ops_count == 0 and not await request.is_disconnected():
+            yield _format_sse(
+                "error",
+                {
+                    "seq": body.seq,
+                    "message": "本轮未生成有效发散卡片，可重试或切换发散模式。",
+                },
+            )
+
         yield _format_sse(
             "done",
             {
