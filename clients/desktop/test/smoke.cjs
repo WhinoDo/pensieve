@@ -25,6 +25,7 @@ async function main() {
     'COMSPEC', 'APPDATA', 'LOCALAPPDATA', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'LANG', 'LC_ALL', 'PENSIEVE_PYTHON']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
   env.PENSIEVE_USER_DATA = userData;
+  env.PENSIEVE_DISABLE_UPDATE_CHECK = '1';
   let app;
   let fixture;
   let modelFixture;
@@ -193,7 +194,7 @@ async function main() {
       assert.deepEqual(await page.locator('.desktop-workspace :is(.aurora-ribbons, .aurora-dots)').evaluateAll(elements => elements.map(element => getComputedStyle(element).animationName)), ['none', 'none']);
       await media('no-preference', 'reduce');
       assert.equal(await page.locator('.desktop-workspace > .aurora-scene').evaluate(element => getComputedStyle(element).display), 'none');
-      const opaque = await page.locator('.desktop-titlebar, .desktop-sidebar, .desktop-main').evaluateAll(elements => {
+      const opaque = await page.locator('.desktop-titlebar, .desktop-sidebar, .desktop-main, .floating-pod-surface').evaluateAll(elements => {
         const context = document.createElement('canvas').getContext('2d');
         return elements.map(element => {
           const style = getComputedStyle(element);
@@ -287,7 +288,7 @@ async function main() {
       await focusedMedia.send('Emulation.setEmulatedMedia', { features: [] });
       await focusedMedia.detach();
     }
-    await page.getByRole('complementary', { name: '写作辅助' }).waitFor();
+    await page.getByRole('complementary', { name: '工作区侧栏' }).waitFor();
     assert.equal(await page.evaluate(() => globalThis.pensieveSmokeEditor === document.querySelector('#diary-body')), true);
     await page.getByRole('button', { name: '收起侧栏' }).click();
     await page.getByRole('button', { name: '展开侧栏' }).click();
@@ -309,8 +310,14 @@ async function main() {
       try {
         const response = await fetch('/api/events', { signal: controller.signal });
         const reader = response.body.getReader();
-        const first = await reader.read();
-        return { status: response.status, type: response.headers.get('content-type'), text: new TextDecoder().decode(first.value) };
+        const decoder = new TextDecoder();
+        let text = '';
+        while (!text.includes('connected')) {
+          const { done, value } = await reader.read();
+          if (value) text += decoder.decode(value, { stream: true });
+          if (done) break;
+        }
+        return { status: response.status, type: response.headers.get('content-type'), text };
       } finally { clearTimeout(timer); controller.abort(); }
     });
     assert.equal(stream.status, 200);
@@ -385,6 +392,8 @@ async function main() {
     await page.getByRole('button', { name: `撤销批次 ${pastedBatch}`, exact: true }).click();
     await page.getByRole('button', { name: '确认撤销收件箱原文', exact: true }).click();
     await page.getByRole('status').filter({ hasText: /^已撤销该批次/ }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.ps-drawer-backdrop').waitFor({ state: 'detached' });
     const afterUndo = await page.evaluate(() => fetch('/api/inbox').then(response => response.json()));
     assert.equal(afterUndo.documents.length, 1);
     assert.equal(afterUndo.batches.filter(batch => batch.undone_at).length, 1);
@@ -499,7 +508,7 @@ async function main() {
     } finally { clearTimeout(downloadTimer); }
     const backup = JSON.parse(await fs.readFile(backupFile, 'utf8'));
     assert.equal(backup.format, 'pensieve-personal-backup');
-    assert.equal(backup.version, 6);
+    assert.equal(backup.version, 14);
     assert.equal(backup.inbox_documents.find(document => document.id === inbox.documents[0].id).content, importedText);
     assert.equal(backup.import_batches.length, 3);
     assert.equal(backup.inbox_documents.length, 6);
@@ -516,10 +525,10 @@ async function main() {
     await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
     await page.getByRole('link', { name: '数据', exact: true }).click();
     await page.getByRole('tab', { name: /^日记归档/ }).click();
-    await page.locator('main').getByRole('link', { name: disposableDate, exact: true }).locator('..')
+    await page.locator('main li').filter({ has: page.getByRole('link', { name: disposableDate, exact: true }) })
       .getByRole('button', { name: '清除这篇日记' }).click();
     await page.getByRole('button', { name: '确认永久清除' }).click();
-    await page.getByRole('status').filter({ hasText: /^已永久清除$/ }).waitFor();
+    await page.getByRole('status').filter({ hasText: /^已永久清除/ }).waitFor();
     await page.getByRole('region', { name: '最近日记' }).getByRole('link', { name: disposableDate, exact: true }).waitFor({ state: 'detached' });
     console.log('PASS deleted diaries disappear from the sidebar without navigation');
 
