@@ -8,6 +8,9 @@ const { normalizeServerUrl, sameAppURL } = require('./policy');
 const { startLocalService, proxyLocalRequest } = require('./local-service');
 const { validateModelConfig, loadModelConfig, saveModelConfig, testModelConnection } = require('./model-settings');
 const { restoreWindowBounds, normalizeLastDiaryPath } = require('./workspace-state');
+const { DEFAULT_RELEASE_PAGE, isOfflineEnv, checkForUpdates } = require('./update-checker');
+
+const APP_VERSION = typeof app.getVersion === 'function' ? app.getVersion() : require('./package.json').version;
 
 const SMOKE = process.env.PENSIEVE_SMOKE === '1';
 const LOCAL_URL = 'pensieve://app/';
@@ -31,6 +34,8 @@ let starting = false;
 let modelBusy = false;
 let workspaceState = {};
 let stateTimer;
+let updateTimer;
+let updateCheckBusy = false;
 const localWindows = new WeakSet();
 
 function modelConfigPath() { return path.join(app.getPath('userData'), 'model-config.json'); }
@@ -268,6 +273,99 @@ async function checkHealth(serverUrl) {
   if (!response.ok || (await response.json()).ok !== true) throw new Error('无法连接 Pensieve 服务器，请检查地址与网络');
 }
 
+function parentForDialog() {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+}
+
+async function runUpdateCheck({ interactive = false } = {}) {
+  if (updateCheckBusy || quitting) return;
+  if (!interactive && (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env))) return;
+  updateCheckBusy = true;
+  try {
+    const result = await checkForUpdates({
+      currentVersion: APP_VERSION,
+      platform: process.platform,
+      arch: process.arch || 'x64',
+      env: process.env,
+    });
+    if (quitting) return;
+    const owner = parentForDialog();
+    if (result.status === 'offline') {
+      if (interactive && typeof dialog.showMessageBox === 'function') {
+        await dialog.showMessageBox(owner, {
+          type: 'info',
+          title: 'Pensieve · 检查更新',
+          message: '当前处于离线模式',
+          detail: '已设置 PENSIEVE_OFFLINE=1，系统已跳过在线检查更新。如需检查新版，请先关闭离线模式。',
+          buttons: ['知道了'],
+        });
+      }
+      return;
+    }
+    if (result.status === 'up-to-date') {
+      if (interactive && typeof dialog.showMessageBox === 'function') {
+        await dialog.showMessageBox(owner, {
+          type: 'info',
+          title: 'Pensieve · 检查更新',
+          message: `当前已是最新版本（v${result.currentVersion}）`,
+          detail: '无需更新。你也可以随时在 GitHub Releases 查看完整历史版本。',
+          buttons: ['好的'],
+        });
+      }
+      return;
+    }
+    if (result.status === 'available') {
+      if (!interactive && workspaceState.skippedUpdateVersion === result.latestVersion) return;
+      if (typeof dialog.showMessageBox !== 'function') return;
+      const assetLine = result.assetName
+        ? `已匹配当前系统安装包：${result.assetName}\n下载完成后直接覆盖安装即可，本地日记与加密模型设置会自动保留。`
+        : '点击下载将打开 GitHub Releases 页面选择对应系统安装包。';
+      const detail = result.notes ? `${assetLine}\n\n更新摘要：\n${result.notes}` : assetLine;
+      const buttons = interactive
+        ? ['下载新版安装包', '查看发布说明', '稍后提醒']
+        : ['下载新版安装包', '查看发布说明', '稍后提醒', '跳过此版本'];
+      const { response } = await dialog.showMessageBox(owner, {
+        type: 'info',
+        title: 'Pensieve · 发现新版本',
+        message: `发现新版本 v${result.latestVersion}（当前 v${result.currentVersion}）`,
+        detail,
+        buttons,
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (response === 0) await openExternal(result.downloadUrl || result.releaseUrl);
+      else if (response === 1) await openExternal(result.releaseUrl);
+      else if (!interactive && response === 3) {
+        workspaceState.skippedUpdateVersion = result.latestVersion;
+        saveWorkspaceState(true);
+      }
+    }
+  } catch (error) {
+    if (interactive && !quitting && typeof dialog.showMessageBox === 'function') {
+      const { response } = await dialog.showMessageBox(parentForDialog(), {
+        type: 'warning',
+        title: 'Pensieve · 检查更新失败',
+        message: '暂时无法连接更新服务器',
+        detail: `${error && error.message ? error.message : '网络请求失败'}。请检查网络后重试，或直接打开 GitHub Releases 查看。`,
+        buttons: ['打开 GitHub Releases', '关闭'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      if (response === 0) await openExternal(DEFAULT_RELEASE_PAGE);
+    }
+  } finally {
+    updateCheckBusy = false;
+  }
+}
+
+function scheduleStartupUpdateCheck() {
+  if (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env)) return;
+  clearTimeout(updateTimer);
+  updateTimer = setTimeout(() => { void runUpdateCheck({ interactive: false }); }, 6000);
+}
+
 function buildMenu() {
   const navigate = route => {
     if (!mainWindow || mainWindow.isDestroyed() || !activeURL) return;
@@ -289,6 +387,7 @@ function buildMenu() {
       { type: 'separator' },
       { label: '模型设置…', accelerator: 'CmdOrCtrl+,', click: createModelWindow },
       { label: '选择本机或服务器…', accelerator: 'CmdOrCtrl+U', click: () => createSetupWindow() },
+      { label: '检查更新…', click: () => void runUpdateCheck({ interactive: true }) },
       { label: '打开本机数据文件夹', click: async () => {
         const folder = path.join(app.getPath('userData'), 'local');
         fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -410,11 +509,12 @@ else {
       return proxyLocalRequest(request, localService);
     });
     buildMenu();
+    scheduleStartupUpdateCheck();
     return start();
   }).catch(error => { dialog.showErrorBox('无法启动 Pensieve', error.message); app.quit(); });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !starting && !connecting) app.quit(); });
   app.on('activate', () => { if (!quitting && BrowserWindow.getAllWindows().length === 0) void start(); });
-  app.on('before-quit', () => saveWorkspaceState(true));
+  app.on('before-quit', () => { clearTimeout(updateTimer); saveWorkspaceState(true); });
   app.on('will-quit', event => {
     if (!localService && !localStarting) {
       if (relaunchRequested) { relaunchRequested = false; app.relaunch(); }
