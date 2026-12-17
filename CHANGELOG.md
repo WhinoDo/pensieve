@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
+### Added
+
+- **Visible Desktop Entry Points & 15 Built-In Provider Presets**:
+  - Added visible **「模型与 API Key」** sidebar footer button and top-bar settings icon button in the Electron workspace (`openModelSettings` narrow IPC with strict `pensieve://app/` main-frame verification, keeping renderer zero-credential isolation).
+  - Curated 15 official OpenAI-compatible provider & local gateway presets (`clients/desktop/provider-presets.js`) covering DeepSeek, DashScope (Qwen), Volcengine Ark (Doubao), Zhipu GLM, Moonshot (Kimi), MiniMax, SiliconFlow, OpenAI, Google Gemini, Anthropic Claude, xAI Grok, OpenRouter, local SGLang, Ollama, and LM Studio — pick a provider, optionally tap a recommended model chip, paste your API key, and go.
+- **Frosted-Glass Model Settings Sheet**:
+  - Redesigned the model settings window to match Pensieve's warm graphite/linen-white single-layer frosted-glass palette, with native macOS `under-window` vibrancy, live runtime mode badge, API key visibility toggle, semantic status feedback, and auto-collapsing optional advanced sections (`:30001` gate & deep API).
+
+### Fixed
+
+- **Non-`/v1` Official OpenAI-Compatible Endpoints**: Stopped `ThinkingStreamClient` from unconditionally appending `/v1` when a base URL already has an API path (fixing 404s on Volcengine Ark `/api/v3`, Zhipu `/api/paas/v4`, and Google Gemini `/v1beta/openai`).
+- **Tri-Platform Desktop Packaging CI**:
+  - Bundled `server/contracts/` via PyInstaller `--add-data` in `tools/build_desktop.py` so packaged macOS/Windows `pensieve-backend` binaries find `android-sync-v1.openapi.json` on startup.
+  - Resolved Git Bash on Windows in `tests/test_desktop_build.py` (avoiding the unconfigured WSL `System32\bash.exe` stub) and enforced LF endings for `*.sh` in `.gitattributes`.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
