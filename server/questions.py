@@ -281,21 +281,99 @@ def generate_template_cases(
     return rows
 
 
-def extract_json_array(text: str) -> list[Any]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
+def strip_thinking_tags(text: str) -> str:
+    """剥离本地推理模型偶发混入 content 的 <think>...</think>、孤立 </think> 与 Markdown 围栏。"""
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text or "", flags=re.IGNORECASE)
+    # 兼容 Qwen3 chat template 预置开标签 <think> 导致模型仅输出正文 + 孤立 </think> 的情况
+    closing_matches = list(re.finditer(r"</think>", cleaned, flags=re.IGNORECASE))
+    if closing_matches:
+        cleaned = cleaned[closing_matches[-1].end():]
+    # 若模型输出被截断在未闭合的 <think> 中，去掉尾部未闭合标签之后的内容
+    cleaned = re.sub(r"<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _decode_first_json_value(text: str, expected_type: type, opener: str) -> Any:
+    """优先直接 json.loads 原文（避免误伤引文中含 <think> 的合法 JSON），再做容错剥离与扫描。"""
+    raw = (text or "").strip()
+    if not raw:
+        raise SchemaError("模型返回内容为空")
+    # 1) 原文已是合法的目标 JSON 结构：直接原样返回，绝不误改引文中的 <think> 字样
     try:
-        parsed = json.loads(text)
+        direct = json.loads(raw)
+        if isinstance(direct, expected_type):
+            return direct
     except json.JSONDecodeError:
-        match = re.search(r"\[[\s\S]*\]", text)
-        if not match:
-            raise SchemaError("模型未返回 JSON 数组")
-        parsed = json.loads(match.group(0))
-    if not isinstance(parsed, list):
-        raise SchemaError("模型输出必须是 JSON 数组")
-    return parsed
+        pass
+
+    cleaned = strip_thinking_tags(raw)
+    if not cleaned:
+        raise SchemaError("模型返回内容为空")
+
+    # 2) 剥离思考与围栏后整段解析
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, expected_type):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # 3) 优先检查显式 Markdown 代码块
+    for block_match in re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE):
+        try:
+            candidate = json.loads(block_match.group(1).strip())
+            if isinstance(candidate, expected_type):
+                return candidate
+        except json.JSONDecodeError:
+            continue
+
+    # 4) 回退扫描所有合法 JSON 片段：数组场景优先选元素为对象的数组，避免前言引用 [1] 抢占结果
+    decoder = json.JSONDecoder()
+    candidates: list[Any] = []
+    idx = 0
+    while True:
+        pos = cleaned.find(opener, idx)
+        if pos < 0:
+            break
+        try:
+            parsed, end = decoder.raw_decode(cleaned, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        if isinstance(parsed, expected_type):
+            candidates.append(parsed)
+            idx = max(pos + 1, end)
+        else:
+            idx = pos + 1
+
+    if candidates:
+        if expected_type is list:
+            dict_lists = [c for c in candidates if c and all(isinstance(el, dict) for el in c)]
+            if dict_lists:
+                return max(dict_lists, key=len)
+            has_dict_lists = [c for c in candidates if any(isinstance(el, dict) for el in c)]
+            if has_dict_lists:
+                return max(has_dict_lists, key=len)
+            empty_lists = [c for c in candidates if len(c) == 0]
+            if empty_lists:
+                return empty_lists[-1]
+        return candidates[0]
+
+    if expected_type is list:
+        raise SchemaError("模型未返回 JSON 数组")
+    raise SchemaError("模型未返回 JSON 对象")
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    return _decode_first_json_value(text, dict, "{")
+
+
+def extract_json_array(text: str) -> list[Any]:
+    return _decode_first_json_value(text, list, "[")
 
 
 def generate_llm_cases(
@@ -306,6 +384,8 @@ def generate_llm_cases(
     timeout: float = 60.0,
 ) -> tuple[list[dict[str, Any]], int]:
     """调用 LLM 生成案例。返回 (通过校验的行, 被 validate_row 拒掉的行数)。"""
+    from .agent_runtime import adapt_extract_payload, post_json_respecting_offline
+
     base_url = os.environ.get("PENSIEVE_LLM_BASE_URL") or os.environ.get("LLM_BASE_URL")
     api_key = os.environ.get("PENSIEVE_LLM_API_KEY") or os.environ.get("LLM_API_KEY")
     model = os.environ.get("PENSIEVE_LLM_MODEL") or os.environ.get("LLM_MODEL") or "glm-5.3-flash"
@@ -338,19 +418,22 @@ def generate_llm_cases(
             + scenario
         )
     url = base_url.rstrip("/") + "/chat/completions"
-    payload = {
-        "model": model,
-        "temperature": 0.7,
-        "messages": [
-            {"role": "system", "content": "你只输出合法 JSON，不要解释。"},
-            {"role": "user", "content": prompt_text},
-        ],
-    }
-    response = httpx.post(
+    payload = adapt_extract_payload(
+        {
+            "model": model,
+            "temperature": 0.7,
+            "messages": [
+                {"role": "system", "content": "你只输出合法 JSON，不要解释。"},
+                {"role": "user", "content": prompt_text},
+            ],
+        }
+    )
+    response = post_json_respecting_offline(
         url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
+        json_body=payload,
         timeout=timeout,
+        httpx_mod=httpx,
     )
     response.raise_for_status()
     body = response.json()

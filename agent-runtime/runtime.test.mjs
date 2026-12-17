@@ -29,6 +29,33 @@ test('Pi runs one bounded turn through a real compatible HTTP provider', async (
     assert.equal(requests[1].reasoning_effort, 'low');
     assert.equal(requests[1].max_tokens, 8192);
     assert.notEqual(requests[1].thinking?.type, 'disabled');
+
+    await runTask({ kind: 'extract', model: 'Qwen/Qwen3-4B-FP8', max_tokens: 4096, messages: [{ role: 'user', content: 'A diary.' }] }, { PENSIEVE_LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, PENSIEVE_LLM_API_KEY: 'test-only' });
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[2].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(requests[2].reasoning_effort, undefined);
+    assert.equal(requests[2].max_tokens, 4096);
+
+    await runTask({ kind: 'extract', model: 'Qwen4-35B-A3B', reasoning_effort: 'medium', messages: [{ role: 'user', content: 'A diary.' }] }, { PENSIEVE_LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, PENSIEVE_LLM_API_KEY: 'test-only' });
+    assert.equal(requests.length, 4);
+    assert.equal(requests[3].reasoning_effort, 'low');
+
+    // L2 回归：小数 max_tokens 下限夹紧为 1，reasoning_effort 规范化大小写与空白，数组 chat_template_kwargs 不透传
+    await runTask(
+      {
+        kind: 'extract',
+        model: 'Qwen4-35B-A3B',
+        max_tokens: 0.4,
+        reasoning_effort: '  HIGH  ',
+        chat_template_kwargs: ['invalid'],
+        messages: [{ role: 'user', content: 'A diary.' }],
+      },
+      { PENSIEVE_LLM_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, PENSIEVE_LLM_API_KEY: 'test-only' },
+    );
+    assert.equal(requests.length, 5);
+    assert.equal(requests[4].max_tokens, 1);
+    assert.equal(requests[4].reasoning_effort, 'high');
+    assert.equal(requests[4].chat_template_kwargs, undefined);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 

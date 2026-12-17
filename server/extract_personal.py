@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import uuid
@@ -22,6 +23,27 @@ from .questions import extract_json_array
 
 EXTRACT_TIMEOUT = 120.0
 EXTRACT_RECIPE = "extract-v2"
+
+
+def resolve_extract_timeout() -> float:
+    raw = os.environ.get("PENSIEVE_EXTRACT_TIMEOUT")
+    if raw is None or not raw.strip():
+        return EXTRACT_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        return EXTRACT_TIMEOUT
+    if not math.isfinite(value):
+        return EXTRACT_TIMEOUT
+    # 保持严格小于 JobWorker 租约（默认 300s），避免未超时前被回收引发重复扣费/丢结果
+    try:
+        lease_ttl = float(os.environ.get("PENSIEVE_JOB_LEASE_TTL", "300"))
+        if not math.isfinite(lease_ttl) or lease_ttl <= 20.0:
+            lease_ttl = 300.0
+    except ValueError:
+        lease_ttl = 300.0
+    max_bound = max(5.0, min(285.0, lease_ttl - 15.0))
+    return max(5.0, min(max_bound, value))
 
 # 与 jobs.py 的重试判定共用，避免双处维护同一句文案
 MODEL_NOT_CONFIGURED_MESSAGE = "模型尚未配置：请设置 PENSIEVE_LLM_BASE_URL 和 PENSIEVE_LLM_API_KEY 后重新整理"
@@ -111,7 +133,7 @@ def extract_personal_candidates(
             },
         ],
     }
-    body = complete(payload, base_url, api_key, kind="extract", timeout=EXTRACT_TIMEOUT)
+    body = complete(payload, base_url, api_key, kind="extract", timeout=resolve_extract_timeout())
     try:
         content = body["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:

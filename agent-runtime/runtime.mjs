@@ -20,22 +20,59 @@ export async function runTask(input, env = process.env) {
   const models = createModels();
   models.setProvider(createProvider({ id: 'pensieve', models: [model], auth: { apiKey: { name: 'Pensieve', resolve: async () => ({ auth: { apiKey } }) } }, api: openAICompletionsApi() }));
   let calls = 0;
-  const isGlm53 = modelId.startsWith('glm-5.3');
+  const loweredModel = String(modelId).trim().toLowerCase();
+  const isGlm53 = loweredModel.startsWith('glm-5.3');
+  const isQwen3 = loweredModel.includes('qwen3') && !loweredModel.includes('qwen4');
+  const isQwen4 = loweredModel.includes('qwen4');
+  const validQwen4Efforts = new Set(['off', 'low', 'high', 'xhigh']);
+  const requestedMaxTokens = Number.isFinite(input.max_tokens) && input.max_tokens > 0
+    ? Math.max(1, Math.min(8192, Math.floor(input.max_tokens)))
+    : 8192;
+  const timeoutMs = Number.isFinite(input.timeout_ms) && input.timeout_ms >= 1000
+    ? Math.min(600000, Math.floor(input.timeout_ms))
+    : 115000;
   const agent = new Agent({
     initialState: { model, systemPrompt: input.messages.filter(m => m.role === 'system').map(m => m.content).join('\n'), tools: [] },
     streamFn: (m, context, options) => {
       if (++calls > 1) throw new Error('turn_budget_exceeded');
       return models.streamSimple(m, context, { ...options,
-        maxTokens: 8192,
+        maxTokens: requestedMaxTokens,
         temperature: input.temperature ?? 0.3,
-        // GLM 5.3 counts reasoning in the completion budget.
-        onPayload: payload => (isGlm53 ? { ...payload, reasoning_effort: 'low' } : payload),
+        onPayload: payload => {
+          if (isGlm53) {
+            // GLM 5.3 counts reasoning in the completion budget.
+            return { ...payload, reasoning_effort: 'low' };
+          }
+          if (isQwen3) {
+            // Qwen3 structured extraction disables <think> by default to avoid latency spikes & repetition loops.
+            const next = { ...payload };
+            delete next.reasoning_effort;
+            const customKwargs = (
+              input.chat_template_kwargs
+              && typeof input.chat_template_kwargs === 'object'
+              && !Array.isArray(input.chat_template_kwargs)
+            ) ? input.chat_template_kwargs : {};
+            next.chat_template_kwargs = {
+              enable_thinking: false,
+              ...customKwargs,
+            };
+            return next;
+          }
+          if (isQwen4) {
+            const rawEffort = typeof input.reasoning_effort === 'string'
+              ? input.reasoning_effort.trim().toLowerCase()
+              : '';
+            const effort = validQwen4Efforts.has(rawEffort) ? rawEffort : 'low';
+            return { ...payload, reasoning_effort: effort };
+          }
+          return payload;
+        },
       });
     },
     finishTurn: () => ({ action: 'end' }),
     beforeToolCall: () => ({ block: true, reason: 'No tools are permitted' }),
   });
-  const timeout = setTimeout(() => agent.abort(), 115000);
+  const timeout = setTimeout(() => agent.abort(), timeoutMs);
   try {
     await agent.prompt(input.messages.filter(m => m.role === 'user').map(m => m.content).join('\n'));
     const response = agent.state.messages.filter(m => m.role === 'assistant').at(-1);

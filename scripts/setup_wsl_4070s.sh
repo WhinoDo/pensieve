@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Pensieve × SGLang Windows WSL2 (RTX 4070 Super 12GB + 32GB RAM) 一键部署与真模型联调验收脚本
 # 用法（在 Windows WSL2 Ubuntu 内进入 Pensieve 仓库根目录执行）：
-#   ./scripts/setup_wsl_4070s.sh                    # 完整流程：预检 -> 安装独立 venv -> 下载权重 -> 离线拉起 -> 四项实测（完成后保持服务运行）
+#   ./scripts/setup_wsl_4070s.sh                    # 完整流程：预检 -> 安装独立 venv -> 下载权重 -> 离线拉起 -> 五项实测（完成后保持服务运行）
 #   ./scripts/setup_wsl_4070s.sh --check-only       # 仅做 GPU/显存/内存/端口安全预检，不安装不启动
 #   ./scripts/setup_wsl_4070s.sh --skip-install     # 跳过 sglang[all] 安装，直接检查权重并拉起验收
 #   ./scripts/setup_wsl_4070s.sh --skip-download    # 跳过权重下载（纯离线启动本地权重并验收）
-#   ./scripts/setup_wsl_4070s.sh --verify-only      # 对已运行的 :30001/:30000/:8095 直接执行四项实测
-#   ./scripts/setup_wsl_4070s.sh --stop-after-verify # 跑完四项实测后自动停止本脚本拉起的进程并退出
+#   ./scripts/setup_wsl_4070s.sh --verify-only      # 对已运行的 :30001/:30000/:8095 直接执行五项实测
+#   ./scripts/setup_wsl_4070s.sh --stop-after-verify # 跑完五项实测后自动停止本脚本拉起的进程并退出
 #   ./scripts/setup_wsl_4070s.sh --source modelscope # 指定下载源：auto（默认，魔搭优先）| modelscope | huggingface
 #   ./scripts/setup_wsl_4070s.sh --dry-run          # 仅打印路径与执行计划，不做实际安装、下载或启动
 # 常用环境变量：
@@ -28,6 +28,7 @@ BIND_HOST="${PENSIEVE_BIND_HOST:-0.0.0.0}"
 MAIN_PORT="${PENSIEVE_MAIN_PORT:-30000}"
 DECISION_PORT="${PENSIEVE_DECISION_PORT:-30001}"
 APP_PORT="${PENSIEVE_APP_PORT:-8095}"
+MAIN_MEM_FRACTION="${PENSIEVE_MAIN_MEM_FRACTION:-0.62}"
 AUTH_PASSWORD="${PENSIEVE_AUTH_PASSWORD:-pensieve-demo}"
 SGLANG_SPEC="${PENSIEVE_SGLANG_SPEC:-sglang[all]}"
 MODEL_SOURCE="${PENSIEVE_MODEL_SOURCE:-auto}"
@@ -234,8 +235,8 @@ preflight_check() {
   if (( VERIFY_ONLY == 0 && CHECK_ONLY == 0 )); then
     local port
     for port in "$DECISION_PORT" "$MAIN_PORT" "$APP_PORT"; do
-      if curl -fsS --max-time 1 "http://127.0.0.1:${port}/health" >/dev/null 2>&1 || \
-         curl -fsS --max-time 1 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+      if curl -fsS --noproxy '*' --max-time 1 "http://127.0.0.1:${port}/health" >/dev/null 2>&1 || \
+         curl -fsS --noproxy '*' --max-time 1 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
         echo "✗ 端口 :${port} 已有活跃服务监听；若服务已就绪可直接运行 --verify-only，或先手动停止旧服务。" >&2
         exit 1
       fi
@@ -493,6 +494,7 @@ launch_stack() {
   PENSIEVE_MAIN_PORT="$MAIN_PORT" \
   PENSIEVE_DECISION_PORT="$DECISION_PORT" \
   PENSIEVE_APP_PORT="$APP_PORT" \
+  PENSIEVE_MAIN_MEM_FRACTION="$MAIN_MEM_FRACTION" \
   PENSIEVE_SGLANG_PYTHON="$SGLANG_VENV/bin/python" \
   PENSIEVE_PYTHON="$APP_PYTHON" \
   PENSIEVE_DECISION_MODEL="$DECISION_DIR" \
@@ -515,9 +517,9 @@ launch_stack() {
       tail -n 60 "$LOG_DIR/wsl-4070s-launcher.log" >&2 || true
       exit 1
     fi
-    if curl -fsS --max-time 2 "http://127.0.0.1:${DECISION_PORT}/health" >/dev/null 2>&1 && \
-       curl -fsS --max-time 2 "http://127.0.0.1:${MAIN_PORT}/health" >/dev/null 2>&1 && \
-       curl -fsS --max-time 2 "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${DECISION_PORT}/health" >/dev/null 2>&1 && \
+       curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${MAIN_PORT}/health" >/dev/null 2>&1 && \
+       curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null 2>&1; then
       echo "✓ 三个端口全部就绪（耗时 ${elapsed}s）：:${DECISION_PORT} / :${MAIN_PORT} / :${APP_PORT}"
       return 0
     fi
@@ -533,12 +535,12 @@ launch_stack() {
   exit 1
 }
 
-# ———————————————————— 4. 四项真模型端到端验收 ————————————————————
+# ———————————————————— 4. 五项真模型端到端验收 ————————————————————
 run_verification() {
-  log_section "[步骤 4/4] 端到端真模型四项实测验证"
+  log_section "[步骤 4/4] 端到端真模型五项实测验证"
 
   # ---- 验收项 1：nvidia-smi 实际显存占用 ----
-  echo "--- [验证 1/4] nvidia-smi 双模型驻留显存占用 ---"
+  echo "--- [验证 1/5] nvidia-smi 双模型驻留显存占用 ---"
   if command -v nvidia-smi >/dev/null 2>&1; then
     local vram_line used_mib total_mib used_gb total_gb
     vram_line="$(nvidia-smi --query-gpu=name,memory.used,memory.total,memory.free,utilization.gpu --format=csv,noheader)"
@@ -560,7 +562,7 @@ run_verification() {
   fi
 
   echo ""
-  echo "--- [验证 2/4] POST :${DECISION_PORT}/v1/decisions 真实 4 题并行门控 ---"
+  echo "--- [验证 2/5] POST :${DECISION_PORT}/v1/decisions 真实 4 题并行门控 ---"
   "$APP_PYTHON" - "$DECISION_PORT" "$DECISION_REPO" <<'PY'
 import json, sys, time
 import httpx
@@ -616,7 +618,7 @@ payload = {
     ],
 }
 
-with httpx.Client(timeout=15.0) as client:
+with httpx.Client(timeout=15.0, trust_env=False) as client:
     # 预热一次消除首次 JIT 抖动
     t_warm0 = time.perf_counter()
     r0 = client.post(url, json=payload)
@@ -652,7 +654,7 @@ else:
 PY
 
   echo ""
-  echo "--- [验证 3/4] POST :${APP_PORT}/api/thinking/stream 端到端 SSE 流式实测 ---"
+  echo "--- [验证 3/5] POST :${APP_PORT}/api/thinking/stream 端到端 SSE 流式实测 ---"
   "$APP_PYTHON" - "$APP_PORT" "$AUTH_PASSWORD" <<'PY'
 import json, sys, time
 import httpx
@@ -668,7 +670,7 @@ body_text = (
 )
 
 events: list[tuple[str, dict]] = []
-with httpx.Client(timeout=60.0) as client:
+with httpx.Client(timeout=60.0, trust_env=False) as client:
     login = client.post(f"{base}/api/login", json={"password": password})
     login.raise_for_status()
 
@@ -761,7 +763,98 @@ else:
 PY
 
   echo ""
-  echo "--- [验证 4/4] Pensieve 桌面端「模型设置」(⌘, / Ctrl+,) 精确配置 ---"
+  echo "--- [验证 4/5] 离线「提交整理」提取闭环实测（/capture + /submit） ---"
+  "$APP_PYTHON" - "$APP_PORT" "$AUTH_PASSWORD" <<'PY'
+import json, sys, time, uuid
+import httpx
+
+port, password = sys.argv[1], sys.argv[2]
+base = f"http://127.0.0.1:{port}"
+diary_date = "2099-12-30"
+diary_text = (
+    "【开头】\n"
+    f"日期：{diary_date}\n"
+    "一句话：验证本地离线双模型提交整理闭环\n\n"
+    "【状态】\n"
+    "精力：专注\n"
+    "心情：平静\n\n"
+    "【内容】\n"
+    "今天在评估本地实时思考方案时，我对比了单模型直接跑思考图谱和拆成零输出门控加轻量流式出图两套方案。"
+    "最后选了拆成零输出门控加轻量流式出图，因为单模型停笔延迟太高。"
+)
+
+with httpx.Client(timeout=90.0, trust_env=False) as client:
+    client.post(f"{base}/api/login", json={"password": password}).raise_for_status()
+    ensured = client.post(f"{base}/api/diaries/ensure", json={"diary_date": diary_date})
+    ensured.raise_for_status()
+    diary = ensured.json()
+    diary_id = diary["id"]
+    draft_ver = (diary.get("draft") or {}).get("draft_version") or 0
+
+    t0 = time.perf_counter()
+    cap_resp = client.post(
+        f"{base}/api/diaries/{diary_id}/capture",
+        json={
+            "body": diary_text,
+            "capture_mode": "template",
+            "expected_version": draft_ver,
+            "idempotency_key": f"wsl-verify-cap-{uuid.uuid4().hex[:10]}",
+            "accepted_spans": [],
+        },
+    )
+    cap_resp.raise_for_status()
+    cap = cap_resp.json()
+    rev_id = cap["revision_id"]
+    next_ver = cap["draft_version"]
+
+    # 轮询原生判断拆解处理完成
+    insights = None
+    for _ in range(90):
+        ins_resp = client.get(f"{base}/api/diaries/{diary_id}/insights", params={"revision_id": rev_id})
+        ins_resp.raise_for_status()
+        insights = ins_resp.json()
+        state = insights["processing"]["state"]
+        if state in ("preview_ready", "terminal_failed", "retryable_failed", "stale"):
+            break
+        time.sleep(0.5)
+    cap_ms = (time.perf_counter() - t0) * 1000.0
+    if not insights or insights["processing"]["state"] != "preview_ready":
+        print(f"  ✗ capture 整理失败：{json.dumps(insights, ensure_ascii=False)}", file=sys.stderr)
+        sys.exit(1)
+    print(f"  ✓ /capture 拆解完成 ({cap_ms:.0f} ms): state={insights['processing']['state']} cases={len(insights.get('case_refs') or [])}")
+
+    # 验证 /submit 个人候选提取任务
+    t1 = time.perf_counter()
+    sub_resp = client.post(
+        f"{base}/api/diaries/{diary_id}/submit",
+        json={
+            "body": diary_text + "\n补充：晚上打算早点休息。",
+            "expected_version": next_ver,
+            "capture_mode": "template",
+            "accepted_spans": [],
+        },
+    )
+    sub_resp.raise_for_status()
+    sub = sub_resp.json()
+    job_id = sub["job_id"]
+    job = None
+    for _ in range(90):
+        jr = client.get(f"{base}/api/jobs/{job_id}")
+        jr.raise_for_status()
+        job = jr.json()
+        if job["status"] in ("succeeded", "failed", "cancelled", "stale"):
+            break
+        time.sleep(0.5)
+    sub_ms = (time.perf_counter() - t1) * 1000.0
+    if not job or job["status"] != "succeeded":
+        print(f"  ✗ /submit 提取失败：{json.dumps(job, ensure_ascii=False)}", file=sys.stderr)
+        sys.exit(1)
+    result = json.loads(job.get("result_json") or "{}")
+    print(f"  ✓ /submit 个人提取完成 ({sub_ms:.0f} ms): accepted={result.get('accepted')} rejected={result.get('rejected')}")
+PY
+
+  echo ""
+  echo "--- [验证 5/5] Pensieve 桌面端「模型设置」(⌘, / Ctrl+,) 精确配置 ---"
   local wsl_ip win_lan_ip tailscale_ip
   wsl_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   win_lan_ip=""
@@ -818,6 +911,7 @@ if (( DRY_RUN == 1 )); then
   PENSIEVE_MAIN_PORT="$MAIN_PORT" \
   PENSIEVE_DECISION_PORT="$DECISION_PORT" \
   PENSIEVE_APP_PORT="$APP_PORT" \
+  PENSIEVE_MAIN_MEM_FRACTION="$MAIN_MEM_FRACTION" \
   PENSIEVE_SGLANG_PYTHON="$SGLANG_VENV/bin/python" \
   PENSIEVE_DECISION_MODEL="$DECISION_DIR" \
   PENSIEVE_DECISION_SERVED_NAME="$DECISION_REPO" \
@@ -852,13 +946,13 @@ run_verification
 
 if (( STOP_AFTER_VERIFY == 1 )); then
   echo ""
-  echo "✓ 四项真模型验收完成（--stop-after-verify 模式即将清理本脚本拉起的进程）。"
+  echo "✓ 五项真模型验收完成（--stop-after-verify 模式即将清理本脚本拉起的进程）。"
   exit 0
 fi
 
 echo ""
 echo "============================================================"
-echo "✓ 全部四项验收完成，双 SGLang 与 Pensieve 服务保持运行中。"
+echo "✓ 全部五项验收完成，双 SGLang 与 Pensieve 服务保持运行中。"
 echo "  Web 写作入口 : http://127.0.0.1:${APP_PORT}/write (密码: ${AUTH_PASSWORD})"
 echo "  日志目录     : ${LOG_DIR}"
 echo "  按 Ctrl+C 一键安全停止全部服务。"

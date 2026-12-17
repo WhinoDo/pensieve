@@ -3,8 +3,9 @@ import json
 import uuid
 
 from ..agent_runtime import ModelCallError, complete
-from ..extract_personal import _llm_config, EXTRACT_TIMEOUT, MODEL_NOT_CONFIGURED_MESSAGE
+from ..extract_personal import _llm_config, MODEL_NOT_CONFIGURED_MESSAGE, resolve_extract_timeout
 from ..personal import now_iso
+from ..questions import extract_json_object
 from .compiler import RECIPE, Decomposition, Compilation, compile_cases
 
 PROMPT = '''从日记中提取本人面对的决策事件，只输出 JSON：{"episodes":[{"quote":"逐字事件引用","options":["逐字选项"],"observed":null,"observed_quote":null}]}。
@@ -34,7 +35,7 @@ def register_processing(worker, db):
             raw = db.get_revision(job['input_ref'])['raw_text']
         try:
             response = complete(dict(model=model, temperature=0, max_tokens=4096, messages=[
-                dict(role='system', content=PROMPT), dict(role='user', content=raw)]), base, key, kind='extract', timeout=EXTRACT_TIMEOUT)
+                dict(role='system', content=PROMPT), dict(role='user', content=raw)]), base, key, kind='extract', timeout=resolve_extract_timeout())
         except Exception:
             with db.transaction():
                 db._conn.execute("UPDATE model_calls SET status='unknown',finished_at=? WHERE id=?", (now_iso(), call_id))
@@ -54,7 +55,8 @@ def register_processing(worker, db):
         content = message.get('content')
         if not isinstance(content, str):
             raise ValueError('model_output_invalid')
-        return Decomposition.model_validate(json.loads(content)).model_dump(mode='json')
+        parsed = extract_json_object(content)
+        return Decomposition.model_validate(parsed).model_dump(mode='json')
 
     worker.register_stage('extract', extract, lambda v: Decomposition.model_validate(v).model_dump(mode='json'), recipe_version=RECIPE)
     worker.register_stage('validate', lambda job, previous: compile_cases(db, job, previous),

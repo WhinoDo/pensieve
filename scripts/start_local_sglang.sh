@@ -12,6 +12,8 @@
 #   PENSIEVE_DECISION_MODEL=...                      # 决策模型 ID 或本地目录路径
 #   PENSIEVE_MAIN_SERVED_NAME=...                    # 可选：主模型对外名称（传本地路径时建议设为 Qwen/Qwen3-4B-FP8）
 #   PENSIEVE_DECISION_SERVED_NAME=...                # 可选：决策模型对外名称（传本地路径时建议设为 Qwen/Qwen3-0.6B）
+#   SGLANG_TORCH_PROFILER_DIR=...                    # 可选：PyTorch Profiler 火焰图 Trace 输出目录（支持 /start_profile 抓包）
+#   PENSIEVE_SGLANG_ADMIN_API_KEY=...                # 可选：SGLang 1.0+ 管理接口密钥（启用 /start_profile 与 /update_weights_from_disk 必需）
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,7 +45,7 @@ while (( $# > 0 )); do
       shift
       ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -363,29 +365,78 @@ fi
 echo "  主机可用内存  : ${AVAIL_RAM_GB} GB"
 echo "  绑定地址      : $BIND_HOST"
 echo "  离线模式      : $PENSIEVE_OFFLINE (Mock=$MOCK_MODE)"
+if [[ -n "${SGLANG_TORCH_PROFILER_DIR:-}" ]]; then
+  export SGLANG_TORCH_PROFILER_DIR
+  echo "  Profiler 目录 : $SGLANG_TORCH_PROFILER_DIR"
+fi
+if [[ -n "${PENSIEVE_SGLANG_ADMIN_API_KEY:-}" ]]; then
+  echo "  管理接口密钥  : 已配置（支持 /start_profile 与 /update_weights_from_disk）"
+fi
 echo "  决策模型      : $DECISION_SERVED_NAME -> ${BIND_HOST}:$DECISION_PORT"
 echo "  主生成模型    : $MAIN_SERVED_NAME -> ${BIND_HOST}:$MAIN_PORT"
 echo "  Pensieve 服务 : http://${BIND_HOST}:$APP_PORT"
 echo "============================================================"
+
+# 按当前 SGLang 版本提前探测支持的管理与可观测性参数，保证 --dry-run 与实际启动命令完全一致
+if [[ "$MOCK_MODE" != "1" ]]; then
+  _sglang_help="$("$SGLANG_PYTHON" -m sglang.launch_server --help 2>&1 || true)"
+  if (( USE_QWEN3_COMPAT == 1 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
+    if printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs-decode'; then
+      DECISION_CMD+=(--cuda-graph-max-bs-decode 8)
+      MAIN_CMD+=(--cuda-graph-max-bs-decode 8)
+    elif printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs '; then
+      DECISION_CMD+=(--cuda-graph-max-bs 8)
+      MAIN_CMD+=(--cuda-graph-max-bs 8)
+    fi
+  fi
+  if printf '%s' "$_sglang_help" | grep -q -- '--enable-cache-report'; then
+    MAIN_CMD+=(--enable-cache-report)
+  fi
+  if [[ -n "${PENSIEVE_SGLANG_ADMIN_API_KEY:-}" ]]; then
+    if [[ -z "$_sglang_help" ]] || printf '%s' "$_sglang_help" | grep -q -- '--admin-api-key' || [[ "$DRY_RUN" == "1" ]]; then
+      DECISION_CMD+=(--admin-api-key "$PENSIEVE_SGLANG_ADMIN_API_KEY")
+      MAIN_CMD+=(--admin-api-key "$PENSIEVE_SGLANG_ADMIN_API_KEY")
+    fi
+  fi
+fi
+
+print_redacted_cmd() {
+  local redact_next=0
+  local arg
+  for arg in "$@"; do
+    if (( redact_next == 1 )); then
+      printf "<REDACTED> "
+      redact_next=0
+      continue
+    fi
+    printf "%q " "$arg"
+    if [[ "$arg" == "--admin-api-key" ]]; then
+      redact_next=1
+    fi
+  done
+}
 
 if [[ "$DRY_RUN" == "1" ]]; then
   if [[ "$MOCK_MODE" == "1" ]]; then
     echo "[DRY-RUN] Mock 模式：跳过 SGLang GPU 服务，仅启动 Pensieve（PENSIEVE_THINKING_MOCK=1）"
   else
     printf "[DRY-RUN] DECISION_CMD: "
-    printf "%q " "${DECISION_CMD[@]}"
+    print_redacted_cmd "${DECISION_CMD[@]}"
     echo ""
     printf "[DRY-RUN] MAIN_CMD:     "
-    printf "%q " "${MAIN_CMD[@]}"
+    print_redacted_cmd "${MAIN_CMD[@]}"
     echo ""
   fi
   printf "[DRY-RUN] APP_CMD:      "
-  printf "%q " "${APP_CMD[@]}"
+  print_redacted_cmd "${APP_CMD[@]}"
   echo ""
   exit 0
 fi
 
 mkdir -p "$LOG_DIR"
+if [[ -n "${SGLANG_TORCH_PROFILER_DIR:-}" ]]; then
+  mkdir -p "$SGLANG_TORCH_PROFILER_DIR"
+fi
 PIDS=()
 
 cleanup() {
@@ -416,7 +467,7 @@ wait_http() {
       fi
       return 1
     fi
-    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' --max-time 2 "$url" >/dev/null 2>&1; then
       echo "✓ ${name} 已就绪：${url}"
       return 0
     fi
@@ -437,18 +488,6 @@ if [[ "$MOCK_MODE" != "1" ]]; then
     exit 1
   fi
 
-  # 12GB/Qwen3 档位按当前 SGLang 版本自动限制 CUDA Graph 解码 batch 上限（兼容 1.0 的 --cuda-graph-max-bs-decode 与旧版 --cuda-graph-max-bs）
-  if (( USE_QWEN3_COMPAT == 1 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
-    _sglang_help="$("$SGLANG_PYTHON" -m sglang.launch_server --help 2>&1 || true)"
-    if printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs-decode'; then
-      DECISION_CMD+=(--cuda-graph-max-bs-decode 8)
-      MAIN_CMD+=(--cuda-graph-max-bs-decode 8)
-    elif printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs '; then
-      DECISION_CMD+=(--cuda-graph-max-bs 8)
-      MAIN_CMD+=(--cuda-graph-max-bs 8)
-    fi
-  fi
-
   echo "[1/3] 启动 SGLang 决策网关 (${BIND_HOST}:$DECISION_PORT)…"
   "${DECISION_CMD[@]}" >"$LOG_DIR/sglang-decision.log" 2>&1 &
   DECISION_PID="$!"
@@ -456,7 +495,7 @@ if [[ "$MOCK_MODE" != "1" ]]; then
   wait_http "决策网关 ${DECISION_SERVED_NAME}" "http://${PROBE_HOST}:${DECISION_PORT}/health" 180 "$DECISION_PID" "$LOG_DIR/sglang-decision.log"
 
   echo "  -> 执行 /v1/decisions 零输出健康自检…"
-  curl -fsS --max-time 5 -X POST "http://${PROBE_HOST}:${DECISION_PORT}/v1/decisions" \
+  curl -fsS --noproxy '*' --max-time 5 -X POST "http://${PROBE_HOST}:${DECISION_PORT}/v1/decisions" \
     -H "content-type: application/json" \
     -d "{\"model\":\"${DECISION_SERVED_NAME}\",\"input\":\"ping\",\"questions\":[{\"id\":\"ok\",\"type\":\"yes_no\",\"question\":\"ready?\"}]}" \
     >/dev/null && echo "  ✓ /v1/decisions 自检通过"
@@ -476,6 +515,9 @@ export PENSIEVE_LLM_MODEL="$MAIN_SERVED_NAME"
 export PENSIEVE_LLM_API_KEY="${PENSIEVE_LLM_API_KEY:-EMPTY}"
 export PENSIEVE_DECISION_BASE_URL="http://${PROBE_HOST}:${DECISION_PORT}"
 export PENSIEVE_DECISION_MODEL="$DECISION_SERVED_NAME"
+if [[ -d "$DECISION_MODEL" ]]; then
+  export PENSIEVE_DECISION_MODEL_PATH="$DECISION_MODEL"
+fi
 export PENSIEVE_FRONTEND_DIST="${PENSIEVE_FRONTEND_DIST:-$ROOT_DIR/frontend/dist}"
 export PENSIEVE_THINKING_MOCK="$MOCK_MODE"
 export PENSIEVE_AUTH_PASSWORD="${PENSIEVE_AUTH_PASSWORD:-pensieve-demo}"

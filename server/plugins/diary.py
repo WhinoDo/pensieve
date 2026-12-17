@@ -718,19 +718,25 @@ def extract_scenarios(
             "（除非日记补充了它们的新细节），请找日记里其余的决策点：\n"
             + listing
         )
-    payload = {
-        "model": model,
-        "temperature": 0.4,
-        "messages": [
-            {"role": "system", "content": "你只输出合法 JSON，不要解释。"},
-            {"role": "user", "content": f"{prompt_text}\n\n【日记原文】\n{content}"},
-        ],
-    }
-    response = httpx.post(
+    from ..agent_runtime import adapt_extract_payload, post_json_respecting_offline
+    from ..extract_personal import resolve_extract_timeout
+
+    payload = adapt_extract_payload(
+        {
+            "model": model,
+            "temperature": 0.4,
+            "messages": [
+                {"role": "system", "content": "你只输出合法 JSON，不要解释。"},
+                {"role": "user", "content": f"{prompt_text}\n\n【日记原文】\n{content}"},
+            ],
+        }
+    )
+    response = post_json_respecting_offline(
         base_url.rstrip("/") + "/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
-        timeout=EXTRACT_TIMEOUT,
+        json_body=payload,
+        timeout=resolve_extract_timeout(),
+        httpx_mod=httpx,
     )
     response.raise_for_status()
     body = response.json()
