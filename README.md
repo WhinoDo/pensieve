@@ -14,11 +14,12 @@ Pensieve 将日常自由写作、实时语义推演图谱、可回退的思考�
 ## 核心特性
 
 - **自由写作与节点发散实时思考图谱**：采用统一 IBIS 语义卡片流（`issue` / `fact` / `option` / `pro` / `con` / `ghost_question` / `source`），基于 `@xyflow/react` + `d3-hierarchy` 阻尼插值 + `Motion v12` 渲染；支持拖拽锚定坐标、子树折叠、跨分支引用边，以及选中任意节点触发「深挖细化 / 找反例边界 / 拆行动步骤 / 广域探索」局部发散。
+- **单主干三态自动分流（离线 SGLang / 混合 / 纯云端开箱即用）**：旗舰模式运行本地 SGLang 双模型（`:30001` 20ms 零输出门控 + `:30000` 主生成流 + `RadixAttention` 前缀复用）；日常可用「本地实时 + 按需云端深推」混合态；无独显设备填入单个 OpenAI / DeepSeek / Gemini / 智谱兼容 API Key 即可开箱体验（自动剥离 SGLang 专属字段、记忆 `json_schema` 能力、0ms 短路 `:30001` 并切换 `1.2s` 省流防抖）。
 - **原文 Unicode 切片证据强校验**：从正文提取的图谱节点、事实偏好候选与判断案例均严格校验 Unicode code point 半开区间切片（`raw.slice(start, end) === quote`），正文为唯一事实源，不暗中篡改用户输入。
 - **Checkpoint 分支回退与前缀缓存加速**：每次思考里程碑落库至 `thought_checkpoints`，支持时间轴悬停差异预览与一键无损回退分叉（旧分支平滑折叠归档）；Prompt 严格按父子 Checkpoint 路径顺序追加，精准命中 SGLang `RadixAttention` 前缀树缓存。
 - **零显存旁路本地知识检索与文献深挖**：在主思考流之外异步运行本地混合检索（SQLite 词法 + 可选 CPU INT8 ONNX `bge-small-zh-v1.5`，0 显存占用），静默呈现 `📎` 历史参考角标；支持为任意节点挂载本地 PDF / DOCX / XLSX / CSV / MD / TXT 文献并划词派生可溯源 `source` 节点。
-- **本人确认的个人判断数据集与小模型路由导出**：写作完成后经受限 Pi Agent 运行时提取事实、偏好、经历与判断候选，经本人答题确认与独立训练授权后入库，按确定性防泄漏分区快照导出 `personal-jsonl`、`fact-qa-jsonl`、`decision-v2` 及 AgentJev 路由训练包。
-- **本地优先 Electron 桌面端**：内置 React 前端、FastAPI + SQLite 后端与 Node Pi 运行时，支持 macOS / Windows 独立安装与离线写作；模型密钥经系统 `safeStorage` 加密存储，同时支持按需切换连接自托管服务器。
+- **可溯源个人判断数据集与 `0.6B` 认知网关微调闭环**：写作期间伴随采集画布操作与 IBIS 软倾向信号（`thinking_routing_cases`），写完后经受限 Pi Agent 提取事实与判断候选，经本人核对与独立训练授权后按确定性防泄漏分区合流导出 AgentJev 训练包，并支持内置零 `peft` 依赖 PyTorch LoRA 微调 `Qwen3-0.6B` 与 `:30001` 热重载。
+- **本地优先 Electron 桌面端**：内置 React 前端、FastAPI + SQLite 后端与 Node Pi 运行时，支持 macOS / Windows 独立安装与离线写作；模型设置内置三模式一键预设，凭据经系统 `safeStorage` 加密存储，同时支持按需切换连接自托管服务器。
 
 ---
 
@@ -31,8 +32,8 @@ flowchart LR
   end
 
   subgraph Core["本地服务底座 (FastAPI + SQLite :8095)"]
-    API["server/main.py + PensieveModule 插件<br/>thinking / writing / diary / review / inbox / export / sync"]
-    DB[("本地 SQLite<br/>schema v21 · backup v13")]
+    API["server/main.py + PensieveModule 插件<br/>thinking / routing_dataset / writing / diary / review / inbox / export / sync"]
+    DB[("本地 SQLite<br/>schema v22 · backup v14")]
     RAG["旁路离线检索 (0 显存)<br/>SQLite FTS/词法 + CPU ONNX bge-small-zh"]
     PI["Pi Agent 运行时<br/>agent-runtime (无外部工具执行权限)"]
     API --> DB
@@ -73,7 +74,17 @@ npm ci --prefix frontend
 npm run build --prefix frontend
 ```
 
-### 模式 A：无 GPU 快速体验（`--mock` 演示 或 任意 OpenAI 兼容 API）
+### 三种运行形态自动分流对照
+
+Pensieve 会根据 `PENSIEVE_LLM_BASE_URL`、`:30001` 决策端点配置与 `PENSIEVE_OFFLINE` 自动选择运行态，无需切换分支或修改代码：
+
+| 运行形态 | 适用设备与场景 | 门控与微调飞轮 | 停笔防抖与协议适配 |
+| :--- | :--- | :--- | :--- |
+| **`local_sglang`（旗舰推荐 / 离线默认）** | AMD W7900D 48GB / NVIDIA 12GB+ 显卡，断网隐私写作与黑客松离线评测 | `:30001` `/v1/decisions` 20ms 真概率门控 + `0.6B` 微调热重载 | `420ms / 1200ms` 极速出卡；保留 `XGrammar` 与 Qwen4/Qwen3 专属思考档位 |
+| **`hybrid`（日常主力推荐）** | 有本地显卡，希望日常 200ms 零账单写作 + 疑难节点按需调旗舰云模型 | 日常打字走本地 `:30001` 真门控并沉淀个人路由数据集 | 日常流 `420ms / 1200ms` 走本地；点选「广域深推」按需调 `PENSIEVE_DEEP_LLM_*` |
+| **`cloud_api`（无卡 30 秒开箱即用）** | 无独立显卡的 Mac / 轻薄本，仅填一个 OpenAI / DeepSeek / Gemini / 智谱 API Key | 0ms 短路跳过 `:30001`，直走本地启发式（仍保留本人 `gold` 软标签） | 自动放宽至 `1200ms / 2000ms` + 最小 4 字增量门槛；自动清洗 `top_k` 并记忆 `json_schema` 能力 |
+
+### 模式 A：无 GPU 快速体验（`--mock` 演示 或 纯云端 OpenAI 兼容 API）
 
 **1) 零显卡内置演示模式（推荐首次体验思考图谱与 Checkpoint 分支）：**
 
@@ -82,17 +93,20 @@ npm run build --prefix frontend
 # 打开 http://127.0.0.1:8095/write（默认演示密码 pensieve-demo）
 ```
 
-**2) 对接任意 OpenAI 兼容 API：**
+**2) 纯云端 OpenAI 兼容 API 开箱即用（Mac / 轻薄本推荐）：**
 
 ```bash
 cp .env.example .env
-# 编辑 .env，设置 PENSIEVE_AUTH_PASSWORD 与 PENSIEVE_LLM_BASE_URL / MODEL / API_KEY
+# 编辑 .env：
+#   1. 设置 PENSIEVE_AUTH_PASSWORD 与公网 PENSIEVE_LLM_BASE_URL / MODEL / API_KEY
+#   2. 注释掉 PENSIEVE_DECISION_BASE_URL，并设置 PENSIEVE_OFFLINE=0
+# 系统会自动识别为 cloud_api 模式：剥离非标参数、缓存 json_schema 支持度、跳过 :30001 并切换 1.2s 省流防抖
 set -a && source .env && set +a
 .venv/bin/python -m server.main
-# 打开 http://127.0.0.1:8095/
+# 打开 http://127.0.0.1:8095/write
 ```
 
-### 模式 B：本地 SGLang 双模型离线一键启动
+### 模式 B：本地 SGLang 双模型离线一键启动（及可选混合深推）
 
 支持 AMD ROCm（如 W7900D 48GB）、NVIDIA CUDA 与 12GB 消费级显卡轻量档位，默认启用离线模式（`PENSIEVE_OFFLINE=1`）：
 
@@ -110,9 +124,11 @@ set -a && source .env && set +a
 .venv/bin/python tools/download_embedding_model.py
 ```
 
-> 环境变量完整说明见 [.env.example](.env.example)；Windows WSL2 + RTX 4070 Super (12GB) 一键部署参考 [scripts/setup_wsl_4070s.sh](scripts/setup_wsl_4070s.sh)。
+> 若希望开启 **本地实时 + 云端按需深推（`hybrid`）**，在非离线环境（`PENSIEVE_OFFLINE=0`）额外配置 `PENSIEVE_DEEP_LLM_BASE_URL / MODEL / API_KEY` 即可；断网或 `PENSIEVE_OFFLINE=1` 时自动平滑回退本地主模型，零报错。环境变量完整说明见 [.env.example](.env.example)；Windows WSL2 + RTX 4070 Super (12GB) 一键部署参考 [scripts/setup_wsl_4070s.sh](scripts/setup_wsl_4070s.sh)。
 
-### 模式 C：Electron 本地优先桌面客户端
+### 模式 C：Electron 本地优先桌面客户端（内置三模式一键预设）
+
+桌面端「模型设置」顶部内置 **本地 SGLang 双模型 / 本地实时 + 云端深推 / 纯云端 API 开箱即用** 三个快捷预设按钮，API 密钥经系统 `safeStorage` 加密存储，重启即自动切换运行态与停笔防抖策略：
 
 ```bash
 pip install -r clients/desktop/requirements-build.txt
@@ -178,9 +194,10 @@ npm run e2e --prefix frontend
 - [桌面客户端运行与打包指南](docs/clients.md)
 - [实时辅助思考图谱设计 Spec](docs/architecture/realtime-thinking-graph.md)
 - [自由节点发散与文献源深挖 Spec](docs/architecture/node-divergent-thinking-graph.md)
+- [个人路由数据集与 0.6B 认知网关微调闭环 Spec](docs/architecture/personal-routing-dataset-loop.md)
 - [通用自托管部署参考](deploy/README.md)
-- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
-- [Build on SGLang 2027 黑客松基线与 W7900D 离线评测指南](docs/hackathon/BUILD_ON_SGLANG_2027.md)
+- [贡献指南与分支维护规范](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
+- [Build on SGLang 2027 黑客松基线与 W7900D 离线评测指南](docs/hackathon/BUILD_ON_SGLANG_2027.md) · [三支线并行开发与 GitHub 维护计划](docs/hackathon/DEVELOPMENT_PLAN.md)
 
 ---
 

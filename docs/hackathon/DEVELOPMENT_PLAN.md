@@ -44,8 +44,12 @@ flowchart LR
 - [x] **完成 Spec S2（前端画布伴随采样与校准抽屉）**：
   - 接入轮盘删废卡（3s 正文保留校验 + 30s 新建/改卡/重生成自动自抵消 → `should_update=false`）、轮盘深挖/反例挑战（→ `complexity` + `thinking_move`）、`📎` 旁路浮层引入/关系胶囊切换/忽略（→ `need_rag` + `rel` + `tag`）、检查点回退对比与 IBIS 多方案 4 档软倾向滑块；
   - 在整理面板接入「按网关纠偏幅度降序置顶」、弱模型来源标识与删废卡默认不参与一键全选二选一（「确实不用出卡」vs「只是模型写差了」），以及「一键批量审核 + 独立**训练授权**」开关。
-- [ ] **启动每日真实使用攒数（`12.23 – 01.10` 持续进行）**：
-  - 每日使用桌面端进行真实技术方案推演与日常复盘，开赛前积累 **`200+` 条**经本人确认与训练授权的三题型软标签样本（覆盖至少 `15+` 个独立日记来源组）。
+- [x] **完成双轨开源云端 API 自适配与自适应防抖（`c9806ce`）**：
+  - 在 [thinking_graph.py](../../server/thinking_graph.py) 实现 `classify_llm_dialect`（本地 `qwen4_sglang`/`qwen3_sglang` 零变化，公网 `openai_cloud` 自动剔除 `top_k`、`presence_penalty=1.5` 与非标 `"off"/"xhigh"`）、进程级 `json_schema` 能力记忆（1 RTT）、三级 400/422 降级、纯云端 0ms 短路 `:30001` 与单端口断连 30s 冷却；
+  - 扩展 `/api/thinking/capabilities` 下发 `runtime_mode / gate_mode / primary_is_local / recommended_debounce_ms`（`PENSIEVE_OFFLINE=1` 物理锁死 `local_sglang`），前端 [debounce.ts](../../frontend/src/features/thinking/debounce.ts) 在纯云端态自动放宽至 `1200ms / 2000ms` 并节流 `< 4` 字碎包，桌面端提供三模式一键预设并净化残留环境变量；
+  - 在 [routing_dataset.py](../../server/routing_dataset.py) 对 `gate_prediction.fallback=True` 样本回归默认纠偏分 `0.50`，保障无独显 Mac 日常采集的真人 `gold` 软标签也可无污染合流进入 `0.6B` 微调闭环。
+- [ ] **启动每日真实使用攒数（`12.17 – 01.10` 持续进行）**：
+  - 每日使用桌面端进行真实技术方案推演与日常复盘（主力 `4070S` 用混合态，便携 Mac 用纯云端态），开赛前积累 **`200+` 条**经本人确认与训练授权的三题型软标签样本（覆盖至少 `15+` 个独立日记来源组；`12.24` 达 `60+`，`01.02` 达 `140+` 进 Colab 专场 3C）。
 
 ---
 
@@ -107,3 +111,81 @@ flowchart LR
 | **L3** | Mock 双引擎 E2E 与桌面安装包冒烟 | 本地 Mac (`0 CU`) | `npm run build --prefix frontend`、`npm run e2e --prefix frontend`、`node clients/desktop/test/smoke.cjs` |
 | **L4** | 真 SGLang 双端口离线联调与抓包 | WSL2 4070S (`0 CU`) | `./scripts/setup_wsl_4070s.sh --skip-download --verify-only`（`PENSIEVE_OFFLINE=1` 下 `:30001` 门控、`:30000` 流式 NDJSON、旁路检索、提取导出全通） |
 | **L5** | 大模型量化精度、吞吐火焰图与微调热重载 | Colab A100/G4 (`~130 CU`) → 赛场 W7900D | `sgl-eval` 1000 题精度不退化、`:30001` 首帧 `< 35ms`、微调后 `personal_dev_soft_ce` 下降且 `anchor_dev_soft_ce` 劣化 `<= +0.03`、热重载 `< 2s` |
+
+---
+
+## 4. 三条支线与 GitHub 仓库维护步骤（`2026.12.17 – 2027.01.16`）
+
+为同时兼顾**开源社区开箱即用**与 **Build on SGLang 2027 纯离线冲奖**，仓库采用 **「单长期主干 `main` + 短生命周期特性分支 + 赛期独占分支 `hackathon/sglang-2027`」** 策略，严禁拆分为长期平行的开源分支与比赛分支。
+
+### 4.1 Git 分支与版本标签拓扑
+
+```mermaid
+flowchart LR
+  V1["v0.1.0 (已发布历史基线)"] --> MAIN["main (唯一长期主干)"]
+  MAIN --> B_OSS["短分支 docs/oss-* 或 fix/* (12.18-12.29)"]
+  B_OSS --> MAIN
+  MAIN --> B_EXP["短分支 exp/sglang-* (12.24-01.08)"]
+  B_EXP --> V2["赛前公开封版 Tag: v0.2.0 (01.10)"]
+  V2 --> HACK["赛期独占分支 hackathon/sglang-2027 (01.11-01.15)"]
+  HACK --> V3["赛后合回 main 并发布 v0.3.0 (01.16)"]
+```
+
+- **Tag 不可变纪律**：已发布的 `v0.1.0` 永不移动或覆盖；赛前 `01.10` 打新公开基线 Tag **`v0.2.0`**，确保赛期 `git diff v0.2.0..HEAD` 清晰呈现 `01.11 – 01.15` 全部 W7900D 增量成果。
+
+### 4.2 三条支线职责、冻结节点与越界红线
+
+| 支线 | 周期与精力配比 | GitHub 分支约定 | 核心目标与验收里程碑 | 明确红线（禁止越界） |
+| :--- | :--- | :--- | :--- | :--- |
+| **支线 A：日常数据飞轮** | `12.17 – 01.10`（每日 15–20 分钟，`0 CU`） | **不改仓库代码**（数据仅留本机 SQLite，严禁入库） | 累计 `200+` 条本人确认且授权训练的三题型软标签样本（`12.24` 达 `60+`，`01.02` 达 `140+`） | 禁止将个人日记、`.db` 或导出训练包提交至 GitHub；不伪造个人样本 |
+| **支线 B：开源易用性收口** | `12.17 – 12.21` 收口；`12.30` 起**功能冻结**；`01.09 – 01.10` 封版 | `docs/oss-*`、`fix/*` 短分支 PR 合入 `main`，合并即删分支 | 完成真机双模冒烟（Mac 云 API + 4070S 零退化）、补全文档与 `v0.2.0` Release Notes | `12.30` 后不再新增云端特性，不逐家内卷各商业厂商私有协议参数 |
+| **支线 C：SGLang 性能冲奖** | `12.24 – 01.08` 演练定标；`01.11 – 01.15` 赛场冲刺 | 赛前用 `exp/sglang-*` 合入 `v0.2.0`；赛期独占 `hackathon/sglang-2027` | 完成 Colab 3A/3B/3C 定标，并在 W7900D 上交付 RDNA3 算子调优、火焰图去空泡与 90s 热重载进化舱 | 赛期 5 天不混入与 SGLang 无关的 UI/云 API 杂项改动；离线评测默认 `PENSIEVE_OFFLINE=1` |
+
+### 4.3 GitHub 仓库分阶段维护操作手册
+
+#### 步骤 1：日常同步与短分支合并（`12.17 – 01.08`）
+1. **推送前隐私与 L1–L3 必检**：
+   ```bash
+   git status -sb
+   git diff --stat origin/main..HEAD
+   # 确认零 .env / .local / *.db / 本机路径 / 密钥残留，且 L1–L3 门禁全绿后推送：
+   git push origin main
+   ```
+2. **开短分支开发并回合并**：
+   ```bash
+   # 例：支线 C 合入 Colab 通用去空泡补丁
+   git checkout main && git pull --ff-only origin main
+   git checkout -b exp/sglang-scheduler-bubble
+   # ...编码并通过 L1–L4 门禁，原子提交...
+   git push -u origin exp/sglang-scheduler-bubble
+   # 在 GitHub 发起 PR（或本地 fast-forward / squash 合入 main），合并后立即删除远端与本地短分支：
+   git checkout main && git pull --ff-only origin main
+   git branch -d exp/sglang-scheduler-bubble
+   git push origin --delete exp/sglang-scheduler-bubble
+   ```
+
+#### 步骤 2：赛前公开封版 `v0.2.0`（`01.09 – 01.10`）
+1. 在 `main` 上将 [CHANGELOG.md](../../CHANGELOG.md) 中的 `[Unreleased]` 定版为 `[0.2.0] - 2027-01-10`，并同步更新 [BUILD_ON_SGLANG_2027.md](BUILD_ON_SGLANG_2027.md) 第 1 节基线声明表与基线标签。
+2. 跑通全量 L1–L4 门禁并完成一次全仓隐私正则扫描。
+3. 打附注标签并推送，在 GitHub Releases 创建 `v0.2.0` 公开赛前基线发行版：
+   ```bash
+   git tag -a v0.2.0 -m "Pensieve v0.2.0 - Dual-Track OSS Release & Pre-Hackathon SGLang Baseline"
+   git push origin main --follow-tags
+   ```
+
+#### 步骤 3：赛期 5 天独占分支维护（`01.11 – 01.15`）
+1. 从 `v0.2.0` 切出赛期独占分支并推送到远端备份：
+   ```bash
+   git checkout -b hackathon/sglang-2027 v0.2.0
+   git push -u origin hackathon/sglang-2027
+   ```
+2. 每日结束前在 `hackathon/sglang-2027` 提交当日可复现原子 Commit，并将 SHA、改动摘要与实测指标写入 [BUILD_ON_SGLANG_2027.md](BUILD_ON_SGLANG_2027.md) 第 3 节对照表。
+3. 路演前在断网环境用评委视角自检完整赛期增量：
+   ```bash
+   git log v0.2.0..HEAD --oneline
+   git diff --stat v0.2.0..HEAD
+   ```
+
+#### 步骤 4：赛后回合并与开源迭代重启（`01.16+`）
+1. 赛后通过 PR 将 `hackathon/sglang-2027` 合回 `main`（保留清晰的赛期 Commit 历史，不做破坏性 rebase）。
+2. 更新 `CHANGELOG.md` 发布 `v0.3.0`，解除支线 B 冻结并恢复社区常规 `feat/*` / `fix/*` PR 接收节奏。

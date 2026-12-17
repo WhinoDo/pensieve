@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Dual-Track Cloud OpenAI-Compatible API Support & Adaptive Debounce**
+  - Automatic endpoint dialect routing (`qwen4_sglang` / `qwen3_sglang` / `openai_cloud`): local SGLang keeps Qwen4/Qwen3 parameters and XGrammar byte-identical, while public commercial APIs automatically strip non-standard `top_k`, `presence_penalty`, and `off`/`xhigh` effort flags.
+  - Process-level `json_schema` capability memory with 3-tier `400`/`422` fallback across both main graph streaming and node divergence (eliminating repeated 2-RTT penalties on providers without complex `oneOf` Schema support).
+  - Zero-latency `:30001` decision gate short-circuit in pure cloud API mode, 30s connect-failure cooldown for single-port local setups, and `PENSIEVE_OFFLINE=1` hard offline lock.
+  - Extended `GET /api/thinking/capabilities` with `runtime_mode` / `gate_mode` / `primary_is_local` / `recommended_debounce_ms`, widening frontend typing debounce to `1200ms / 2000ms` (with 4-char incremental throttling) on cloud primary endpoints while keeping `420ms / 1200ms` locally.
+  - Three CSP-safe quick mode presets (`Local SGLang Dual-Model`, `Hybrid`, `Cloud API Out-of-the-Box`) and explicit stale optional-endpoint env clearing in the Electron desktop client.
+- **Companion Routing Dataset Loop (Spec S1/S2) & `0.6B` Gateway Evolution Pod (Spec S3)**
+  - SQLite migration `22` (`thinking_routing_cases`) and backup format `v14` (preserving `v2`–`v13` restore compatibility), capturing human-verified soft-label preferences and merging with authorized `JudgmentCase` records into AgentJev training bundles.
+  - Built-in zero-`peft` PyTorch LoRA fine-tuning + `merge_and_unload` safetensors export (`tools/finetune_decision_gateway.py`), 240-case public synthetic anchor seed (`data/seed/gateway_anchor_cases.jsonl`), and `:30001` hot-reload orchestration (`server/gateway_tuning.py`).
+  - Hardened WSL2 12GB (`RTX 4070 Super`) offline extraction (`PENSIEVE_OFFLINE=1`), 40-turn replay benchmark (`tools/benchmark_thinking_sglang.py`), and PyTorch Profiler trace analyzer (`scripts/benchmark_sglang_profile.sh`).
+
 ## [0.1.0] - 2026-12-16
 
 Initial open-source release of **Pensieve** — a local-first real-time thinking graph and verifiable personal judgment dataset workstation, also serving as the pre-competition open-source baseline (`v0.1.0`) for the "Build on SGLang" Hackathon.

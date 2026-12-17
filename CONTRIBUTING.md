@@ -86,11 +86,21 @@ bash -n scripts/start_local_sglang.sh scripts/hackathon_start.sh
 PENSIEVE_GPU_BACKEND=rocm ./scripts/start_local_sglang.sh --dry-run
 ```
 
-## 4. Pull Request 提交流程
+## 4. 分支维护策略与 Pull Request 提交流程
+
+### 单主干与三支线协作约定
+
+Pensieve 保持 **`main` 为唯一长期稳定主干**，不维护长期分叉的开源/赛事平行分支，按以下约定推进三条并行支线（详见 [三支线并行开发与 GitHub 维护计划](docs/hackathon/DEVELOPMENT_PLAN.md)）：
+
+- **日常开源与功能支线**：从 `main` 切出短生命周期分支（`feat/*`、`fix/*`、`docs/oss-*`），验证通过合回 `main` 后立即删除旧分支。
+- **SGLang 性能演练支线**：赛前通用性能与压测脚本通过 `exp/sglang-*` 短分支合入 `main` 并在 `2027-01-10` 封版 `v0.2.0`；已发布 Tag（如 `v0.1.0`、`v0.2.0`）保持不可变。
+- **赛期独占分支与冻结窗口**：`2026-12-30` – `2027-01-15` 为开源新特性冻结期（仅合入阻断级 Bug 修复与 SGLang 离线优化）；`2027-01-11` – `01-15` 赛期增量在 `hackathon/sglang-2027` 独占推进，赛后统一合回 `main` 并发布 `v0.3.0`。
+
+### Pull Request 提交清单
 
 1. Fork 本仓库并从 `main` 创建语义化特性或修复分支（如 `feat/thinking-radial-layout`、`fix/backup-restore-check`）。
 2. 保持提交聚焦、原子化，提交信息清晰说明改动内容与原因。
-3. 严禁提交 `.env`、API 密钥、个人日记、SQLite 数据库文件（`*.db` / `*.sqlite*`）、构建产物或测试日志。
+3. 严禁提交 `.env`、`/.local/`、API 密钥、个人日记、SQLite 数据库文件（`*.db` / `*.sqlite*`）、个人导出训练包、构建产物或测试日志。
 4. 在 PR 描述中按 `.github/PULL_REQUEST_TEMPLATE.md` 填写改动动机、验证命令与结果、兼容性及风险说明。
 
 ## 5. 许可证
