@@ -437,3 +437,122 @@ def test_diverge_stream_namespaces_colliding_ids_and_blocks_cross_branch_sequent
         {"op": "upsert_edge", "id": "e_rogue", "from": "n_fri", "to": "d_1", "relation": "顺序"},
     )
     assert [e["from"] for e in rejected["edges"] if e["to"] == "d_1"] == ["n_thu"]
+
+
+def test_diverge_normalizes_add_node_alias_enforces_token_budget_and_reports_zero_ops(tmp_path):
+    """回归验证：外部模型忽略 oneOf schema 输出 add_node / 围栏 JSON 时可正常出卡，确保 max_tokens>=2048，且 0 卡时推送明确错误。"""
+    import httpx
+    from server.thinking_graph import ThinkingStreamClient
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def cloud_add_node_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        content = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "focus_angle": "验证反例边界",
+                    "ops": [
+                        {
+                            "op": "add_node",
+                            "id": "d_a1",
+                            "parent_id": "n_opt",
+                            "kind": "con",
+                            "label": "弱网断连无本地回退",
+                            "note": "高铁弱网环境下纯云端接口将直接中断。",
+                        },
+                        {
+                            "op": "create_node",
+                            "id": "d_a2",
+                            "parent_id": "n_opt",
+                            "kind": "fact",
+                            "label": "隐私正文需明确脱敏边界",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n```"
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    stream_client = ThinkingStreamClient(
+        base_url="http://127.0.0.1:4000/v1",
+        model="auto/deepseek-chat",
+        api_key="sk-test",
+        transport=httpx.MockTransport(cloud_add_node_handler),
+    )
+    client = _make_client(
+        tmp_path,
+        engine=ThinkingEngineBundle(gate_client=MockThinkingEngine(step_delay_ms=0.0), stream_client=stream_client),
+    )
+    base_graph = {
+        "nodes": [
+            {"id": "n_root", "kind": "issue", "label": "主力推理模式选型", "parent_id": None},
+            {"id": "n_opt", "kind": "option", "label": "纯云端 DeepSeek Chat", "parent_id": "n_root"},
+        ],
+        "edges": [{"id": "e_root_opt", "from": "n_root", "to": "n_opt", "relation": ""}],
+    }
+    res = client.post(
+        "/api/thinking/diverge",
+        json={
+            "diary_id": "diary-cloud-diverge",
+            "target_node_id": "n_opt",
+            "current_graph": base_graph,
+            "mode": "challenge",
+            "seq": 1,
+        },
+    )
+    assert res.status_code == 200
+    events = _parse_sse(res.text)
+    ops = [p["op"] for name, p in events if name == "graph_op"]
+    assert len(ops) == 2
+    assert all(o["op"] == "upsert_node" and o["parent_id"] == "n_opt" for o in ops)
+    assert not any(name == "error" for name, _ in events)
+    assert captured_payloads[-1]["max_tokens"] >= 2048
+    assert "top_k" not in captured_payloads[-1]
+
+    # 2) 当模型返回无效/空 ops 导致 0 张有效卡片时，必须下发明确 error 事件而非静默结束
+    def empty_ops_handler(_request: httpx.Request) -> httpx.Response:
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': '{\"focus_angle\":\"空\",\"ops\":[]}'}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    empty_client = _make_client(
+        tmp_path / "empty",
+        engine=ThinkingEngineBundle(
+            gate_client=MockThinkingEngine(step_delay_ms=0.0),
+            stream_client=ThinkingStreamClient(
+                base_url="http://127.0.0.1:4000/v1",
+                model="auto/deepseek-chat",
+                api_key="sk-test",
+                transport=httpx.MockTransport(empty_ops_handler),
+            ),
+        ),
+    )
+    res_empty = empty_client.post(
+        "/api/thinking/diverge",
+        json={
+            "diary_id": "diary-cloud-diverge-empty",
+            "target_node_id": "n_opt",
+            "current_graph": base_graph,
+            "mode": "drill_down",
+            "seq": 2,
+        },
+    )
+    assert res_empty.status_code == 200
+    empty_events = _parse_sse(res_empty.text)
+    err_msgs = [p["message"] for name, p in empty_events if name == "error"]
+    assert len(err_msgs) == 1 and "未生成有效发散卡片" in err_msgs[0]
+    done_ev = next(p for name, p in empty_events if name == "done")
+    assert done_ev["ops_count"] == 0
+

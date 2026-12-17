@@ -986,6 +986,7 @@ function Editor({
         graph={thinking.graph}
         rawText={text}
         telemetry={thinking.telemetry}
+        capabilities={thinking.capabilities}
         pinnedPositions={thinking.pinnedPositions}
         onPinPosition={thinking.pinPosition}
         onUnlockPin={thinking.unlockPin}
