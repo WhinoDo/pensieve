@@ -2161,6 +2161,65 @@ class Database:
                 if job["input_ref"] in revisions and job["status"] in {"queued", "running"}:
                     self.finish_job(job["id"], "stale")
             self.invalidate_exports({it["id"] for it in affected})
+            # 思考图谱路由与方案偏好案例：日记来源撤回时一律标为 source_stale 并撤除训练授权；
+            # 若仅正文编辑生成新修订（preserve_unchanged=True），仅失效其正文证据已变更的案例。
+            routing_rows = (
+                self._conn.execute(
+                    "SELECT case_id, evidence_json FROM thinking_routing_cases WHERE diary_id=? AND status != 'source_stale'",
+                    (diary_id,),
+                ).fetchall()
+                if diary_id
+                else (
+                    self._conn.execute(
+                        "SELECT case_id, evidence_json FROM thinking_routing_cases WHERE revision_id=? AND status != 'source_stale'",
+                        (revision_id,),
+                    ).fetchall()
+                    if revision_id
+                    else []
+                )
+            )
+            if routing_rows:
+                latest_body: str | None = None
+                if preserve_unchanged and diary_id:
+                    diary_row = self._conn.execute(
+                        "SELECT latest_revision_id, content, withdrawn FROM diaries WHERE id=?",
+                        (diary_id,),
+                    ).fetchone()
+                    if diary_row is not None and not diary_row["withdrawn"]:
+                        if diary_row["latest_revision_id"]:
+                            rev_row = self.get_revision(diary_row["latest_revision_id"])
+                            latest_body = rev_row["raw_text"] if rev_row else str(diary_row["content"] or "")
+                        else:
+                            latest_body = str(diary_row["content"] or "")
+                now_ts = _now()
+                for rrow in routing_rows:
+                    survives = False
+                    if preserve_unchanged and latest_body is not None:
+                        try:
+                            ev_list = json.loads(rrow["evidence_json"] or "[]")
+                        except (TypeError, ValueError):
+                            ev_list = []
+                        body_quotes = [
+                            str(ev["quote"])
+                            for ev in ev_list
+                            if isinstance(ev, dict)
+                            and ev.get("source_type") in (None, "diary_body")
+                            and isinstance(ev.get("quote"), str)
+                            and ev["quote"]
+                        ]
+                        survives = all(quote in latest_body for quote in body_quotes)
+                    if not survives:
+                        self._conn.execute(
+                            """
+                            UPDATE thinking_routing_cases
+                            SET status = 'source_stale',
+                                training_authorized = 0,
+                                case_version = case_version + 1,
+                                updated_at = ?
+                            WHERE case_id = ?
+                            """,
+                            (now_ts, rrow["case_id"]),
+                        )
         return count
 
     from .backup import TABLES as BACKUP_TABLES
@@ -2465,6 +2524,7 @@ class Database:
             # 待删除的旧正文当成新详情再发布一次（T14 生产接线缺口）。
             self._conn.execute("DELETE FROM source_segments WHERE diary_id=?", (diary_id,))
             self._conn.execute("DELETE FROM diary_states WHERE diary_id=?", (diary_id,))
+            self._conn.execute("DELETE FROM thinking_routing_cases WHERE diary_id=?", (diary_id,))
             if content_only:
                 self._conn.execute("UPDATE diaries SET content='', withdrawn=1 WHERE id=?", (diary_id,))
                 self._conn.execute("UPDATE diary_revisions SET raw_text='' WHERE diary_id=?", (diary_id,))

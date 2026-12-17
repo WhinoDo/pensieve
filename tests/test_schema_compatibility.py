@@ -31,7 +31,7 @@ def test_unsupported_schema_is_rejected_without_writes(tmp_path, versions, entry
 def test_supported_database_reopens_without_migration(tmp_path):
     path = tmp_path / 'current.db'
     db = Database(path)
-    assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
     db.close()
     db = Database(path)
     assert db.migrations_applied == []
@@ -80,9 +80,9 @@ def test_case_dependency_index_upgrade_preserves_rows_and_rolls_back_failure(tmp
             assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_dependency_case_version'").fetchone()
     upgraded = Database(path)
     try:
-        assert upgraded.migrations_applied == [12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+        assert upgraded.migrations_applied == [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
         after = upgraded.full_backup()
-        assert after['version'] == 13
+        assert after['version'] == 14
         for table in backup_module.V7_TABLES:
             assert after[table] == before[table], table
         assert all(after[table] == [] for table in backup_module.INBOX_TABLES)
@@ -137,7 +137,7 @@ def test_receipt_seq_floor_migration_preserves_rows_index_and_backup(tmp_path, m
 
     db = Database(path)
     try:
-        assert db.migrations_applied == [13, 14, 15, 16, 17, 18, 19, 20, 21]
+        assert db.migrations_applied == [13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
         rows = db._conn.execute(
             "SELECT op_id, committed_seq FROM sync_operation_receipts ORDER BY op_id"
         ).fetchall()
@@ -168,7 +168,7 @@ def test_receipt_seq_floor_migration_preserves_rows_index_and_backup(tmp_path, m
             "SELECT committed_seq FROM sync_operation_receipts WHERE op_id='op-m13-five'"
         ).fetchone()[0] == 5
         backup = db.full_backup()
-        assert backup["version"] == 13
+        assert backup["version"] == 14
     finally:
         db.close()
 

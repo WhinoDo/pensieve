@@ -1,13 +1,20 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { RAG_RELATION_LABELS, type RagHintItem } from './types';
+import {
+  RAG_RELATION_LABELS,
+  RAG_RELATION_ORDER,
+  type RagHintItem,
+  type RagRelation,
+} from './types';
 
 export interface SidecarReferenceBadgeProps {
+  nodeId: string;
   hints: RagHintItem[];
   pinnedRefIds: ReadonlySet<string>;
-  onDismiss: (refId: string) => void;
-  onPin: (hint: RagHintItem) => Promise<void>;
+  pinnedRelations?: ReadonlyMap<string, RagRelation>;
+  onDismiss: (hint: RagHintItem) => void;
+  onPin: (hint: RagHintItem, relation?: RagRelation) => Promise<void>;
   reducedMotion?: boolean;
 }
 
@@ -17,17 +24,21 @@ const SOURCE_LABELS: Record<string, string> = {
   inbox_document: '收集资料',
 };
 
-const POPOVER_WIDTH = 272;
+const POPOVER_WIDTH = 286;
 
 /**
- * 卡片右上角 📎 旁路历史参考徽标与中性对照浮层（Spec §4.2 Scene #6）：
+ * 卡片右上角 📎 旁路历史参考徽标与中性对照浮层（Spec §4.2 Scene #6 + Spec S2）：
  * - 通过 Portal 挂载到顶层视口并按锚点自动防裁切定位，绝不被下方 ReactFlow 卡片遮挡；
  * - 悬停或点击展开，移开自动收起，零干扰心流；
- * - 明确区分「忽略」与「引入当前思考」，未点引入前永不进入主模型上下文。
+ * - 点击「引入当前思考」后，关系标签升级为 3 枚微型胶囊（相似经验 / 观点演进 / 曾放弃尝试），
+ *   带 Motion layoutId 滑块（遵循 prefers-reduced-motion），顺手切选即可捕获高权重纠偏样本；
+ * - 明确区分「忽略」（生成困难负样本）与「引入当前思考」，未点引入前永不进入主模型上下文。
  */
 export function SidecarReferencePopover({
+  nodeId,
   hints,
   pinnedRefIds,
+  pinnedRelations,
   onDismiss,
   onPin,
   reducedMotion = false,
@@ -38,6 +49,8 @@ export function SidecarReferencePopover({
   const [hoverOpen, setHoverOpen] = useState(false);
   const [clickLockedOpen, setClickLockedOpen] = useState(false);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [localRelations, setLocalRelations] = useState<Record<string, RagRelation>>({});
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
 
   const open = hoverOpen || clickLockedOpen;
@@ -53,9 +66,9 @@ export function SidecarReferencePopover({
     );
     const spaceBelow = vh - rect.bottom;
     const top =
-      spaceBelow >= 220
+      spaceBelow >= 250
         ? rect.bottom + 6
-        : Math.max(12, rect.top - 220);
+        : Math.max(12, rect.top - 250);
     setCoords({ top, left });
   }, []);
 
@@ -135,7 +148,7 @@ export function SidecarReferencePopover({
                     ? { opacity: 0 }
                     : { opacity: 0, y: -4, scale: 0.96 }
                 }
-                transition={{ duration: 0.16, ease: 'easeOut' }}
+                transition={{ duration: reducedMotion ? 0.08 : 0.16, ease: 'easeOut' }}
                 onMouseEnter={() => {
                   cancelPendingClose();
                   setHoverOpen(true);
@@ -165,11 +178,17 @@ export function SidecarReferencePopover({
                   {hints.map((hint) => {
                     const isPinned = pinnedRefIds.has(hint.ref_id);
                     const isBusy = pinningId === hint.ref_id;
+                    const activeRelation: RagRelation =
+                      localRelations[hint.ref_id] ??
+                      pinnedRelations?.get(hint.ref_id) ??
+                      hint.relation;
+                    const relationOverridden = isPinned && activeRelation !== hint.relation;
+
                     return (
                       <li key={hint.ref_id} className="tg-rag-item">
                         <div className="tg-rag-item-tags">
-                          <span className={`tg-rag-rel tg-rag-rel--${hint.relation}`}>
-                            {RAG_RELATION_LABELS[hint.relation]}
+                          <span className={`tg-rag-rel tg-rag-rel--${activeRelation}`}>
+                            {RAG_RELATION_LABELS[activeRelation]}
                           </span>
                           <span className="tg-rag-src">
                             {SOURCE_LABELS[hint.source_type] ?? '本地记录'}
@@ -177,11 +196,71 @@ export function SidecarReferencePopover({
                         </div>
                         <div className="tg-rag-title">{hint.title}</div>
                         <p className="tg-rag-snippet">{hint.snippet}</p>
+
+                        {isPinned ? (
+                          <div className="tg-rag-rel-switcher" role="group" aria-label="修正历史参考关系类型">
+                            <span className="tg-rag-rel-switcher-label">
+                              {relationOverridden
+                                ? `已纠偏（原判：${RAG_RELATION_LABELS[hint.relation]}）`
+                                : '关系判断（可一键切换纠偏）'}
+                            </span>
+                            <div className="tg-rag-rel-pills">
+                              {RAG_RELATION_ORDER.map((relKey) => {
+                                const selected = activeRelation === relKey;
+                                const busyKey = `${hint.ref_id}:${relKey}`;
+                                return (
+                                  <button
+                                    key={relKey}
+                                    type="button"
+                                    className={`tg-rag-rel-pill${selected ? ' is-active' : ''}`}
+                                    aria-pressed={selected}
+                                    disabled={switchingKey !== null}
+                                    onClick={() => {
+                                      if (selected) return;
+                                      setLocalRelations((prev) => ({ ...prev, [hint.ref_id]: relKey }));
+                                      setSwitchingKey(busyKey);
+                                      void onPin(hint, relKey)
+                                        .catch(() => {
+                                          setLocalRelations((prev) => {
+                                            const next = { ...prev };
+                                            delete next[hint.ref_id];
+                                            return next;
+                                          });
+                                        })
+                                        .finally(() => setSwitchingKey(null));
+                                    }}
+                                  >
+                                    {selected ? (
+                                      <motion.span
+                                        layoutId={
+                                          reducedMotion
+                                            ? undefined
+                                            : `tg-rag-rel-pill-${nodeId}-${hint.ref_id}`
+                                        }
+                                        className="tg-rag-rel-pill-bg"
+                                        transition={
+                                          reducedMotion
+                                            ? { duration: 0 }
+                                            : { type: 'spring', stiffness: 460, damping: 34 }
+                                        }
+                                        aria-hidden="true"
+                                      />
+                                    ) : null}
+                                    <span className="tg-rag-rel-pill-text">
+                                      {RAG_RELATION_LABELS[relKey]}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : null}
+
                         <div className="tg-rag-actions">
                           <button
                             type="button"
                             className="tg-rag-ignore"
-                            onClick={() => onDismiss(hint.ref_id)}
+                            onClick={() => onDismiss(hint)}
                           >
                             忽略
                           </button>
@@ -194,7 +273,7 @@ export function SidecarReferencePopover({
                               disabled={isBusy}
                               onClick={() => {
                                 setPinningId(hint.ref_id);
-                                void onPin(hint).finally(() => setPinningId(null));
+                                void onPin(hint, activeRelation).finally(() => setPinningId(null));
                               }}
                             >
                               {isBusy ? '引入中…' : '引入当前思考'}
@@ -231,7 +310,7 @@ export function SidecarReferencePopover({
         aria-expanded={open}
         initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
         animate={{ opacity: 1, scale: 1 }}
-        transition={{ duration: 0.18, ease: 'easeOut' }}
+        transition={{ duration: reducedMotion ? 0.08 : 0.18, ease: 'easeOut' }}
         onClick={(event) => {
           event.stopPropagation();
           updatePosition();

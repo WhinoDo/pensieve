@@ -252,6 +252,7 @@ export interface CheckpointMetrics {
   entry_mode?: EntryMode;
   tok_per_sec?: number;
   cache_hit?: boolean;
+  generator_model?: string | null;
 }
 
 export interface CheckpointRecord {
@@ -276,6 +277,302 @@ export interface DoneEventPayload {
   ops_count: number;
   ckpt_id?: string | null;
   tok_per_sec?: number;
+  generator_model?: string | null;
+}
+
+export type RoutingWorkflow = 'graph_choice' | 'thinking_gate' | 'sidecar_rag';
+
+export type RoutingSignalKind =
+  | 'ibis_option_weighing'
+  | 'wheel_diverge_escalation'
+  | 'wheel_noise_prune'
+  | 'sidecar_pin'
+  | 'sidecar_dismiss';
+
+export type RoutingCaseStatus =
+  | 'draft'
+  | 'needs_review'
+  | 'approved'
+  | 'rejected'
+  | 'revoked'
+  | 'source_stale';
+
+export type PreferenceTier = 'close_call' | 'slight' | 'clear' | 'decisive';
+export type GeneratorTier = 'weak' | 'strong' | 'unknown';
+export type RoutingReviewMode = 'standard' | 'prune_disambiguate';
+export type PruneResolution = 'confirm_no_card' | 'bad_model_output';
+export type PruneRetractAction =
+  | 'manual_create'
+  | 'sibling_edit'
+  | 'regenerate'
+  | 'diverge'
+  | 'ibis_weighing';
+
+export interface RoutingQuestionChoice {
+  type: 'choice';
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+export interface RoutingQuestionScore {
+  type: 'score';
+  instructions: string;
+  criteria: string[];
+}
+
+export interface RoutingQuestionNoul {
+  type: 'noul';
+  instructions: string;
+  criteria?: null | Record<string, never> | never[];
+}
+
+export type RoutingQuestionSpec =
+  | RoutingQuestionChoice
+  | RoutingQuestionScore
+  | RoutingQuestionNoul;
+
+export interface RoutingGoldEntry {
+  answer: string | number | boolean;
+  probabilities: Record<string, number>;
+}
+
+export interface RoutingCaseItem {
+  case_id: string;
+  owner_id: string;
+  diary_id: string;
+  revision_id: string | null;
+  ckpt_id: string | null;
+  group_id: string;
+  dedup_key: string;
+  workflow: RoutingWorkflow;
+  signal_kind: RoutingSignalKind;
+  title: string;
+  source_node_ids: string[];
+  evidence: Array<Record<string, unknown>>;
+  state: Record<string, unknown>;
+  questions: Record<string, RoutingQuestionSpec>;
+  gold: Record<string, RoutingGoldEntry>;
+  gate_prediction: Record<string, unknown> | null;
+  generator_model: string | null;
+  generator_tier: GeneratorTier;
+  review_mode: RoutingReviewMode;
+  default_batch_selected: boolean;
+  retract_reason: string | null;
+  prune_resolution: PruneResolution | null;
+  context_meta: Record<string, unknown>;
+  disagreement_score: number;
+  status: RoutingCaseStatus;
+  training_authorized: boolean;
+  case_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoutingCaseSummary {
+  total: number;
+  group_count: number;
+  authorized_count: number;
+  authorized_group_count: number;
+  high_disagreement_count: number;
+  aligned_count: number;
+  noise_prune_pending_count: number;
+  weak_generator_count: number;
+  by_status: Record<string, number>;
+  by_workflow: Record<string, number>;
+  question_types: Record<string, number>;
+  authorized_question_types: Record<string, number>;
+}
+
+export interface RoutingCaseListResponse {
+  cases: RoutingCaseItem[];
+  summary: RoutingCaseSummary;
+}
+
+export interface IbisOptionCaptureInput {
+  option_id: string;
+  text: string;
+  node_id?: string | null;
+  pros_summary?: string[];
+  cons_summary?: string[];
+  pro_count?: number;
+  con_count?: number;
+  archived?: boolean;
+  kind?: CardKind;
+  origin?: NodeOrigin;
+  stage?: NodeStage;
+  personal_eligible?: boolean;
+}
+
+export type CaptureRoutingCasePayload =
+  | {
+      signal_kind: 'ibis_option_weighing';
+      diary_id: string;
+      issue_node_id: string;
+      selected_option_id: string;
+      graph?: ThinkingGraphState;
+      options?: IbisOptionCaptureInput[];
+      goal?: string | null;
+      constraints?: string[];
+      energy?: string | null;
+      confidence_tier?: PreferenceTier;
+      primary_prob?: number | null;
+      archived_option_ids?: string[];
+      raw_body?: string | null;
+      revision_id?: string | null;
+      ckpt_id?: string | null;
+      gate_prediction?: Record<string, unknown> | null;
+      evidence?: Array<Record<string, unknown>>;
+      generator_model?: string | null;
+      initial_status?: 'draft' | 'needs_review';
+    }
+  | {
+      signal_kind: 'wheel_noise_prune';
+      diary_id: string;
+      node: ThinkingNode;
+      raw_body: string;
+      body_retained?: boolean;
+      graph?: ThinkingGraphState;
+      graph_summary?: string | null;
+      issue_node_id?: string | null;
+      generator_model?: string | null;
+      revision_id?: string | null;
+      ckpt_id?: string | null;
+      gate_prediction?: Record<string, unknown> | null;
+      evidence?: Array<Record<string, unknown>>;
+      initial_status?: 'draft' | 'needs_review';
+    }
+  | {
+      signal_kind: 'wheel_diverge_escalation';
+      diary_id: string;
+      node: ThinkingNode;
+      diverge_mode:
+        | 'challenge'
+        | 'diverge_challenge'
+        | 'broad_explore'
+        | 'drill_down'
+        | 'diverge_drill'
+        | 'actionize'
+        | 'diverge_action';
+      raw_body?: string;
+      graph?: ThinkingGraphState;
+      graph_summary?: string | null;
+      gate_complexity?: number | null;
+      generator_model?: string | null;
+      revision_id?: string | null;
+      ckpt_id?: string | null;
+      gate_prediction?: Record<string, unknown> | null;
+      evidence?: Array<Record<string, unknown>>;
+      initial_status?: 'draft' | 'needs_review';
+    }
+  | {
+      signal_kind: 'sidecar_pin';
+      diary_id: string;
+      node_id?: string;
+      ref_id: string;
+      ref_title?: string;
+      ref_snippet?: string;
+      relation?: RagRelation;
+      predicted_relation?: RagRelation | null;
+      relation_overridden?: boolean;
+      query?: string;
+      raw_body?: string;
+      target_node?: ThinkingNode | null;
+      graph?: ThinkingGraphState;
+      graph_summary?: string | null;
+      revision_id?: string | null;
+      ckpt_id?: string | null;
+      gate_prediction?: Record<string, unknown> | null;
+      evidence?: Array<Record<string, unknown>>;
+      initial_status?: 'draft' | 'needs_review';
+    }
+  | {
+      signal_kind: 'sidecar_dismiss';
+      diary_id: string;
+      node_id?: string;
+      ref_id: string;
+      ref_title?: string;
+      ref_snippet?: string;
+      query?: string;
+      raw_body?: string;
+      target_node?: ThinkingNode | null;
+      revision_id?: string | null;
+      ckpt_id?: string | null;
+      gate_prediction?: Record<string, unknown> | null;
+      evidence?: Array<Record<string, unknown>>;
+      initial_status?: 'draft' | 'needs_review';
+    };
+
+export interface CaptureRoutingCaseResponse {
+  captured: boolean;
+  captured_count: number;
+  skipped_reason: string | null;
+  retracted_prune_ids: string[];
+  cases: RoutingCaseItem[];
+}
+
+export interface RetractNoisePrunePayload {
+  diary_id: string;
+  trigger_action?: PruneRetractAction;
+  quote?: string | null;
+  quote_hash?: string | null;
+  node_id?: string | null;
+  parent_node_id?: string | null;
+  issue_node_id?: string | null;
+  window_seconds?: number;
+  match_diary_window?: boolean;
+}
+
+export interface RetractNoisePruneResponse {
+  retracted: boolean;
+  retracted_count: number;
+  retracted_case_ids: string[];
+  cases: RoutingCaseItem[];
+}
+
+export interface PatchRoutingCasePayload {
+  expected_case_version: number;
+  selected_option_id?: string | null;
+  confidence_tier?: PreferenceTier | null;
+  primary_prob?: number | null;
+  archived_option_ids?: string[] | null;
+  selected_relation?: RagRelation | null;
+  gold?: Record<string, RoutingGoldEntry> | null;
+  action?: 'approve' | 'reject' | 'revoke' | null;
+  training_authorized?: boolean | null;
+  prune_resolution?: PruneResolution | null;
+}
+
+export interface BatchReviewRoutingCasesPayload {
+  case_ids: string[];
+  action: 'approve' | 'reject' | 'revoke';
+  training_authorized?: boolean;
+  expected_versions?: Record<string, number>;
+  include_noise_prune?: boolean;
+}
+
+export interface BatchReviewRoutingCasesResponse {
+  updated_count: number;
+  action: 'approve' | 'reject' | 'revoke';
+  training_authorized: boolean;
+  cases: RoutingCaseItem[];
+  summary: RoutingCaseSummary;
+}
+
+export interface ExportRoutingCasesPayload {
+  include_judgments?: boolean;
+  include_routing?: boolean;
+  diary_ids?: string[] | null;
+  workflows?: Array<'personal_choice' | 'graph_choice' | 'thinking_gate' | 'sidecar_rag'> | null;
+  response_format?: 'json' | 'zip' | 'jsonl';
+}
+
+export interface ExportRoutingCasesResponse {
+  cases_jsonl: string;
+  cases: Array<Record<string, string>>;
+  manifest: Record<string, unknown>;
+  case_count: number;
+  question_count: number;
+  group_count: number;
 }
 
 export type StreamPhase = 'idle' | 'pending' | 'gating' | 'streaming' | 'ready' | 'error';
@@ -377,6 +674,38 @@ export const RAG_RELATION_LABELS: Record<RagRelation, string> = {
   similar_case: '相似经验',
   view_shift: '观点演进',
   archived_attempt: '曾放弃尝试',
+};
+
+export const RAG_RELATION_ORDER: readonly RagRelation[] = [
+  'similar_case',
+  'view_shift',
+  'archived_attempt',
+];
+
+export const PREFERENCE_TIER_OPTIONS: ReadonlyArray<{
+  tier: PreferenceTier;
+  label: string;
+  shortProb: string;
+  hint: string;
+}> = [
+  { tier: 'close_call', label: '难分高下', shortProb: '≈54%', hint: '两个方案都合理，仅微弱倾向首选' },
+  { tier: 'slight', label: '略微倾向', shortProb: '70%', hint: '有倾向，但备选仍有明显吸引力' },
+  { tier: 'clear', label: '明确倾向', shortProb: '85%', hint: '权衡利弊后已有清晰主次（默认）' },
+  { tier: 'decisive', label: '果断拍板', shortProb: '95%', hint: '备选已被证伪或明确放弃' },
+];
+
+export const ROUTING_WORKFLOW_LABELS: Record<RoutingWorkflow, string> = {
+  graph_choice: '图谱方案权衡',
+  thinking_gate: '网关思考路由',
+  sidecar_rag: '旁路参考筛选',
+};
+
+export const ROUTING_SIGNAL_LABELS: Record<RoutingSignalKind, string> = {
+  ibis_option_weighing: 'IBIS 方案拍板',
+  wheel_diverge_escalation: '深挖升级纠偏',
+  wheel_noise_prune: '删废卡纠偏',
+  sidecar_pin: '引入历史参考',
+  sidecar_dismiss: '忽略无关参考',
 };
 
 export const EMPTY_GRAPH: ThinkingGraphState = { nodes: [], edges: [] };
@@ -697,4 +1026,102 @@ export function extractPinnedPositions(graph: ThinkingGraphState): PinnedPositio
     }
   }
   return result;
+}
+
+export interface GatewayReplayDiffItem {
+  item_id: string;
+  workflow: string | null;
+  question_id: string | null;
+  question_type: string | null;
+  gold_answer: string | null;
+  before_predicted: string | null;
+  before_prob: number | null;
+  after_predicted: string | null;
+  after_prob: number | null;
+  flipped: boolean;
+  aligned_after: boolean;
+}
+
+export interface GatewayTuningRunSummary {
+  run_id: string;
+  created_at: string;
+  status: string;
+  active_version: string;
+  duration_seconds: number;
+  backend: string;
+  device: string;
+  num_steps: number;
+  anchor_mix_ratio: number;
+  temperature_before: number;
+  temperature_after: number;
+  personal_dev_ce_before: number | null;
+  personal_dev_ce_after: number | null;
+  personal_dev_gain: number | null;
+  anchor_dev_ce_before: number | null;
+  anchor_dev_ce_after: number | null;
+  anchor_dev_drift: number | null;
+  quality_passed: boolean;
+  quality_reasons: string[];
+  probe_passed: boolean | null;
+  probe_latency_ms: number | null;
+  probe_reason: string | null;
+  overall_passed: boolean;
+  reloaded: boolean;
+  rollback_performed: boolean;
+  before_after_replay: GatewayReplayDiffItem[];
+}
+
+export interface GatewayTuningStatusResponse {
+  active_version: string;
+  decision_model: string;
+  decision_endpoint_configured: boolean;
+  anchor_seed_ready: boolean;
+  running: boolean;
+  can_train: boolean;
+  min_groups_required: number;
+  recommended_cases: number;
+  recommended_groups: number;
+  authorized_summary: {
+    total_cases: number;
+    total_questions: number;
+    group_count: number;
+    small_sample_mode: boolean;
+    sources: { judgment_cases?: number; routing_cases?: number };
+    workflows: Record<string, number>;
+    question_types: { choice: number; score: number; boolean: number };
+  };
+  hardware: {
+    profile: string;
+    device: string;
+    torch_available: boolean;
+    transformers_available: boolean;
+    strategy: string;
+    vram_free_gb: number | null;
+  };
+  latest_run: GatewayTuningRunSummary | null;
+  recent_runs: GatewayTuningRunSummary[];
+}
+
+export interface RunGatewayTuningPayload {
+  backend?: 'auto' | 'toy' | 'torch';
+  num_steps?: number;
+  anchor_mix_ratio?: number;
+  max_anchor_drift?: number;
+  hot_reload?: boolean;
+}
+
+export interface RunGatewayTuningResponse {
+  ok: boolean;
+  run: GatewayTuningRunSummary | null;
+  status: GatewayTuningStatusResponse;
+}
+
+export interface RollbackGatewayTuningResponse {
+  ok: boolean;
+  active_version: string;
+  reloaded_remote: boolean;
+  probe_passed: boolean | null;
+  probe_latency_ms: number | null;
+  reason: string;
+  status: GatewayTuningStatusResponse;
 }

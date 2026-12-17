@@ -4586,3 +4586,344 @@ button.tg-focus-btn-secondary:disabled,
   outline-offset: 2px;
 }
 
+/* —————————————— Spec S2：旁路参考关系胶囊、卡片已倾向徽标与 IBIS 4 档拍板条 —————————————— */
+
+.tg-rag-rel-switcher {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--tg-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tg-rag-rel-switcher-label {
+  font-size: 10px;
+  color: var(--tg-ink-tertiary);
+}
+
+.tg-rag-rel-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+}
+
+.tg-rag-rel-pill {
+  position: relative;
+  min-height: 24px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tg-ink-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-rag-rel-pill.is-active {
+  color: var(--accent-text, #564a97);
+  font-weight: 600;
+}
+
+.tg-rag-rel-pill:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.tg-rag-rel-pill-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  background: var(--accent-soft, #e9e7f3);
+  border: 1px solid rgba(93, 80, 165, 0.24);
+}
+
+.tg-rag-rel-pill-text {
+  position: relative;
+  z-index: 1;
+}
+
+.tg-weighed-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(13, 148, 136, 0.14);
+  color: var(--tg-option);
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tg-canvas-weigh-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  z-index: 21;
+  pointer-events: auto;
+  width: min(440px, calc(100% - 32px));
+}
+
+.tg-weigh-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-border, #dedfda);
+  background: var(--tg-surface, #ffffff);
+  color: var(--ink, #303432);
+  box-shadow: 0 12px 30px -16px rgba(24, 20, 56, 0.28);
+}
+
+[data-theme='dark'] .tg-weigh-strip {
+  background: #23262d;
+  border-color: rgba(168, 158, 245, 0.24);
+  box-shadow: 0 16px 38px -18px rgba(0, 0, 0, 0.65);
+}
+
+.tg-weigh-strip--compact {
+  padding: 8px 10px;
+  gap: 7px;
+}
+
+.tg-weigh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-weigh-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tg-weigh-badge {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(13, 148, 136, 0.12);
+  color: var(--ps-option, #0d9488);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.tg-weigh-issue-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-weigh-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tg-weigh-close:hover {
+  background: var(--accent-soft, #e9e7f3);
+  color: var(--ink);
+}
+
+.tg-weigh-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tg-weigh-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border, #dedfda);
+  background: var(--ps-surface-muted, #f7f8f6);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+[data-theme='dark'] .tg-weigh-option {
+  background: #1b1e24;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.tg-weigh-option.is-selected {
+  border-color: var(--ps-option, #0d9488);
+  background: rgba(13, 148, 136, 0.08);
+}
+
+.tg-weigh-option-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.tg-weigh-option-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.tg-weigh-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-weigh-option-pct {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tg-weigh-bar-track {
+  display: block;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(98, 105, 99, 0.16);
+  overflow: hidden;
+}
+
+.tg-weigh-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ps-option, #0d9488);
+  transition: width 160ms ease-out;
+}
+
+.tg-weigh-tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tg-weigh-tiers {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border, #dedfda);
+  background: var(--ps-surface-muted, #f7f8f6);
+  flex: 1 1 auto;
+}
+
+[data-theme='dark'] .tg-weigh-tiers {
+  background: #181b20;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.tg-weigh-tier-pill {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 24px;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tg-weigh-tier-pill.is-active {
+  color: var(--accent-text, #564a97);
+  font-weight: 600;
+}
+
+.tg-weigh-tier-pill-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  background: var(--accent-soft, #e9e7f3);
+  border: 1px solid rgba(93, 80, 165, 0.24);
+}
+
+.tg-weigh-tier-pill-text {
+  position: relative;
+  z-index: 1;
+}
+
+.tg-weigh-save-btn {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--ps-option, #0d9488);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tg-weigh-save-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.tg-weigh-feedback {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.tg-weigh-feedback--ok {
+  color: var(--ps-pro, #16a34a);
+}
+
+.tg-weigh-feedback--err {
+  color: var(--ps-danger, #dc2626);
+}
+
+@media (max-width: 760px) {
+  .thinking-stage:not(.thinking-stage--pod-minimized) .tg-canvas-weigh-dock {
+    position: static;
+    transform: none;
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-weigh-bar-fill,
+  .tg-weigh-option {
+    transition: none;
+  }
+}
+

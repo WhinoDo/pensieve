@@ -130,7 +130,7 @@ def test_v4_migration_restore(tmp_path, monkeypatch):
         assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]==4
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='judgment_answers'").fetchone()
     db=Database(path)
-    assert db.migrations_applied==list(range(5,22))
+    assert db.migrations_applied==list(range(5,23))
     db.restore_backup(backup)
     assert db.full_backup()['judgment_answers']==[]
     db.close()

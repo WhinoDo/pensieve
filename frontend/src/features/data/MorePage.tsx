@@ -5,6 +5,7 @@ import { apiURL } from '../../api/base';
 import { isObject } from '../../types/label';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
+import { RoutingDatasetPanel } from '../dataset/RoutingDatasetPanel';
 import { JsonlImport } from '../imports/JsonlImport';
 import { judgmentDraftKey, writingDraftKey } from '../writing/storageKeys';
 
@@ -306,6 +307,8 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
             </section>
 
             <JudgmentDataset />
+
+            <RoutingDatasetPanel />
 
             <JsonlImport onImported={() => void refresh()} />
           </motion.div>

@@ -1,12 +1,15 @@
 import './writing-scene.css';
 import { errorMessage } from '../../ui/errors';
 import { JudgmentAnimation } from './JudgmentAnimation';
-import { apiURL } from '../../api/base';
+import { apiURL, isApiAvailable } from '../../api/base';
 import { judgmentDraftKey } from './storageKeys';
 import { isObject } from '../../types/label';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { capture, insights, JudgmentBatchReadError, type Capture, type Captured, type Insights, type Judgment } from './api';
 import { collectJudgmentCases, isReconcileConflict, type BatchCollection, type BatchIdentity } from './judgmentBatch';
+import { fetchRoutingCases } from '../thinking/api';
+import type { RoutingCaseItem, RoutingCaseSummary } from '../thinking/types';
+import { RoutingCalibrationSection } from '../dataset/RoutingCalibrationSection';
 
 type Saved = { diary: string; request: Capture; receipt?: Captured };
 
@@ -83,23 +86,42 @@ function consumeConflictBudget(budget: { current: ConflictBudget }, generation: 
   budget.current.used += 1;
 }
 
-type PanelProps = { date: string; ready: boolean; prepare: () => Promise<{ diary: string; request: Capture }> };
+type PanelProps = {
+  date: string;
+  ready: boolean;
+  prepare: () => Promise<{ diary: string; request: Capture }>;
+  routingDiaryId?: string;
+  routingRefreshNonce?: number;
+  reducedMotion?: boolean;
+};
 
 /** The panel owns its date boundary even when its parent reuses the same component. */
 export function JudgmentPanel(props: PanelProps) {
   return <DateJudgmentPanel key={props.date} {...props} />;
 }
 
-function DateJudgmentPanel({ date, ready, prepare }: PanelProps) {
+function DateJudgmentPanel({
+  date,
+  ready,
+  prepare,
+  routingDiaryId,
+  routingRefreshNonce = 0,
+  reducedMotion = false,
+}: PanelProps) {
   const key = judgmentDraftKey(date);
   const [saved, setSaved] = useState<Saved | null>(() => readSaved(key));
   const [result, setResult] = useState<Insights | null>(null);
   const [cases, setCases] = useState<Judgment[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [drawerCollapsed, setDrawerCollapsed] = useState<boolean>(() => !readSaved(key));
   const [animateNext, setAnimateNext] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [routingCases, setRoutingCases] = useState<RoutingCaseItem[]>([]);
+  const [routingSummary, setRoutingSummary] = useState<RoutingCaseSummary | null>(null);
+  const [routingLoading, setRoutingLoading] = useState(false);
+  const [routingError, setRoutingError] = useState('');
+  const routingSeqRef = useRef(0);
   /** 批量读取进行中：加载期间不显示“没有事件”，也不显示部分案例。 */
   const [collecting, setCollecting] = useState(false);
   /** 读取失败需要用户手动刷新：不再回到 2.5 秒轮询回环。 */
@@ -332,21 +354,68 @@ function DateJudgmentPanel({ date, ready, prepare }: PanelProps) {
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [saved, refreshToken]);
-  const hasDrawerContent = Boolean(error || needsRefresh || (saved && !saved.receipt) || saved?.receipt);
+
+  const loadRoutingCases = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!routingDiaryId || !isApiAvailable()) return;
+      const seq = ++routingSeqRef.current;
+      setRoutingLoading(true);
+      setRoutingError('');
+      try {
+        const data = await fetchRoutingCases({ diaryId: routingDiaryId, limit: 120 }, signal);
+        if (signal?.aborted || seq !== routingSeqRef.current) return;
+        setRoutingCases(data.cases);
+        setRoutingSummary(data.summary);
+      } catch (cause: unknown) {
+        if (signal?.aborted || seq !== routingSeqRef.current) return;
+        setRoutingError(errorMessage(cause));
+      } finally {
+        if (!signal?.aborted && seq === routingSeqRef.current) {
+          setRoutingLoading(false);
+        }
+      }
+    },
+    [routingDiaryId],
+  );
+
+  useEffect(() => {
+    if (!routingDiaryId || !isApiAvailable()) {
+      setRoutingCases([]);
+      setRoutingSummary(null);
+      setRoutingError('');
+      return;
+    }
+    const controller = new AbortController();
+    void loadRoutingCases(controller.signal);
+    return () => controller.abort();
+  }, [routingDiaryId, routingRefreshNonce, loadRoutingCases]);
+
+  const pendingRoutingCount = routingCases.filter(
+    (c) => c.status === 'draft' || c.status === 'needs_review',
+  ).length;
+  const hasJudgmentContent = Boolean(error || needsRefresh || (saved && !saved.receipt) || saved?.receipt);
+  const hasRoutingContent = Boolean(routingDiaryId && (routingCases.length > 0 || routingError));
+  const hasDrawerContent = hasJudgmentContent || hasRoutingContent;
   const showDrawerBody = hasDrawerContent && !drawerCollapsed;
   const isRunning = Boolean(
     busy ||
     collecting ||
     (saved?.receipt && !error && !(TERMINAL_STATES as readonly string[]).includes(result?.processing.state ?? '')),
   );
+  const pillLabel =
+    pendingRoutingCount > 0
+      ? `认知校准 · ${pendingRoutingCount} 待核`
+      : routingCases.length > 0
+        ? `判断与校准 · ${routingCases.length}`
+        : '判断草稿';
   return <section className={`judgment-panel${showDrawerBody ? ' judgment-panel--expanded' : ' judgment-panel--pill'}`} aria-label="判断草稿" data-has-body={showDrawerBody ? 'true' : 'false'}>
     <div className="judgment-heading">
       {showDrawerBody ? (
-        <details><summary>从记录中整理判断</summary><p>可以自由写。只整理原文中的选项，先保留为待核对草稿。</p></details>
+        <details><summary>整理判断与认知校准</summary><p>可以自由写。原文方案判断与画布伴随采集的路由样本均先保留为待核对草稿，仅经本人确认且单独开启训练授权后才进入微调。</p></details>
       ) : (
-        <span className="judgment-pill-status" title="只整理原文中的选项，先保留为待核对草稿">
-          <i className={`judgment-pill-dot${isRunning ? ' is-running' : result?.processing.state === 'preview_ready' ? ' is-ready' : error ? ' is-error' : ''}`} aria-hidden="true" />
-          <span>判断草稿</span>
+        <span className="judgment-pill-status" title="包含原文判断整理与思考图谱认知网关校准草稿">
+          <i className={`judgment-pill-dot${isRunning ? ' is-running' : (result?.processing.state === 'preview_ready' || pendingRoutingCount > 0) ? ' is-ready' : error ? ' is-error' : ''}`} aria-hidden="true" />
+          <span>{pillLabel}</span>
         </span>
       )}
       <div className="judgment-heading-actions">
@@ -368,6 +437,29 @@ function DateJudgmentPanel({ date, ready, prepare }: PanelProps) {
     </div>
     {showDrawerBody && (
       <div className="judgment-drawer-body">
+        {hasRoutingContent ? (
+          <RoutingCalibrationSection
+            cases={routingCases}
+            summary={routingSummary}
+            loading={routingLoading}
+            error={routingError}
+            compact
+            reducedMotion={reducedMotion}
+            onRefresh={() => void loadRoutingCases()}
+            onCaseUpdated={(updated) => {
+              setRoutingCases((prev) =>
+                prev.map((c) => (c.case_id === updated.case_id ? updated : c)),
+              );
+              void loadRoutingCases();
+            }}
+            onBatchUpdated={(updatedList) => {
+              const byId = new Map(updatedList.map((u) => [u.case_id, u]));
+              setRoutingCases((prev) => prev.map((c) => byId.get(c.case_id) ?? c));
+              void loadRoutingCases();
+            }}
+          />
+        ) : null}
+        {hasRoutingContent && hasJudgmentContent ? <hr className="rc-drawer-divider" /> : null}
         {error && <p role="alert">{error}</p>}
         {needsRefresh && saved?.receipt && <button disabled={busy} onClick={refreshResults}>刷新结果</button>}
         {saved && !saved.receipt && <button disabled={busy} onClick={() => void submit(true)}>重试上次提交</button>}

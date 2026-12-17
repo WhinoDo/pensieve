@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useState } from 'react';
+import { detectRollbackOptionContrast } from './routingSampling';
 import { CARD_META, EFFORT_LABELS, type CheckpointRecord } from './types';
 
 export interface CheckpointTimelineProps {
@@ -143,6 +144,12 @@ export function CheckpointTimeline({
     const kept = new Set(inspectingCkpt.graph.nodes.map((n) => n.id));
     return headCkpt.graph.nodes.filter((n) => !kept.has(n.id)).length;
   }, [inspectingCkpt, headCkpt, stepsToArchive]);
+
+  // 检测被归档分支与目标回退点是否存在同议题下的不同个人备选方案（用于提示方案对比采样）
+  const rollbackOptionContrast = useMemo(
+    () => (stepsToArchive > 0 ? detectRollbackOptionContrast(inspectingCkpt, headCkpt) : null),
+    [stepsToArchive, inspectingCkpt, headCkpt],
+  );
 
   if (!checkpoints.length) return null;
 
@@ -337,6 +344,9 @@ export function CheckpointTimeline({
                   </strong>
                   <span>
                     将把后续 {stepsToArchive} 步折叠归档，回退后命中父节点前缀缓存继续分叉
+                    {rollbackOptionContrast
+                      ? ` · 填写放弃原因后，将自动暂存「${rollbackOptionContrast.issueLabel.slice(0, 14)}」的方案对比样本`
+                      : ''}
                   </span>
                 </>
               )}

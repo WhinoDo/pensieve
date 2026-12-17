@@ -491,6 +491,46 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             PRIMARY KEY(chunk_id, model_id)
         )""",
     ]),
+    # 迁移 22：思考图谱伴随采集的个人方案权衡与 0.6B 认知网关路由偏好表。
+    (22, "thinking routing cases for personal gateway dataset loop", [
+        """CREATE TABLE IF NOT EXISTS thinking_routing_cases (
+            case_id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL DEFAULT 'pensieve',
+            diary_id TEXT NOT NULL,
+            revision_id TEXT,
+            ckpt_id TEXT,
+            group_id TEXT NOT NULL,
+            dedup_key TEXT NOT NULL,
+            workflow TEXT NOT NULL CHECK(workflow IN ('graph_choice', 'thinking_gate', 'sidecar_rag')),
+            signal_kind TEXT NOT NULL CHECK(signal_kind IN (
+                'ibis_option_weighing',
+                'wheel_diverge_escalation',
+                'wheel_noise_prune',
+                'sidecar_pin',
+                'sidecar_dismiss'
+            )),
+            title TEXT NOT NULL,
+            source_node_ids_json TEXT NOT NULL DEFAULT '[]',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            state_json TEXT NOT NULL,
+            questions_json TEXT NOT NULL,
+            gold_json TEXT NOT NULL,
+            gate_prediction_json TEXT,
+            generator_model TEXT,
+            context_meta_json TEXT NOT NULL DEFAULT '{}',
+            disagreement_score REAL NOT NULL DEFAULT 0.5 CHECK(disagreement_score >= 0.0 AND disagreement_score <= 1.0),
+            status TEXT NOT NULL DEFAULT 'needs_review' CHECK(status IN (
+                'draft', 'needs_review', 'approved', 'rejected', 'revoked', 'source_stale'
+            )),
+            training_authorized INTEGER NOT NULL DEFAULT 0 CHECK(training_authorized IN (0, 1)),
+            case_version INTEGER NOT NULL DEFAULT 1 CHECK(case_version >= 1),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(owner_id, dedup_key)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_thinking_routing_diary ON thinking_routing_cases(diary_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_thinking_routing_export ON thinking_routing_cases(owner_id, status, training_authorized)",
+    ]),
 ]
 
 

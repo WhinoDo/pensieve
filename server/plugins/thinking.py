@@ -35,6 +35,7 @@ from ..thinking_graph import (
     ClauseContinuationCoalescer,
     GateDecision,
     MockThinkingEngine,
+    ReconcileDecisionResult,
     ThinkingCheckpointError,
     ThinkingCheckpointNotFound,
     ThinkingEngineBundle,
@@ -44,11 +45,13 @@ from ..thinking_graph import (
     build_node_divergence_messages,
     build_prefix_aligned_messages,
     collect_inherited_ref_doc_ids,
+    collect_reconcile_candidate_nodes,
     create_checkpoint,
     extract_active_sentence,
     extract_node_ancestor_path,
     get_ancestor_chain,
     is_incomplete_trailing_clause,
+    is_non_body_origin_node,
     list_checkpoints,
     normalize_graph_state,
     pin_reference_to_checkpoint,
@@ -122,6 +125,7 @@ class ThinkingStreamRequest(BaseModel):
     seq: int = Field(default=1, ge=1)
     auto_checkpoint: bool = True
     refresh_profile: bool = False
+    pruned_locally: bool = False
     mood: str | None = Field(default=None, max_length=40)
     energy: str | None = Field(default=None, max_length=40)
 
@@ -184,6 +188,9 @@ class RollbackResponse(BaseModel):
 class PinReferenceRequest(BaseModel):
     ckpt_id: str = Field(min_length=1, max_length=64)
     reference: PinnedReferenceItem
+    node_id: str | None = Field(default=None, max_length=64)
+    predicted_relation: Literal["similar_case", "view_shift", "archived_attempt"] | None = None
+    gate_prediction: dict[str, Any] | None = None
 
 
 class PinReferenceResponse(BaseModel):
@@ -269,6 +276,20 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _graph_structure_signature(graph: dict[str, Any]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """提取图谱节点集合与边集合签名，用于检测前端本地剪枝是否产生需持久化的实质变更。"""
+    state = normalize_graph_state(graph)
+    node_ids = tuple(sorted(str(n.get("id") or "") for n in state["nodes"] if n.get("id")))
+    edge_pairs = tuple(
+        sorted(
+            (str(e.get("from") or ""), str(e.get("to") or ""))
+            for e in state["edges"]
+            if e.get("from") and e.get("to")
+        )
+    )
+    return node_ids, edge_pairs
+
+
 @router.post("/api/thinking/stream")
 async def stream_thinking_graph(
     body: ThinkingStreamRequest,
@@ -300,14 +321,169 @@ async def stream_thinking_graph(
         deletion = analyze_body_deletion(effective_prev_body, body.body)
         has_initial_nodes = len(initial_graph["nodes"]) > 0
         force_deletion_reconcile = has_initial_nodes and deletion.is_significant
-
-        gate = await engine.gate_client.evaluate_turn(
-            body=sanitized_body,
-            prev_body=sanitized_prev_body,
-            graph_summary=graph_summary,
+        pure_deletion = force_deletion_reconcile and not deletion.added_text.strip()
+        reconcile_candidates = (
+            collect_reconcile_candidate_nodes(initial_graph, body.body)
+            if (has_initial_nodes and (deletion.is_significant or body.pruned_locally))
+            else []
         )
+        local_graph_changed = body.pruned_locally or (
+            bool(ancestor_chain)
+            and _graph_structure_signature(initial_graph)
+            != _graph_structure_signature(ancestor_chain[-1].get("graph") or {})
+        )
+
+        async def _save_pruned_checkpoint(
+            graph_to_save: dict[str, Any],
+            *,
+            gate_ms: float,
+            thinking_move: str = "weighing",
+            entry_mode: str = "reflection",
+            effort: str = "off",
+            tok_per_sec: float = 0.0,
+        ) -> dict[str, Any] | None:
+            if not body.auto_checkpoint or len(graph_to_save["nodes"]) == 0:
+                return None
+            if ancestor_chain and not body.refresh_profile:
+                profile_snap = str(ancestor_chain[0].get("profile_snapshot") or "").strip()
+            else:
+                profile_snap = await asyncio.to_thread(compile_personal_profile_block, db)
+            try:
+                return create_checkpoint(
+                    db,
+                    diary_id=body.diary_id,
+                    parent_ckpt_id=effective_parent_ckpt_id,
+                    diary_body_snapshot=body.body,
+                    graph=graph_to_save,
+                    metrics={
+                        "gate_ms": round(gate_ms, 1),
+                        "effort": effort,
+                        "thinking_move": thinking_move,
+                        "entry_mode": entry_mode,
+                        "tok_per_sec": round(tok_per_sec, 1),
+                        "cache_hit": bool(ancestor_chain),
+                    },
+                    profile_snapshot=profile_snap or None,
+                )
+            except (ThinkingCheckpointError, ThinkingCheckpointNotFound):
+                return None
+
+        # 快路径 A：纯删减且前端已剪净（剩余 body 卡片全部有有效原文证据）→ 0 模型推理，仅落轻量 Checkpoint 防刷新复活
+        if (pure_deletion or (body.pruned_locally and not deletion.added_text.strip())) and not reconcile_candidates:
+            fast_gate = GateDecision(
+                should_update=False,
+                thinking_move="weighing",
+                complexity=1,
+                label_mass=1.0,
+                need_rag=False,
+                profile=select_reasoning_profile(1, 1.0),
+                gate_ms=0.0,
+                fallback=False,
+                entry_mode="reflection",
+            )
+            yield _format_sse("gate", fast_gate.to_event_dict(seq=body.seq))
+            saved_fast_ckpt: dict[str, Any] | None = None
+            if local_graph_changed and len(initial_graph["nodes"]) > 0:
+                saved_fast_ckpt = await _save_pruned_checkpoint(initial_graph, gate_ms=0.0)
+                if saved_fast_ckpt is not None:
+                    yield _format_sse("checkpoint", {"seq": body.seq, "checkpoint": saved_fast_ckpt})
+            yield _format_sse(
+                "done",
+                {
+                    "seq": body.seq,
+                    "skipped": False,
+                    "ops_count": 0,
+                    "ckpt_id": saved_fast_ckpt["ckpt_id"] if saved_fast_ckpt else body.parent_ckpt_id,
+                    "tok_per_sec": 0.0,
+                },
+            )
+            return
+
+        # 快路径 B：纯删减且存在无 quote 归纳卡 / 失配卡 → 优先走 :30001 0.6B /v1/decisions 零输出逐卡判别（<30ms）
+        reconcile_fn = getattr(engine.gate_client, "reconcile_deletion_candidates", None)
+        if pure_deletion and reconcile_candidates and callable(reconcile_fn):
+            reconcile_res: ReconcileDecisionResult | None = await reconcile_fn(
+                body=sanitized_body,
+                deleted_text=deletion.deleted_text,
+                candidates=reconcile_candidates,
+            )
+            if reconcile_res is not None:
+                working_fast = normalize_graph_state(initial_graph)
+                valid_remove_ops: list[dict[str, Any]] = []
+                for rid in reconcile_res.remove_node_ids:
+                    target_node = next(
+                        (n for n in working_fast["nodes"] if str(n.get("id") or "") == rid),
+                        None,
+                    )
+                    if target_node is None or is_non_body_origin_node(target_node):
+                        continue
+                    op = {"op": "remove_node", "id": rid}
+                    working_fast = apply_graph_op(working_fast, op)
+                    valid_remove_ops.append(op)
+                fast_gate = GateDecision(
+                    should_update=bool(valid_remove_ops),
+                    thinking_move="weighing",
+                    complexity=1,
+                    label_mass=0.95,
+                    need_rag=False,
+                    profile=select_reasoning_profile(1, 0.95),
+                    gate_ms=reconcile_res.reconcile_ms,
+                    fallback=False,
+                    entry_mode="reflection",
+                )
+                yield _format_sse("gate", fast_gate.to_event_dict(seq=body.seq))
+                for op in valid_remove_ops:
+                    yield _format_sse(
+                        "graph_op",
+                        {"seq": body.seq, "op": op, "tok_per_sec": 0.0},
+                    )
+                saved_reconcile_ckpt: dict[str, Any] | None = None
+                if (valid_remove_ops or local_graph_changed) and len(working_fast["nodes"]) > 0:
+                    saved_reconcile_ckpt = await _save_pruned_checkpoint(
+                        working_fast,
+                        gate_ms=reconcile_res.reconcile_ms,
+                    )
+                    if saved_reconcile_ckpt is not None:
+                        yield _format_sse(
+                            "checkpoint",
+                            {"seq": body.seq, "checkpoint": saved_reconcile_ckpt},
+                        )
+                yield _format_sse(
+                    "done",
+                    {
+                        "seq": body.seq,
+                        "skipped": False,
+                        "ops_count": len(valid_remove_ops),
+                        "ckpt_id": saved_reconcile_ckpt["ckpt_id"]
+                        if saved_reconcile_ckpt
+                        else body.parent_ckpt_id,
+                        "tok_per_sec": 0.0,
+                    },
+                )
+                return
+
+        # 路径 C / D（删改并存、0.6B 逐卡判别降级回退、或常规增量）：并发执行门控（及可选的 0.6B 预清理）
+        pre_reconcile_result: ReconcileDecisionResult | None = None
+        if force_deletion_reconcile and not pure_deletion and reconcile_candidates and callable(reconcile_fn):
+            gate, pre_reconcile_result = await asyncio.gather(
+                engine.gate_client.evaluate_turn(
+                    body=sanitized_body,
+                    prev_body=sanitized_prev_body,
+                    graph_summary=graph_summary,
+                ),
+                reconcile_fn(
+                    body=sanitized_body,
+                    deleted_text=deletion.deleted_text,
+                    candidates=reconcile_candidates,
+                ),
+            )
+        else:
+            gate = await engine.gate_client.evaluate_turn(
+                body=sanitized_body,
+                prev_body=sanitized_prev_body,
+                graph_summary=graph_summary,
+            )
         if force_deletion_reconcile and not gate.should_update:
-            pure_deletion = not deletion.added_text.strip()
             gate = GateDecision(
                 should_update=True,
                 thinking_move=gate.thinking_move,
@@ -334,7 +510,26 @@ async def stream_thinking_graph(
             )
         yield _format_sse("gate", gate.to_event_dict(seq=body.seq))
         if not gate.should_update:
-            yield _format_sse("done", {"seq": body.seq, "skipped": True, "ops_count": 0})
+            saved_skip_ckpt: dict[str, Any] | None = None
+            if local_graph_changed and len(initial_graph["nodes"]) > 0:
+                saved_skip_ckpt = await _save_pruned_checkpoint(
+                    initial_graph,
+                    gate_ms=gate.gate_ms,
+                    thinking_move=gate.thinking_move,
+                    entry_mode=gate.entry_mode,
+                    effort=gate.profile.effort,
+                )
+                if saved_skip_ckpt is not None:
+                    yield _format_sse("checkpoint", {"seq": body.seq, "checkpoint": saved_skip_ckpt})
+            yield _format_sse(
+                "done",
+                {
+                    "seq": body.seq,
+                    "skipped": not local_graph_changed,
+                    "ops_count": 0,
+                    **({"ckpt_id": saved_skip_ckpt["ckpt_id"]} if saved_skip_ckpt else {}),
+                },
+            )
             return
 
         # 旁路历史 RAG 与主思考轨严格并发解耦：绝不写入主模型 Prompt，且异常绝不中断主轨
@@ -403,7 +598,6 @@ async def stream_thinking_graph(
 
         # 检索 kb_mode='context' 的段落级背景知识库（仅附在当轮 [LIVE_TURN] 尾部，不污染历史检查点前缀）
         kb_context_blocks: list[dict[str, Any]] = []
-        pure_deletion = force_deletion_reconcile and not deletion.added_text.strip()
         if not pure_deletion:
             kb_query = extract_active_sentence(body.body) or body.body[-320:]
             try:
@@ -437,12 +631,41 @@ async def stream_thinking_graph(
                 },
             )
 
+        working_graph = normalize_graph_state(initial_graph)
+        coalescer = ClauseContinuationCoalescer(body.body)
+        ops_count = 0
+        latest_tps = 0.0
+        sidecar_finished = sidecar_task is None
+        upserted_quotes: list[str] = []
+        upserted_parent_ids: set[str] = set()
+
+        # 删改并存（删 A 写 B）时，先毫秒级推 0.6B 判出的失效归纳卡 remove_node，再送入 :30000 增量生成新卡
+        if pre_reconcile_result is not None and pre_reconcile_result.remove_node_ids:
+            for rid in pre_reconcile_result.remove_node_ids:
+                target_node = next(
+                    (n for n in working_graph["nodes"] if str(n.get("id") or "") == rid),
+                    None,
+                )
+                if target_node is None or is_non_body_origin_node(target_node):
+                    continue
+                pre_op = {"op": "remove_node", "id": rid}
+                working_graph = apply_graph_op(working_graph, pre_op)
+                ops_count += 1
+                yield _format_sse(
+                    "graph_op",
+                    {
+                        "seq": body.seq,
+                        "op": pre_op,
+                        "tok_per_sec": 0.0,
+                    },
+                )
+
         # 构造 RadixAttention 前缀对齐的主模型 Prompt（前缀含会话固定个人画像，尾部含当轮客观知识库背景）
         effective_chain = [] if body.refresh_profile else ancestor_chain
         messages = build_prefix_aligned_messages(
             effective_chain,
             current_body=sanitized_body,
-            current_graph=initial_graph,
+            current_graph=working_graph,
             thinking_move=gate.thinking_move,
             entry_mode=gate.entry_mode,
             deleted_text=deletion.deleted_text if force_deletion_reconcile else "",
@@ -450,11 +673,15 @@ async def stream_thinking_graph(
             kb_context_blocks=kb_context_blocks,
             ambient_meta=ambient_meta or None,
         )
-        working_graph = normalize_graph_state(initial_graph)
-        coalescer = ClauseContinuationCoalescer(body.body)
-        ops_count = 0
-        latest_tps = 0.0
-        sidecar_finished = sidecar_task is None
+
+        from ..routing_dataset import retract_recent_noise_prune_cases, sanitize_generator_model
+
+        raw_stream_model = getattr(engine.stream_client, "model", None)
+        stream_generator_model = (
+            sanitize_generator_model(raw_stream_model)
+            if isinstance(raw_stream_model, str) and raw_stream_model.strip()
+            else ("mock" if isinstance(engine.stream_client, MockThinkingEngine) else None)
+        )
 
         def resolve_rag_target_node_id() -> str | None:
             """优先将旁路参考挂在本轮新增/更新的主题或实线节点上，避免多主题时错挂到旧树根。"""
@@ -482,14 +709,29 @@ async def stream_thinking_graph(
                 op = coalescer.process(raw_op, working_graph)
                 if op is None:
                     continue
+                if op.get("op") == "remove_node":
+                    # 后端硬守卫（Spec v2 不变量 #1）：正文删减对账绝不误删非正文来源卡片，且跳过重复/不存在节点
+                    target_id = str(op.get("id") or "")
+                    target_node = next(
+                        (n for n in working_graph["nodes"] if str(n.get("id") or "") == target_id),
+                        None,
+                    )
+                    if target_node is None or is_non_body_origin_node(target_node):
+                        continue
                 ops_count += 1
                 latest_tps = tok_per_sec
                 working_graph = apply_graph_op(working_graph, op)
                 if op.get("op") == "upsert_node" and op.get("id"):
                     op_id = str(op["id"])
                     op_kind = op.get("kind")
+                    if op.get("parent_id"):
+                        upserted_parent_ids.add(str(op["parent_id"]))
+                    ev_obj = op.get("evidence")
+                    if isinstance(ev_obj, dict) and isinstance(ev_obj.get("quote"), str) and ev_obj["quote"].strip():
+                        upserted_quotes.append(ev_obj["quote"].strip())
                     if op_kind == "issue":
                         turn_issue_node_id = op_id
+                        upserted_parent_ids.add(op_id)
                     elif op_kind != "ghost_question" and turn_solid_node_id is None:
                         turn_solid_node_id = op_id
                     if fallback_node_id is None:
@@ -534,7 +776,14 @@ async def stream_thinking_graph(
             force_deletion_reconcile=force_deletion_reconcile,
             has_existing_checkpoints=bool(ancestor_chain),
         )
-        if body.auto_checkpoint and checkpoint_eligible and ops_count > 0 and len(working_graph["nodes"]) > 0:
+        if (
+            body.auto_checkpoint
+            and len(working_graph["nodes"]) > 0
+            and (
+                (checkpoint_eligible and ops_count > 0)
+                or ((force_deletion_reconcile or body.pruned_locally) and local_graph_changed)
+            )
+        ):
             try:
                 stream_cache_hit = getattr(engine.stream_client, "last_cache_hit", None)
                 saved_ckpt = create_checkpoint(
@@ -550,6 +799,7 @@ async def stream_thinking_graph(
                         "entry_mode": gate.entry_mode,
                         "tok_per_sec": round(latest_tps, 1),
                         "cache_hit": bool(ancestor_chain) if stream_cache_hit is None else bool(stream_cache_hit),
+                        **({"generator_model": stream_generator_model} if stream_generator_model else {}),
                     },
                     profile_snapshot=session_profile_snapshot or None,
                 )
@@ -571,6 +821,26 @@ async def stream_thinking_graph(
             except asyncio.TimeoutError:
                 sidecar_task.cancel()
 
+        # 删废卡 30s 自抵消：若本轮重生成了对同原句/同议题的新卡片，自动撤销刚暂存的删废卡草稿
+        if ops_count > 0 and (upserted_quotes or upserted_parent_ids):
+            try:
+                for q_text in upserted_quotes[:6]:
+                    retract_recent_noise_prune_cases(
+                        db,
+                        diary_id=body.diary_id,
+                        trigger_action="regenerate",
+                        quote=q_text,
+                    )
+                for pid in list(upserted_parent_ids)[:6]:
+                    retract_recent_noise_prune_cases(
+                        db,
+                        diary_id=body.diary_id,
+                        trigger_action="regenerate",
+                        parent_node_id=pid,
+                    )
+            except Exception:
+                pass
+
         yield _format_sse(
             "done",
             {
@@ -579,6 +849,7 @@ async def stream_thinking_graph(
                 "ops_count": ops_count,
                 "ckpt_id": saved_ckpt["ckpt_id"] if saved_ckpt else body.parent_ckpt_id,
                 "tok_per_sec": round(latest_tps, 1),
+                **({"generator_model": stream_generator_model} if stream_generator_model else {}),
             },
         )
 
@@ -639,12 +910,28 @@ def rollback_thinking_checkpoint(
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
     try:
-        return rollback_to_checkpoint(
+        result = rollback_to_checkpoint(
             request.app.state.db,
             diary_id=body.diary_id,
             target_ckpt_id=body.target_ckpt_id,
             archive_note=body.archive_note,
         )
+        # 伴随采样：若填写了 archive_note 且归档/活跃分支在同议题下含不同已确认个人方案，暂存待审草案（零阻塞）
+        if body.archive_note and result.get("archived_ckpt_ids"):
+            try:
+                from ..routing_dataset import capture_rollback_option_weighing
+
+                capture_rollback_option_weighing(
+                    request.app.state.db,
+                    diary_id=body.diary_id,
+                    active_checkpoint=result["active_checkpoint"],
+                    archived_ckpt_ids=result["archived_ckpt_ids"],
+                    checkpoints=result["checkpoints"],
+                    archive_note=body.archive_note,
+                )
+            except Exception:
+                pass
+        return result
     except ThinkingCheckpointNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except ThinkingCheckpointError as exc:
@@ -658,11 +945,26 @@ def pin_thinking_reference(
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
     try:
+        ref_payload = body.reference.model_dump(exclude_none=True)
         updated = pin_reference_to_checkpoint(
             request.app.state.db,
             ckpt_id=body.ckpt_id,
-            reference=body.reference.model_dump(exclude_none=True),
+            reference=ref_payload,
         )
+        # 伴随采样：引入旁路参考时自动暂存 sidecar_rag (rel+tag) 与 thinking_gate (need_rag) 待审样本
+        try:
+            from ..routing_dataset import capture_sidecar_pin_from_checkpoint
+
+            capture_sidecar_pin_from_checkpoint(
+                request.app.state.db,
+                checkpoint=updated,
+                reference=ref_payload,
+                node_id=body.node_id,
+                predicted_relation=body.predicted_relation,
+                gate_prediction=body.gate_prediction,
+            )
+        except Exception:
+            pass
         return {"checkpoint": updated}
     except ThinkingCheckpointNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -1364,6 +1666,22 @@ async def diverge_thinking_node(
             except (ThinkingCheckpointError, ThinkingCheckpointNotFound):
                 pass
 
+        if ops_count > 0:
+            try:
+                from ..routing_dataset import retract_recent_noise_prune_cases
+
+                target_ev = target_node.get("evidence")
+                retract_recent_noise_prune_cases(
+                    db,
+                    diary_id=body.diary_id,
+                    trigger_action="diverge",
+                    node_id=body.target_node_id,
+                    parent_node_id=str(target_node.get("parent_id") or "") or None,
+                    quote=str(target_ev.get("quote")) if isinstance(target_ev, dict) and target_ev.get("quote") else None,
+                )
+            except Exception:
+                pass
+
         yield _format_sse(
             "done",
             {
@@ -1433,6 +1751,20 @@ def adopt_thinking_nodes(
             )
         except (ThinkingCheckpointError, ThinkingCheckpointNotFound):
             saved_ckpt = None
+
+    if adopted_ids:
+        try:
+            from ..routing_dataset import retract_recent_noise_prune_cases
+
+            retract_recent_noise_prune_cases(
+                db,
+                diary_id=body.diary_id,
+                trigger_action="manual_create",
+                parent_node_id=body.focus_node_id,
+                issue_node_id=body.focus_node_id,
+            )
+        except Exception:
+            pass
 
     return {
         "graph": working,

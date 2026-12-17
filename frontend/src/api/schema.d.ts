@@ -1677,6 +1677,186 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/routing-cases/capture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Capture Thinking Routing Case
+         * @description 接收画布微交互信号并按 ``dedup_key`` 幂等暂存待审样本（恒为 ``training_authorized = False``）。
+         */
+        post: operations["capture_thinking_routing_case_api_thinking_routing_cases_capture_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/routing-cases/retract-prune": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retract Thinking Noise Prune
+         * @description 30s 交互自抵消：删卡后短时间内手动建卡、改同级卡或重生成时自动撤销刚暂存的删废卡草稿。
+         */
+        post: operations["retract_thinking_noise_prune_api_thinking_routing_cases_retract_prune_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/routing-cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Thinking Routing Cases
+         * @description 按纠偏价值分降序查询待审/已审路由与图谱方案样本，附带三题型覆盖度统计。
+         */
+        get: operations["get_thinking_routing_cases_api_thinking_routing_cases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/routing-cases/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Thinking Routing Case
+         * @description 调整软倾向滑块、修正旁路关系标签或单条审核/训练授权（乐观锁校验）。
+         */
+        patch: operations["patch_thinking_routing_case_api_thinking_routing_cases__case_id__patch"];
+        trace?: never;
+    };
+    "/api/thinking/routing-cases/batch-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch Review Thinking Routing Cases
+         * @description 一键批量批准/驳回/撤销，并显式记录独立的训练授权开关（默认拦截删废卡防止一键误批）。
+         */
+        post: operations["batch_review_thinking_routing_cases_api_thinking_routing_cases_batch_review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/routing-cases/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export Thinking Routing Cases
+         * @description 双通道防泄漏合流导出：合并已授权原生 JudgmentCase 与 thinking_routing_cases。
+         */
+        post: operations["export_thinking_routing_cases_api_thinking_routing_cases_export_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/gateway-tuning/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Gateway Tuning Status
+         * @description 查询 0.6B 认知网关挂载版本、已授权三题型样本进度与最近微调门禁指标。
+         */
+        get: operations["read_gateway_tuning_status_api_thinking_gateway_tuning_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/gateway-tuning/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Gateway Tuning
+         * @description 执行 0.6B 认知网关 3:1 锚定混训、温度校准、双门禁验证与热重载。
+         */
+        post: operations["run_gateway_tuning_api_thinking_gateway_tuning_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/gateway-tuning/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback Gateway Tuning
+         * @description 一键原子回退 :30001 决策网关至初始通用基线模型并自检。
+         */
+        post: operations["rollback_gateway_tuning_api_thinking_gateway_tuning_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1843,6 +2023,45 @@ export interface components {
             /** Expected Entity Version */
             expected_entity_version?: number | null;
         };
+        /** BatchReviewRoutingCasesRequest */
+        BatchReviewRoutingCasesRequest: {
+            /** Case Ids */
+            case_ids: string[];
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "reject" | "revoke";
+            /**
+             * Training Authorized
+             * @default false
+             */
+            training_authorized: boolean;
+            /** Expected Versions */
+            expected_versions?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Include Noise Prune
+             * @default false
+             */
+            include_noise_prune: boolean;
+        };
+        /** BatchReviewRoutingCasesResponse */
+        BatchReviewRoutingCasesResponse: {
+            /** Updated Count */
+            updated_count: number;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "reject" | "revoke";
+            /** Training Authorized */
+            training_authorized: boolean;
+            /** Cases */
+            cases: components["schemas"]["RoutingCaseItem"][];
+            summary: components["schemas"]["RoutingCaseSummary"];
+        };
         /** CaptureProcessingStatusResponse */
         CaptureProcessingStatusResponse: {
             /**
@@ -1893,6 +2112,19 @@ export interface components {
              */
             save_state: "saved";
             processing: components["schemas"]["ProcessingResponse"];
+        };
+        /** CaptureRoutingCaseResponse */
+        CaptureRoutingCaseResponse: {
+            /** Captured */
+            captured: boolean;
+            /** Captured Count */
+            captured_count: number;
+            /** Skipped Reason */
+            skipped_reason?: string | null;
+            /** Retracted Prune Ids */
+            retracted_prune_ids?: string[];
+            /** Cases */
+            cases: components["schemas"]["RoutingCaseItem"][];
         };
         /** CasePreviewResponse */
         CasePreviewResponse: {
@@ -2283,6 +2515,48 @@ export interface components {
             manifest_ref: string | null;
             error: components["schemas"]["ContractError"] | null;
         };
+        /** ExportRoutingCasesRequest */
+        ExportRoutingCasesRequest: {
+            /**
+             * Include Judgments
+             * @default true
+             */
+            include_judgments: boolean;
+            /**
+             * Include Routing
+             * @default true
+             */
+            include_routing: boolean;
+            /** Diary Ids */
+            diary_ids?: string[] | null;
+            /** Workflows */
+            workflows?: ("personal_choice" | "graph_choice" | "thinking_gate" | "sidecar_rag")[] | null;
+            /**
+             * Response Format
+             * @default json
+             * @enum {string}
+             */
+            response_format: "json" | "zip" | "jsonl";
+        };
+        /** ExportRoutingCasesResponse */
+        ExportRoutingCasesResponse: {
+            /** Cases Jsonl */
+            cases_jsonl: string;
+            /** Cases */
+            cases: {
+                [key: string]: string;
+            }[];
+            /** Manifest */
+            manifest: {
+                [key: string]: unknown;
+            };
+            /** Case Count */
+            case_count: number;
+            /** Question Count */
+            question_count: number;
+            /** Group Count */
+            group_count: number;
+        };
         /**
          * ExtractBody
          * @description 拆解请求的版本围栏。
@@ -2318,6 +2592,124 @@ export interface components {
             content: string;
             /** Warnings */
             warnings: string[];
+        };
+        /** GatewayReplayDiffItem */
+        GatewayReplayDiffItem: {
+            /** Item Id */
+            item_id: string;
+            /** Workflow */
+            workflow?: string | null;
+            /** Question Id */
+            question_id?: string | null;
+            /** Question Type */
+            question_type?: string | null;
+            /** Gold Answer */
+            gold_answer?: string | null;
+            /** Before Predicted */
+            before_predicted?: string | null;
+            /** Before Prob */
+            before_prob?: number | null;
+            /** After Predicted */
+            after_predicted?: string | null;
+            /** After Prob */
+            after_prob?: number | null;
+            /**
+             * Flipped
+             * @default false
+             */
+            flipped: boolean;
+            /**
+             * Aligned After
+             * @default false
+             */
+            aligned_after: boolean;
+        };
+        /** GatewayTuningRunSummary */
+        GatewayTuningRunSummary: {
+            /** Run Id */
+            run_id: string;
+            /** Created At */
+            created_at: string;
+            /** Status */
+            status: string;
+            /** Active Version */
+            active_version: string;
+            /** Duration Seconds */
+            duration_seconds: number;
+            /** Backend */
+            backend: string;
+            /** Device */
+            device: string;
+            /** Num Steps */
+            num_steps: number;
+            /** Anchor Mix Ratio */
+            anchor_mix_ratio: number;
+            /** Temperature Before */
+            temperature_before: number;
+            /** Temperature After */
+            temperature_after: number;
+            /** Personal Dev Ce Before */
+            personal_dev_ce_before?: number | null;
+            /** Personal Dev Ce After */
+            personal_dev_ce_after?: number | null;
+            /** Personal Dev Gain */
+            personal_dev_gain?: number | null;
+            /** Anchor Dev Ce Before */
+            anchor_dev_ce_before?: number | null;
+            /** Anchor Dev Ce After */
+            anchor_dev_ce_after?: number | null;
+            /** Anchor Dev Drift */
+            anchor_dev_drift?: number | null;
+            /** Quality Passed */
+            quality_passed: boolean;
+            /** Quality Reasons */
+            quality_reasons?: string[];
+            /** Probe Passed */
+            probe_passed?: boolean | null;
+            /** Probe Latency Ms */
+            probe_latency_ms?: number | null;
+            /** Probe Reason */
+            probe_reason?: string | null;
+            /** Overall Passed */
+            overall_passed: boolean;
+            /** Reloaded */
+            reloaded: boolean;
+            /** Rollback Performed */
+            rollback_performed: boolean;
+            /** Before After Replay */
+            before_after_replay?: components["schemas"]["GatewayReplayDiffItem"][];
+        };
+        /** GatewayTuningStatusResponse */
+        GatewayTuningStatusResponse: {
+            /** Active Version */
+            active_version: string;
+            /** Decision Model */
+            decision_model: string;
+            /** Decision Endpoint Configured */
+            decision_endpoint_configured: boolean;
+            /** Anchor Seed Ready */
+            anchor_seed_ready: boolean;
+            /** Running */
+            running: boolean;
+            /** Can Train */
+            can_train: boolean;
+            /** Min Groups Required */
+            min_groups_required: number;
+            /** Recommended Cases */
+            recommended_cases: number;
+            /** Recommended Groups */
+            recommended_groups: number;
+            /** Authorized Summary */
+            authorized_summary: {
+                [key: string]: unknown;
+            };
+            /** Hardware */
+            hardware: {
+                [key: string]: unknown;
+            };
+            latest_run?: components["schemas"]["GatewayTuningRunSummary"] | null;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["GatewayTuningRunSummary"][];
         };
         /** GenerateBody */
         GenerateBody: {
@@ -2415,6 +2807,91 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** IbisOptionInput */
+        IbisOptionInput: {
+            /** Option Id */
+            option_id: string;
+            /** Text */
+            text: string;
+            /** Node Id */
+            node_id?: string | null;
+            /** Pros Summary */
+            pros_summary?: string[];
+            /** Cons Summary */
+            cons_summary?: string[];
+            /** Pro Count */
+            pro_count?: number | null;
+            /** Con Count */
+            con_count?: number | null;
+            /**
+             * Archived
+             * @default false
+             */
+            archived: boolean;
+            /** Kind */
+            kind?: string | null;
+            /** Origin */
+            origin?: string | null;
+            /** Stage */
+            stage?: string | null;
+            /** Personal Eligible */
+            personal_eligible?: boolean | null;
+        };
+        /** IbisOptionWeighingCapture */
+        IbisOptionWeighingCapture: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            signal_kind: "ibis_option_weighing";
+            /** Diary Id */
+            diary_id: string;
+            /** Issue Node Id */
+            issue_node_id: string;
+            /** Selected Option Id */
+            selected_option_id: string;
+            graph?: components["schemas"]["GraphStateModel"] | null;
+            /** Options */
+            options?: components["schemas"]["IbisOptionInput"][] | null;
+            /** Goal */
+            goal?: string | null;
+            /** Constraints */
+            constraints?: string[] | null;
+            /** Energy */
+            energy?: string | null;
+            /**
+             * Confidence Tier
+             * @default clear
+             * @enum {string}
+             */
+            confidence_tier: "close_call" | "slight" | "clear" | "decisive";
+            /** Primary Prob */
+            primary_prob?: number | null;
+            /** Archived Option Ids */
+            archived_option_ids?: string[];
+            /** Raw Body */
+            raw_body?: string | null;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Generator Model */
+            generator_model?: string | null;
+            /**
+             * Initial Status
+             * @default needs_review
+             * @enum {string}
+             */
+            initial_status: "draft" | "needs_review";
         };
         /** ImportApplyFullBody */
         ImportApplyFullBody: {
@@ -2728,6 +3205,31 @@ export interface components {
             calibration: components["schemas"]["PartitionCount"];
             test: components["schemas"]["PartitionCount"];
         };
+        /** PatchRoutingCaseRequest */
+        PatchRoutingCaseRequest: {
+            /** Expected Case Version */
+            expected_case_version: number;
+            /** Selected Option Id */
+            selected_option_id?: string | null;
+            /** Confidence Tier */
+            confidence_tier?: ("close_call" | "slight" | "clear" | "decisive") | null;
+            /** Primary Prob */
+            primary_prob?: number | null;
+            /** Archived Option Ids */
+            archived_option_ids?: string[] | null;
+            /** Selected Relation */
+            selected_relation?: ("similar_case" | "view_shift" | "archived_attempt") | null;
+            /** Gold */
+            gold?: {
+                [key: string]: unknown;
+            } | null;
+            /** Action */
+            action?: ("approve" | "reject" | "revoke") | null;
+            /** Training Authorized */
+            training_authorized?: boolean | null;
+            /** Prune Resolution */
+            prune_resolution?: ("confirm_no_card" | "bad_model_output") | null;
+        };
         /** PersonalProfileResponse */
         PersonalProfileResponse: {
             /** Owner Id */
@@ -2756,6 +3258,14 @@ export interface components {
             /** Ckpt Id */
             ckpt_id: string;
             reference: components["schemas"]["PinnedReferenceItem"];
+            /** Node Id */
+            node_id?: string | null;
+            /** Predicted Relation */
+            predicted_relation?: ("similar_case" | "view_shift" | "archived_attempt") | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** PinReferenceResponse */
         PinReferenceResponse: {
@@ -2902,6 +3412,48 @@ export interface components {
             /** Char Start */
             char_start: number;
         };
+        /** RetractNoisePruneRequest */
+        RetractNoisePruneRequest: {
+            /** Diary Id */
+            diary_id: string;
+            /**
+             * Trigger Action
+             * @default regenerate
+             * @enum {string}
+             */
+            trigger_action: "manual_create" | "sibling_edit" | "regenerate" | "diverge" | "ibis_weighing";
+            /** Quote */
+            quote?: string | null;
+            /** Quote Hash */
+            quote_hash?: string | null;
+            /** Node Id */
+            node_id?: string | null;
+            /** Parent Node Id */
+            parent_node_id?: string | null;
+            /** Issue Node Id */
+            issue_node_id?: string | null;
+            /**
+             * Window Seconds
+             * @default 30
+             */
+            window_seconds: number;
+            /**
+             * Match Diary Window
+             * @default false
+             */
+            match_diary_window: boolean;
+        };
+        /** RetractNoisePruneResponse */
+        RetractNoisePruneResponse: {
+            /** Retracted */
+            retracted: boolean;
+            /** Retracted Count */
+            retracted_count: number;
+            /** Retracted Case Ids */
+            retracted_case_ids: string[];
+            /** Cases */
+            cases: components["schemas"]["RoutingCaseItem"][];
+        };
         /** ReviewBody */
         ReviewBody: {
             /** Action */
@@ -2933,6 +3485,22 @@ export interface components {
             /** Expected Item Version */
             expected_item_version?: number | null;
         };
+        /** RollbackGatewayTuningResponse */
+        RollbackGatewayTuningResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Active Version */
+            active_version: string;
+            /** Reloaded Remote */
+            reloaded_remote: boolean;
+            /** Probe Passed */
+            probe_passed?: boolean | null;
+            /** Probe Latency Ms */
+            probe_latency_ms?: number | null;
+            /** Reason */
+            reason: string;
+            status: components["schemas"]["GatewayTuningStatusResponse"];
+        };
         /** RollbackRequest */
         RollbackRequest: {
             /** Diary Id */
@@ -2949,6 +3517,182 @@ export interface components {
             archived_ckpt_ids: string[];
             /** Checkpoints */
             checkpoints: components["schemas"]["CheckpointItem"][];
+        };
+        /** RoutingCaseItem */
+        RoutingCaseItem: {
+            /** Case Id */
+            case_id: string;
+            /** Owner Id */
+            owner_id: string;
+            /** Diary Id */
+            diary_id: string;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Group Id */
+            group_id: string;
+            /** Dedup Key */
+            dedup_key: string;
+            /**
+             * Workflow
+             * @enum {string}
+             */
+            workflow: "graph_choice" | "thinking_gate" | "sidecar_rag";
+            /**
+             * Signal Kind
+             * @enum {string}
+             */
+            signal_kind: "ibis_option_weighing" | "wheel_diverge_escalation" | "wheel_noise_prune" | "sidecar_pin" | "sidecar_dismiss";
+            /** Title */
+            title: string;
+            /** Source Node Ids */
+            source_node_ids: string[];
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            }[];
+            /** State */
+            state: {
+                [key: string]: unknown;
+            };
+            /** Questions */
+            questions: {
+                [key: string]: unknown;
+            };
+            /** Gold */
+            gold: {
+                [key: string]: unknown;
+            };
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Generator Model */
+            generator_model?: string | null;
+            /**
+             * Generator Tier
+             * @default unknown
+             * @enum {string}
+             */
+            generator_tier: "weak" | "strong" | "unknown";
+            /**
+             * Review Mode
+             * @default standard
+             * @enum {string}
+             */
+            review_mode: "standard" | "prune_disambiguate";
+            /**
+             * Default Batch Selected
+             * @default true
+             */
+            default_batch_selected: boolean;
+            /** Retract Reason */
+            retract_reason?: string | null;
+            /** Prune Resolution */
+            prune_resolution?: ("confirm_no_card" | "bad_model_output") | null;
+            /** Context Meta */
+            context_meta?: {
+                [key: string]: unknown;
+            };
+            /** Disagreement Score */
+            disagreement_score: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "draft" | "needs_review" | "approved" | "rejected" | "revoked" | "source_stale";
+            /** Training Authorized */
+            training_authorized: boolean;
+            /** Case Version */
+            case_version: number;
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** RoutingCaseListResponse */
+        RoutingCaseListResponse: {
+            /** Cases */
+            cases: components["schemas"]["RoutingCaseItem"][];
+            summary: components["schemas"]["RoutingCaseSummary"];
+        };
+        /** RoutingCaseSummary */
+        RoutingCaseSummary: {
+            /** Total */
+            total: number;
+            /** Group Count */
+            group_count: number;
+            /** Authorized Count */
+            authorized_count: number;
+            /** Authorized Group Count */
+            authorized_group_count: number;
+            /** High Disagreement Count */
+            high_disagreement_count: number;
+            /** Aligned Count */
+            aligned_count: number;
+            /**
+             * Noise Prune Pending Count
+             * @default 0
+             */
+            noise_prune_pending_count: number;
+            /**
+             * Weak Generator Count
+             * @default 0
+             */
+            weak_generator_count: number;
+            /** By Status */
+            by_status: {
+                [key: string]: number;
+            };
+            /** By Workflow */
+            by_workflow: {
+                [key: string]: number;
+            };
+            /** Question Types */
+            question_types: {
+                [key: string]: number;
+            };
+            /** Authorized Question Types */
+            authorized_question_types: {
+                [key: string]: number;
+            };
+        };
+        /** RunGatewayTuningRequest */
+        RunGatewayTuningRequest: {
+            /**
+             * Backend
+             * @default auto
+             * @enum {string}
+             */
+            backend: "auto" | "toy" | "torch";
+            /**
+             * Num Steps
+             * @default 60
+             */
+            num_steps: number;
+            /**
+             * Anchor Mix Ratio
+             * @default 3
+             */
+            anchor_mix_ratio: number;
+            /**
+             * Max Anchor Drift
+             * @default 0.03
+             */
+            max_anchor_drift: number;
+            /**
+             * Hot Reload
+             * @default true
+             */
+            hot_reload: boolean;
+        };
+        /** RunGatewayTuningResponse */
+        RunGatewayTuningResponse: {
+            /** Ok */
+            ok: boolean;
+            run?: components["schemas"]["GatewayTuningRunSummary"] | null;
+            status: components["schemas"]["GatewayTuningStatusResponse"];
         };
         /** SelectAnswer */
         SelectAnswer: {
@@ -2967,6 +3711,134 @@ export interface components {
             action: "select";
             /** Option Id */
             option_id: string;
+        };
+        /** SidecarDismissCapture */
+        SidecarDismissCapture: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            signal_kind: "sidecar_dismiss";
+            /** Diary Id */
+            diary_id: string;
+            /**
+             * Node Id
+             * @default canvas
+             */
+            node_id: string;
+            /** Ref Id */
+            ref_id: string;
+            /**
+             * Ref Title
+             * @default
+             */
+            ref_title: string;
+            /**
+             * Ref Snippet
+             * @default
+             */
+            ref_snippet: string;
+            /**
+             * Query
+             * @default
+             */
+            query: string;
+            /**
+             * Raw Body
+             * @default
+             */
+            raw_body: string;
+            target_node?: components["schemas"]["GraphNodeModel"] | null;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Initial Status
+             * @default needs_review
+             * @enum {string}
+             */
+            initial_status: "draft" | "needs_review";
+        };
+        /** SidecarPinCapture */
+        SidecarPinCapture: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            signal_kind: "sidecar_pin";
+            /** Diary Id */
+            diary_id: string;
+            /**
+             * Node Id
+             * @default canvas
+             */
+            node_id: string;
+            /** Ref Id */
+            ref_id: string;
+            /**
+             * Ref Title
+             * @default
+             */
+            ref_title: string;
+            /**
+             * Ref Snippet
+             * @default
+             */
+            ref_snippet: string;
+            /**
+             * Relation
+             * @default similar_case
+             * @enum {string}
+             */
+            relation: "similar_case" | "view_shift" | "archived_attempt";
+            /** Predicted Relation */
+            predicted_relation?: ("similar_case" | "view_shift" | "archived_attempt") | null;
+            /**
+             * Relation Overridden
+             * @default false
+             */
+            relation_overridden: boolean;
+            /**
+             * Query
+             * @default
+             */
+            query: string;
+            /**
+             * Raw Body
+             * @default
+             */
+            raw_body: string;
+            target_node?: components["schemas"]["GraphNodeModel"] | null;
+            graph?: components["schemas"]["GraphStateModel"] | null;
+            /** Graph Summary */
+            graph_summary?: string | null;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Initial Status
+             * @default needs_review
+             * @enum {string}
+             */
+            initial_status: "draft" | "needs_review";
         };
         /** SubmitBody */
         SubmitBody: {
@@ -3061,6 +3933,11 @@ export interface components {
              * @default false
              */
             refresh_profile: boolean;
+            /**
+             * Pruned Locally
+             * @default false
+             */
+            pruned_locally: boolean;
             /** Mood */
             mood?: string | null;
             /** Energy */
@@ -3123,6 +4000,95 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /** WheelDivergeEscalationCapture */
+        WheelDivergeEscalationCapture: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            signal_kind: "wheel_diverge_escalation";
+            /** Diary Id */
+            diary_id: string;
+            node: components["schemas"]["GraphNodeModel"];
+            /**
+             * Diverge Mode
+             * @enum {string}
+             */
+            diverge_mode: "challenge" | "diverge_challenge" | "broad_explore" | "drill_down" | "diverge_drill" | "actionize" | "diverge_action";
+            /**
+             * Raw Body
+             * @default
+             */
+            raw_body: string;
+            graph?: components["schemas"]["GraphStateModel"] | null;
+            /** Graph Summary */
+            graph_summary?: string | null;
+            /** Gate Complexity */
+            gate_complexity?: number | null;
+            /** Generator Model */
+            generator_model?: string | null;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Initial Status
+             * @default needs_review
+             * @enum {string}
+             */
+            initial_status: "draft" | "needs_review";
+        };
+        /** WheelNoisePruneCapture */
+        WheelNoisePruneCapture: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            signal_kind: "wheel_noise_prune";
+            /** Diary Id */
+            diary_id: string;
+            node: components["schemas"]["GraphNodeModel"];
+            /** Raw Body */
+            raw_body: string;
+            /**
+             * Body Retained
+             * @default true
+             */
+            body_retained: boolean;
+            graph?: components["schemas"]["GraphStateModel"] | null;
+            /** Graph Summary */
+            graph_summary?: string | null;
+            /** Issue Node Id */
+            issue_node_id?: string | null;
+            /** Generator Model */
+            generator_model?: string | null;
+            /** Revision Id */
+            revision_id?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Gate Prediction */
+            gate_prediction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Initial Status
+             * @default needs_review
+             * @enum {string}
+             */
+            initial_status: "draft" | "needs_review";
         };
         /** WithdrawBody */
         WithdrawBody: {
@@ -4822,7 +5788,7 @@ export interface operations {
             400: components["responses"]["MobileSyncError"];
             /** @description Unauthorized */
             401: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -4858,7 +5824,7 @@ export interface operations {
             401: components["responses"]["MobileSyncError"];
             /** @description Conflict */
             409: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Too Many Requests */
             429: components["responses"]["MobileSyncError"];
@@ -4967,7 +5933,7 @@ export interface operations {
             401: components["responses"]["MobileSyncError"];
             /** @description Conflict */
             409: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -5003,7 +5969,7 @@ export interface operations {
             401: components["responses"]["MobileSyncError"];
             /** @description Gone */
             410: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -5037,7 +6003,7 @@ export interface operations {
             401: components["responses"]["MobileSyncError"];
             /** @description Gone */
             410: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -5074,7 +6040,7 @@ export interface operations {
             409: components["responses"]["MobileSyncError"];
             /** @description Gone */
             410: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -5112,7 +6078,7 @@ export interface operations {
             404: components["responses"]["MobileSyncError"];
             /** @description Gone */
             410: components["responses"]["MobileSyncError"];
-            /** @description Unprocessable Content */
+            /** @description Unprocessable Entity */
             422: components["responses"]["MobileSyncError"];
             /** @description Internal Server Error */
             500: components["responses"]["MobileSyncError"];
@@ -7436,6 +8402,316 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SynthesizeGraphResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capture_thinking_routing_case_api_thinking_routing_cases_capture_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IbisOptionWeighingCapture"] | components["schemas"]["WheelNoisePruneCapture"] | components["schemas"]["WheelDivergeEscalationCapture"] | components["schemas"]["SidecarPinCapture"] | components["schemas"]["SidecarDismissCapture"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptureRoutingCaseResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retract_thinking_noise_prune_api_thinking_routing_cases_retract_prune_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetractNoisePruneRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetractNoisePruneResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_thinking_routing_cases_api_thinking_routing_cases_get: {
+        parameters: {
+            query?: {
+                diary_id?: string | null;
+                status?: string | null;
+                workflow?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingCaseListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_thinking_routing_case_api_thinking_routing_cases__case_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchRoutingCaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingCaseItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    batch_review_thinking_routing_cases_api_thinking_routing_cases_batch_review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchReviewRoutingCasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchReviewRoutingCasesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_thinking_routing_cases_api_thinking_routing_cases_export_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportRoutingCasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRoutingCasesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_gateway_tuning_status_api_thinking_gateway_tuning_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayTuningStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_gateway_tuning_api_thinking_gateway_tuning_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunGatewayTuningRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunGatewayTuningResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rollback_gateway_tuning_api_thinking_gateway_tuning_rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RollbackGatewayTuningResponse"];
                 };
             };
             /** @description Validation Error */
