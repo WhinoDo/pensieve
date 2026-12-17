@@ -580,11 +580,22 @@ async function main() {
     }
     console.log('PASS editor bounds at 620px and 1180px');
     const modelRequests = [];
+    const connectionChecks = () => modelRequests.filter(
+      item => item.url === '/v1/chat/completions'
+        && Array.isArray(item.body?.messages)
+        && item.body.messages.length === 1
+        && item.body.messages[0]?.role === 'user'
+        && item.body.messages[0]?.content === 'Reply with OK.',
+    );
     modelFixture = http.createServer((request, response) => {
       let data = '';
       request.on('data', chunk => { data += chunk; });
       request.on('end', () => {
-        modelRequests.push({ url: request.url, authorization: request.headers.authorization, body: JSON.parse(data) });
+        modelRequests.push({
+          url: request.url,
+          authorization: request.headers.authorization,
+          body: data ? JSON.parse(data) : null,
+        });
         response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }));
       });
     });
@@ -611,10 +622,11 @@ async function main() {
     await settings.locator('#api-key').fill('synthetic-smoke-key');
     await settings.getByRole('button', { name: '测试连接' }).click();
     await settings.getByRole('status').filter({ hasText: /^连接成功/ }).waitFor();
-    assert.equal(modelRequests.length, 1);
-    assert.equal(modelRequests[0].url, '/v1/chat/completions');
-    assert.equal(modelRequests[0].authorization, 'Bearer synthetic-smoke-key');
-    assert.deepEqual(modelRequests[0].body.messages, [{ role: 'user', content: 'Reply with OK.' }]);
+    const firstChecks = connectionChecks();
+    assert.equal(firstChecks.length, 1);
+    assert.equal(firstChecks[0].url, '/v1/chat/completions');
+    assert.equal(firstChecks[0].authorization, 'Bearer synthetic-smoke-key');
+    assert.deepEqual(firstChecks[0].body.messages, [{ role: 'user', content: 'Reply with OK.' }]);
     await settings.getByRole('button', { name: '保存设置' }).click();
     await settings.getByRole('status').filter({ hasText: /^设置已加密保存/ }).waitFor();
     const encryptedFile = await fs.readFile(path.join(userData, 'model-config.json'), 'utf8');
@@ -643,7 +655,10 @@ async function main() {
     assert.match(await reopenSettings.locator('#api-key').getAttribute('placeholder'), /已有密钥/);
     await reopenSettings.getByRole('button', { name: '测试连接' }).click();
     await reopenSettings.getByRole('status').filter({ hasText: /^连接成功/ }).waitFor();
-    assert.equal(modelRequests.length, 2);
+    // After restart, WritePage may also trigger a real-time thinking stream against the saved local endpoint.
+    const secondChecks = connectionChecks();
+    assert.equal(secondChecks.length, 2);
+    assert.equal(secondChecks[1].authorization, 'Bearer synthetic-smoke-key');
     await reopenSettings.getByRole('button', { name: '清除已保存设置' }).click();
     await reopenSettings.getByRole('status').filter({ hasText: /^已清除保存的设置/ }).waitFor();
     await assert.rejects(fs.access(path.join(userData, 'model-config.json')));
