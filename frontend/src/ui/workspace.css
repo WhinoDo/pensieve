@@ -1733,3 +1733,174 @@
   border-top: 1px solid var(--ps-border);
   margin: 12px 0;
 }
+
+/* ==========================================================================
+   P5: 60fps Canvas 像素抖动趋势图（DitherMetricChart）
+   ========================================================================== */
+
+.ps-dither-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface);
+}
+
+.ps-dither-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.ps-dither-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ps-dither-value-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps-dither-big-num {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.ps-dither-sub {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+.ps-dither-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ps-dither-pill-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface-muted);
+}
+
+.ps-dither-pill {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.ps-dither-pill:hover {
+  color: var(--ink);
+}
+
+.ps-dither-pill.is-active {
+  background: var(--ps-issue);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+[data-theme='dark'] .ps-dither-pill.is-active {
+  color: #161522;
+}
+
+.ps-dither-stage {
+  position: relative;
+  width: 100%;
+  height: 116px;
+  border-radius: 8px;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface-muted);
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.ps-dither-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ps-dither-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--ink-tertiary);
+  pointer-events: none;
+}
+
+.ps-dither-crosshair {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--ps-issue);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ps-dither-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  margin-top: -4px;
+  border-radius: 999px;
+  background: var(--ps-issue);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ps-issue) 22%, transparent);
+  pointer-events: none;
+}
+
+.ps-dither-tooltip {
+  position: absolute;
+  top: 8px;
+  max-width: 220px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.35;
+  box-shadow: var(--ps-card-shadow);
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ps-dither-xlabels {
+  display: flex;
+  justify-content: space-between;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--ink-tertiary);
+}
+
