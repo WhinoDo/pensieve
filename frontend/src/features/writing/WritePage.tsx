@@ -5,7 +5,14 @@ import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
-import { CheckpointTimeline } from '../thinking/CheckpointTimeline';
+import {
+  formatNodeForBodyInsertion,
+  type CandidateActionIntent,
+} from '../thinking/cardActions';
+import {
+  CheckpointTimeline,
+  type ScrubCommitOptions,
+} from '../thinking/CheckpointTimeline';
 import { IbisWeighingStrip } from '../thinking/IbisWeighingStrip';
 import { NodeFocusBar } from '../thinking/NodeFocusBar';
 import { PersonalProfileDrawer } from '../thinking/PersonalProfileDrawer';
@@ -194,6 +201,7 @@ function Editor({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [cursorMatchedNodeId, setCursorMatchedNodeId] = useState<string | null>(null);
   const [previewCkptId, setPreviewCkptId] = useState<string | null>(null);
+  const [scrubCkptId, setScrubCkptId] = useState<string | null>(null);
   const [editorScrollTop, setEditorScrollTop] = useState(0);
   const [freshInsertSpan, setFreshInsertSpan] = useState<{ start: number; end: number } | null>(null);
   const [ghostFlight, setGhostFlight] = useState<GhostFlightState | null>(null);
@@ -487,24 +495,39 @@ function Editor({
     launch();
   }, [composing, reducedMotion, commitGhostInsert, setPodExpanded]);
 
+  const scrubCkpt = useMemo(
+    () =>
+      scrubCkptId
+        ? (thinking.checkpoints.find((c) => c.ckpt_id === scrubCkptId) ?? null)
+        : null,
+    [scrubCkptId, thinking.checkpoints],
+  );
+  const displayedGraph = scrubCkpt ? scrubCkpt.graph : thinking.graph;
+  const displayedText = scrubCkpt ? scrubCkpt.diary_body_snapshot : text;
+
+  useEffect(() => {
+    setScrubCkptId(null);
+    setPreviewCkptId(null);
+  }, [date]);
+
   const activeSpotlight = useMemo<{ start: number; end: number; fresh: boolean } | null>(() => {
-    if (freshInsertSpan && freshInsertSpan.end <= text.length) {
+    if (!scrubCkpt && freshInsertSpan && freshInsertSpan.end <= displayedText.length) {
       return { start: freshInsertSpan.start, end: freshInsertSpan.end, fresh: true };
     }
     const focusNodeId = hoveredNodeId ?? selectedNodeId;
     if (!focusNodeId) return null;
-    const target = thinking.graph.nodes.find((n) => n.id === focusNodeId);
+    const target = displayedGraph.nodes.find((n) => n.id === focusNodeId);
     if (!target?.evidence) return null;
-    const verified = verifyCodePointEvidence(text, target.evidence);
+    const verified = verifyCodePointEvidence(displayedText, target.evidence);
     if (!verified) return null;
     return { start: verified.utf16Start, end: verified.utf16End, fresh: false };
-  }, [freshInsertSpan, hoveredNodeId, selectedNodeId, thinking.graph.nodes, text]);
+  }, [scrubCkpt, freshInsertSpan, hoveredNodeId, selectedNodeId, displayedGraph.nodes, displayedText]);
 
   const { previewDimmedNodeIds, previewTargetNodeIds } = useMemo<{
     previewDimmedNodeIds: ReadonlySet<string>;
     previewTargetNodeIds: ReadonlySet<string>;
   }>(() => {
-    if (!previewCkptId) {
+    if (scrubCkpt || !previewCkptId) {
       return { previewDimmedNodeIds: new Set(), previewTargetNodeIds: new Set() };
     }
     const target = thinking.checkpoints.find((c) => c.ckpt_id === previewCkptId);
@@ -519,7 +542,7 @@ function Editor({
       else keptInCurrent.add(node.id);
     }
     return { previewDimmedNodeIds: dimmed, previewTargetNodeIds: keptInCurrent };
-  }, [previewCkptId, thinking.checkpoints, thinking.graph.nodes]);
+  }, [scrubCkpt, previewCkptId, thinking.checkpoints, thinking.graph.nodes]);
 
   const handleRollbackWithCollapse = useCallback(
     async (targetCkptId: string, archiveNote?: string) => {
@@ -543,6 +566,16 @@ function Editor({
       return res;
     },
     [thinking, reducedMotion],
+  );
+
+  const handleScrubCommit = useCallback(
+    async (targetCkptId: string, options?: ScrubCommitOptions) => {
+      if (options?.preserveUnsavedDraft) {
+        await thinking.saveCheckpointNow();
+      }
+      return handleRollbackWithCollapse(targetCkptId);
+    },
+    [thinking, handleRollbackWithCollapse],
   );
 
   const renderSidecarBadge = useCallback(
@@ -660,6 +693,99 @@ function Editor({
     [thinking.focusedNodeId, selectedNodeId, thinking.graph.nodes],
   );
 
+  const handleInsertNodeToBody = useCallback(
+    (node: ThinkingNode) => {
+      if (composing) return;
+      const formatted = formatNodeForBodyInsertion(node);
+      if (!formatted) return;
+
+      const before = current.current.body;
+      const existingIdx = before.indexOf(formatted);
+      if (existingIdx >= 0) {
+        if (!podExpandedRef.current) setPodExpanded(true);
+        thinking.setFocusedNodeId(null);
+        setFreshInsertSpan({ start: existingIdx, end: existingIdx + formatted.length });
+        if (freshInsertTimerRef.current !== null) {
+          window.clearTimeout(freshInsertTimerRef.current);
+        }
+        freshInsertTimerRef.current = window.setTimeout(() => {
+          setFreshInsertSpan(null);
+          freshInsertTimerRef.current = null;
+        }, 620);
+        setMessage('该条目已在日记正文中，已为你高亮定位。');
+        return;
+      }
+
+      const el = textarea.current;
+      const rawAt =
+        el && el.selectionStart === el.selectionEnd && el.selectionStart > 0
+          ? el.selectionStart
+          : before.length;
+      const safeAt = Math.max(0, Math.min(before.length, rawAt));
+      const needsLeadNewline = safeAt > 0 && before[safeAt - 1] !== '\n';
+      const insertion = `${needsLeadNewline ? '\n' : ''}${formatted}`;
+      const priorSpans = [...current.current.spans];
+      const after = before.slice(0, safeAt) + insertion + before.slice(safeAt);
+      const delta = insertion.length;
+      const shifted = priorSpans.map((span) =>
+        span.start >= safeAt
+          ? { ...span, start: span.start + delta, end: span.end + delta }
+          : span,
+      );
+
+      thinking.acknowledgeBodyFromGraph(after);
+      change(after, shifted);
+      setUndo({ before, after, spans: priorSpans });
+      if (!podExpandedRef.current) setPodExpanded(true);
+      thinking.setFocusedNodeId(null);
+      setFreshInsertSpan({ start: safeAt, end: safeAt + insertion.length });
+      if (freshInsertTimerRef.current !== null) {
+        window.clearTimeout(freshInsertTimerRef.current);
+      }
+      freshInsertTimerRef.current = window.setTimeout(() => {
+        setFreshInsertSpan(null);
+        freshInsertTimerRef.current = null;
+      }, 620);
+      setMessage(
+        `已写入正文：${formatted.slice(0, 32)}${formatted.length > 32 ? '…' : ''}`,
+      );
+      requestAnimationFrame(() => {
+        textarea.current?.focus();
+        textarea.current?.setSelectionRange(safeAt + insertion.length, safeAt + insertion.length);
+      });
+    },
+    [composing, thinking, change, setPodExpanded],
+  );
+
+  const handlePreferOptionNode = useCallback(
+    async (node: ThinkingNode, options?: { toggle?: boolean }) => {
+      const res = await thinking.preferOptionNode(node.id, {
+        toggle: options?.toggle ?? true,
+      });
+      if (res.selected) {
+        if (!thinking.focusedNodeId && res.issueNodeId) {
+          setSelectedNodeId(res.issueNodeId);
+        }
+        setMessage(
+          res.captured
+            ? '已将该备选方案设为主选倾向，并暂存至右下角校准待审池。'
+            : '已将该备选方案标记为当前倾向。',
+        );
+      } else if (options?.toggle ?? true) {
+        setMessage('已取消该方案的倾向标记。');
+      }
+    },
+    [thinking],
+  );
+
+  const handleWeighIssueNode = useCallback(
+    (node: ThinkingNode) => {
+      thinking.setFocusedNodeId(null);
+      setSelectedNodeId(node.id);
+    },
+    [thinking],
+  );
+
   const handleAdoptCandidate = useCallback(
     async (node: ThinkingNode, continueDiverge: boolean) => {
       await thinking.adoptCandidateNodes({
@@ -680,6 +806,65 @@ function Editor({
       }
     },
     [thinking, setPodExpanded],
+  );
+
+  const handleCandidateAction = useCallback(
+    async (node: ThinkingNode, intent: CandidateActionIntent) => {
+      if (intent.type === 'open_reference') {
+        const docId =
+          (node.evidence?.source_type === 'inbox_doc' ? node.evidence.source_id : undefined) ??
+          node.ref_doc_ids?.[0];
+        if (docId) {
+          handleOpenReferenceReader(
+            docId,
+            node.evidence?.source_type === 'inbox_doc'
+              ? {
+                  start: node.evidence.start,
+                  end: node.evidence.end,
+                  quote: node.evidence.quote,
+                }
+              : undefined,
+          );
+        }
+        return;
+      }
+
+      await thinking.adoptCandidateNodes({
+        adoptIds: [node.id],
+        focusNodeId: node.parent_id,
+        dismissSiblings: false,
+      });
+
+      if (intent.type === 'adopt_only') {
+        return;
+      }
+      if (intent.type === 'adopt_and_prefer_option') {
+        await handlePreferOptionNode(node, { toggle: false });
+        return;
+      }
+      if (intent.type === 'adopt_and_insert_body') {
+        handleInsertNodeToBody(node);
+        return;
+      }
+      if (intent.type === 'adopt_and_diverge') {
+        thinking.setFocusedNodeId(node.id);
+        if (!podExpandedRef.current) setPodExpanded(true);
+        await thinking.divergeNode({
+          targetNodeId: node.id,
+          mode: intent.mode,
+          userPrompt: '',
+          engineTier: 'local',
+          autoCommit: false,
+        });
+      }
+    },
+    [
+      thinking,
+      setPodExpanded,
+      handleOpenReferenceReader,
+      handlePreferOptionNode,
+      handleInsertNodeToBody,
+    ],
   );
 
   const handleSynthesizeToDiary = useCallback(async () => {
@@ -983,8 +1168,8 @@ function Editor({
       <ThinkingGraphPane
         fullScreenStage
         safeViewportInsets={effectiveSafeInsets}
-        graph={thinking.graph}
-        rawText={text}
+        graph={displayedGraph}
+        rawText={displayedText}
         telemetry={thinking.telemetry}
         capabilities={thinking.capabilities}
         pinnedPositions={thinking.pinnedPositions}
@@ -1007,6 +1192,10 @@ function Editor({
         onToggleCollapse={thinking.toggleCollapseNode}
         onAddManualNode={thinking.addManualChildNode}
         onAdoptCandidate={(node, cont) => void handleAdoptCandidate(node, cont)}
+        onCandidateAction={(node, intent) => void handleCandidateAction(node, intent)}
+        onPreferOption={(node) => void handlePreferOptionNode(node)}
+        onWeighIssue={handleWeighIssueNode}
+        onInsertNodeToBody={handleInsertNodeToBody}
         onDismissCandidate={thinking.dismissCandidateNode}
         onDeleteNode={(nodeId, options) => {
           setHoveredNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
@@ -1028,8 +1217,10 @@ function Editor({
             previewCkptId={previewCkptId}
             currentBody={text}
             onPreviewChange={setPreviewCkptId}
+            onScrubChange={setScrubCkptId}
             onRollback={handleRollbackWithCollapse}
-            rollingBack={thinking.rollingBack}
+            onScrubCommit={handleScrubCommit}
+            rollingBack={thinking.rollingBack || thinking.savingCheckpoint}
             reducedMotion={reducedMotion}
           />
         }
@@ -1140,31 +1331,41 @@ function Editor({
                 for (const cid of ids) thinking.dismissCandidateNode(cid);
               }}
               weighedIssueSelections={thinking.weighedIssueSelections}
+              weighedOptionNodeIds={weighedOptionNodeIds}
+              onPreferOption={(node) => void handlePreferOptionNode(node)}
+              onInsertNodeToBody={handleInsertNodeToBody}
               onCaptureIbisWeighing={thinking.captureIbisWeighing}
               reducedMotion={reducedMotion}
             />
           ) : null}
 
           <div className="write-editor glass-surface" hidden={Boolean(focusedNode)}>
+            {scrubCkpt ? (
+              <div className="editor-scrub-banner" role="status" aria-live="polite">
+                <span>⏱ 正在实时预演检查点快照（松手切换到此步，拖回原位或按 Esc 取消）</span>
+              </div>
+            ) : null}
             <label className="sr-only" htmlFor="diary-body">日记正文</label>
             <div className="editor-spotlight-wrap">
               <div className="editor-spotlight-backdrop" aria-hidden="true">
                 <div className="editor-spotlight-inner" style={{ transform: `translateY(${-editorScrollTop}px)` }}>
                   {activeSpotlight ? (
                     <>
-                      {text.slice(0, activeSpotlight.start)}
+                      {displayedText.slice(0, activeSpotlight.start)}
                       <mark className={`editor-spotlight-mark${activeSpotlight.fresh ? ' editor-spotlight-mark--fresh' : ''}`}>
-                        {text.slice(activeSpotlight.start, activeSpotlight.end)}
+                        {displayedText.slice(activeSpotlight.start, activeSpotlight.end)}
                       </mark>
-                      {text.slice(activeSpotlight.end)}
+                      {displayedText.slice(activeSpotlight.end)}
                     </>
-                  ) : text}
+                  ) : displayedText}
                   {'\n'}
                 </div>
               </div>
-              <textarea id="diary-body" ref={textarea} className="diary-input" value={text}
+              <textarea id="diary-body" ref={textarea} className="diary-input" value={displayedText}
+                readOnly={Boolean(scrubCkpt)}
+                data-scrub-preview={scrubCkpt ? 'true' : undefined}
                 placeholder="直接写下今天的进展、想法或纠结的事，停笔自动梳理脉络…"
-                onChange={e => { change(e.target.value); setSelectedNodeId(null); }}
+                onChange={e => { if (scrubCkpt) return; change(e.target.value); setSelectedNodeId(null); }}
                 onScroll={e => setEditorScrollTop(e.currentTarget.scrollTop)}
                 onSelect={syncCursorToGraph}
                 onKeyUp={syncCursorToGraph}

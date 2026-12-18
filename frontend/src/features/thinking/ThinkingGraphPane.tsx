@@ -25,6 +25,11 @@ import {
   type RefObject,
 } from 'react';
 import {
+  resolveWheelAddNodePresets,
+  resolveWheelDivergePresets,
+  type CandidateActionIntent,
+} from './cardActions';
+import {
   areNodesReadableInSafeViewport,
   CARD_HEIGHT,
   CARD_WIDTH,
@@ -32,6 +37,10 @@ import {
   computeTargetPositions,
   filterVisibleGraph,
 } from './layout';
+import {
+  findWeighableIssueContext,
+  isPersonalEligibleNode,
+} from './routingSampling';
 import {
   ManualNodePopover,
   NodeActionWheel,
@@ -143,6 +152,10 @@ export interface ThinkingGraphPaneProps {
   onToggleCollapse?: (nodeId: string) => void;
   onAddManualNode?: (input: ManualAddNodeInput) => Promise<unknown> | void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
+  onCandidateAction?: (node: ThinkingNode, intent: CandidateActionIntent) => void;
+  onPreferOption?: (node: ThinkingNode) => void;
+  onWeighIssue?: (node: ThinkingNode) => void;
+  onInsertNodeToBody?: (node: ThinkingNode) => void;
   onDismissCandidate?: (nodeId: string) => void;
   onDeleteNode?: (nodeId: string, options?: { cascade?: boolean; fromWheel?: boolean }) => void;
   weighedOptionNodeIds?: ReadonlySet<string>;
@@ -468,6 +481,10 @@ export function ThinkingGraphPane({
   onToggleCollapse,
   onAddManualNode,
   onAdoptCandidate,
+  onCandidateAction,
+  onPreferOption,
+  onWeighIssue,
+  onInsertNodeToBody,
   onDismissCandidate,
   onDeleteNode,
   weighedOptionNodeIds,
@@ -661,6 +678,7 @@ export function ThinkingGraphPane({
     (node: ThinkingNode, clientPt: Point2D, mode: WheelTriggerMode) => {
       cancelWheelHold();
       setManualNodeDraft(null);
+      setWheelPreview(null);
       setWheelTargetId(node.id);
       setWheelRequest((prev) => ({
         node,
@@ -736,27 +754,49 @@ export function ThinkingGraphPane({
     };
   }, [cancelWheelHold]);
 
-  const { deletePreviewIds, promotePreviewIds } = useMemo<{
+  const { deletePreviewIds, deleteBranchPreviewIds, promotePreviewIds } = useMemo<{
     deletePreviewIds: ReadonlySet<string>;
+    deleteBranchPreviewIds: ReadonlySet<string>;
     promotePreviewIds: ReadonlySet<string>;
   }>(() => {
+    const empty = new Set<string>();
     if (!wheelPreview || wheelPreview.actionId !== 'delete_node') {
-      return { deletePreviewIds: new Set<string>(), promotePreviewIds: new Set<string>() };
+      return {
+        deletePreviewIds: empty,
+        deleteBranchPreviewIds: empty,
+        promotePreviewIds: empty,
+      };
     }
     const solidDescCount = countSolidDescendants(graph, wheelPreview.nodeId);
     if (solidDescCount === 0) {
       const impact = computeDeleteNodeImpact(graph, wheelPreview.nodeId, false);
-      return { deletePreviewIds: impact.removedIds, promotePreviewIds: impact.promotedIds };
+      return {
+        deletePreviewIds: impact.removedIds,
+        deleteBranchPreviewIds: empty,
+        promotePreviewIds: impact.promotedIds,
+      };
     }
     if (wheelPreview.subActionId === 'delete_branch') {
       const impact = computeDeleteNodeImpact(graph, wheelPreview.nodeId, true);
-      return { deletePreviewIds: impact.removedIds, promotePreviewIds: new Set<string>() };
+      return {
+        deletePreviewIds: impact.removedIds,
+        deleteBranchPreviewIds: impact.removedIds,
+        promotePreviewIds: empty,
+      };
     }
     if (wheelPreview.subActionId === 'delete_only') {
       const impact = computeDeleteNodeImpact(graph, wheelPreview.nodeId, false);
-      return { deletePreviewIds: impact.removedIds, promotePreviewIds: impact.promotedIds };
+      return {
+        deletePreviewIds: impact.removedIds,
+        deleteBranchPreviewIds: empty,
+        promotePreviewIds: impact.promotedIds,
+      };
     }
-    return { deletePreviewIds: new Set<string>(), promotePreviewIds: new Set<string>() };
+    return {
+      deletePreviewIds: empty,
+      deleteBranchPreviewIds: empty,
+      promotePreviewIds: empty,
+    };
   }, [graph, wheelPreview]);
 
   const flowNodes = useMemo<ThinkingFlowNode[]>(() => {
@@ -793,6 +833,7 @@ export function ThinkingGraphPane({
           isPreviewDimmed: Boolean(previewDimmedNodeIds?.has(node.id)),
           isPreviewTarget: Boolean(previewTargetNodeIds?.has(node.id)),
           isDeletePreview: deletePreviewIds.has(node.id),
+          isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
           isPromotePreview: promotePreviewIds.has(node.id),
           isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
           hasVerifiedEvidence: verified,
@@ -814,6 +855,9 @@ export function ThinkingGraphPane({
           onOpenActionWheel: handleOpenActionWheel,
           onStartWheelHold: handleStartWheelHold,
           onAdoptCandidate,
+          onCandidateAction,
+          canPreferOption: Boolean(onPreferOption),
+          canInsertToBody: Boolean(onInsertNodeToBody),
           onDismissCandidate,
           onDeleteNode,
           onToggleExpand: handleToggleExpandNode,
@@ -838,6 +882,7 @@ export function ThinkingGraphPane({
     previewDimmedNodeIds,
     previewTargetNodeIds,
     deletePreviewIds,
+    deleteBranchPreviewIds,
     promotePreviewIds,
     weighedOptionNodeIds,
     childrenCountByNode,
@@ -858,6 +903,9 @@ export function ThinkingGraphPane({
     handleOpenActionWheel,
     handleStartWheelHold,
     onAdoptCandidate,
+    onCandidateAction,
+    onPreferOption,
+    onInsertNodeToBody,
     onDismissCandidate,
     onDeleteNode,
     handleToggleExpandNode,
@@ -1057,15 +1105,82 @@ export function ThinkingGraphPane({
           colorVar: '--tg-source',
         }
       : null;
+    const insertBodySub: WheelSubActionDescriptor | null =
+      target?.kind === 'action' && onInsertNodeToBody
+        ? {
+            id: 'inspect_insert_body',
+            label: '写入正文',
+            shortHint: '入正文',
+            icon: '📝',
+            colorVar: '--tg-action',
+          }
+        : null;
+    const isTargetOptionPreferred = Boolean(target && weighedOptionNodeIds?.has(target.id));
+    const preferOptionSub: WheelSubActionDescriptor | null =
+      target?.kind === 'option' && onPreferOption && isPersonalEligibleNode(target)
+        ? {
+            id: 'inspect_prefer_option',
+            label: isTargetOptionPreferred ? '取消倾向' : '设为倾向',
+            shortHint: isTargetOptionPreferred ? '取消倾向' : '设倾向',
+            icon: '★',
+            colorVar: '--tg-option',
+          }
+        : null;
+    const weighIssueSub: WheelSubActionDescriptor | null =
+      target?.kind === 'issue' && onWeighIssue && findWeighableIssueContext(graph, target) !== null
+        ? {
+            id: 'inspect_weigh_issue',
+            label: '拍板权衡',
+            shortHint: '拍板',
+            icon: '⚖️',
+            colorVar: '--tg-pro',
+          }
+        : null;
 
     const inspectSubCandidates: WheelSubActionDescriptor[] = [];
+    if (insertBodySub) inspectSubCandidates.push(insertBodySub);
+    if (preferOptionSub) inspectSubCandidates.push(preferOptionSub);
+    if (weighIssueSub) inspectSubCandidates.push(weighIssueSub);
     if (openRefSub) inspectSubCandidates.push(openRefSub);
     if (collapseSub) inspectSubCandidates.push(collapseSub);
     inspectSubCandidates.push(pinSub);
     const inspectChildren = inspectSubCandidates.length >= 2 ? inspectSubCandidates.slice(0, 3) : undefined;
 
     let inspectSlice: WheelActionDescriptor;
-    if (
+    if (insertBodySub) {
+      inspectSlice = {
+        id: 'inspect',
+        label: insertBodySub.label,
+        shortHint: insertBodySub.shortHint,
+        icon: insertBodySub.icon,
+        angleDeg: -162,
+        colorVar: insertBodySub.colorVar,
+        innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
+        children: inspectChildren,
+      };
+    } else if (preferOptionSub) {
+      inspectSlice = {
+        id: 'inspect',
+        label: preferOptionSub.label,
+        shortHint: preferOptionSub.shortHint,
+        icon: preferOptionSub.icon,
+        angleDeg: -162,
+        colorVar: preferOptionSub.colorVar,
+        innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
+        children: inspectChildren,
+      };
+    } else if (weighIssueSub) {
+      inspectSlice = {
+        id: 'inspect',
+        label: weighIssueSub.label,
+        shortHint: weighIssueSub.shortHint,
+        icon: weighIssueSub.icon,
+        angleDeg: -162,
+        colorVar: weighIssueSub.colorVar,
+        innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
+        children: inspectChildren,
+      };
+    } else if (
       target &&
       (target.kind === 'source' || (!hasKids && Boolean(primaryDocId))) &&
       canOpenRef
@@ -1128,32 +1243,14 @@ export function ThinkingGraphPane({
 
     const divergeChildren: WheelSubActionDescriptor[] | undefined =
       onQuickDiverge || onFocusDiverge
-        ? [
-            {
-              id: 'diverge_drill',
-              label: '深挖细化',
-              shortHint: '深挖',
-              icon: '↘',
-              colorVar: '--tg-issue',
-              disabled: !onQuickDiverge && !onFocusDiverge,
-            },
-            {
-              id: 'diverge_challenge',
-              label: '反向挑刺',
-              shortHint: '挑刺',
-              icon: '⚡',
-              colorVar: '--tg-con',
-              disabled: !onQuickDiverge && !onFocusDiverge,
-            },
-            {
-              id: 'diverge_action',
-              label: '转行动项',
-              shortHint: '行动',
-              icon: '▸',
-              colorVar: '--tg-action',
-              disabled: !onQuickDiverge && !onFocusDiverge,
-            },
-          ]
+        ? resolveWheelDivergePresets(target?.kind).map((preset) => ({
+            id: preset.id,
+            label: preset.label,
+            shortHint: preset.shortHint,
+            icon: preset.icon,
+            colorVar: preset.colorVar,
+            disabled: !onQuickDiverge && !onFocusDiverge,
+          }))
         : undefined;
 
     const referenceChildren: WheelSubActionDescriptor[] | undefined =
@@ -1177,29 +1274,13 @@ export function ThinkingGraphPane({
         : undefined;
 
     const addChildren: WheelSubActionDescriptor[] | undefined = onAddManualNode
-      ? [
-          {
-            id: 'add_fact',
-            label: '事实·知识',
-            shortHint: '事实',
-            icon: '◈',
-            colorVar: '--tg-fact',
-          },
-          {
-            id: 'add_action',
-            label: '行动待办',
-            shortHint: '行动',
-            icon: '▸',
-            colorVar: '--tg-action',
-          },
-          {
-            id: 'add_option',
-            label: '备选方案',
-            shortHint: '方案',
-            icon: '❖',
-            colorVar: '--tg-option',
-          },
-        ]
+      ? resolveWheelAddNodePresets(target?.kind).presets.map((preset) => ({
+          id: preset.id,
+          label: preset.label,
+          shortHint: preset.shortHint,
+          icon: preset.icon,
+          colorVar: preset.colorVar,
+        }))
       : undefined;
 
     const deleteChildren: WheelSubActionDescriptor[] | undefined =
@@ -1278,10 +1359,14 @@ export function ThinkingGraphPane({
     effectiveCollapsed,
     pinnedPositions,
     refsByNode,
+    weighedOptionNodeIds,
     onFocusDiverge,
     onQuickDiverge,
     onAttachReference,
     onAddManualNode,
+    onPreferOption,
+    onWeighIssue,
+    onInsertNodeToBody,
     onDeleteNode,
     onOpenReference,
     onToggleCollapse,
@@ -1328,20 +1413,26 @@ export function ThinkingGraphPane({
       };
 
       if (actionId === 'diverge') {
-        if (subActionId === 'diverge_drill') {
-          if (onQuickDiverge) onQuickDiverge(latestNode, 'drill_down');
-          else onFocusDiverge?.(latestNode);
-          return;
-        }
-        if (subActionId === 'diverge_challenge') {
-          if (onQuickDiverge) onQuickDiverge(latestNode, 'challenge');
-          else onFocusDiverge?.(latestNode);
-          return;
-        }
-        if (subActionId === 'diverge_action') {
-          if (onQuickDiverge) onQuickDiverge(latestNode, 'actionize');
-          else onFocusDiverge?.(latestNode);
-          return;
+        if (subActionId) {
+          const matchedPreset = resolveWheelDivergePresets(latestNode.kind).find(
+            (p) => p.id === subActionId,
+          );
+          const fallbackMode: DivergeMode | undefined =
+            subActionId === 'diverge_drill'
+              ? 'drill_down'
+              : subActionId === 'diverge_challenge'
+                ? 'challenge'
+                : subActionId === 'diverge_action'
+                  ? 'actionize'
+                  : subActionId === 'diverge_explore'
+                    ? 'broad_explore'
+                    : undefined;
+          const resolvedMode = matchedPreset?.mode ?? fallbackMode;
+          if (resolvedMode) {
+            if (onQuickDiverge) onQuickDiverge(latestNode, resolvedMode);
+            else onFocusDiverge?.(latestNode);
+            return;
+          }
         }
         onFocusDiverge?.(latestNode);
         return;
@@ -1356,12 +1447,9 @@ export function ThinkingGraphPane({
       }
 
       if (actionId === 'add_node') {
+        const addConfig = resolveWheelAddNodePresets(latestNode.kind);
         const presetKind: CardKind =
-          subActionId === 'add_action'
-            ? 'action'
-            : subActionId === 'add_option'
-              ? 'option'
-              : 'fact';
+          addConfig.presets.find((p) => p.id === subActionId)?.kind ?? addConfig.defaultKind;
         setManualNodeDraft({
           parentNode: latestNode,
           anchorX: anchor.x,
@@ -1381,6 +1469,18 @@ export function ThinkingGraphPane({
       }
 
       if (actionId === 'inspect') {
+        if (subActionId === 'inspect_insert_body' && onInsertNodeToBody) {
+          onInsertNodeToBody(latestNode);
+          return;
+        }
+        if (subActionId === 'inspect_prefer_option' && onPreferOption) {
+          onPreferOption(latestNode);
+          return;
+        }
+        if (subActionId === 'inspect_weigh_issue' && onWeighIssue) {
+          onWeighIssue(latestNode);
+          return;
+        }
         if (subActionId === 'inspect_open_ref' && openNodePrimaryRef()) {
           return;
         }
@@ -1390,6 +1490,27 @@ export function ThinkingGraphPane({
         }
         if (subActionId === 'inspect_pin') {
           toggleNodePin();
+          return;
+        }
+
+        if (latestNode.kind === 'action' && onInsertNodeToBody) {
+          onInsertNodeToBody(latestNode);
+          return;
+        }
+        if (
+          latestNode.kind === 'option' &&
+          onPreferOption &&
+          isPersonalEligibleNode(latestNode)
+        ) {
+          onPreferOption(latestNode);
+          return;
+        }
+        if (
+          latestNode.kind === 'issue' &&
+          onWeighIssue &&
+          findWeighableIssueContext(graph, latestNode) !== null
+        ) {
+          onWeighIssue(latestNode);
           return;
         }
 
@@ -1416,7 +1537,7 @@ export function ThinkingGraphPane({
       }
     },
     [
-      graph.nodes,
+      graph,
       childrenCountByNode,
       refsByNode,
       pinnedPositions,
@@ -1425,6 +1546,9 @@ export function ThinkingGraphPane({
       onFocusDiverge,
       onQuickDiverge,
       onAttachReference,
+      onPreferOption,
+      onWeighIssue,
+      onInsertNodeToBody,
       onDeleteNode,
       onOpenReference,
       onToggleCollapse,

@@ -195,9 +195,23 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await editor.fill(bodyV2);
     await expect(ckptDots).toHaveCount(2, { timeout: 8000 });
 
+    // 待新增圆点 #2 的入场弹簧稳定后记录悬停前坐标，严格验证悬停出现「将折叠 X 步」提示时零偏移（< 0.5px）
+    await page.waitForTimeout(260);
+    const dot0Before = await ckptDots.nth(0).boundingBox();
+    const dot1Before = await ckptDots.nth(1).boundingBox();
+    expect(dot0Before).not.toBeNull();
+    expect(dot1Before).not.toBeNull();
+
     // 悬停历史圆点 #1 → 展示预览条、标亮保留目标节点并把后续新增节点降为半透明（data-preview-dimmed="true"）
     await ckptDots.first().hover();
     await expect(page.locator('.tg-rollback-bar')).toBeVisible();
+    await expect(page.locator('.tg-archive-preview-pill')).toContainText('将折叠 1 步');
+    const dot0After = await ckptDots.nth(0).boundingBox();
+    const dot1After = await ckptDots.nth(1).boundingBox();
+    expect(Math.abs((dot0After?.x ?? 0) - (dot0Before?.x ?? 0))).toBeLessThan(0.5);
+    expect(Math.abs((dot0After?.y ?? 0) - (dot0Before?.y ?? 0))).toBeLessThan(0.5);
+    expect(Math.abs((dot1After?.x ?? 0) - (dot1Before?.x ?? 0))).toBeLessThan(0.5);
+    expect(Math.abs((dot1After?.y ?? 0) - (dot1Before?.y ?? 0))).toBeLessThan(0.5);
     await expect(page.locator('.tg-card-shell[data-preview-dimmed="true"]').first()).toBeVisible();
     await expect(page.locator('.tg-card-shell[data-preview-target="true"]').first()).toBeVisible();
 
@@ -210,17 +224,167 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(ckptDots).toHaveCount(1);
     await expect(page.locator('.tg-cache-chip')).toBeVisible();
     const archivedCapsule = page.locator('.tg-archived-capsule');
-    await expect(archivedCapsule).toBeVisible();
+    await expect(archivedCapsule).toHaveCount(1);
     await expect(archivedCapsule).toContainText('已归档分支');
+    await expect(archivedCapsule).toContainText('#1 后续归档');
 
-    // 点击已归档胶囊只读查看被放弃的实验分支，并验证可切回该分支
+    // 从 #1 分叉继续推进到 #2、#3，再从 #3 回退至 #2（不填备注），构造第 2 条归档分支并验证区分度
+    const bodyV2Fork = `${bodyV1}\n方案 B：采用 SSE 流式增量指令更新图谱。`;
+    await editor.fill(bodyV2Fork);
+    await expect(ckptDots).toHaveCount(2, { timeout: 8000 });
+
+    const bodyV3Fork = `${bodyV2Fork}\n方案 C：额外引入远程轮询中转层。`;
+    await editor.fill(bodyV3Fork);
+    await expect(ckptDots).toHaveCount(3, { timeout: 8000 });
+
+    await ckptDots.nth(1).click();
+    await page.getByRole('button', { name: '回退并分叉' }).click();
+    await expect(editor).toHaveValue(bodyV2Fork);
+    await expect(ckptDots).toHaveCount(2);
+
+    // 两条归档分支聚合为单一入口胶囊（2条），且 #1 与 #2 圆点均带有分叉锚点标记
+    await expect(archivedCapsule).toHaveCount(1);
+    await expect(archivedCapsule).toContainText('已归档分支 · 2条');
+    await expect(page.locator('.tg-ckpt-fork-pip')).toHaveCount(2);
+
+    // 点击已归档胶囊只读对比两条分支（分叉来源与各自增量内容清晰区分），并验证切回早期 #1 分叉分支
     await archivedCapsule.click();
     const drawer = page.getByRole('region', { name: '已归档分支只读视图' });
     await expect(drawer).toBeVisible();
-    await expect(drawer).toContainText('Mermaid 重绘方案会闪烁');
-    await drawer.getByRole('button', { name: '切回此步' }).first().click();
+    const branchCards = drawer.locator('.tg-archived-branch-card');
+    await expect(branchCards).toHaveCount(2);
+    await expect(branchCards.nth(0)).toContainText('#2 后续归档');
+    await expect(branchCards.nth(0)).toContainText('方案 C');
+    await expect(branchCards.nth(1)).toContainText('自 #1 分叉');
+    await expect(branchCards.nth(1)).toContainText('Mermaid 重绘方案会闪烁');
+
+    await branchCards.nth(1).getByRole('button', { name: '切回此步' }).click();
     await expect(editor).toHaveValue(bodyV2);
     await expect(ckptDots).toHaveCount(2);
+  });
+
+  test('时间轴滑块双向拖动：实时快照预演、Esc 取消、未打点草稿防丢与向右拉回恢复', async ({ page }) => {
+    await page.goto('/write?date=2026-12-26');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    const s1 = '第一阶段：梳理桌面端离线思考图谱基线。';
+    await editor.fill(s1);
+    const ckptDots = page.locator('.tg-ckpt-dot');
+    const ghostDots = page.locator('.tg-ckpt-ghost-dot');
+    await expect(ckptDots).toHaveCount(1, { timeout: 8000 });
+
+    const s2 = `${s1}\n方案甲：采用定时轮询同步画布节点。`;
+    await editor.fill(s2);
+    await expect(ckptDots).toHaveCount(2, { timeout: 8000 });
+
+    const s3 = `${s2}\n风险是轮询在高频写作下延迟偏高且费电。`;
+    await editor.fill(s3);
+    await expect(ckptDots).toHaveCount(3, { timeout: 8000 });
+
+    const rulerPointer = page.getByTestId('tg-ckpt-ruler-pointer');
+    await expect(rulerPointer).toBeVisible();
+    const dot0Box = await ckptDots.nth(0).boundingBox();
+    const dot1Box = await ckptDots.nth(1).boundingBox();
+    const dot2Box = await ckptDots.nth(2).boundingBox();
+    const pointerInitBox = await rulerPointer.boundingBox();
+    expect(dot0Box && dot1Box && dot2Box && pointerInitBox).toBeTruthy();
+    const x0 = (dot0Box?.x ?? 0) + (dot0Box?.width ?? 0) / 2;
+    const x1 = (dot1Box?.x ?? 0) + (dot1Box?.width ?? 0) / 2;
+    const x2 = (dot2Box?.x ?? 0) + (dot2Box?.width ?? 0) / 2;
+    const rulerY = (pointerInitBox?.y ?? 0) + (pointerInitBox?.height ?? 0) / 2;
+    const pointerInitX = (pointerInitBox?.x ?? 0) + (pointerInitBox?.width ?? 0) / 2;
+    // 初始箭头尖端正对最新节点 #3 中心
+    expect(Math.abs(pointerInitX - x2)).toBeLessThan(1.5);
+
+    // 1) 按住下方刻度箭头向左拖到 #2 与 #3 中间偏左（35% 处，不松手）：箭头连续停在中间，画布/正文预演 #2，按 Esc 弹性归位
+    const midBetween2And3Left = x1 + (x2 - x1) * 0.35;
+    await page.mouse.move(x2, rulerY);
+    await page.mouse.down();
+    await page.mouse.move(midBetween2And3Left, rulerY, { steps: 6 });
+    await expect
+      .poll(async () => {
+        const midDragBox = await rulerPointer.boundingBox();
+        if (!midDragBox) return 999;
+        return Math.abs(midDragBox.x + midDragBox.width / 2 - midBetween2And3Left);
+      })
+      .toBeLessThan(1.5);
+    await expect(page.locator('.editor-scrub-banner')).toBeVisible();
+    await expect(editor).toHaveAttribute('readonly', '');
+    await expect(editor).toHaveValue(s2);
+    await expect(page.locator('.tg-scrub-live-bar')).toContainText('松手归档 1 步');
+
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.locator('.editor-scrub-banner')).toHaveCount(0);
+    await expect(editor).toHaveValue(s3);
+    await expect(ckptDots).toHaveCount(3);
+
+    // 2) 在 #3 后追加未打点草稿，把下方刻度箭头拖到 #1 与 #2 中间偏左（32% 处）松手：验证箭头从中间位置弹性收回至左侧节点 #1 中心并归档
+    await page.route('**/api/thinking/stream', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await route.abort();
+    });
+    const draftBody = `${s3}\n补充未打点草稿：顺便记录一个临时灵感。`;
+    await editor.fill(draftBody);
+
+    const midBetween1And2Left = x0 + (x1 - x0) * 0.32;
+    await page.mouse.move(x2, rulerY);
+    await page.mouse.down();
+    await page.mouse.move(midBetween1And2Left, rulerY, { steps: 8 });
+    await expect(editor).toHaveValue(s1);
+    await expect(page.locator('.tg-scrub-live-bar')).toContainText('松手归档 3 步');
+    await page.mouse.up();
+    await page.unroute('**/api/thinking/stream');
+
+    // 松手后：当前活跃剩 #1，右侧出现 3 个虚线节点 (#2, #3, #4)，且下方箭头弹性收回至 #1 中心对齐
+    await expect(ckptDots).toHaveCount(1, { timeout: 6000 });
+    await expect(ghostDots).toHaveCount(3);
+    await expect(editor).toHaveValue(s1);
+    await expect
+      .poll(async () => {
+        const dBox = await ckptDots.nth(0).boundingBox();
+        const pBox = await rulerPointer.boundingBox();
+        if (!dBox || !pBox) return 999;
+        return Math.abs(pBox.x + pBox.width / 2 - (dBox.x + dBox.width / 2));
+      })
+      .toBeLessThan(1.5);
+
+    // 滑动归档后轻量补填放弃原因
+    const postScrubBar = page.locator('.tg-post-scrub-bar');
+    await expect(postScrubBar).toBeVisible();
+    await postScrubBar.locator('.tg-rollback-note').fill('轮询方案延迟过高');
+    await postScrubBar.getByRole('button', { name: '保存备注' }).click();
+    await expect(postScrubBar).toHaveCount(0);
+
+    // 3) 向右把下方刻度箭头拖到 #3 与 #4 虚线节点中间偏右（68% 处）松手：验证弹性收回至右侧 #4 节点中心并恢复全部进度
+    const activeBox = await ckptDots.nth(0).boundingBox();
+    const ghost2Box = await ghostDots.nth(1).boundingBox();
+    const lastGhostBox = await ghostDots.nth(2).boundingBox();
+    expect(activeBox && ghost2Box && lastGhostBox).toBeTruthy();
+    const startRightX = (activeBox?.x ?? 0) + (activeBox?.width ?? 0) / 2;
+    const xGhost3 = (ghost2Box?.x ?? 0) + (ghost2Box?.width ?? 0) / 2;
+    const endRightX = (lastGhostBox?.x ?? 0) + (lastGhostBox?.width ?? 0) / 2;
+    const midBetween3And4Right = xGhost3 + (endRightX - xGhost3) * 0.68;
+
+    await page.mouse.move(startRightX, rulerY);
+    await page.mouse.down();
+    await page.mouse.move(midBetween3And4Right, rulerY, { steps: 8 });
+    await expect(page.locator('.tg-scrub-live-bar')).toContainText('松手恢复 3 步');
+    await expect(editor).toHaveValue(draftBody);
+    await page.mouse.up();
+
+    await expect(ckptDots).toHaveCount(4, { timeout: 6000 });
+    await expect(ghostDots).toHaveCount(0);
+    await expect(editor).toHaveValue(draftBody);
+    await expect
+      .poll(async () => {
+        const d4Box = await ckptDots.nth(3).boundingBox();
+        const pBox = await rulerPointer.boundingBox();
+        if (!d4Box || !pBox) return 999;
+        return Math.abs(pBox.x + pBox.width / 2 - (d4Box.x + d4Box.width / 2));
+      })
+      .toBeLessThan(1.5);
   });
 
   test('prefers-reduced-motion: reduce 无障碍降级正常工作', async ({ page }) => {
@@ -752,10 +916,167 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(editor).toHaveValue(proseBeforeDelete);
 
     const cardToDeleteByWheel = page.locator('.tg-card-shell[data-node-id="n_t3_b"]');
+    const siblingFactCard = page.locator('.tg-card-shell[data-node-id="n_t3_a"]');
+    const branchRootCard = page.locator('.tg-card-shell[data-node-id="n_t3"]');
+    const unrelatedRootCard = page.locator('.tg-card-shell[data-node-id="n_t1"]');
     await expect(cardToDeleteByWheel).toBeVisible();
     await cardToDeleteByWheel.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+
+    // 呼出轮盘期间：目标卡片左侧类型色光条加粗高亮并运行闪烁动画，其他卡片光条保持静态 4px
+    await expect(cardToDeleteByWheel.locator('.tg-card')).toHaveAttribute('data-wheel-target', 'true');
+    const targetRailStyle = await cardToDeleteByWheel.locator('.tg-card-rail').evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { width: cs.width, animationName: cs.animationName, boxShadow: cs.boxShadow };
+    });
+    expect(targetRailStyle.width).toBe('6px');
+    expect(targetRailStyle.animationName).toBe('tg-rail-wheel-blink');
+    expect(targetRailStyle.boxShadow).not.toBe('none');
+
+    const otherRailStyle = await siblingFactCard.locator('.tg-card-rail').evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { width: cs.width, animationName: cs.animationName };
+    });
+    expect(otherRailStyle.width).toBe('4px');
+    expect(otherRailStyle.animationName).toBe('none');
+
     await page.getByRole('menuitem', { name: '🗑 删除节点' }).click();
     await expect(cardToDeleteByWheel).toHaveCount(0);
     await expect(editor).toHaveValue(proseBeforeDelete);
+
+    // 5) 验证删除全部分支预览：悬停/聚焦「✕ 删整分支」时，所有被涉及到的父子卡片左侧光条全部亮红色，无关分支保持原色
+    const unrelatedOriginalColor = await unrelatedRootCard
+      .locator('.tg-card-rail')
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    await branchRootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+    await page.getByRole('menuitem', { name: /🗑 删除/ }).click();
+    const deleteBranchBtn = page.locator('[data-wheel-sub-action="delete_branch"]');
+    await expect(deleteBranchBtn).toBeVisible();
+    await deleteBranchBtn.focus();
+
+    await expect(branchRootCard.locator('.tg-card')).toHaveAttribute('data-delete-branch-preview', 'true');
+    await expect(siblingFactCard.locator('.tg-card')).toHaveAttribute('data-delete-branch-preview', 'true');
+    await expect(unrelatedRootCard.locator('.tg-card')).toHaveAttribute('data-delete-branch-preview', 'false');
+
+    const rootDeleteRailColor = await branchRootCard
+      .locator('.tg-card-rail')
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    const childDeleteRailColor = await siblingFactCard
+      .locator('.tg-card-rail')
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    const unrelatedRailColorAfter = await unrelatedRootCard
+      .locator('.tg-card-rail')
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+
+    expect(rootDeleteRailColor).toBe('rgb(220, 38, 38)');
+    expect(childDeleteRailColor).toBe('rgb(220, 38, 38)');
+    expect(unrelatedRailColorAfter).toBe(unrelatedOriginalColor);
+    expect(unrelatedRailColorAfter).not.toBe('rgb(220, 38, 38)');
+
+    await deleteBranchBtn.click();
+    await expect(branchRootCard).toHaveCount(0);
+    await expect(siblingFactCard).toHaveCount(0);
+    await expect(unrelatedRootCard).toBeVisible();
+    await expect(editor).toHaveValue(proseBeforeDelete);
+  });
+
+  test('不同类型候选卡片展示专属快捷选项：备选方案设为倾向、潜在顾虑找预案、行动计划一键写入正文', async ({ page }) => {
+    await page.goto('/write?date=2026-12-27');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    let seeded = false;
+    await page.route('**/api/thinking/stream', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number };
+      if (!seeded) {
+        seeded = true;
+        const sse = [
+          `event: gate\ndata: ${JSON.stringify({ seq: payload.seq, should_update: true, thinking_move: 'framing', complexity: 3, label_mass: 0.9, need_rag: false, effort: 'low', gate_ms: 12, fallback: false })}\n\n`,
+          `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'iss_kind_root', kind: 'issue', label: '卡片差异化选项设计验证', parent_id: null, origin: 'body', stage: 'committed' }, tok_per_sec: 140 })}\n\n`,
+          `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 1, tok_per_sec: 140 })}\n\n`,
+        ].join('');
+        await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+        return;
+      }
+      await route.continue();
+    });
+
+    await editor.fill('核心议题：验证不同语义卡片类型具备专属快捷动作。');
+    const rootIssue = page.locator('.tg-card-shell[data-node-id="iss_kind_root"]');
+    await expect(rootIssue).toBeVisible({ timeout: 8000 });
+    await page.unroute('**/api/thinking/stream');
+
+    // Mock 发散返回 option / con / action 三种不同类型的候选卡片
+    await page.route('**/api/thinking/diverge', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number; target_node_id: string };
+      const ops = [
+        {
+          op: 'upsert_node',
+          id: 'cand_opt_1',
+          kind: 'option',
+          label: '按卡片类型动态分发快捷动作',
+          parent_id: payload.target_node_id,
+          origin: 'ai_diverged',
+          stage: 'candidate',
+        },
+        {
+          op: 'upsert_node',
+          id: 'cand_con_1',
+          kind: 'con',
+          label: '按钮过多可能挤占窄卡片排版宽度',
+          parent_id: payload.target_node_id,
+          origin: 'ai_diverged',
+          stage: 'candidate',
+        },
+        {
+          op: 'upsert_node',
+          id: 'cand_act_1',
+          kind: 'action',
+          label: '补齐各卡片类型单元测试与回归校验',
+          parent_id: payload.target_node_id,
+          origin: 'ai_diverged',
+          stage: 'candidate',
+        },
+      ];
+      const sse = [
+        `event: diverge_meta\ndata: ${JSON.stringify({ seq: payload.seq, target_node_id: payload.target_node_id, mode: 'broad_explore', tier_used: 'local', fallback: false, effort: 'low', ref_count: 0, chunk_hits: 0 })}\n\n`,
+        ...ops.map((op) => `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op, tok_per_sec: 145 })}\n\n`),
+        `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: ops.length, tok_per_sec: 145 })}\n\n`,
+      ].join('');
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    });
+
+    await rootIssue.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+    await page.getByRole('menuitem', { name: '✦ AI 发散' }).click();
+    const focusPanel = page.locator('.tg-focus-panel');
+    await expect(focusPanel).toBeVisible();
+    // issue 节点在聚焦栏默认提供「🔀 展开方案」方向
+    await expect(focusPanel.getByRole('button', { name: '🔀 展开方案' })).toHaveAttribute('aria-pressed', 'true');
+    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await page.unroute('**/api/thinking/diverge');
+
+    const optCard = page.locator('.tg-card-shell[data-node-id="cand_opt_1"]');
+    const conCard = page.locator('.tg-card-shell[data-node-id="cand_con_1"]');
+    const actCard = page.locator('.tg-card-shell[data-node-id="cand_act_1"]');
+    await expect(optCard).toBeVisible({ timeout: 6000 });
+    await expect(conCard).toBeVisible();
+    await expect(actCard).toBeVisible();
+
+    // 验证三种候选卡片各自呈现专属按钮而非千篇一律的「继续深挖」
+    await expect(optCard.getByRole('button', { name: '★ 设为倾向' })).toBeVisible();
+    await expect(optCard.getByRole('button', { name: '⚡ 挑刺' })).toBeVisible();
+    await expect(conCard.getByRole('button', { name: '🛡 找预案' })).toBeVisible();
+    await expect(conCard.getByRole('button', { name: '🔍 查边界' })).toBeVisible();
+    await expect(actCard.getByRole('button', { name: '📝 入正文' })).toBeVisible();
+    await expect(actCard.getByRole('button', { name: '▸ 拆步骤' })).toBeVisible();
+
+    // 1) 点击备选方案候选卡「★ 设为倾向」：自动采纳转实线并点亮「★ 已倾向」标识
+    await optCard.getByRole('button', { name: '★ 设为倾向' }).click();
+    await expect(optCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
+    await expect(optCard.locator('.tg-weighed-chip')).toBeVisible();
+
+    // 2) 点击行动计划候选卡「📝 入正文」：自动采纳转实线并把 Markdown 待办写入日记正文
+    await actCard.getByRole('button', { name: '📝 入正文' }).click();
+    await expect(actCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
+    await expect(editor).toHaveValue(/- \[ \] 补齐各卡片类型单元测试与回归校验/);
   });
 });

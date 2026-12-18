@@ -473,6 +473,29 @@ def test_rollback_archives_branch_and_preserves_radix_prefix_bytes(tmp_path):
         assert restored_status[ckpt3["ckpt_id"]] == "archived"
         assert restored_status[ckpt2b["ckpt_id"]] == "archived"
 
+        # Step 7: 滑动实时归档（首次无备注）后，在当前活跃末端补填 archive_note，应更新挂在该节点下的最新已归档子链
+        rb_scrub = client.post(
+            "/api/thinking/rollback",
+            json={
+                "diary_id": "d-branch",
+                "target_ckpt_id": ckpt1["ckpt_id"],
+            },
+        )
+        assert rb_scrub.status_code == 200
+        rb_patch_note = client.post(
+            "/api/thinking/rollback",
+            json={
+                "diary_id": "d-branch",
+                "target_ckpt_id": ckpt1["ckpt_id"],
+                "archive_note": "滑动回退后补充放弃原因",
+            },
+        )
+        assert rb_patch_note.status_code == 200
+        patched_data = rb_patch_note.json()
+        assert patched_data["archived_ckpt_ids"] == [ckpt2b["ckpt_id"]]
+        notes_map = {c["ckpt_id"]: c["archive_note"] for c in patched_data["checkpoints"]}
+        assert notes_map[ckpt2b["ckpt_id"]] == "滑动回退后补充放弃原因"
+
 
 def test_ndjson_parser_strips_inline_think_blocks_and_decision_url_normalizes_v1(tmp_path):
     """验证内联 <think> 推理草稿不会被误解析，且 :30001/v1 不会拼出 /v1/v1/decisions。"""

@@ -40,14 +40,21 @@ export type WheelSubActionId =
   | 'diverge_drill'
   | 'diverge_challenge'
   | 'diverge_action'
+  | 'diverge_explore'
   | 'add_fact'
+  | 'add_issue'
   | 'add_action'
   | 'add_option'
+  | 'add_pro'
+  | 'add_con'
   | 'ref_attach'
   | 'ref_open'
   | 'inspect_collapse'
   | 'inspect_pin'
-  | 'inspect_open_ref';
+  | 'inspect_open_ref'
+  | 'inspect_prefer_option'
+  | 'inspect_weigh_issue'
+  | 'inspect_insert_body';
 
 export type WheelInnerBehavior = 'direct' | 'default_or_sub' | 'require_sub';
 
@@ -659,9 +666,10 @@ export function NodeActionWheel({
       request.mode === 'sticky',
     );
     syncSelection(initHit.primaryIndex, initHit.subIndex, initHit.ring2Locked);
+    emitPreview(runtimeRef.current.activeIndex, runtimeRef.current.activeSubIndex);
     onStateRef.current?.(true, request.node.id);
     ensurePhysicsLoop();
-  }, [request, containerRef, ensurePhysicsLoop, syncSelection]);
+  }, [request, containerRef, emitPreview, ensurePhysicsLoop, syncSelection]);
 
   // 全局指针与键盘追踪（capture 隔离 React Flow d3-drag，滑动轮盘时底层卡片纹丝不动）
   useEffect(() => {
@@ -705,11 +713,20 @@ export function NodeActionWheel({
       const rt = runtimeRef.current;
       if (!rt.open || !rt.sticky) return;
 
-      // 若用户直接右键另一张卡片，放行给卡片直接重开轮盘
+      // 若用户直接右键另一张可呼出轮盘的卡片，放行给卡片直接重开轮盘；点在空白处或不可呼出卡片上则干净收起
       if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
-        rt.open = false;
-        rt.sticky = false;
-        onPreviewRef.current?.(null);
+        const summonableCard = (e.target as HTMLElement | null)?.closest(
+          '.tg-card:not(.tg-card--candidate):not(.tg-card--ghost_question)',
+        );
+        if (summonableCard) {
+          rt.open = false;
+          rt.sticky = false;
+          onPreviewRef.current?.(null);
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        closeWheel(-1, -1);
         return;
       }
 
@@ -1047,6 +1064,11 @@ export function NodeActionWheel({
                   syncSelection(idx, -1, false);
                 }
               }}
+              onFocus={() => {
+                if (runtimeRef.current.open && runtimeRef.current.sticky && !runtimeRef.current.ring2Locked) {
+                  syncSelection(idx, -1, false);
+                }
+              }}
               onClick={(e) => {
                 e.stopPropagation();
                 if (runtimeRef.current.open) {
@@ -1090,6 +1112,11 @@ export function NodeActionWheel({
               aria-label={`${item.sub.icon} ${item.sub.label}${item.sub.caption ? ` ${item.sub.caption}` : ''}`}
               style={{ left: `${item.labelX.toFixed(1)}px`, top: `${item.labelY.toFixed(1)}px` }}
               onMouseEnter={() => {
+                if (runtimeRef.current.open && runtimeRef.current.sticky && expandedParentIndex >= 0) {
+                  syncSelection(expandedParentIndex, sIdx, true);
+                }
+              }}
+              onFocus={() => {
                 if (runtimeRef.current.open && runtimeRef.current.sticky && expandedParentIndex >= 0) {
                   syncSelection(expandedParentIndex, sIdx, true);
                 }

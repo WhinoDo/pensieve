@@ -2045,6 +2045,12 @@ def rollback_to_checkpoint(
             row = by_id.get(cursor)
             cursor = row["parent_ckpt_id"] if row is not None else None
 
+        cleaned_note = (
+            archive_note.strip()
+            if isinstance(archive_note, str) and archive_note.strip()
+            else None
+        )
+
         # 所有不属于目标祖先链的当前活动节点一律归档（包含目标子孙与原兄弟活动分支），
         # 保证活动链严格保持单条根 → 目标的线性路径，绝不物理删除。
         archived_ids: list[str] = []
@@ -2059,7 +2065,7 @@ def rollback_to_checkpoint(
                         archive_note = COALESCE(?, archive_note)
                     WHERE ckpt_id = ?
                     """,
-                    (archive_note, cid),
+                    (cleaned_note, cid),
                 )
 
         # 若目标本身曾属于被归档分支，恢复回滚路径为 active
@@ -2068,6 +2074,33 @@ def rollback_to_checkpoint(
                 "UPDATE thought_checkpoints SET status = 'active' WHERE ckpt_id = ?",
                 (aid,),
             )
+
+        # 支持滑动实时归档后补填放弃原因：若目标已是当前活跃末端且传入非空 archive_note，
+        # 将备注写入挂在该目标节点下的最新一条已归档子链，并返回对应 ID 供伴随采样钩子使用。
+        if not archived_ids and cleaned_note:
+            archived_children: dict[str, list[Any]] = {}
+            for row in rows:
+                cid = row["ckpt_id"]
+                pid = row["parent_ckpt_id"]
+                if cid not in keep_active and row["status"] == "archived" and pid:
+                    archived_children.setdefault(pid, []).append(row)
+            direct_kids = archived_children.get(target_ckpt_id) or []
+            if direct_kids:
+                note_chain_ids: list[str] = []
+                cursor_row: Any | None = direct_kids[-1]
+                seen_note: set[str] = set()
+                while cursor_row is not None and cursor_row["ckpt_id"] not in seen_note:
+                    cid = cursor_row["ckpt_id"]
+                    seen_note.add(cid)
+                    note_chain_ids.append(cid)
+                    next_kids = archived_children.get(cid) or []
+                    cursor_row = next_kids[-1] if next_kids else None
+                for cid in note_chain_ids:
+                    db._conn.execute(
+                        "UPDATE thought_checkpoints SET archive_note = ? WHERE ckpt_id = ?",
+                        (cleaned_note, cid),
+                    )
+                archived_ids = note_chain_ids
 
     updated = list_checkpoints(db, diary_id)
     active_target = next(c for c in updated if c["ckpt_id"] == target_ckpt_id)
@@ -3430,6 +3463,40 @@ _DIVERGE_MODE_HINTS: dict[DivergeMode, str] = {
 }
 
 
+_TARGET_KIND_DIVERGE_HINTS: dict[tuple[str, DivergeMode], str] = {
+    ("issue", "broad_explore"): "目标节点为【核心议题】，请生成 2–3 个方向互异、取舍清晰的备选方案（option），必要时配 1 条关键判定约束（fact）。",
+    ("issue", "drill_down"): "目标节点为【核心议题】，请拆解出关键子问题（issue）与必须先厘清的前置约束（fact）。",
+    ("issue", "challenge"): "目标节点为【核心议题】，请审视该议题背后的隐含假设、伪问题风险或适用边界（con / fact）。",
+    ("issue", "actionize"): "目标节点为【核心议题】，请转化为快速收集关键信息或破局验证的调研行动项（action）。",
+    ("option", "challenge"): "目标节点为【备选方案】，请重点反向挑刺：揭示潜在短板、隐性成本与失效边界（优先 con / fact）。",
+    ("option", "actionize"): "目标节点为【备选方案】，请拆解为最小闭环验证步骤与落地行动项（优先 action）。",
+    ("option", "drill_down"): "目标节点为【备选方案】，请均衡补齐其支撑论据（pro）、核心实现机制（fact）与关键顾虑（con）。",
+    ("option", "broad_explore"): "目标节点为【备选方案】，请提出可与该方案形成对照或互补的替代路线（option）。",
+    ("con", "actionize"): "目标节点为【潜在顾虑】，请针对该风险推导可落地的规避措施、兜底预案或缓解方案（优先 action / option）。",
+    ("con", "drill_down"): "目标节点为【潜在顾虑】，请拆解其具体触发条件、影响范围与根因机制（fact / con）。",
+    ("con", "challenge"): "目标节点为【潜在顾虑】，请客观审视该顾虑被高估的可能、反例条件或可承受边界（pro / fact）。",
+    ("con", "broad_explore"): "目标节点为【潜在顾虑】，请探索从架构或路线上绕开该风险的替代思路（option）。",
+    ("pro", "challenge"): "目标节点为【支撑论据】，请检验该论据成立的隐含前提、反例场景与收益上限（con / fact）。",
+    ("pro", "drill_down"): "目标节点为【支撑论据】，请补充支撑该论据的底层机制细节、实证依据或衡量指标（fact / pro）。",
+    ("pro", "actionize"): "目标节点为【支撑论据】，请设计能快速验证该优势是否成立的对照实验步骤（action）。",
+    ("action", "actionize"): "目标节点为【行动计划】，请细化为按序执行的最小子步骤与明确验收标准（action / fact）。",
+    ("action", "challenge"): "目标节点为【行动计划】，请预判执行阻力、潜在卡点与失败回退预案（con / action）。",
+    ("action", "drill_down"): "目标节点为【行动计划】，请梳理执行该行动所需的前置条件、资源依赖与验收指标（fact）。",
+    ("fact", "drill_down"): "目标节点为【事实约束】，请深挖底层原理、组成要素或文献技术细节（fact）。",
+    ("fact", "broad_explore"): "目标节点为【事实约束】，请推演该约束对决策选型带来的影响、限制或衍生方案机会（option / pro / con）。",
+    ("fact", "challenge"): "目标节点为【事实约束】，请核验该事实的适用范围、时效边界与例外场景（con / fact）。",
+    ("source", "drill_down"): "目标节点为【文献源】，请严格依据文献原文提炼核心论点、关键证据与技术机制（fact / pro / option）。",
+    ("source", "challenge"): "目标节点为【文献源】，请剖析文献方法的假设局限、未覆盖场景与迁移风险（con / fact）。",
+    ("source", "actionize"): "目标节点为【文献源】，请提取可迁移到当前课题的具体实验或落地步骤（action）。",
+}
+
+
+def resolve_diverge_target_hint(target_kind: str, mode: DivergeMode) -> str:
+    """按 (目标卡片类型, 发散模式) 返回针对性的子图生成策略提示。"""
+    clean_kind = (target_kind or "fact").strip()
+    return _TARGET_KIND_DIVERGE_HINTS.get((clean_kind, mode), "")
+
+
 def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
     """构造节点定向发散的 XGrammar JSON Schema。"""
     return {
@@ -3581,12 +3648,20 @@ def build_node_divergence_messages(
             f"{profile_snapshot.strip()[:650]}"
         )
 
+    target_kind = str(target_node.get("kind") or "fact")
+    kind_strategy = resolve_diverge_target_hint(target_kind, mode)
     lines: list[str] = [
-        f"[NODE_DIVERGE mode={mode} target_id={target_node_id}]",
+        f"[NODE_DIVERGE mode={mode} target_id={target_node_id} target_kind={target_kind}]",
         f"发散目标：{_DIVERGE_MODE_HINTS.get(mode, _DIVERGE_MODE_HINTS['drill_down'])}",
-        "",
-        "【思维祖先路径（根 → 当前目标节点）】",
     ]
+    if kind_strategy:
+        lines.append(f"卡片策略：{kind_strategy}")
+    lines.extend(
+        [
+            "",
+            "【思维祖先路径（根 → 当前目标节点）】",
+        ]
+    )
     for depth, node in enumerate(ancestor_path, start=1):
         marker = "★ 当前目标" if node["id"] == target_node_id else f"L{depth}"
         line = f"- ({marker}) [{node['id']} | {node.get('kind', 'fact')}] {node.get('label', '')}"
@@ -4172,6 +4247,7 @@ class MockThinkingEngine:
         user_prompt: str = "",
         reference_chunks: list[dict[str, Any]] | None = None,
         target_label: str = "",
+        target_kind: str = "fact",
     ) -> AsyncIterator[tuple[dict[str, Any], float]]:
         self.recorded_prompts.append(
             {
@@ -4255,6 +4331,27 @@ class MockThinkingEngine:
                 )
         else:
             focus = (clean_prompt or target_label or "当前节点")[:18]
+            kind_specific: dict[tuple[str, DivergeMode], list[tuple[CardKind, str, str]]] = {
+                ("issue", "broad_explore"): [
+                    ("option", f"路线 A：渐进式落地「{focus}」", "优先复用现有模块，降低冷启动成本"),
+                    ("option", f"路线 B：彻底解耦重构「{focus}」", "一次性理清边界，换取长期演进弹性"),
+                    ("fact", f"选型判定标尺：延迟、维护成本与离线可用性", "在两条路线间拍板前需对齐的核心指标"),
+                ],
+                ("con", "actionize"): [
+                    ("action", f"规避预案：为「{focus}」增加降级兜底开关", "触发异常阈值时自动回退安全路径"),
+                    ("action", f"前置压测：在隔离环境复现「{focus}」极端边界", "上线前用合成夹具量化真实影响面"),
+                    ("option", f"替代绕行：通过局部裁剪减少暴露面", "从源头收敛风险波及半径"),
+                ],
+                ("option", "challenge"): [
+                    ("con", f"短板审视：「{focus}」在资源受限时的退化风险", "核验高负载或弱网条件下的稳定性"),
+                    ("con", f"隐性迁移与维护成本可能超出预期", "检查与既有契约、状态同步的耦合度"),
+                    ("fact", f"证伪测试：验证该方案成立的最小门槛", "用小样本对照测试快速排除盲目投入"),
+                ],
+                ("pro", "challenge"): [
+                    ("con", f"前提限定：「{focus}」依赖特定分布假设", "输入分布偏移时收益可能明显衰减"),
+                    ("fact", f"反例核验：寻找该优势不成立的边界样本", "避免把局部收益外推为全局结论"),
+                ],
+            }
             templates: dict[DivergeMode, list[tuple[CardKind, str, str]]] = {
                 "drill_down": [
                     ("fact", f"拆解「{focus}」的核心前置条件", "明确成立前提与关键输入变量"),
@@ -4282,7 +4379,7 @@ class MockThinkingEngine:
                     ("action", f"下一步验证动作：针对「{focus}」做一次快速核验", "用明确反馈替代纯脑内推演"),
                 ],
             }
-            chosen = templates.get(mode, templates["drill_down"])[:max_cards]
+            chosen = kind_specific.get((target_kind, mode), templates.get(mode, templates["drill_down"]))[:max_cards]
             for idx, (kind, label, note) in enumerate(chosen, start=1):
                 nid = f"d_{prefix_hash}_{idx}"
                 ops_to_emit.append(

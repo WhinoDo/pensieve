@@ -18,6 +18,7 @@ from server.thinking_graph import (
     ThinkingStreamClient,
     apply_graph_op,
     build_node_divergence_messages,
+    resolve_diverge_target_hint,
     synthesize_graph_to_markdown,
 )
 
@@ -555,4 +556,65 @@ def test_diverge_normalizes_add_node_alias_enforces_token_budget_and_reports_zer
     assert len(err_msgs) == 1 and "未生成有效发散卡片" in err_msgs[0]
     done_ev = next(p for name, p in empty_events if name == "done")
     assert done_ev["ops_count"] == 0
+
+
+def test_diverge_tailors_prompt_and_mock_cards_by_target_node_kind(tmp_path):
+    graph = {
+        "nodes": [
+            {"id": "iss_1", "kind": "issue", "label": "如何降低双模型端侧延迟", "parent_id": None},
+            {"id": "opt_1", "kind": "option", "label": "使用 0.6B 门控拦截低价值停笔", "parent_id": "iss_1"},
+            {"id": "con_1", "kind": "con", "label": "阈值过高可能漏掉关键转折句", "parent_id": "opt_1"},
+        ],
+        "edges": [],
+    }
+    assert "备选方案" in resolve_diverge_target_hint("issue", "broad_explore")
+    assert "规避措施" in resolve_diverge_target_hint("con", "actionize")
+    assert "反向挑刺" in resolve_diverge_target_hint("option", "challenge")
+
+    con_msgs = build_node_divergence_messages(
+        graph=graph,
+        target_node_id="con_1",
+        mode="actionize",
+    )
+    assert "target_kind=con" in con_msgs[1]["content"]
+    assert "卡片策略：目标节点为【潜在顾虑】" in con_msgs[1]["content"]
+
+    client = _make_client(tmp_path / "kind_tailored")
+    res_con = client.post(
+        "/api/thinking/diverge",
+        json={
+            "diary_id": "diary-kind-tailored",
+            "target_node_id": "con_1",
+            "current_graph": graph,
+            "mode": "actionize",
+            "seq": 1,
+        },
+    )
+    assert res_con.status_code == 200
+    con_ops = [
+        p["op"]
+        for name, p in _parse_sse(res_con.text)
+        if name == "graph_op" and p["op"]["op"] == "upsert_node"
+    ]
+    assert len(con_ops) >= 2
+    assert any(op["kind"] == "action" and "预案" in op["label"] for op in con_ops)
+
+    res_issue = client.post(
+        "/api/thinking/diverge",
+        json={
+            "diary_id": "diary-kind-tailored",
+            "target_node_id": "iss_1",
+            "current_graph": graph,
+            "mode": "broad_explore",
+            "seq": 2,
+        },
+    )
+    assert res_issue.status_code == 200
+    issue_ops = [
+        p["op"]
+        for name, p in _parse_sse(res_issue.text)
+        if name == "graph_op" and p["op"]["op"] == "upsert_node"
+    ]
+    assert sum(1 for op in issue_ops if op["kind"] == "option") >= 2
+
 
