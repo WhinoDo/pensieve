@@ -849,6 +849,7 @@ export function ThinkingGraphPane({
           onUnlockPin,
           onAcceptGhost,
           onFocusDiverge,
+          onQuickDiverge,
           onAttachReference: onAttachReference ? (n) => onAttachReference(n) : undefined,
           onOpenReference,
           onToggleCollapse,
@@ -856,6 +857,8 @@ export function ThinkingGraphPane({
           onStartWheelHold: handleStartWheelHold,
           onAdoptCandidate,
           onCandidateAction,
+          onPreferOption,
+          onInsertNodeToBody,
           canPreferOption: Boolean(onPreferOption),
           canInsertToBody: Boolean(onInsertNodeToBody),
           onDismissCandidate,
@@ -897,6 +900,7 @@ export function ThinkingGraphPane({
     onUnlockPin,
     onAcceptGhost,
     onFocusDiverge,
+    onQuickDiverge,
     onAttachReference,
     onOpenReference,
     onToggleCollapse,
@@ -948,6 +952,10 @@ export function ThinkingGraphPane({
               focusedNodeId === edge.from ||
               focusedNodeId === edge.to ||
               cursorMatchedNodeId === edge.to,
+            isStreamingTarget: Boolean(
+              activeGeneratingNodeId &&
+                (activeGeneratingNodeId === edge.from || activeGeneratingNodeId === edge.to),
+            ),
             isPreviewDimmed: Boolean(
               previewDimmedNodeIds?.has(edge.from) ||
                 previewDimmedNodeIds?.has(edge.to),
