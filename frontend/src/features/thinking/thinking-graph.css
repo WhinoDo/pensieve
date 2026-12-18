@@ -5511,3 +5511,142 @@ button.tg-focus-btn-secondary:disabled,
   }
 }
 
+/* ==========================================================================
+   P1: 连线脉冲流点 + 聚焦节点底部快捷工具条（NodeToolbar）
+   ========================================================================== */
+
+.tg-edge-path--streaming {
+  stroke-width: 2.25px;
+  stroke: var(--tg-edge-active);
+}
+
+.tg-edge-path--streaming.tg-edge-path--issue { stroke: var(--tg-issue); }
+.tg-edge-path--streaming.tg-edge-path--source { stroke: var(--tg-source); }
+.tg-edge-path--streaming.tg-edge-path--fact { stroke: var(--tg-fact); }
+.tg-edge-path--streaming.tg-edge-path--action { stroke: var(--tg-action); }
+.tg-edge-path--streaming.tg-edge-path--option { stroke: var(--tg-option); }
+.tg-edge-path--streaming.tg-edge-path--pro { stroke: var(--tg-pro); }
+.tg-edge-path--streaming.tg-edge-path--con { stroke: var(--tg-con); }
+
+.tg-edge-path--candidate.tg-edge-path--active {
+  stroke: var(--tg-edge-active);
+  animation: tg-edge-dash-march 0.9s linear infinite;
+}
+
+@keyframes tg-edge-dash-march {
+  to {
+    stroke-dashoffset: -18;
+  }
+}
+
+.tg-edge-pulse {
+  pointer-events: none;
+  --tg-pulse-color: var(--tg-edge-active);
+}
+
+.tg-edge-pulse--issue { --tg-pulse-color: var(--tg-issue); }
+.tg-edge-pulse--source { --tg-pulse-color: var(--tg-source); }
+.tg-edge-pulse--fact { --tg-pulse-color: var(--tg-fact); }
+.tg-edge-pulse--action { --tg-pulse-color: var(--tg-action); }
+.tg-edge-pulse--option { --tg-pulse-color: var(--tg-option); }
+.tg-edge-pulse--pro { --tg-pulse-color: var(--tg-pro); }
+.tg-edge-pulse--con { --tg-pulse-color: var(--tg-con); }
+
+.tg-edge-pulse-halo {
+  fill: var(--tg-pulse-color);
+  opacity: 0.24;
+}
+
+.tg-edge-pulse-core {
+  fill: var(--tg-pulse-color);
+  opacity: 0.94;
+}
+
+/* 聚焦节点底部单层液态玻璃快捷条（渲染在 ReactFlow NodeToolbar 覆盖层，零卡片布局抖动） */
+.tg-node-toolbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: 10px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-header-bg);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 10px 26px -12px rgba(24, 24, 48, 0.28),
+    0 2px 6px rgba(24, 28, 38, 0.08);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  animation: tg-node-toolbar-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+[data-theme='dark'] .tg-node-toolbar {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 14px 32px -12px rgba(0, 0, 0, 0.65),
+    0 2px 8px rgba(0, 0, 0, 0.36);
+}
+
+@keyframes tg-node-toolbar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tg-node-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tg-ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease, transform 110ms ease;
+}
+
+.tg-node-toolbar-btn:hover {
+  background: color-mix(in srgb, var(--tg-issue) 12%, transparent);
+  color: var(--tg-ink);
+}
+
+.tg-node-toolbar-btn:active {
+  transform: scale(0.96);
+}
+
+.tg-node-toolbar-btn.is-active {
+  background: color-mix(in srgb, var(--tg-option) 16%, transparent);
+  color: var(--tg-option);
+  font-weight: 600;
+}
+
+.tg-node-toolbar-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--tg-border);
+  flex: 0 0 auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-edge-path--candidate.tg-edge-path--active,
+  .tg-node-toolbar {
+    animation: none;
+  }
+  .tg-node-toolbar-btn {
+    transition: none;
+  }
+}
+
+

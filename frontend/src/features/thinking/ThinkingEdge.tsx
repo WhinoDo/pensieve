@@ -14,6 +14,7 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   isCandidate?: boolean;
   edgeKind?: EdgeKind;
   isHighlighted: boolean;
+  isStreamingTarget?: boolean;
   isPreviewDimmed: boolean;
   targetKind?: CardKind;
   layoutMode?: LayoutMode;
@@ -59,6 +60,7 @@ function ThinkingEdgeComponent({
   const isCandidate = Boolean(data?.isCandidate);
   const isRefLink = data?.edgeKind === 'reference_link';
   const isHighlighted = Boolean(data?.isHighlighted);
+  const isStreamingTarget = Boolean(data?.isStreamingTarget);
   const isPreviewDimmed = Boolean(data?.isPreviewDimmed);
   const reducedMotion = Boolean(data?.reducedMotion);
   const active = data?.active !== false;
@@ -141,6 +143,17 @@ function ThinkingEdgeComponent({
     };
   }, [bornAt, reducedMotion, active, isGhost]);
 
+  const canAnimatePulse =
+    !reducedMotion &&
+    active &&
+    !isPreviewDimmed &&
+    !isGhost &&
+    !isCandidate &&
+    !isRefLink &&
+    (isHighlighted || isStreamingTarget || freshGlow) &&
+    Boolean(id && !/[\s#]/.test(id));
+  const pulseDuration = isStreamingTarget ? '1.35s' : '2.15s';
+
   return (
     <>
       <path
@@ -148,8 +161,25 @@ function ThinkingEdgeComponent({
         ref={pathRef}
         d={edgePath}
         fill="none"
-        className={`tg-edge-path${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
+        className={`tg-edge-path${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
       />
+      {canAnimatePulse ? (
+        <g
+          className={`tg-edge-pulse tg-edge-pulse--${targetKind}`}
+          aria-hidden="true"
+        >
+          <circle r="5.5" className="tg-edge-pulse-halo">
+            <animateMotion dur={pulseDuration} repeatCount="indefinite" rotate="auto">
+              <mpath href={`#${id}`} />
+            </animateMotion>
+          </circle>
+          <circle r="2.75" className="tg-edge-pulse-core">
+            <animateMotion dur={pulseDuration} repeatCount="indefinite" rotate="auto">
+              <mpath href={`#${id}`} />
+            </animateMotion>
+          </circle>
+        </g>
+      ) : null}
       {relation ? (
         <EdgeLabelRenderer>
           <div
