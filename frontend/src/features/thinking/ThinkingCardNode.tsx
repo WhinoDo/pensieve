@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -11,6 +12,10 @@ import {
 } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import { motion } from 'motion/react';
+import {
+  resolveCandidateCardActions,
+  type CandidateActionIntent,
+} from './cardActions';
 import {
   CARD_META,
   type LayoutMode,
@@ -33,6 +38,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isPreviewDimmed: boolean;
   isPreviewTarget: boolean;
   isDeletePreview?: boolean;
+  isDeleteBranchPreview?: boolean;
   isPromotePreview?: boolean;
   isWeighedSelected?: boolean;
   hasVerifiedEvidence: boolean;
@@ -54,6 +60,9 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onOpenActionWheel?: (node: ThinkingNode, clientPt: Point2D, mode: 'drag' | 'sticky') => void;
   onStartWheelHold?: (node: ThinkingNode, clientPt: Point2D) => void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
+  onCandidateAction?: (node: ThinkingNode, intent: CandidateActionIntent) => void;
+  canPreferOption?: boolean;
+  canInsertToBody?: boolean;
   onDismissCandidate?: (nodeId: string) => void;
   onDeleteNode?: (nodeId: string, options?: { cascade?: boolean; fromWheel?: boolean }) => void;
   onToggleExpand?: (nodeId: string) => void;
@@ -98,6 +107,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isPreviewDimmed,
     isPreviewTarget,
     isDeletePreview = false,
+    isDeleteBranchPreview = false,
     isPromotePreview = false,
     isWeighedSelected = false,
     hasVerifiedEvidence,
@@ -117,6 +127,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onOpenActionWheel,
     onStartWheelHold,
     onAdoptCandidate,
+    onCandidateAction,
+    canPreferOption = true,
+    canInsertToBody = true,
     onDismissCandidate,
     onDeleteNode,
     onToggleExpand,
@@ -299,10 +312,11 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ref={cardRef}
         role={isGhost ? 'button' : undefined}
         tabIndex={0}
-        className={`tg-card tg-card--${node.kind}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
         data-wheel-target={isWheelTarget ? 'true' : 'false'}
         data-delete-preview={isDeletePreview ? 'true' : 'false'}
+        data-delete-branch-preview={isDeleteBranchPreview ? 'true' : 'false'}
         data-promote-preview={isPromotePreview ? 'true' : 'false'}
         data-active={active ? 'true' : 'false'}
         initial={
@@ -502,30 +516,49 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         {isCandidate ? (
           <div className="tg-candidate-actions nodrag" role="group" aria-label="候选发散卡片操作">
-            <button
-              type="button"
-              className="tg-cand-btn tg-cand-btn--adopt"
-              onClick={(event) => {
-                event.stopPropagation();
-                onAdoptCandidate?.(node, false);
-              }}
-            >
-              ✓ 采纳
-            </button>
-            <button
-              type="button"
-              className="tg-cand-btn tg-cand-btn--deep"
-              onClick={(event) => {
-                event.stopPropagation();
-                onAdoptCandidate?.(node, true);
-              }}
-            >
-              ✦ 继续深挖
-            </button>
+            {resolveCandidateCardActions(node, {
+              canOpenReference: Boolean(primaryDocId && onOpenReference),
+              canPreferOption,
+              canInsertToBody,
+            }).map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                data-cand-action={act.id}
+                title={act.title}
+                className={`tg-cand-btn tg-cand-btn--${act.variant}`}
+                style={{ '--cand-accent': `var(${act.accentVar})` } as CSSProperties}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (act.intent.type === 'open_reference') {
+                    if (primaryDocId && onOpenReference) {
+                      const hl =
+                        isRefEvidence && node.evidence
+                          ? {
+                              start: node.evidence.start,
+                              end: node.evidence.end,
+                              quote: node.evidence.quote,
+                            }
+                          : undefined;
+                      onOpenReference(primaryDocId, hl);
+                    }
+                    return;
+                  }
+                  if (onCandidateAction) {
+                    onCandidateAction(node, act.intent);
+                    return;
+                  }
+                  onAdoptCandidate?.(node, act.intent.type === 'adopt_and_diverge');
+                }}
+              >
+                {act.label}
+              </button>
+            ))}
             <button
               type="button"
               className="tg-cand-btn tg-cand-btn--dismiss"
               aria-label="收起该候选卡片"
+              title="忽略并收起该候选卡片"
               onClick={(event) => {
                 event.stopPropagation();
                 onDismissCandidate?.(node.id);

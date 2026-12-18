@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveFocusNodeKindConfig } from './cardActions';
 import { IbisWeighingStrip } from './IbisWeighingStrip';
-import { findWeighableIssueContext } from './routingSampling';
+import { findWeighableIssueContext, isPersonalEligibleNode } from './routingSampling';
 import {
   CARD_META,
-  DIVERGE_MODE_LABELS,
   type DivergeMetaPayload,
   type DivergeMode,
   type EngineTier,
@@ -37,6 +37,9 @@ export interface NodeFocusBarProps {
   onAdoptAllCandidates: (candidateIds: string[]) => Promise<void>;
   onDismissAllCandidates: (candidateIds: string[]) => void;
   weighedIssueSelections?: Record<string, WeighedIssueSelection>;
+  weighedOptionNodeIds?: ReadonlySet<string>;
+  onPreferOption?: (node: ThinkingNode) => void;
+  onInsertNodeToBody?: (node: ThinkingNode) => void;
   onCaptureIbisWeighing?: (params: {
     issueNodeId: string;
     selectedOptionId: string;
@@ -45,8 +48,6 @@ export interface NodeFocusBarProps {
   }) => Promise<RoutingCaseItem | null>;
   reducedMotion?: boolean;
 }
-
-const MODE_BUTTONS: DivergeMode[] = ['drill_down', 'challenge', 'actionize', 'broad_explore'];
 
 export function NodeFocusBar({
   graph,
@@ -63,17 +64,25 @@ export function NodeFocusBar({
   onAdoptAllCandidates,
   onDismissAllCandidates,
   weighedIssueSelections,
+  weighedOptionNodeIds,
+  onPreferOption,
+  onInsertNodeToBody,
   onCaptureIbisWeighing,
   reducedMotion = false,
 }: NodeFocusBarProps) {
-  const [mode, setMode] = useState<DivergeMode>('drill_down');
+  const focusConfig = useMemo(
+    () => resolveFocusNodeKindConfig(focusedNode.kind),
+    [focusedNode.kind],
+  );
+  const [mode, setMode] = useState<DivergeMode>(() => focusConfig.defaultMode);
   const [prompt, setPrompt] = useState('');
   const [useDeepApi, setUseDeepApi] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
+    setMode(resolveFocusNodeKindConfig(focusedNode.kind).defaultMode);
     inputRef.current?.focus();
-  }, [focusedNode.id]);
+  }, [focusedNode.id, focusedNode.kind]);
 
   // 计算根 → 当前聚焦节点的祖先路径
   const ancestorPath = useMemo(() => {
@@ -136,6 +145,16 @@ export function NodeFocusBar({
   };
 
   const meta = CARD_META[focusedNode.kind];
+  const primaryDocId =
+    (focusedNode.evidence?.source_type === 'inbox_doc' ? focusedNode.evidence.source_id : undefined) ??
+    focusedNode.ref_doc_ids?.[0] ??
+    inheritedRefs[0]?.doc_id;
+  const isFocusedOptionPreferred = Boolean(weighedOptionNodeIds?.has(focusedNode.id));
+  const showSingleOptionPreferBtn =
+    focusedNode.kind === 'option' &&
+    Boolean(onPreferOption) &&
+    isPersonalEligibleNode(focusedNode) &&
+    !weighableContext;
 
   return (
     <div className="tg-focus-panel" aria-label="节点局部聚焦发散面板">
@@ -187,13 +206,45 @@ export function NodeFocusBar({
         ) : (
           <span className="tg-focus-ref-empty">未挂文献（可基于当前语境发散，或挂载资料开卷深挖）</span>
         )}
-        <button
-          type="button"
-          className="tg-focus-attach-btn"
-          onClick={() => onAttachReference(focusedNode)}
-        >
-          + 挂载参考文献
-        </button>
+        <div className="tg-focus-ref-actions">
+          {focusedNode.kind === 'action' && onInsertNodeToBody ? (
+            <button
+              type="button"
+              className="tg-focus-utility-btn"
+              title="将该行动计划作为待办项写入日记正文（支持一键撤销）"
+              onClick={() => onInsertNodeToBody(focusedNode)}
+            >
+              📝 写入正文待办
+            </button>
+          ) : null}
+          {showSingleOptionPreferBtn && onPreferOption ? (
+            <button
+              type="button"
+              className={`tg-focus-utility-btn${isFocusedOptionPreferred ? ' is-active' : ''}`}
+              title="将该备选方案标记为当前倾向"
+              onClick={() => onPreferOption(focusedNode)}
+            >
+              {isFocusedOptionPreferred ? '★ 已标为倾向' : '★ 设为倾向'}
+            </button>
+          ) : null}
+          {focusedNode.kind === 'source' && primaryDocId ? (
+            <button
+              type="button"
+              className="tg-focus-utility-btn"
+              title="打开侧边阅读器阅读文献原文并支持划词深挖"
+              onClick={() => onOpenReference(primaryDocId)}
+            >
+              📖 阅读原文
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="tg-focus-attach-btn"
+            onClick={() => onAttachReference(focusedNode)}
+          >
+            + 挂载参考文献
+          </button>
+        </div>
       </div>
 
       {weighableContext && onCaptureIbisWeighing ? (
@@ -207,20 +258,18 @@ export function NodeFocusBar({
       ) : null}
 
       <div className="tg-focus-mode-row" role="group" aria-label="发散方向">
-        {MODE_BUTTONS.map((key) => {
-          const active = mode === key;
-          const item = DIVERGE_MODE_LABELS[key];
+        {focusConfig.modeChips.map((chip) => {
+          const active = mode === chip.mode;
           return (
             <button
-              key={key}
+              key={chip.mode}
               type="button"
               className={`tg-focus-mode-chip${active ? ' is-active' : ''}`}
               aria-pressed={active}
-              title={item.hint}
-              onClick={() => setMode(key)}
+              title={chip.hint}
+              onClick={() => setMode(chip.mode)}
             >
-              {key === 'broad_explore' ? '🌐 ' : ''}
-              {item.label}
+              {chip.label}
             </button>
           );
         })}
@@ -234,8 +283,8 @@ export function NodeFocusBar({
           value={prompt}
           placeholder={
             inheritedRefs.length > 0
-              ? '输入围绕该节点或挂载文献的追问、深挖角度，或直接写下你的子思考…'
-              : '写下围绕该节点的追问方向，或直接输入一条子想法（⌘/Ctrl+Enter 快速发散）…'
+              ? focusConfig.refPlaceholder
+              : focusConfig.placeholder
           }
           onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => {
@@ -296,9 +345,16 @@ export function NodeFocusBar({
             type="button"
             className="tg-focus-btn-primary"
             disabled={diverging}
+            aria-label={
+              diverging
+                ? '正在发散…'
+                : focusConfig.submitLabel === '✦ 向外发散'
+                  ? '✦ 向外发散'
+                  : `✦ 向外发散（${focusConfig.submitLabel.replace(/^✦\s*/, '')}）`
+            }
             onClick={() => void handleRunDiverge(false)}
           >
-            {diverging ? '正在发散…' : '✦ 向外发散'}
+            {diverging ? '正在发散…' : focusConfig.submitLabel}
           </button>
         </div>
       </div>

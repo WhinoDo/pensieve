@@ -1094,13 +1094,15 @@ export function useThinkingSession({
 
   const saveCheckpointNow = useCallback(async () => {
     if (savingCheckpoint || !isApiAvailable()) return null;
+    preemptInFlight();
     setSavingCheckpoint(true);
     try {
+      const liveText = textRef.current;
       const wire = serializeGraphForWire(graphRef.current, pinnedRef.current);
       const created = await saveManualCheckpoint({
         diary_id: diaryId,
         parent_ckpt_id: activeCkptRef.current,
-        diary_body_snapshot: text,
+        diary_body_snapshot: liveText,
         graph: wire,
         metrics: {
           gate_ms: telemetry.gateMs ?? undefined,
@@ -1111,15 +1113,16 @@ export function useThinkingSession({
           cache_hit: Boolean(activeCkptRef.current),
         },
       });
+      activeCkptRef.current = created.ckpt_id;
       setActiveCkptId(created.ckpt_id);
       setCheckpoints((prev) => [...prev, created]);
-      lastStreamedBodyRef.current = text;
-      lastSyncedBodyRef.current = text;
+      lastStreamedBodyRef.current = liveText;
+      lastSyncedBodyRef.current = liveText;
       return created;
     } finally {
       setSavingCheckpoint(false);
     }
-  }, [diaryId, text, savingCheckpoint, telemetry]);
+  }, [diaryId, savingCheckpoint, telemetry, preemptInFlight]);
 
   const rollbackTo = useCallback(
     async (targetCkptId: string, archiveNote?: string) => {
@@ -1981,6 +1984,12 @@ export function useThinkingSession({
     [diaryId, telemetry, emitGenerationFocus, retractMatchingNoisePrunes],
   );
 
+  const acknowledgeBodyFromGraph = useCallback((nextBody: string) => {
+    textRef.current = nextBody;
+    lastStreamedBodyRef.current = nextBody;
+    lastSyncedBodyRef.current = nextBody;
+  }, []);
+
   const captureIbisWeighing = useCallback(
     async (params: {
       issueNodeId: string;
@@ -2031,6 +2040,60 @@ export function useThinkingSession({
     [diaryId, retractMatchingNoisePrunes, bumpRoutingCasesVersion],
   );
 
+  const preferOptionNode = useCallback(
+    async (
+      nodeId: string,
+      options?: { toggle?: boolean; confidenceTier?: PreferenceTier },
+    ): Promise<{ selected: boolean; captured: boolean; issueNodeId: string | null }> => {
+      const target = graphRef.current.nodes.find((n) => n.id === nodeId);
+      if (!target || target.kind !== 'option' || !isPersonalEligibleNode(target)) {
+        return { selected: false, captured: false, issueNodeId: null };
+      }
+
+      const issueKey = resolveRootIssueId(graphRef.current, target) ?? target.id;
+      const optionId = target.id.startsWith('opt_') ? target.id : `opt_${target.id}`;
+      const existing = weighedIssueSelections[issueKey];
+      const alreadySelected =
+        existing !== undefined &&
+        (existing.selectedOptionId === optionId || existing.selectedOptionId === target.id);
+
+      if (options?.toggle && alreadySelected) {
+        setWeighedIssueSelections((prev) => {
+          const next = { ...prev };
+          delete next[issueKey];
+          return next;
+        });
+        return { selected: false, captured: false, issueNodeId: issueKey };
+      }
+
+      const tier = options?.confidenceTier ?? existing?.confidenceTier ?? 'clear';
+      setWeighedIssueSelections((prev) => ({
+        ...prev,
+        [issueKey]: {
+          selectedOptionId: optionId,
+          confidenceTier: tier,
+          primaryProb: existing?.primaryProb ?? null,
+        },
+      }));
+
+      const ctx = findWeighableIssueContext(graphRef.current, target);
+      if (ctx) {
+        try {
+          const saved = await captureIbisWeighing({
+            issueNodeId: ctx.issueNode.id,
+            selectedOptionId: optionId,
+            confidenceTier: tier,
+          });
+          return { selected: true, captured: Boolean(saved), issueNodeId: ctx.issueNode.id };
+        } catch {
+          return { selected: true, captured: false, issueNodeId: ctx.issueNode.id };
+        }
+      }
+      return { selected: true, captured: false, issueNodeId: issueKey };
+    },
+    [weighedIssueSelections, captureIbisWeighing],
+  );
+
   return {
     graph,
     pinnedPositions,
@@ -2043,6 +2106,8 @@ export function useThinkingSession({
     bumpRoutingCasesVersion,
     weighedIssueSelections,
     captureIbisWeighing,
+    preferOptionNode,
+    acknowledgeBodyFromGraph,
     telemetry,
     capabilities,
     nodeReferences,

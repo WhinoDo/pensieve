@@ -1601,6 +1601,7 @@ async def diverge_thinking_node(
                 kwargs["user_prompt"] = body.user_prompt
                 kwargs["reference_chunks"] = chunk_dicts
                 kwargs["target_label"] = str(target_node.get("label") or "")
+                kwargs["target_kind"] = str(target_node.get("kind") or "fact")
             async for op, tok_per_sec in active_client.stream_diverge_ops(**kwargs):
                 if await request.is_disconnected():
                     break
