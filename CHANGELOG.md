@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-18
+
+### Added
+
+- **Checkpoint Ruler-Arrow Timeline Scrubber & Fork-Aware Archived Branch Comparison**:
+  - Added a precision graduated tick-mark ruler and upward pointer arrow directly beneath the circular checkpoint nodes (`CheckpointTimeline.tsx`): drag continuously at 60/120fps (`MotionValue`) to live-preview historical graph and read-only diary snapshots with zero database writes during drag; stopping mid-way between two nodes elastically springs back to the nearest left/right node center on release.
+  - Preserved recently folded tail checkpoints as inline dashed ghost steps (`.tg-ckpt-ghost-dot`) that can be dragged right to un-archive before diverging, automatically snapshotted unsaved editor drafts before leftward rollback, and supported post-scrub optional abandon notes (`rollback_to_checkpoint`).
+  - Replaced flat `branch_name` buckets with tree-accurate archived branch lineage and parent-relative delta summaries (`checkpointBranches.ts`), showing exact fork anchors (`自 #k 分叉` / `#N 后续归档`), fork pips on timeline dots, and only newly added/updated cards and body diffs instead of repeating root cards.
+- **Ed25519-Signed Desktop Resource Hot-Update Engine & CI Publishing**:
+  - Built an Ed25519 signature + SHA-256 verified resource hot-update runtime (`clients/desktop/hot-update.js`, `tools/hot_update.py`) supporting one-click in-app updates, `universal` frontend bundles and `full` platform bundles, `minShellVersion` / `shellAbi` compatibility guards, and automatic startup rollback on health-check failure.
+  - Extended `.github/workflows/desktop.yml` to build, sign (`pensieve-hot-update.json`), and publish resource hot-update bundles alongside tri-platform macOS (`arm64`/`x64`) and Windows (`x64`) installers on `v*` tags.
+- **Per-Kind Candidate Card Actions & Adaptive Radial Action Wheel**:
+  - Differentiated candidate card actions, radial wheel presets, focus bar defaults, and `(target_kind, mode)` divergence prompts by IBIS card kind (`cardActions.ts`, `NodeActionWheel.tsx`, `server/thinking_graph.py`) while enforcing personal-dataset isolation for unpromoted external references.
+
+### Fixed
+
+- **Zero-Displacement Checkpoint Hover Preview**: Moved the dynamic `将折叠 N 步` badge and rollback preview / archived drawer into out-of-flow floating popovers beneath a single-line `.tg-timeline-row`, eliminating horizontal leftward shifting of checkpoint nodes on hover.
+
 ## [0.2.3] - 2026-12-17
 
 First published tri-platform desktop release bundling all `v0.2.0`–`v0.2.2` features:
