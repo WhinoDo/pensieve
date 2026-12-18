@@ -436,3 +436,243 @@ export function buildArchivedBranchesModel(
 
   return { groups, forkCountByActiveCkptId };
 }
+
+export interface BranchGraphRow {
+  ckpt: CheckpointRecord;
+  rowIndex: number;
+  lane: number;
+  isActiveChain: boolean;
+  isHead: boolean;
+  activeStepNumber: number | null;
+  activeForkCkptId: string | null;
+  isForkPoint: boolean;
+  delta: CheckpointStepDelta;
+  headline: string;
+  branchTag: string | null;
+}
+
+export interface BranchGraphEdge {
+  key: string;
+  fromRow: number;
+  toRow: number;
+  fromLane: number;
+  toLane: number;
+  routeLane: number;
+  isActiveEdge: boolean;
+}
+
+export interface BranchGraphTopology {
+  rows: BranchGraphRow[];
+  edges: BranchGraphEdge[];
+  laneCount: number;
+  branchCount: number;
+}
+
+/**
+ * 构建多泳道 Checkpoint 分支拓扑图（供 CheckpointBranchGraph 渲染）：
+ * - 泳道 0 固定为主活动链（activeChain），已归档分支按不重叠行区间贪心分配泳道 1..N；
+ * - 行序保证子检查点始终位于父检查点上方，使所有连线自上而下自然汇入分叉锚点。
+ */
+export function buildBranchGraphTopology(
+  checkpoints: CheckpointRecord[],
+  activeChain: CheckpointRecord[],
+  archivedGroups: ArchivedBranchGroup[],
+  byId?: ReadonlyMap<string, CheckpointRecord>,
+): BranchGraphTopology {
+  if (checkpoints.length === 0) {
+    return { rows: [], edges: [], laneCount: 1, branchCount: 0 };
+  }
+
+  const lookup = byId ?? new Map(checkpoints.map((c) => [c.ckpt_id, c]));
+  const activeStepById = new Map(activeChain.map((c, idx) => [c.ckpt_id, idx + 1]));
+  const headId = activeChain[activeChain.length - 1]?.ckpt_id ?? null;
+
+  const groupMetaByCkptId = new Map<
+    string,
+    { groupIdx: number; group: ArchivedBranchGroup; isTip: boolean }
+  >();
+  archivedGroups.forEach((group, groupIdx) => {
+    group.items.forEach((item, idx) => {
+      groupMetaByCkptId.set(item.ckpt_id, {
+        groupIdx,
+        group,
+        isTip: idx === group.items.length - 1,
+      });
+    });
+  });
+
+  // 统计每个节点的子节点数量以识别分叉锚点
+  const childCountById = new Map<string, number>();
+  for (const ckpt of checkpoints) {
+    if (ckpt.parent_ckpt_id && lookup.has(ckpt.parent_ckpt_id)) {
+      childCountById.set(
+        ckpt.parent_ckpt_id,
+        (childCountById.get(ckpt.parent_ckpt_id) ?? 0) + 1,
+      );
+    }
+  }
+
+  // 收集参与展示的去重检查点（主活动链 + 所有归档组）
+  const includedIds = new Set<string>();
+  for (const c of activeChain) includedIds.add(c.ckpt_id);
+  for (const g of archivedGroups) {
+    for (const c of g.items) includedIds.add(c.ckpt_id);
+  }
+  const orderIndex = new Map(checkpoints.map((c, idx) => [c.ckpt_id, idx]));
+
+  // 按时间倒序（新在前、旧在后），并用 Kahn 拓扑修正保证子永远在父上方
+  const candidates = checkpoints.filter((c) => includedIds.has(c.ckpt_id));
+  const inDegree = new Map<string, number>();
+  const parentOf = new Map<string, string | null>();
+  for (const c of candidates) {
+    inDegree.set(c.ckpt_id, 0);
+    const pid = c.parent_ckpt_id && includedIds.has(c.parent_ckpt_id) ? c.parent_ckpt_id : null;
+    parentOf.set(c.ckpt_id, pid);
+  }
+  for (const pid of parentOf.values()) {
+    if (pid !== null) {
+      inDegree.set(pid, (inDegree.get(pid) ?? 0) + 1);
+    }
+  }
+
+  const ready: CheckpointRecord[] = candidates.filter((c) => (inDegree.get(c.ckpt_id) ?? 0) === 0);
+  const sortReady = () => {
+    ready.sort((a, b) => {
+      // 活跃头节点最顶置，其余按原始顺序倒序（最新在前）
+      if (a.ckpt_id === headId && b.ckpt_id !== headId) return -1;
+      if (b.ckpt_id === headId && a.ckpt_id !== headId) return 1;
+      return (orderIndex.get(b.ckpt_id) ?? 0) - (orderIndex.get(a.ckpt_id) ?? 0);
+    });
+  };
+  sortReady();
+
+  const ordered: CheckpointRecord[] = [];
+  const emitted = new Set<string>();
+  while (ready.length > 0) {
+    const next = ready.shift();
+    if (!next || emitted.has(next.ckpt_id)) continue;
+    emitted.add(next.ckpt_id);
+    ordered.push(next);
+    const pid = parentOf.get(next.ckpt_id) ?? null;
+    if (pid && !emitted.has(pid)) {
+      const rem = (inDegree.get(pid) ?? 1) - 1;
+      inDegree.set(pid, rem);
+      if (rem === 0) {
+        const pRec = lookup.get(pid);
+        if (pRec) {
+          ready.push(pRec);
+          sortReady();
+        }
+      }
+    }
+  }
+  // 兜底防环
+  for (const c of [...candidates].reverse()) {
+    if (!emitted.has(c.ckpt_id)) ordered.push(c);
+  }
+
+  const rowById = new Map(ordered.map((c, idx) => [c.ckpt_id, idx]));
+
+  // 为每条归档分支计算行覆盖区间 [minRow, maxRow]（延伸到父节点行）并贪心分配泳道 >= 1
+  const groupLane = new Map<number, number>();
+  const laneIntervals: Array<Array<[number, number]>> = [[]]; // lane 0 专供主链
+  const groupBounds = archivedGroups.map((g, idx) => {
+    let minR = ordered.length;
+    let maxR = 0;
+    for (const item of g.items) {
+      const r = rowById.get(item.ckpt_id);
+      if (r !== undefined) {
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+      }
+    }
+    if (g.forkParentCkptId) {
+      const pr = rowById.get(g.forkParentCkptId);
+      if (pr !== undefined && pr > maxR) maxR = pr;
+    }
+    return { idx, minR, maxR };
+  });
+
+  for (const b of groupBounds) {
+    let assigned = -1;
+    for (let lane = 1; lane < laneIntervals.length; lane += 1) {
+      const occupied = laneIntervals[lane] ?? [];
+      const overlaps = occupied.some(([s, e]) => !(b.maxR < s || b.minR > e));
+      if (!overlaps) {
+        assigned = lane;
+        occupied.push([b.minR, b.maxR]);
+        break;
+      }
+    }
+    if (assigned < 0) {
+      assigned = laneIntervals.length;
+      laneIntervals.push([[b.minR, b.maxR]]);
+    }
+    groupLane.set(b.idx, assigned);
+  }
+
+  const rows: BranchGraphRow[] = ordered.map((ckpt, rowIndex) => {
+    const activeStep = activeStepById.get(ckpt.ckpt_id) ?? null;
+    const isActiveChain = activeStep !== null;
+    const isHead = ckpt.ckpt_id === headId;
+    const gMeta = groupMetaByCkptId.get(ckpt.ckpt_id);
+    const lane = isActiveChain ? 0 : (gMeta ? (groupLane.get(gMeta.groupIdx) ?? 1) : 1);
+    const parent = ckpt.parent_ckpt_id ? (lookup.get(ckpt.parent_ckpt_id) ?? null) : null;
+    const delta = summarizeCheckpointDelta(ckpt, parent);
+    const isForkPoint = (childCountById.get(ckpt.ckpt_id) ?? 0) > 1;
+    const headline = buildBranchHeadline(
+      ckpt.archive_note?.trim() || null,
+      delta,
+      [{ ckpt, stepNumber: activeStep ?? 1, delta }],
+    );
+
+    let branchTag: string | null = null;
+    if (isHead) {
+      branchTag = '当前主线';
+    } else if (gMeta?.isTip) {
+      branchTag = gMeta.group.forkRelationLabel;
+    } else if (activeStep === 1) {
+      branchTag = '#1 起点';
+    }
+
+    return {
+      ckpt,
+      rowIndex,
+      lane,
+      isActiveChain,
+      isHead,
+      activeStepNumber: activeStep,
+      activeForkCkptId: isActiveChain ? ckpt.ckpt_id : (gMeta?.group.activeForkCkptId ?? null),
+      isForkPoint,
+      delta,
+      headline,
+      branchTag,
+    };
+  });
+
+  const rowMap = new Map(rows.map((r) => [r.ckpt.ckpt_id, r]));
+  const edges: BranchGraphEdge[] = [];
+  for (const r of rows) {
+    const pid = r.ckpt.parent_ckpt_id;
+    if (!pid) continue;
+    const pRow = rowMap.get(pid);
+    if (!pRow) continue;
+    const routeLane = r.lane !== 0 ? r.lane : pRow.lane;
+    edges.push({
+      key: `${r.ckpt.ckpt_id}->${pRow.ckpt.ckpt_id}`,
+      fromRow: r.rowIndex,
+      toRow: pRow.rowIndex,
+      fromLane: r.lane,
+      toLane: pRow.lane,
+      routeLane,
+      isActiveEdge: r.isActiveChain && pRow.isActiveChain,
+    });
+  }
+
+  return {
+    rows,
+    edges,
+    laneCount: Math.max(1, laneIntervals.length),
+    branchCount: archivedGroups.length + (activeChain.length > 0 ? 1 : 0),
+  };
+}

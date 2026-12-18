@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildArchivedBranchesModel,
+  buildBranchGraphTopology,
   computeBodyTextDiff,
   resolveActiveChain,
   summarizeCheckpointDelta,
@@ -214,4 +215,42 @@ test('computeBodyTextDiff extracts middle edits accurately even when tail text i
   const delta = summarizeCheckpointDelta(item, parent);
   assert.equal(delta.textDiffKind, 'modified');
   assert.equal(delta.textSnippet, '新方案：采用增量流式补丁');
+});
+
+test('buildBranchGraphTopology keeps active chain on lane 0 and places children above parents', () => {
+  const n1 = makeNode('n1', 'issue', '起点议题');
+  const n2 = makeNode('n2', 'option', '方案 A', 'n1');
+  const n3 = makeNode('n3', 'option', '方案 B（已归档）', 'n1');
+  const n4 = makeNode('n4', 'pro', '支持方案 A', 'n2');
+
+  const c1 = makeCkpt({ ckpt_id: 'c1', parent_ckpt_id: null, graph: { nodes: [n1], edges: [] } });
+  const c2Old = makeCkpt({
+    ckpt_id: 'c2_old',
+    parent_ckpt_id: 'c1',
+    status: 'archived',
+    archive_note: 'B 方案成本太高',
+    graph: { nodes: [n1, n3], edges: [] },
+  });
+  const c2 = makeCkpt({ ckpt_id: 'c2', parent_ckpt_id: 'c1', graph: { nodes: [n1, n2], edges: [] } });
+  const c3 = makeCkpt({ ckpt_id: 'c3', parent_ckpt_id: 'c2', graph: { nodes: [n1, n2, n4], edges: [] } });
+
+  const checkpoints = [c1, c2Old, c2, c3];
+  const activeChain = resolveActiveChain(checkpoints, 'c3');
+  const { groups } = buildArchivedBranchesModel(checkpoints, activeChain);
+  const topo = buildBranchGraphTopology(checkpoints, activeChain, groups);
+
+  assert.equal(topo.rows.length, 4);
+  assert.equal(topo.rows[0]?.ckpt.ckpt_id, 'c3');
+  assert.equal(topo.rows[0]?.isHead, true);
+  assert.ok(topo.laneCount >= 2);
+
+  for (const row of topo.rows) {
+    if (row.isActiveChain) assert.equal(row.lane, 0);
+    else assert.ok(row.lane >= 1);
+  }
+  for (const edge of topo.edges) {
+    assert.ok(edge.fromRow < edge.toRow, `child row ${edge.fromRow} should sit above parent row ${edge.toRow}`);
+  }
+  const forkRow = topo.rows.find((r) => r.ckpt.ckpt_id === 'c1');
+  assert.equal(forkRow?.isForkPoint, true);
 });
