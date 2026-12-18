@@ -30,6 +30,10 @@ const deepProviderSelect = document.getElementById('deep-provider-preset');
 const providerHint = document.getElementById('provider-hint');
 const modelChips = document.getElementById('model-chips');
 const status = document.getElementById('status');
+const statusBar = document.getElementById('status-bar');
+const statusPill = document.getElementById('status-pill');
+const apiKeyState = document.getElementById('api-key-state');
+const deepKeyState = document.getElementById('deep-key-state');
 const restart = document.getElementById('restart');
 const modeBadgeText = document.getElementById('mode-badge-text');
 const sectionDecision = document.getElementById('section-decision');
@@ -39,11 +43,112 @@ const deepTag = document.getElementById('deep-tag');
 const presetButtons = [...document.querySelectorAll('.preset-btn')];
 
 const DEFAULT_PROVIDER_HINT = '支持 DeepSeek、阿里云百炼、火山方舟、智谱、Kimi、MiniMax、OpenAI、Gemini、Claude、OpenRouter、Ollama、LM Studio 等。';
+let storedKeyMeta = { hasKey: false, hasDeepKey: false, source: 'environment' };
 
-function message(text, error = false, ok = false) {
-  status.textContent = text;
+function createSpinnerSvg() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'status-spin');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const bg = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  bg.setAttribute('cx', '8');
+  bg.setAttribute('cy', '8');
+  bg.setAttribute('r', '5.5');
+  bg.setAttribute('stroke', 'currentColor');
+  bg.setAttribute('stroke-width', '1.5');
+  bg.setAttribute('opacity', '0.28');
+  const arc = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  arc.setAttribute('d', 'M8 2.5a5.5 5.5 0 0 1 5.5 5.5');
+  arc.setAttribute('stroke', 'currentColor');
+  arc.setAttribute('stroke-width', '1.5');
+  arc.setAttribute('stroke-linecap', 'round');
+  svg.append(bg, arc);
+  return svg;
+}
+
+function createEyeSvg(off) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const paths = off
+    ? [
+        'M10.7 5.1A10.4 10.4 0 0 1 12 5c5.5 0 9.3 4.2 10.4 6.1a1 1 0 0 1 0 .8 16 16 0 0 1-3.2 3.8',
+        'M6.6 6.6A16 16 0 0 0 1.6 11.1a1 1 0 0 0 0 .8C2.7 14.8 6.5 19 12 19a10 10 0 0 0 4.2-.9',
+        'M9.9 9.9a3 3 0 0 0 4.2 4.2',
+        'm3 3 18 18',
+      ]
+    : ['M2.1 12.3a1 1 0 0 1 0-.6C3.2 9.2 7 5 12 5s8.8 4.2 9.9 6.7a1 1 0 0 1 0 .6C20.8 14.8 17 19 12 19s-8.8-4.2-9.9-6.7'];
+  for (const d of paths) {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  if (!off) {
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('cx', '12');
+    c.setAttribute('cy', '12');
+    c.setAttribute('r', '3');
+    svg.appendChild(c);
+  }
+  return svg;
+}
+
+function syncKeyStatePills() {
+  if (apiKeyState) {
+    const entered = fields.apiKey.value.trim();
+    if (entered) {
+      apiKeyState.textContent = entered === 'EMPTY' ? '本地占位' : '新密钥待保存';
+      apiKeyState.dataset.tone = 'pending';
+    } else if (storedKeyMeta.hasKey) {
+      apiKeyState.textContent = storedKeyMeta.source === 'saved' ? '钥匙串已加密' : '环境变量已载入';
+      apiKeyState.dataset.tone = 'saved';
+    } else {
+      apiKeyState.textContent = '待填写';
+      apiKeyState.dataset.tone = '';
+    }
+  }
+  if (deepKeyState) {
+    const entered = fields.deepApiKey.value.trim();
+    if (entered) {
+      deepKeyState.textContent = '新密钥待保存';
+      deepKeyState.dataset.tone = 'pending';
+    } else if (storedKeyMeta.hasDeepKey) {
+      deepKeyState.textContent = '钥匙串已加密';
+      deepKeyState.dataset.tone = 'saved';
+    } else {
+      deepKeyState.textContent = fields.deepBaseUrl.value.trim() ? '待填写' : '可选';
+      deepKeyState.dataset.tone = '';
+    }
+  }
+}
+
+function message(text, error = false, ok = false, pill = '', busy = false) {
+  const clean = String(text || '');
+  status.textContent = clean;
   status.dataset.error = String(error);
   status.dataset.ok = String(ok && !error);
+  if (statusBar) {
+    statusBar.dataset.empty = String(!clean);
+    statusBar.dataset.error = String(error);
+    statusBar.dataset.ok = String(ok && !error);
+  }
+  if (statusPill) {
+    if (pill) {
+      statusPill.replaceChildren();
+      if (busy) statusPill.appendChild(createSpinnerSvg());
+      statusPill.appendChild(document.createTextNode(pill));
+      statusPill.hidden = false;
+    } else {
+      statusPill.replaceChildren();
+      statusPill.hidden = true;
+    }
+  }
 }
 
 function updateModeBadge(preset) {
@@ -166,6 +271,7 @@ function applyProviderPreset(providerId, { focusKey = true } = {}) {
     if (deepProviderSelect) deepProviderSelect.value = 'custom';
     highlightPreset('local');
     syncAdvancedSections({ expandDecision: true, expandDeep: false });
+    syncKeyStatePills();
     message(`已填入「${provider.label}」端点与默认模型，可直接点击「测试连接」或「保存设置」。`);
     return;
   }
@@ -185,6 +291,7 @@ function applyProviderPreset(providerId, { focusKey = true } = {}) {
   fields.apiKey.placeholder = provider.keyPlaceholder || '粘贴你的 API 密钥';
   highlightPreset('cloud');
   syncAdvancedSections({ expandDecision: false, expandDeep: false });
+  syncKeyStatePills();
   if (focusKey && !provider.defaultApiKey) fields.apiKey.focus();
   message(
     provider.defaultApiKey
@@ -205,6 +312,7 @@ function applyDeepProviderPreset(providerId) {
   }
   fields.deepApiKey.placeholder = provider.keyPlaceholder || '输入外部广域大模型 API 密钥';
   highlightPreset(inferPreset(values()));
+  syncKeyStatePills();
   if (!provider.defaultApiKey) fields.deepApiKey.focus();
   message(`已为广域深推填入「${provider.label}」（${fields.deepModel.value}），粘贴对应 API 密钥即可启用混合模式。`);
 }
@@ -291,7 +399,12 @@ async function run(action) {
 
 async function refresh() {
   const result = await window.pensieveDesktop.getModelConfig();
-  if (!result.ok) { message(result.error, true); return; }
+  if (!result.ok) { message(result.error, true, false, '读取失败'); return; }
+  storedKeyMeta = {
+    hasKey: Boolean(result.hasKey),
+    hasDeepKey: Boolean(result.hasDeepKey),
+    source: result.source || 'environment',
+  };
   fields.baseUrl.value = result.baseUrl;
   fields.model.value = result.model;
   fields.apiKey.value = '';
@@ -310,6 +423,7 @@ async function refresh() {
     expandDecision: Boolean(result.decisionBaseUrl),
     expandDeep: Boolean(result.deepBaseUrl),
   });
+  syncKeyStatePills();
   const matched = presetsApi.matchProviderPresetByUrl(result.baseUrl);
   const providerTag = matched ? ` · ${matched.label}` : '';
   const modeHint = preset === 'cloud'
@@ -344,26 +458,35 @@ fields.deepBaseUrl.addEventListener('input', () => {
   syncProviderSelectionFromUrls();
   syncAdvancedSections();
   highlightPreset(inferPreset(values()));
+  syncKeyStatePills();
 });
+fields.apiKey.addEventListener('input', syncKeyStatePills);
+fields.deepApiKey.addEventListener('input', syncKeyStatePills);
 
-function wireKeyToggle(buttonId, inputEl) {
+function wireKeyToggle(buttonId, inputEl, labelTarget) {
   const btn = document.getElementById(buttonId);
   if (!btn || !inputEl) return;
   btn.addEventListener('click', () => {
     const revealing = inputEl.type === 'password';
     inputEl.type = revealing ? 'text' : 'password';
-    btn.textContent = revealing ? '隐藏' : '显示';
+    btn.setAttribute('aria-pressed', String(revealing));
+    btn.setAttribute('aria-label', revealing ? `隐藏${labelTarget}` : `显示${labelTarget}`);
+    btn.title = revealing ? '隐藏密钥' : '显示密钥';
+    btn.replaceChildren(createEyeSvg(revealing));
   });
 }
-wireKeyToggle('toggle-api-key', fields.apiKey);
-wireKeyToggle('toggle-deep-key', fields.deepApiKey);
+wireKeyToggle('toggle-api-key', fields.apiKey, ' API 密钥');
+wireKeyToggle('toggle-deep-key', fields.deepApiKey, '广域大模型密钥');
 
 presetButtons.forEach(btn => {
-  btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+  btn.addEventListener('click', () => {
+    applyPreset(btn.dataset.preset);
+    syncKeyStatePills();
+  });
 });
 function values() { return Object.fromEntries(Object.entries(fields).map(([name, input]) => [name, input.value])); }
 document.getElementById('test').addEventListener('click', () => void run(async () => {
-  message('正在测试连接…');
+  message('正在测试连接…', false, false, '连接中', true);
   const payload = values();
   const result = await window.pensieveDesktop.testModelConfig(payload);
   message(
@@ -376,20 +499,32 @@ document.getElementById('test').addEventListener('click', () => void run(async (
       : result.error,
     !result.ok,
     result.ok,
+    result.ok ? '已连通' : '失败',
   );
 }));
 document.getElementById('form').addEventListener('submit', event => {
   event.preventDefault();
   void run(async () => {
+    message('正在加密保存设置…', false, false, '加密中', true);
     const result = await window.pensieveDesktop.saveModelConfig(values());
     if (result.ok) { await refresh(); restart.hidden = false; }
-    message(result.ok ? '设置已加密保存，重启应用后生效。' : result.error, !result.ok, result.ok);
+    message(
+      result.ok ? '设置已加密保存，重启应用后生效。' : result.error,
+      !result.ok,
+      result.ok,
+      result.ok ? '已加密' : '未保存',
+    );
   });
 });
 document.getElementById('clear').addEventListener('click', () => void run(async () => {
   const result = await window.pensieveDesktop.clearModelConfig();
   if (result.ok) { await refresh(); restart.hidden = false; }
-  message(result.ok ? '已清除保存的设置。重启后使用启动环境中的配置（若有）。' : result.error, !result.ok);
+  message(
+    result.ok ? '已清除保存的设置。重启后使用启动环境中的配置（若有）。' : result.error,
+    !result.ok,
+    false,
+    result.ok ? '已清除' : '失败',
+  );
 }));
 restart.addEventListener('click', () => void window.pensieveDesktop.restart());
 void run(refresh);

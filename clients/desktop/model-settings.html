@@ -412,20 +412,76 @@ select:focus {
 }
 
 .key-input-wrap input {
-  padding-right: 54px;
+  padding-right: 40px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.02em;
+}
+
+.key-input-wrap input:focus {
+  animation: si-ring-out 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes si-ring-out {
+  from {
+    box-shadow: 0 0 0 0.5px var(--accent), 0 0 0 0.5px var(--accent-ring);
+  }
+  to {
+    box-shadow: 0 0 0 0.5px var(--accent), 0 0 0 3px var(--accent-ring);
+  }
+}
+
+.key-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.key-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--panel-border);
+  background: var(--chip-bg);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.key-state-pill[data-tone="saved"] {
+  border-color: rgba(22, 163, 74, 0.32);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+}
+
+.key-state-pill[data-tone="pending"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .key-toggle-btn {
   position: absolute;
   right: 5px;
-  padding: 3px 8px;
-  min-height: 24px;
-  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
-  font-size: 11px;
-  font-weight: 500;
+}
+
+.key-toggle-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 
 .key-toggle-btn:hover:not(:disabled) {
@@ -530,30 +586,78 @@ select:focus-visible {
   margin-left: auto;
 }
 
-#status {
+.status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   min-height: 36px;
   margin: 12px 0 6px;
   padding: 8px 11px;
-  border-radius: 9px;
+  border-radius: 10px;
   border: 1px solid var(--panel-border);
   background: var(--panel-bg);
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-secondary);
-  white-space: pre-line;
+  transition: border-color 160ms ease, background-color 160ms ease, color 160ms ease;
 }
 
-#status:empty {
+.status-bar[data-empty="true"] {
   display: none;
 }
 
-#status[data-error="true"] {
+#status {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: pre-line;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  font-size: 10.8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-bar[data-ok="true"] .status-pill {
+  background: rgba(22, 163, 74, 0.16);
+  color: var(--ok-ink);
+}
+
+.status-bar[data-error="true"] .status-pill {
+  background: rgba(220, 38, 38, 0.16);
+  color: var(--err-ink);
+}
+
+.status-spin {
+  width: 11px;
+  height: 11px;
+  display: block;
+  animation: si-spin 0.72s linear infinite;
+}
+
+@keyframes si-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.status-bar[data-error="true"] {
   border-color: rgba(220, 38, 38, 0.28);
   background: var(--err-bg);
   color: var(--err-ink);
 }
 
-#status[data-ok="true"] {
+.status-bar[data-ok="true"] {
   border-color: rgba(22, 163, 74, 0.28);
   background: var(--ok-bg);
   color: var(--ok-ink);
@@ -602,7 +706,10 @@ select:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; }
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 </style>
 </head>
@@ -649,10 +756,19 @@ select:focus-visible {
         <input id="model" type="text" required autocomplete="off" spellcheck="false" maxlength="256" placeholder="Qwen4-35B-A3B">
         <div id="model-chips" class="model-chips" role="group" aria-label="常用推荐模型" hidden></div>
       </label>
-      <label>API 密钥
+      <label>
+        <span class="key-label-row">
+          <span>API 密钥</span>
+          <span id="api-key-state" class="key-state-pill">待填写</span>
+        </span>
         <div class="key-input-wrap">
           <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
-          <button id="toggle-api-key" type="button" class="key-toggle-btn" aria-label="显示或隐藏 API 密钥">显示</button>
+          <button id="toggle-api-key" type="button" class="key-toggle-btn" aria-label="显示 API 密钥" aria-pressed="false" title="显示密钥">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.1 12.3a1 1 0 0 1 0-.6C3.2 9.2 7 5 12 5s8.8 4.2 9.9 6.7a1 1 0 0 1 0 .6C20.8 14.8 17 19 12 19s-8.8-4.2-9.9-6.7"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </button>
         </div>
         <small id="key-note">本地 SGLang 可填 EMPTY；密钥由系统加密保存，不写入日记或备份。</small>
       </label>
@@ -698,10 +814,19 @@ select:focus-visible {
         <label>广域大模型名称
           <input id="deep-model" type="text" placeholder="deepseek-reasoner / qwen-max" autocomplete="off" spellcheck="false" maxlength="256">
         </label>
-        <label>广域大模型 API 密钥
+        <label>
+          <span class="key-label-row">
+            <span>广域大模型 API 密钥</span>
+            <span id="deep-key-state" class="key-state-pill">可选</span>
+          </span>
           <div class="key-input-wrap">
             <input id="deep-api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
-            <button id="toggle-deep-key" type="button" class="key-toggle-btn" aria-label="显示或隐藏广域大模型密钥">显示</button>
+            <button id="toggle-deep-key" type="button" class="key-toggle-btn" aria-label="显示广域大模型密钥" aria-pressed="false" title="显示密钥">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.1 12.3a1 1 0 0 1 0-.6C3.2 9.2 7 5 12 5s8.8 4.2 9.9 6.7a1 1 0 0 1 0 .6C20.8 14.8 17 19 12 19s-8.8-4.2-9.9-6.7"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
           </div>
           <small>与本地主端点密钥隔离加密存储，未配置或断网时自动平滑回退本地模型。</small>
         </label>
@@ -715,7 +840,7 @@ select:focus-visible {
     </div>
   </form>
 
-  <p id="status" role="status" aria-live="polite"></p>
+  <div id="status-bar" class="status-bar" data-empty="true"><p id="status" role="status" aria-live="polite"></p><span id="status-pill" class="status-pill" hidden></span></div>
   <button id="restart" type="button" class="primary" hidden>重启应用并应用设置</button>
   <small class="sheet-footnote">保存后重启生效。连接测试只发送一条简短测试消息，不发送日记。</small>
 </main>

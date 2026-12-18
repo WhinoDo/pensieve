@@ -148,7 +148,7 @@ export function RoutingDatasetPanel() {
         仅收录经本人核对且单独开启「训练授权」的图谱方案权衡、网关门控纠偏与旁路参考样本，导出时与原生判断案例按 <code>diary-&#123;id&#125;</code> 同源锁区合流，防跨区泄漏。
       </p>
 
-      <GatewayTuningCard refreshToken={tuningRefreshToken} />
+      <GatewayTuningCard refreshToken={tuningRefreshToken} cases={cases} />
 
       {exportError ? (
         <p className="ps-banner ps-banner--error" role="alert">
