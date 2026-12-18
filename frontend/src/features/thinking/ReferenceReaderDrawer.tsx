@@ -39,6 +39,7 @@ export function ReferenceReaderDrawer({
     end: number;
   } | null>(null);
   const [spawning, setSpawning] = useState(false);
+  const [activeOutlineIdx, setActiveOutlineIdx] = useState<number | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const markRef = useRef<HTMLElement>(null);
 
@@ -80,12 +81,42 @@ export function ReferenceReaderDrawer({
   }, [docId, onClose]);
 
   useEffect(() => {
+    setActiveOutlineIdx(null);
     if (markRef.current) {
       markRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [detail, highlight]);
 
   if (!docId) return null;
+
+  const scrollToCharOffset = (charOffset: number, outlineIdx: number) => {
+    setActiveOutlineIdx(outlineIdx);
+    const container = contentRef.current;
+    if (!container) return;
+    const preEl = container.querySelector('.tg-ref-reader-pre');
+    if (!preEl) return;
+
+    const walker = document.createTreeWalker(preEl, NodeFilter.SHOW_TEXT);
+    let remaining = Math.max(0, charOffset);
+    let current = walker.nextNode();
+    while (current) {
+      const len = current.textContent?.length ?? 0;
+      if (remaining <= len) {
+        const range = document.createRange();
+        range.setStart(current, Math.min(remaining, len));
+        range.setEnd(current, Math.min(remaining + 1, len));
+        const targetRect = range.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+        if (targetRect.height > 0 || targetRect.top !== 0) {
+          const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 18;
+          container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+        }
+        return;
+      }
+      remaining -= len;
+      current = walker.nextNode();
+    }
+  };
 
   const handleTextMouseUp = () => {
     if (!detail) return;
@@ -166,7 +197,21 @@ export function ReferenceReaderDrawer({
     >
       <div className="tg-ref-reader-header">
         <div className="tg-ref-reader-title-wrap">
-          <span className="tg-ref-reader-badge">📚 参考文献原文</span>
+          <div className="tg-ref-reader-badge-row">
+            <span className="tg-ref-reader-badge">📚 参考文献原文</span>
+            {highlight && highlight.end > highlight.start ? (
+              <button
+                type="button"
+                className="tg-ref-slice-pill"
+                title="平滑滚动回到当前高亮引用切片"
+                onClick={() => {
+                  markRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }}
+              >
+                slice[{highlight.start}..{highlight.end}] · 定位高亮
+              </button>
+            ) : null}
+          </div>
           <h3>{detail?.title ?? '正在加载…'}</h3>
           {detail ? (
             <p className="tg-ref-reader-meta">
@@ -204,9 +249,15 @@ export function ReferenceReaderDrawer({
       {detail && detail.outline.length > 0 ? (
         <div className="tg-ref-outline-strip" aria-label="文献目录">
           {detail.outline.slice(0, 8).map((item, idx) => (
-            <span key={`${item.char_start}-${idx}`} className="tg-ref-outline-chip">
+            <button
+              key={`${item.char_start}-${idx}`}
+              type="button"
+              className={`tg-ref-outline-chip${activeOutlineIdx === idx ? ' is-active' : ''}`}
+              title={`跳转到「${item.heading}」`}
+              onClick={() => scrollToCharOffset(item.char_start, idx)}
+            >
               {item.heading}
-            </span>
+            </button>
           ))}
         </div>
       ) : null}
