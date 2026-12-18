@@ -5649,4 +5649,169 @@ button.tg-focus-btn-secondary:disabled,
   }
 }
 
+/* ==========================================================================
+   P2: Checkpoint 归档抽屉多泳道分支拓扑图 + 方向感知详情检视卡片
+   ========================================================================== */
+
+.tg-archived-drawer-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tg-branch-graph {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tg-branch-graph-rail {
+  max-height: min(216px, 34vh);
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  padding: 4px 0;
+}
+
+.tg-branch-graph-canvas {
+  position: relative;
+}
+
+.tg-branch-graph-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.tg-branch-graph-list {
+  position: relative;
+  z-index: 1;
+}
+
+.tg-branch-graph-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 10px;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 110ms ease;
+}
+
+.tg-branch-graph-row:hover,
+.tg-branch-graph-row.is-active,
+.tg-branch-graph-row:focus-visible {
+  background: color-mix(in srgb, var(--tg-issue) 10%, transparent);
+}
+
+.tg-branch-graph-row:focus-visible {
+  box-shadow: inset 2px 0 0 var(--tg-issue);
+}
+
+.tg-bg-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-border);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tg-bg-chip.is-main {
+  background: var(--accent-soft, rgba(93, 80, 165, 0.12));
+  border-color: color-mix(in srgb, var(--tg-issue) 36%, transparent);
+  color: var(--tg-issue);
+}
+
+.tg-bg-step-num {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--tg-ink-tertiary);
+  flex-shrink: 0;
+}
+
+.tg-bg-row-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  color: var(--tg-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-branch-graph-row.is-head .tg-bg-row-title {
+  font-weight: 600;
+}
+
+.tg-bg-row-meta {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--tg-ink-tertiary);
+  flex-shrink: 0;
+}
+
+.tg-bg-inspector {
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  padding: 8px 10px;
+}
+
+.tg-bg-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tg-bg-inspector-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tg-bg-inspector-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.tg-bg-inspector-head strong {
+  font-size: 11.5px;
+  color: var(--tg-ink);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tg-bg-inspector-time {
+  font-size: 10px;
+  color: var(--tg-ink-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-bg-inspector-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--tg-border);
+}
+
+.tg-bg-inspector-stats {
+  font-size: 10.5px;
+  color: var(--tg-ink-secondary);
+}
+
+
 

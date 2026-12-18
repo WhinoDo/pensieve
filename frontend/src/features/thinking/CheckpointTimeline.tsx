@@ -12,8 +12,17 @@ import {
   resolveActiveChain,
   type CheckpointStepDelta,
 } from './checkpointBranches';
+import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
 import { CARD_META, EFFORT_LABELS, type CheckpointRecord } from './types';
+import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
+
+type ArchiveDrawerView = 'list' | 'graph';
+
+const ARCHIVE_VIEW_OPTIONS: readonly SegmentedOption<ArchiveDrawerView>[] = [
+  { value: 'list', label: '分支卡片' },
+  { value: 'graph', label: '泳道拓扑图' },
+];
 
 export interface ScrubCommitOptions {
   preserveUnsavedDraft?: boolean;
@@ -171,6 +180,7 @@ export function CheckpointTimeline({
   const [selectedRollbackId, setSelectedRollbackId] = useState<string | null>(null);
   const [archiveNote, setArchiveNote] = useState('');
   const [archiveDrawerOpen, setArchiveDrawerOpen] = useState(false);
+  const [archiveDrawerView, setArchiveDrawerView] = useState<ArchiveDrawerView>('list');
   const [hoveredForkCkptId, setHoveredForkCkptId] = useState<string | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubTargetId, setScrubTargetId] = useState<string | null>(null);
@@ -1258,19 +1268,50 @@ export function CheckpointTimeline({
                   回退时保留的历史思路，不参与当前推理；切回任一步会将当前主线自动归档保留
                 </span>
               </div>
-              <button
-                type="button"
-                className="tg-icon-btn"
-                onClick={() => {
-                  setArchiveDrawerOpen(false);
-                  setHoveredForkCkptId(null);
-                  onPreviewChange(null);
-                }}
-              >
-                收起
-              </button>
+              <div className="tg-archived-drawer-controls">
+                <SegmentedPill
+                  options={ARCHIVE_VIEW_OPTIONS}
+                  value={archiveDrawerView}
+                  onChange={(next) => {
+                    setArchiveDrawerView(next);
+                    setHoveredForkCkptId(null);
+                    if (!selectedRollbackId) onPreviewChange(null);
+                  }}
+                  ariaLabel="归档分支展示视图"
+                  layoutId="tg-archive-view-pill"
+                  size="sm"
+                />
+                <button
+                  type="button"
+                  className="tg-icon-btn"
+                  onClick={() => {
+                    setArchiveDrawerOpen(false);
+                    setHoveredForkCkptId(null);
+                    onPreviewChange(null);
+                  }}
+                >
+                  收起
+                </button>
+              </div>
             </div>
 
+            {archiveDrawerView === 'graph' ? (
+              <CheckpointBranchGraph
+                checkpoints={checkpoints}
+                activeChain={activeChain}
+                archivedGroups={archivedGroups}
+                byId={byId}
+                rollingBack={rollingBack}
+                reducedMotion={reducedMotion}
+                onPreviewChange={(ckptId) => {
+                  if (!selectedRollbackId) onPreviewChange(ckptId);
+                }}
+                onHoverForkChange={setHoveredForkCkptId}
+                onRestoreCheckpoint={(ckptId) => {
+                  void handleRestoreArchived(ckptId);
+                }}
+              />
+            ) : (
             <div className="tg-archived-groups">
               {archivedGroups.map((group, groupIdx) => {
                 const singleStep = group.steps.length === 1 ? group.steps[0] : null;
@@ -1378,6 +1419,7 @@ export function CheckpointTimeline({
                 );
               })}
             </div>
+            )}
           </motion.div>
         ) : null}
       </AnimatePresence>
