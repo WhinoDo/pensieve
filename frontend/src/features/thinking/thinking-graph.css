@@ -448,16 +448,47 @@
 }
 
 .tg-card-rail {
+  --tg-rail-radius: 10px;
+  --tg-rail-thickness: 4px;
+  --tg-rail-bleed-y: 0px;
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
+  top: 0;
+  bottom: 0;
   width: 4px;
-  border-radius: 0 4px 4px 0;
-  background: var(--tg-rail-color, var(--tg-issue));
+  box-sizing: border-box;
+  padding-left: 4px;
+  border-radius: var(--tg-rail-radius) 0 0 var(--tg-rail-radius);
+  background-color: var(--tg-rail-color, var(--tg-issue));
+  background-clip: content-box;
+  pointer-events: none;
   transition:
     background-color 140ms ease-out,
     box-shadow 140ms ease-out;
+}
+
+.tg-card-rail::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: var(--tg-rail-bleed-y);
+  bottom: var(--tg-rail-bleed-y);
+  width: calc(var(--tg-rail-radius) + 12px);
+  box-sizing: border-box;
+  padding-left: var(--tg-rail-thickness);
+  border-radius: var(--tg-rail-radius) 0 0 var(--tg-rail-radius);
+  background-color: inherit;
+  background-image: inherit;
+  background-clip: border-box;
+  clip-path: inset(0 12.5px 0 0);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
 }
 
 .tg-card--issue { --tg-rail-color: var(--tg-issue); }
@@ -467,12 +498,12 @@
 .tg-card--pro { --tg-rail-color: var(--tg-pro); }
 .tg-card--con { --tg-rail-color: var(--tg-con); }
 
-.tg-card--issue .tg-card-rail { background: var(--tg-issue); }
-.tg-card--fact .tg-card-rail { background: var(--tg-fact); }
-.tg-card--action .tg-card-rail { background: var(--tg-action); }
-.tg-card--option .tg-card-rail { background: var(--tg-option); }
-.tg-card--pro .tg-card-rail { background: var(--tg-pro); }
-.tg-card--con .tg-card-rail { background: var(--tg-con); }
+.tg-card--issue .tg-card-rail { background-color: var(--tg-issue); }
+.tg-card--fact .tg-card-rail { background-color: var(--tg-fact); }
+.tg-card--action .tg-card-rail { background-color: var(--tg-action); }
+.tg-card--option .tg-card-rail { background-color: var(--tg-option); }
+.tg-card--pro .tg-card-rail { background-color: var(--tg-pro); }
+.tg-card--con .tg-card-rail { background-color: var(--tg-con); }
 
 .tg-card--ghost_question {
   --tg-rail-color: var(--tg-ghost);
@@ -488,7 +519,7 @@
 }
 
 .tg-card--ghost_question .tg-card-rail {
-  background: var(--tg-ghost);
+  background-color: var(--tg-ghost);
   opacity: 0.7;
 }
 
@@ -3474,7 +3505,8 @@
 }
 
 .tg-card--source .tg-card-rail {
-  background: linear-gradient(180deg, var(--tg-source), #0d9488);
+  background-color: var(--tg-source);
+  background-image: linear-gradient(180deg, var(--tg-source), #0d9488);
 }
 
 .tg-card-kind--source {
@@ -3552,15 +3584,18 @@
 }
 
 .tg-card--wheel-target:not(.tg-card--delete-preview) .tg-card-rail {
+  --tg-rail-radius: 11px;
+  --tg-rail-thickness: 6px;
+  --tg-rail-bleed-y: -8px;
   left: -1px;
-  top: 5px;
-  bottom: 5px;
+  top: 7px;
+  bottom: 7px;
   width: 6px;
-  border-radius: 3px 5px 5px 3px;
+  padding-left: 6px;
+  border-radius: 999px;
   opacity: 1;
-  background: color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 84%, #ffffff);
+  background-color: color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 84%, #ffffff);
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 48%, #ffffff),
     0 0 11px 2px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 80%, transparent),
     4px 0 18px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 50%, transparent);
   transition: none;
@@ -3568,7 +3603,7 @@
 }
 
 .tg-card--source.tg-card--wheel-target:not(.tg-card--delete-preview) .tg-card-rail {
-  background: linear-gradient(
+  background-image: linear-gradient(
     180deg,
     color-mix(in srgb, var(--tg-source) 84%, #ffffff),
     color-mix(in srgb, #0d9488 84%, #ffffff)
@@ -3580,7 +3615,6 @@
     opacity: 1;
     filter: brightness(1.12) saturate(1.15);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 52%, #ffffff),
       0 0 12px 2px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 82%, transparent),
       4px 0 18px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 52%, transparent);
   }
@@ -3588,7 +3622,6 @@
     opacity: 0.26;
     filter: brightness(0.95);
     box-shadow:
-      0 0 0 0 transparent,
       0 0 3px 0 color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 28%, transparent),
       1px 0 5px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 18%, transparent);
   }
@@ -4011,15 +4044,19 @@
 }
 
 .tg-card.tg-card--delete-preview .tg-card-rail {
+  --tg-rail-radius: 11px;
+  --tg-rail-thickness: 6px;
+  --tg-rail-bleed-y: -8px;
   left: -1px;
-  top: 5px;
-  bottom: 5px;
+  top: 7px;
+  bottom: 7px;
   width: 6px;
-  border-radius: 3px 5px 5px 3px;
+  padding-left: 6px;
+  border-radius: 999px;
   opacity: 1;
-  background: var(--tg-danger);
+  background-color: var(--tg-danger);
+  background-image: none;
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--tg-danger) 48%, #ffffff),
     0 0 12px 2px color-mix(in srgb, var(--tg-danger) 78%, transparent),
     4px 0 18px color-mix(in srgb, var(--tg-danger) 48%, transparent);
   transition: none;
