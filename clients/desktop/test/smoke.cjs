@@ -225,7 +225,14 @@ async function main() {
       online: navigator.onLine, secure: isSecureContext, node: typeof window.require,
       bridge: typeof window.pensieveDesktop, authenticated: (await fetch('/api/me')).status,
     })), { online: false, secure: true, node: 'undefined', bridge: 'undefined', authenticated: 200 });
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.pensieveWorkspace).sort()), ['onCommand', 'openModelSettings', 'setTheme']);
+    assert.deepEqual(
+      await page.evaluate(() => Object.keys(window.pensieveWorkspace).sort()),
+      ['applyUpdate', 'checkForUpdates', 'getUpdateState', 'onCommand', 'onUpdateState', 'openModelSettings', 'setTheme'],
+    );
+    const initialUpdateState = await page.evaluate(() => window.pensieveWorkspace.getUpdateState());
+    assert.equal(initialUpdateState.phase, 'idle');
+    assert.equal(initialUpdateState.hotUpdated, false);
+    await page.getByRole('button', { name: /检查更新/ }).waitFor();
     assert.deepEqual(await page.evaluate(() => fetch('/api/diaries').then(response => response.json())), { diaries: [] });
     await page.evaluate(() => localStorage.setItem('pensieve-smoke-marker', 'stable workspace'));
     await page.getByRole('textbox', { name: '日记正文' }).fill(body);

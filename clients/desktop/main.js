@@ -8,7 +8,14 @@ const { normalizeServerUrl, sameAppURL } = require('./policy');
 const { startLocalService, proxyLocalRequest } = require('./local-service');
 const { validateModelConfig, loadModelConfig, saveModelConfig, testModelConnection } = require('./model-settings');
 const { restoreWindowBounds, normalizeLastDiaryPath } = require('./workspace-state');
-const { DEFAULT_RELEASE_PAGE, isOfflineEnv, checkForUpdates } = require('./update-checker');
+const { DEFAULT_RELEASE_PAGE, isOfflineEnv, compareVersions, checkForUpdates } = require('./update-checker');
+const {
+  CURRENT_SHELL_ABI,
+  resolveActiveResources,
+  downloadAndStageHotUpdate,
+  rollbackActiveHotUpdate,
+  pruneUnusedHotUpdates,
+} = require('./hot-update');
 
 const APP_VERSION = typeof app.getVersion === 'function' ? app.getVersion() : require('./package.json').version;
 
@@ -36,6 +43,11 @@ let workspaceState = {};
 let stateTimer;
 let updateTimer;
 let updateCheckBusy = false;
+let updateApplyBusy = false;
+let serviceSwitching = false;
+let serviceSwitchPromise = null;
+let pendingUpdateResult = null;
+let lastUpdateSummary = null;
 const localWindows = new WeakSet();
 
 function modelConfigPath() { return path.join(app.getPath('userData'), 'model-config.json'); }
@@ -159,6 +171,21 @@ function createSetupWindow(error = '') {
   void setupWindow.loadFile(SETUP_FILE, { query: { error } });
 }
 
+function bundledResourcesRoot() {
+  return app.isPackaged && process.resourcesPath ? process.resourcesPath : path.resolve(__dirname, '../..');
+}
+
+function currentResourceResolution() {
+  return resolveActiveResources({
+    userDataDir: app.getPath('userData'),
+    bundledResources: bundledResourcesRoot(),
+    isPackaged: Boolean(app.isPackaged),
+    shellVersion: APP_VERSION,
+    shellAbi: CURRENT_SHELL_ABI,
+    platform: process.platform,
+  });
+}
+
 async function getLocalService() {
   if (localService) return localService;
   if (!localStarting) {
@@ -185,10 +212,24 @@ async function getLocalService() {
           PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
         };
       }
-      return startLocalService({ app, modelEnv, onExit: () => {
+      const onServiceExit = () => {
         localService = null;
-        if (!quitting) dialog.showErrorBox('本地服务已停止', '本地草稿仍保存在此设备。请退出并重新打开应用。');
-      } });
+        if (!quitting && !serviceSwitching) {
+          dialog.showErrorBox('本地服务已停止', '本地草稿仍保存在此设备。请退出并重新打开应用。');
+        }
+      };
+      const resolved = currentResourceResolution();
+      if (!resolved.hotUpdated) {
+        return startLocalService({ app, modelEnv, onExit: onServiceExit });
+      }
+      try {
+        return await startLocalService({ app, modelEnv, resourcePaths: resolved.paths, onExit: onServiceExit });
+      } catch (hotError) {
+        if (serviceSwitching) throw hotError;
+        // 启动自愈：热更新资源若启动失败，自动回滚至内置资源，保证本地日记可正常打开
+        rollbackActiveHotUpdate(app.getPath('userData'), null);
+        return startLocalService({ app, modelEnv, onExit: onServiceExit });
+      }
     })().then(service => { localService = service; return service; }).finally(() => { localStarting = null; });
   }
   return localStarting;
@@ -285,21 +326,201 @@ function parentForDialog() {
   return mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
 }
 
-async function runUpdateCheck({ interactive = false } = {}) {
-  if (updateCheckBusy || quitting) return;
-  if (!interactive && (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env))) return;
-  updateCheckBusy = true;
+function trustedLocalWorkspace(event) {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  return Boolean(
+    win && !win.isDestroyed() && localWindows.has(win) &&
+    event.senderFrame === event.sender.mainFrame && sameAppURL(event.senderFrame.url, LOCAL_URL),
+  );
+}
+
+function getPublicUpdateState() {
+  const active = currentResourceResolution();
+  const base = {
+    phase: 'idle',
+    currentVersion: active.version,
+    shellVersion: APP_VERSION,
+    hotUpdated: active.hotUpdated,
+  };
+  if (!lastUpdateSummary) return base;
+  if (
+    lastUpdateSummary.latestVersion &&
+    lastUpdateSummary.phase !== 'applied' &&
+    lastUpdateSummary.phase !== 'downloading' &&
+    lastUpdateSummary.phase !== 'applying' &&
+    compareVersions(active.version, lastUpdateSummary.latestVersion) >= 0
+  ) {
+    return { ...base, phase: 'up-to-date', latestVersion: active.version, message: '当前已是最新版本' };
+  }
+  return { ...base, ...lastUpdateSummary };
+}
+
+function broadcastUpdateState() {
+  const snapshot = getPublicUpdateState();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed() && localWindows.has(win) && sameAppURL(win.webContents.getURL(), LOCAL_URL)) {
+      win.webContents.send('pensieve:update-state', snapshot);
+    }
+  }
+  return snapshot;
+}
+
+function setUpdateSummary(next) {
+  lastUpdateSummary = next;
+  return broadcastUpdateState();
+}
+
+async function performApplyUpdate() {
+  if (updateApplyBusy || quitting) {
+    return { ok: false, error: '更新操作正在进行，请稍候', state: getPublicUpdateState() };
+  }
+  if (!pendingUpdateResult || pendingUpdateResult.status !== 'available') {
+    await runUpdateCheck({ interactive: true, source: 'renderer' });
+  }
+  if (!pendingUpdateResult || pendingUpdateResult.status !== 'available') {
+    return { ok: true, state: getPublicUpdateState() };
+  }
+
+  const targetResult = pendingUpdateResult;
+  if (targetResult.updateMode !== 'hot' || !targetResult.hotUpdate) {
+    await openExternal(targetResult.downloadUrl || targetResult.releaseUrl || DEFAULT_RELEASE_PAGE);
+    return { ok: true, mode: 'installer', state: getPublicUpdateState() };
+  }
+
+  updateApplyBusy = true;
+  const { manifest, bundle } = targetResult.hotUpdate;
+  const previousResolution = currentResourceResolution();
+  let lastProgressBroadcastAt = 0;
+  let lastPercent = -1;
+
   try {
+    setUpdateSummary({
+      phase: 'downloading',
+      latestVersion: targetResult.latestVersion,
+      updateMode: 'hot',
+      progressPercent: 0,
+      downloadedBytes: 0,
+      totalBytes: bundle.size,
+      notes: targetResult.notes,
+      message: `正在下载 v${targetResult.latestVersion} 热更新资源包…`,
+    });
+
+    await downloadAndStageHotUpdate({
+      manifest,
+      bundle,
+      userDataDir: app.getPath('userData'),
+      currentActiveRecord: previousResolution.activeRecord,
+      shellVersion: APP_VERSION,
+      platform: process.platform,
+      onProgress: ({ downloadedBytes, totalBytes, percent }) => {
+        const now = Date.now();
+        if (percent === 100 || percent - lastPercent >= 2 || now - lastProgressBroadcastAt >= 120) {
+          lastPercent = percent;
+          lastProgressBroadcastAt = now;
+          setUpdateSummary({
+            phase: 'downloading',
+            latestVersion: targetResult.latestVersion,
+            updateMode: 'hot',
+            progressPercent: percent,
+            downloadedBytes,
+            totalBytes,
+            notes: targetResult.notes,
+            message: `正在下载热更新 ${percent}%…`,
+          });
+        }
+      },
+    });
+
+    if (quitting) return { ok: false, error: '应用正在退出', state: getPublicUpdateState() };
+
+    setUpdateSummary({
+      phase: 'applying',
+      latestVersion: targetResult.latestVersion,
+      updateMode: 'hot',
+      progressPercent: 100,
+      totalBytes: bundle.size,
+      notes: targetResult.notes,
+      message: `正在切换至 v${targetResult.latestVersion} 服务…`,
+    });
+
+    serviceSwitching = true;
+    serviceSwitchPromise = (async () => {
+      const oldService = localService || (localStarting ? await localStarting.catch(() => null) : null);
+      localService = null;
+      try {
+        if (oldService) await oldService.stop();
+        await getLocalService();
+      } catch (switchError) {
+        rollbackActiveHotUpdate(app.getPath('userData'), previousResolution.activeRecord);
+        await getLocalService().catch(() => {});
+        throw new Error(
+          `新版本服务启动失败，已自动回退至 v${previousResolution.version}（${switchError && switchError.message ? switchError.message : '握手异常'}）`,
+        );
+      } finally {
+        serviceSwitching = false;
+      }
+    })();
+
+    try {
+      await serviceSwitchPromise;
+    } finally {
+      serviceSwitchPromise = null;
+    }
+
+    pendingUpdateResult = null;
+    void pruneUnusedHotUpdates(app.getPath('userData'));
+    const nextState = setUpdateSummary({
+      phase: 'applied',
+      latestVersion: manifest.version,
+      updateMode: 'hot',
+      progressPercent: 100,
+      message: `已更新至 v${manifest.version}`,
+    });
+
+    if (mainWindow && !mainWindow.isDestroyed() && activeURL === LOCAL_URL) {
+      mainWindow.webContents.reload();
+    }
+    return { ok: true, mode: 'hot', state: nextState };
+  } catch (error) {
+    const errMsg = error && error.message ? error.message : '热更新失败';
+    const failState = setUpdateSummary({
+      phase: 'error',
+      latestVersion: targetResult.latestVersion,
+      updateMode: 'hot',
+      notes: targetResult.notes,
+      message: errMsg,
+    });
+    return { ok: false, error: errMsg, state: failState };
+  } finally {
+    updateApplyBusy = false;
+  }
+}
+
+async function runUpdateCheck({ interactive = false, source = 'menu' } = {}) {
+  if (updateCheckBusy || updateApplyBusy || quitting) return getPublicUpdateState();
+  if (!interactive && (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env))) {
+    return getPublicUpdateState();
+  }
+  updateCheckBusy = true;
+  const showNativeDialogs = source !== 'renderer';
+  try {
+    const active = currentResourceResolution();
+    setUpdateSummary({ phase: 'checking', message: '正在检查新版本…' });
     const result = await checkForUpdates({
-      currentVersion: APP_VERSION,
+      currentVersion: active.version,
+      shellVersion: APP_VERSION,
+      shellAbi: CURRENT_SHELL_ABI,
+      effectiveBackendVersion: active.backendVersion,
       platform: process.platform,
       arch: process.arch || 'x64',
       env: process.env,
     });
-    if (quitting) return;
+    if (quitting) return getPublicUpdateState();
     const owner = parentForDialog();
     if (result.status === 'offline') {
-      if (interactive && typeof dialog.showMessageBox === 'function') {
+      pendingUpdateResult = null;
+      setUpdateSummary({ phase: 'offline', message: '当前处于离线模式' });
+      if (interactive && showNativeDialogs && typeof dialog.showMessageBox === 'function') {
         await dialog.showMessageBox(owner, {
           type: 'info',
           title: 'Pensieve · 检查更新',
@@ -308,10 +529,16 @@ async function runUpdateCheck({ interactive = false } = {}) {
           buttons: ['知道了'],
         });
       }
-      return;
+      return getPublicUpdateState();
     }
     if (result.status === 'up-to-date') {
-      if (interactive && typeof dialog.showMessageBox === 'function') {
+      pendingUpdateResult = null;
+      setUpdateSummary({
+        phase: 'up-to-date',
+        latestVersion: result.latestVersion,
+        message: `当前已是最新版本（v${result.currentVersion}）`,
+      });
+      if (interactive && showNativeDialogs && typeof dialog.showMessageBox === 'function') {
         await dialog.showMessageBox(owner, {
           type: 'info',
           title: 'Pensieve · 检查更新',
@@ -320,18 +547,37 @@ async function runUpdateCheck({ interactive = false } = {}) {
           buttons: ['好的'],
         });
       }
-      return;
+      return getPublicUpdateState();
     }
     if (result.status === 'available') {
-      if (!interactive && workspaceState.skippedUpdateVersion === result.latestVersion) return;
-      if (typeof dialog.showMessageBox !== 'function') return;
-      const assetLine = result.assetName
-        ? `已匹配当前系统安装包：${result.assetName}\n下载完成后直接覆盖安装即可，本地日记与加密模型设置会自动保留。`
-        : '点击下载将打开 GitHub Releases 页面选择对应系统安装包。';
+      pendingUpdateResult = result;
+      const isHot = result.updateMode === 'hot' && Boolean(result.hotUpdate);
+      setUpdateSummary({
+        phase: 'available',
+        latestVersion: result.latestVersion,
+        updateMode: isHot ? 'hot' : 'installer',
+        totalBytes: isHot ? result.hotUpdate.bundle.size : undefined,
+        notes: result.notes,
+        message: isHot
+          ? `发现新版本 v${result.latestVersion}，可直接在页面一键热更新`
+          : `发现新版本 v${result.latestVersion}，需下载安装包升级`,
+      });
+
+      // 本地工作区的启动自动检查直接在页面顶栏和侧栏呈现非打断更新按钮；菜单点击或远程模式才弹原生框
+      if (!interactive && activeURL === LOCAL_URL) return getPublicUpdateState();
+      if (!interactive && workspaceState.skippedUpdateVersion === result.latestVersion) return getPublicUpdateState();
+      if (!showNativeDialogs || typeof dialog.showMessageBox !== 'function') return getPublicUpdateState();
+
+      const assetLine = isHot
+        ? `支持免重装直接热更新（资源包：${result.hotUpdate.bundle.assetName}），点击「立即热更新」将在应用内自动下载校验并无缝切换，本地日记与加密密钥全部保留。`
+        : result.assetName
+          ? `已匹配当前系统安装包：${result.assetName}\n下载完成后直接覆盖安装即可，本地日记与加密模型设置会自动保留。`
+          : '点击下载将打开 GitHub Releases 页面选择对应系统安装包。';
       const detail = result.notes ? `${assetLine}\n\n更新摘要：\n${result.notes}` : assetLine;
+      const primaryButton = isHot ? '立即热更新（免重装）' : '下载新版安装包';
       const buttons = interactive
-        ? ['下载新版安装包', '查看发布说明', '稍后提醒']
-        : ['下载新版安装包', '查看发布说明', '稍后提醒', '跳过此版本'];
+        ? [primaryButton, '查看发布说明', '稍后提醒']
+        : [primaryButton, '查看发布说明', '稍后提醒', '跳过此版本'];
       const { response } = await dialog.showMessageBox(owner, {
         type: 'info',
         title: 'Pensieve · 发现新版本',
@@ -342,20 +588,25 @@ async function runUpdateCheck({ interactive = false } = {}) {
         cancelId: 2,
         noLink: true,
       });
-      if (response === 0) await openExternal(result.downloadUrl || result.releaseUrl);
-      else if (response === 1) await openExternal(result.releaseUrl);
-      else if (!interactive && response === 3) {
+      if (response === 0) {
+        if (isHot) await performApplyUpdate();
+        else await openExternal(result.downloadUrl || result.releaseUrl);
+      } else if (response === 1) {
+        await openExternal(result.releaseUrl);
+      } else if (!interactive && response === 3) {
         workspaceState.skippedUpdateVersion = result.latestVersion;
         saveWorkspaceState(true);
       }
     }
   } catch (error) {
-    if (interactive && !quitting && typeof dialog.showMessageBox === 'function') {
+    const errMsg = error && error.message ? error.message : '网络请求失败';
+    setUpdateSummary({ phase: 'error', message: errMsg });
+    if (interactive && showNativeDialogs && !quitting && typeof dialog.showMessageBox === 'function') {
       const { response } = await dialog.showMessageBox(parentForDialog(), {
         type: 'warning',
         title: 'Pensieve · 检查更新失败',
         message: '暂时无法连接更新服务器',
-        detail: `${error && error.message ? error.message : '网络请求失败'}。请检查网络后重试，或直接打开 GitHub Releases 查看。`,
+        detail: `${errMsg}。请检查网络后重试，或直接打开 GitHub Releases 查看。`,
         buttons: ['打开 GitHub Releases', '关闭'],
         defaultId: 1,
         cancelId: 1,
@@ -366,12 +617,13 @@ async function runUpdateCheck({ interactive = false } = {}) {
   } finally {
     updateCheckBusy = false;
   }
+  return getPublicUpdateState();
 }
 
 function scheduleStartupUpdateCheck() {
   if (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env)) return;
   clearTimeout(updateTimer);
-  updateTimer = setTimeout(() => { void runUpdateCheck({ interactive: false }); }, 6000);
+  updateTimer = setTimeout(() => { void runUpdateCheck({ interactive: false, source: 'startup' }); }, 6000);
 }
 
 function buildMenu() {
@@ -424,10 +676,23 @@ ipcMain.on('pensieve:theme', (event, theme) => {
 });
 
 ipcMain.on('pensieve:open-model-settings', event => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win.isDestroyed() || !localWindows.has(win) ||
-      event.senderFrame !== event.sender.mainFrame || !sameAppURL(event.senderFrame.url, LOCAL_URL)) return;
+  if (!trustedLocalWorkspace(event)) return;
   createModelWindow();
+});
+
+ipcMain.handle('pensieve:get-update-state', event => {
+  if (!trustedLocalWorkspace(event)) return null;
+  return getPublicUpdateState();
+});
+
+ipcMain.handle('pensieve:check-updates', async event => {
+  if (!trustedLocalWorkspace(event)) return null;
+  return runUpdateCheck({ interactive: true, source: 'renderer' });
+});
+
+ipcMain.handle('pensieve:apply-update', async event => {
+  if (!trustedLocalWorkspace(event)) return { ok: false, error: '更新请求来源不受信任' };
+  return performApplyUpdate();
 });
 
 ipcMain.handle('pensieve:get-model-config', async event => {
@@ -520,10 +785,13 @@ else {
     for (const partition of ['persist:pensieve', 'persist:pensieve-local']) denyPermissions(session.fromPartition(partition));
     denyPermissions(session.defaultSession);
     session.fromPartition('persist:pensieve-local').protocol.handle('pensieve', async request => {
-      if (!localService) return new Response('本地服务未启动', { status: 503 });
-      return proxyLocalRequest(request, localService);
+      if (serviceSwitchPromise) await serviceSwitchPromise.catch(() => {});
+      const service = localService || (localStarting ? await localStarting.catch(() => null) : null);
+      if (!service) return new Response('本地服务未启动', { status: 503 });
+      return proxyLocalRequest(request, service);
     });
     buildMenu();
+    void pruneUnusedHotUpdates(app.getPath('userData'));
     scheduleStartupUpdateCheck();
     return start();
   }).catch(error => { dialog.showErrorBox('无法启动 Pensieve', error.message); app.quit(); });

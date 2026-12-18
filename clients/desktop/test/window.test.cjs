@@ -319,21 +319,72 @@ test('a pending model operation blocks concurrent mutation and restart', async (
   assert.equal((await app.handlers.get('pensieve:save-model-config')(event, app.config)).ok, true);
 });
 
-test('workspace preload exposes no model or generic IPC access and filters commands', () => {
+test('workspace preload exposes no model or generic IPC access and filters commands and update states', async () => {
   let bridge;
   const ipc = new EventEmitter();
   const sends = [];
+  const invokes = [];
   ipc.send = (...args) => sends.push(args);
+  ipc.invoke = async (channel, ...args) => {
+    invokes.push([channel, ...args]);
+    if (channel === 'pensieve:apply-update') {
+      return {
+        ok: true,
+        mode: 'hot',
+        internalPath: '/secret/path',
+        state: { phase: 'applied', currentVersion: '0.2.5', shellVersion: '0.2.4', hotUpdated: true, secret: 'stripped' },
+      };
+    }
+    return {
+      phase: 'available',
+      currentVersion: '0.2.4',
+      shellVersion: '0.2.4',
+      hotUpdated: false,
+      latestVersion: '0.2.5',
+      updateMode: 'hot',
+      progressPercent: 140,
+      internalPath: '/secret/path',
+    };
+  };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../workspace-preload.js'), 'utf8'), {
     require: name => {
       assert.equal(name, 'electron');
       return { contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'pensieveWorkspace'); bridge = value; } }, ipcRenderer: ipc };
     },
   });
-  assert.deepEqual(Object.keys(bridge).sort(), ['onCommand', 'openModelSettings', 'setTheme']);
+  assert.deepEqual(
+    Object.keys(bridge).sort(),
+    ['applyUpdate', 'checkForUpdates', 'getUpdateState', 'onCommand', 'onUpdateState', 'openModelSettings', 'setTheme'],
+  );
   bridge.setTheme('dark');
   bridge.openModelSettings('ignored-arg');
   assert.deepEqual(sends, [['pensieve:theme', 'dark'], ['pensieve:open-model-settings']]);
+
+  const st = await bridge.getUpdateState('ignored');
+  assert.deepEqual(plain(st), {
+    phase: 'available',
+    currentVersion: '0.2.4',
+    shellVersion: '0.2.4',
+    hotUpdated: false,
+    latestVersion: '0.2.5',
+    updateMode: 'hot',
+    progressPercent: 100,
+  });
+  const applied = plain(await bridge.applyUpdate('ignored'));
+  assert.equal(applied.ok, true);
+  assert.equal(applied.mode, 'hot');
+  assert.equal('internalPath' in applied, false);
+  assert.equal('secret' in applied.state, false);
+  assert.deepEqual(invokes, [['pensieve:get-update-state'], ['pensieve:apply-update']]);
+
+  const updateEvents = [];
+  const offUpdate = bridge.onUpdateState(val => updateEvents.push(val));
+  ipc.emit('pensieve:update-state', { sender: 'hidden' }, { phase: 'unknown-phase', currentVersion: '0.2.4', shellVersion: '0.2.4', hotUpdated: false, extra: 123 });
+  ipc.emit('pensieve:update-state', { sender: 'hidden' }, null);
+  assert.deepEqual(plain(updateEvents), [{ phase: 'idle', currentVersion: '0.2.4', shellVersion: '0.2.4', hotUpdated: false }]);
+  offUpdate();
+  assert.equal(ipc.listenerCount('pensieve:update-state'), 0);
+
   const commands = [];
   const unsubscribe = bridge.onCommand(command => commands.push(command));
   const allowed = ['search', 'focus', 'navigate:write', 'navigate:answer', 'navigate:more', 'navigate:inbox'];
@@ -343,6 +394,25 @@ test('workspace preload exposes no model or generic IPC access and filters comma
   ipc.emit('pensieve:command', {}, 'search');
   assert.equal(ipc.listenerCount('pensieve:command'), 0);
   assert.deepEqual(commands, allowed);
+});
+
+test('hot-update IPC handlers trust only the local workspace main frame', async () => {
+  const app = harness('darwin');
+  await app.createMainWindow('pensieve://app/');
+  const local = app.currentWindow();
+  const state = await app.handlers.get('pensieve:get-update-state')(app.event(local));
+  assert.equal(state.phase, 'idle');
+  assert.equal(state.hotUpdated, false);
+
+  // Subframe in local window and remote workspace window must be rejected.
+  assert.equal(await app.handlers.get('pensieve:get-update-state')({ sender: local.webContents, senderFrame: { url: 'pensieve://app/' } }), null);
+  await app.createMainWindow('https://example.com/pensieve/');
+  const remote = app.currentWindow();
+  assert.equal(await app.handlers.get('pensieve:get-update-state')(app.event(remote)), null);
+  assert.equal(await app.handlers.get('pensieve:check-updates')(app.event(remote)), null);
+  const denied = await app.handlers.get('pensieve:apply-update')(app.event(remote));
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /不受信任/);
 });
 
 test('pensieve:open-model-settings opens model window only for trusted local main frame', async () => {
