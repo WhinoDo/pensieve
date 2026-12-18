@@ -4,12 +4,12 @@ import { motion } from 'motion/react';
 import { apiURL, isApiAvailable } from '../api/base';
 import { listDiaries } from '../api/client';
 import type { DiarySummary } from '../types/diary';
-import type { WorkspaceCommand } from './workspace';
+import type { DesktopUpdateState, WorkspaceCommand } from './workspace';
 import { AuroraBackdrop } from '../features/writing/AuroraBackdrop';
 import { BrandMark, PILL_SPRING } from '../ui/motion';
 import './desktop-workspace.css';
 
-function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answer' | 'inbox' | 'more' | 'file' | 'search' | 'settings' }) {
+function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answer' | 'inbox' | 'more' | 'file' | 'search' | 'settings' | 'update' }) {
   const paths = {
     sidebar: 'M3 4h18v16H3z M9 4v16',
     focus: 'M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5',
@@ -21,8 +21,15 @@ function Icon({ kind }: { kind: 'sidebar' | 'focus' | 'editor' | 'write' | 'answ
     file: 'M14 3H5v18h14V8z M14 3v5h5',
     search: 'M21 21l-5-5 M18 10a8 8 0 1 1-16 0a8 8 0 0 1 16 0',
     settings: 'M4 6h9 M17 6h3 M13 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 12h3 M11 12h9 M7 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 18h11 M19 18h1 M15 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0',
+    update: 'M12 17V5 M7 10l5-5 5 5 M5 20h14',
   };
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[kind]} /></svg>;
+}
+
+function formatBundleSize(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const SIDEBAR_NAV = [
@@ -50,6 +57,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const [active, setActive] = useState(() => !document.hidden && document.hasFocus());
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
+  const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const sidebar = useRef<HTMLElement>(null);
   const main = useRef<HTMLElement>(null);
   const searchDialog = useRef<HTMLDialogElement>(null);
@@ -61,8 +69,64 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const pageTitle = writing ? date : location.pathname === '/answer' ? '核对' : location.pathname === '/inbox' ? '资料库' : location.pathname === '/more' ? '数据' : '工作区';
   const shortcut = platform === 'mac' ? '⌘' : 'Ctrl+';
   const openModelSettings = window.pensieveWorkspace?.openModelSettings;
+  const hasUpdateBridge = Boolean(window.pensieveWorkspace?.checkForUpdates && window.pensieveWorkspace?.applyUpdate);
   const matches = diaries.filter(diary => `${diary.diary_date} ${diary.content_preview}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const activeIndex = Math.min(selected, Math.max(0, matches.length - 1));
+
+  useEffect(() => {
+    const bridge = window.pensieveWorkspace;
+    if (!bridge?.getUpdateState) return;
+    let cancelled = false;
+    void bridge.getUpdateState().then(initial => {
+      if (!cancelled && initial) setUpdateState(initial);
+    }).catch(() => {});
+    const unsubscribe = bridge.onUpdateState?.(next => {
+      if (!cancelled) setUpdateState(next);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  function handleUpdateClick() {
+    const bridge = window.pensieveWorkspace;
+    if (!bridge) return;
+    const phase = updateState?.phase;
+    if (phase === 'checking' || phase === 'downloading' || phase === 'applying') return;
+    if ((phase === 'available' || (phase === 'error' && updateState?.latestVersion)) && bridge.applyUpdate) {
+      void bridge.applyUpdate().then(res => {
+        if (res.state) setUpdateState(res.state);
+      }).catch(() => {});
+      return;
+    }
+    if (bridge.checkForUpdates) {
+      void bridge.checkForUpdates().then(next => {
+        if (next) setUpdateState(next);
+      }).catch(() => {});
+    }
+  }
+
+  const updateBusy = updateState?.phase === 'checking' || updateState?.phase === 'downloading' || updateState?.phase === 'applying';
+  const showToolbarUpdatePill = Boolean(
+    hasUpdateBridge && updateState &&
+    (updateState.phase === 'available' || updateState.phase === 'downloading' || updateState.phase === 'applying' || updateState.phase === 'error'),
+  );
+  const bundleSizeLabel = formatBundleSize(updateState?.totalBytes);
+  const updateTooltip = (() => {
+    if (!updateState) return '检查 Pensieve 新版本';
+    if (updateState.phase === 'available') {
+      const actionDesc = updateState.updateMode === 'hot'
+        ? `点击直接应用内热更新至 v${updateState.latestVersion}${bundleSizeLabel ? `（${bundleSizeLabel}）` : ''}，无需重装应用`
+        : `点击下载 v${updateState.latestVersion} 安装包覆盖升级`;
+      return updateState.notes ? `${actionDesc}\n\n${updateState.notes}` : actionDesc;
+    }
+    if (updateState.message) return updateState.message;
+    if (updateState.hotUpdated) {
+      return `当前生效版本 v${updateState.currentVersion}（已热更新，桌面宿主 v${updateState.shellVersion}）· 点击检查更新`;
+    }
+    return `当前版本 v${updateState.currentVersion} · 点击检查更新`;
+  })();
 
   function openSearch() {
     if (!authenticated) return;
@@ -185,6 +249,29 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         aria-controls="desktop-sidebar" aria-expanded={sidebarVisible} onClick={toggleSidebar}><Icon kind="sidebar" /></button>}
       <div className="desktop-breadcrumb"><strong>Pensieve</strong><span aria-hidden="true">/</span><span>{authenticated ? pageTitle : '本机工作区'}</span></div>
       <div className="desktop-toolbar-actions">
+        {showToolbarUpdatePill && updateState ? (
+          <button
+            type="button"
+            className="desktop-update-pill"
+            data-phase={updateState.phase}
+            disabled={updateState.phase === 'downloading' || updateState.phase === 'applying'}
+            title={updateTooltip}
+            onClick={handleUpdateClick}
+          >
+            <Icon kind="update" />
+            <span>
+              {updateState.phase === 'available'
+                ? (updateState.updateMode === 'hot'
+                  ? `热更新 v${updateState.latestVersion}`
+                  : `新版 v${updateState.latestVersion} · 下载`)
+                : updateState.phase === 'downloading'
+                  ? `正在热更新 ${updateState.progressPercent ?? 0}%…`
+                  : updateState.phase === 'applying'
+                    ? '正在切换服务…'
+                    : '更新失败 · 重试'}
+            </span>
+          </button>
+        ) : null}
         {authenticated && <button type="button" aria-label="搜索日记" title={`搜索日记（${shortcut}K）`} aria-keyshortcuts={platform === 'mac' ? 'Meta+K' : 'Control+K'} onClick={openSearch}><Icon kind="search" /></button>}
         {authenticated && writing && onToggleEditor && <button type="button" aria-label={editorExpanded ? '收起悬浮输入框' : '展开悬浮输入框'} title={`${editorExpanded ? '收起悬浮输入框' : '展开悬浮输入框'}（${shortcut}\\）`}
           aria-keyshortcuts={platform === 'mac' ? 'Meta+\\' : 'Control+\\'}
@@ -265,6 +352,51 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
               <Icon kind="settings" />
               <span>模型与 API Key</span>
               <kbd>{shortcut},</kbd>
+            </button>
+          ) : null}
+          {hasUpdateBridge ? (
+            <button
+              type="button"
+              className={`desktop-sidebar-action${
+                updateState?.phase === 'available'
+                  ? ' desktop-sidebar-action--accent'
+                  : updateState?.phase === 'error'
+                    ? ' desktop-sidebar-action--error'
+                    : ''
+              }`}
+              disabled={updateBusy}
+              onClick={handleUpdateClick}
+              title={updateTooltip}
+            >
+              <Icon kind="update" />
+              <span>
+                {updateState?.phase === 'available'
+                  ? (updateState.updateMode === 'hot'
+                    ? `立即热更新 v${updateState.latestVersion}`
+                    : `下载新版 v${updateState.latestVersion}`)
+                  : updateState?.phase === 'checking'
+                    ? '正在检查更新…'
+                    : updateState?.phase === 'downloading'
+                      ? `正在下载 ${updateState.progressPercent ?? 0}%…`
+                      : updateState?.phase === 'applying'
+                        ? '正在重启本地服务…'
+                        : updateState?.phase === 'up-to-date'
+                          ? '已是最新版本'
+                          : updateState?.phase === 'applied'
+                            ? '已完成热更新'
+                            : updateState?.phase === 'offline'
+                              ? '离线模式'
+                              : updateState?.phase === 'error'
+                                ? '更新失败 · 点击重试'
+                                : '检查更新'}
+              </span>
+              <kbd>
+                {updateState?.phase === 'available' && bundleSizeLabel
+                  ? bundleSizeLabel
+                  : updateState?.currentVersion
+                    ? `v${updateState.currentVersion}`
+                    : '更新'}
+              </kbd>
             </button>
           ) : null}
           <span className="desktop-status-pill"><i aria-hidden="true" />本机离线可写</span>

@@ -14,7 +14,13 @@
     "pack": "python ../../tools/build_desktop.py --pack",
     "dist:win": "python ../../tools/build_desktop.py --platform win32 --dist",
     "dist:mac": "python ../../tools/build_desktop.py --platform darwin --dist",
-    "dist": "python ../../tools/build_desktop.py --dist"
+    "dist": "python ../../tools/build_desktop.py --dist",
+    "hot-update:keygen": "python ../../tools/hot_update.py keygen",
+    "hot-update:publish": "python ../../tools/hot_update.py publish-local"
+  },
+  "hotUpdate": {
+    "shellAbi": 1,
+    "minShellVersion": "0.2.4"
   },
   "devDependencies": {
     "electron": "^44.4.5",
@@ -38,6 +44,8 @@
       "model-settings.html",
       "model-settings-window.js",
       "provider-presets.js",
+      "hot-update.js",
+      "hot-update-public.pem",
       "update-checker.js",
       "workspace-state.js",
       "workspace-preload.js"

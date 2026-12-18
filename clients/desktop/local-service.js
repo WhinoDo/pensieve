@@ -6,25 +6,29 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { isLocalURL } = require('./policy');
 
-async function startLocalService({ app, onExit, modelEnv = {} }) {
+async function startLocalService({ app, onExit, modelEnv = {}, resourcePaths = null }) {
   const root = path.resolve(__dirname, '../..');
   const resources = app.isPackaged ? process.resourcesPath : root;
   const data = path.join(app.getPath('userData'), 'local');
   fs.mkdirSync(data, { recursive: true, mode: 0o700 });
-  const command = app.isPackaged
-    ? path.join(resources, 'backend', process.platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend')
-    : process.env.PENSIEVE_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-  const child = spawn(command, app.isPackaged ? [] : ['-m', 'server.desktop'], {
-    cwd: app.isPackaged ? data : root, windowsHide: true, detached: process.platform !== 'win32',
+  const backendExe = process.platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend';
+  const useCompiledBackend = Boolean(resourcePaths?.backend || app.isPackaged);
+  const command = resourcePaths?.backend
+    ? path.join(resourcePaths.backend, backendExe)
+    : app.isPackaged
+      ? path.join(resources, 'backend', backendExe)
+      : process.env.PENSIEVE_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  const child = spawn(command, useCompiledBackend ? [] : ['-m', 'server.desktop'], {
+    cwd: useCompiledBackend ? data : root, windowsHide: true, detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
       ...modelEnv,
       PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
       PENSIEVE_DATA_DIR: data, PENSIEVE_DB: path.join(data, 'pensieve.db'),
-      PENSIEVE_FRONTEND_DIST: path.join(resources, app.isPackaged ? 'frontend' : 'frontend/dist'),
-      PENSIEVE_SEED_DIR: path.join(resources, 'seed'),
-      PENSIEVE_AGENT_RUNTIME_DIR: path.join(resources, 'agent-runtime'),
+      PENSIEVE_FRONTEND_DIST: resourcePaths?.frontend || path.join(resources, app.isPackaged ? 'frontend' : 'frontend/dist'),
+      PENSIEVE_SEED_DIR: resourcePaths?.seed || path.join(resources, 'seed'),
+      PENSIEVE_AGENT_RUNTIME_DIR: resourcePaths?.agentRuntime || path.join(resources, 'agent-runtime'),
       PENSIEVE_NODE_BIN: process.execPath, ELECTRON_RUN_AS_NODE: '1',
       PENSIEVE_MAINTENANCE: '0', PENSIEVE_COOKIE_SECURE: '', PENSIEVE_TRUSTED_PROXIES: '',
     },

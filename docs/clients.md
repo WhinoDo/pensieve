@@ -86,6 +86,26 @@ npm run pack --prefix clients/desktop
 
 构建脚本 `tools/build_desktop.py` 会按组件计算源码指纹并增量缓存（清单位于 `clients/desktop/resources/.build-manifest.json`），绝不打包 `.env`、个人日记或数据库文件。本地未签名试包可设置 `CSC_IDENTITY_AUTO_DISCOVERY=false`。
 
+### 签名资源层热更新与本地推送
+
+桌面客户端内置基于 **Ed25519 数字签名 + SHA-256 完整性校验** 的资源层热更新引擎（`clients/desktop/hot-update.js`）：
+- **客户端体验**：已安装兼容宿主壳的用户可在工作区侧栏左下角点击「检查更新」，或在新版发布后直接点击顶栏/侧栏的「热更新」按钮；客户端后台流式下载资源包、验签并沙箱解压至 `userData/hot-updates/`，随后热重启内置本地服务并刷新页面，无需挂载 DMG 或运行安装向导。
+- **自动回退与自愈**：当新版修改了 Electron 宿主主进程（超过清单的 `minShellVersion` 或 `shellAbi`）或未附带签名清单时，页面按钮自动回退为引导下载完整安装包；若热更新服务启动异常，主进程自动回滚至上一有效版本或内置资源。
+
+```bash
+# 1. 初始化 Ed25519 密钥对（公钥入库 clients/desktop/hot-update-public.pem，私钥仅存 .local/hot-update-private.pem）
+.venv/bin/python tools/hot_update.py keygen
+
+# 2. （一次性）将私钥写入 GitHub Actions Secrets，启用 Tag 发布自动签发全平台热更新包
+gh secret set PENSIEVE_HOT_UPDATE_PRIVATE_KEY < .local/hot-update-private.pem
+
+# 3A. 本地极速推送跨平台轻量热更新（仅前端/Agent 运行时/种子数据改动，免编译后端，Mac + Windows 通用）
+.venv/bin/python tools/hot_update.py publish-local --version 0.2.5
+
+# 3B. 含 Python 后端改动的全平台发布：修改版本号后推送 Git Tag，由 CI 自动构建三端安装包与签名热更新包
+git tag v0.2.5 && git push origin main --tags
+```
+
 ### 桌面端自动化验证
 
 ```bash

@@ -1,5 +1,14 @@
 'use strict';
 
+const {
+  HOT_UPDATE_MANIFEST_NAME,
+  CURRENT_SHELL_ABI,
+  MAX_MANIFEST_BYTES,
+  loadTrustedPublicKeys,
+  verifyHotUpdateManifest,
+  selectHotUpdateBundle,
+} = require('./hot-update');
+
 const DEFAULT_REPO = 'WhinoDo/pensieve';
 const DEFAULT_API_URL = `https://api.github.com/repos/${DEFAULT_REPO}/releases/latest`;
 const DEFAULT_RELEASE_PAGE = `https://github.com/${DEFAULT_REPO}/releases/latest`;
@@ -136,11 +145,99 @@ async function readBoundedJson(response, maxBytes = MAX_RELEASE_JSON_BYTES) {
   }
 }
 
+async function resolveHotUpdateOption(payload, {
+  latestVersion,
+  currentVersion,
+  shellVersion,
+  shellAbi = CURRENT_SHELL_ABI,
+  effectiveBackendVersion,
+  platform,
+  arch,
+  repo,
+  env,
+  trustedPublicKeys,
+  publicKeyFile,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!Array.isArray(payload.assets)) {
+    return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: 'no-manifest-asset' };
+  }
+  const manifestAsset = payload.assets.find(
+    item => item && item.name === HOT_UPDATE_MANIFEST_NAME &&
+      typeof item.browser_download_url === 'string' &&
+      isTrustedDownloadUrl(item.browser_download_url, repo),
+  );
+  if (!manifestAsset) {
+    return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: 'no-manifest-asset' };
+  }
+
+  const keys = trustedPublicKeys instanceof Map
+    ? trustedPublicKeys
+    : loadTrustedPublicKeys({ env, ...(publicKeyFile !== undefined ? { publicKeyFile } : {}) });
+  if (!keys.size) {
+    return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: 'no-trusted-public-key' };
+  }
+
+  try {
+    const manifestResp = await fetchImpl(manifestAsset.browser_download_url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        accept: 'application/json',
+        'user-agent': `Pensieve-Desktop/${currentVersion}`,
+      },
+    });
+    if (!manifestResp.ok) {
+      await manifestResp.body?.cancel().catch(() => {});
+      return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: `manifest-http-${manifestResp.status}` };
+    }
+    const rawManifest = await readBoundedJson(manifestResp, MAX_MANIFEST_BYTES);
+    const verified = verifyHotUpdateManifest(rawManifest, keys);
+    if (!verified.valid) {
+      return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: verified.reason };
+    }
+    const selection = selectHotUpdateBundle(verified.manifest, payload.assets, {
+      expectedVersion: latestVersion,
+      shellVersion: shellVersion || currentVersion,
+      shellAbi,
+      effectiveVersion: currentVersion,
+      effectiveBackendVersion: effectiveBackendVersion || shellVersion || currentVersion,
+      platform,
+      arch,
+      isTrustedUrl: url => isTrustedDownloadUrl(url, repo),
+    });
+    if (!selection.eligible) {
+      return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: selection.reason };
+    }
+    return {
+      updateMode: 'hot',
+      hotUpdate: {
+        manifest: verified.manifest,
+        bundle: selection.bundle,
+      },
+      hotUpdateFallbackReason: null,
+    };
+  } catch (error) {
+    return {
+      updateMode: 'installer',
+      hotUpdate: null,
+      hotUpdateFallbackReason: error && error.message ? error.message : 'manifest-fetch-failed',
+    };
+  }
+}
+
 async function checkForUpdates({
   currentVersion,
+  shellVersion,
+  shellAbi = CURRENT_SHELL_ABI,
+  effectiveBackendVersion,
   platform = process.platform,
   arch = process.arch || 'x64',
   env = process.env,
+  trustedPublicKeys,
+  publicKeyFile,
   fetchImpl = globalThis.fetch,
   apiUrl = DEFAULT_API_URL,
   repo = DEFAULT_REPO,
@@ -192,6 +289,22 @@ async function checkForUpdates({
   }
 
   const asset = selectDownloadAsset(payload.assets, { platform, arch, repo });
+  const hotOption = await resolveHotUpdateOption(payload, {
+    latestVersion: latest.normalized,
+    currentVersion: current.normalized,
+    shellVersion: shellVersion ? (parseSemver(shellVersion)?.normalized || current.normalized) : current.normalized,
+    shellAbi,
+    effectiveBackendVersion: effectiveBackendVersion ? (parseSemver(effectiveBackendVersion)?.normalized || current.normalized) : undefined,
+    platform,
+    arch,
+    repo,
+    env,
+    trustedPublicKeys,
+    publicKeyFile,
+    fetchImpl,
+    timeoutMs,
+  });
+
   return {
     status: 'available',
     currentVersion: current.normalized,
@@ -201,6 +314,9 @@ async function checkForUpdates({
     downloadUrl: asset ? asset.url : null,
     assetName: asset ? asset.name : null,
     notes: summarizeReleaseNotes(payload.body),
+    updateMode: hotOption.updateMode,
+    hotUpdate: hotOption.hotUpdate,
+    hotUpdateFallbackReason: hotOption.hotUpdateFallbackReason,
   };
 }
 
