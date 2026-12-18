@@ -5966,6 +5966,95 @@ button.tg-ref-outline-chip.is-active {
   }
 }
 
+/* ==========================================================================
+   P4: 节点聚焦栏分组悬浮工具条与运行时引擎微徽章
+   ========================================================================== */
+
+.tg-focus-kind-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  margin-right: 3px;
+}
+
+.tg-focus-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+}
+
+.tg-focus-toolbar-divider {
+  width: 1px;
+  height: 15px;
+  background: var(--glass-border);
+  flex: 0 0 auto;
+}
+
+.tg-focus-presence-stack {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tg-presence-dot {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1.5px solid var(--editor-bg, #ffffff);
+  background: var(--tg-surface-muted, #f1f2ef);
+  color: var(--ink-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 10%, transparent);
+  user-select: none;
+}
+
+.tg-presence-dot + .tg-presence-dot {
+  margin-left: -5px;
+}
+
+.tg-presence-dot--gate.is-online {
+  background: color-mix(in srgb, var(--ps-option, #0d9488) 20%, var(--ps-surface, #ffffff));
+  color: var(--ps-option, #0d9488);
+}
+
+.tg-presence-dot--primary.is-active {
+  background: var(--accent, #5d50a5);
+  color: #ffffff;
+}
+
+[data-theme='dark'] .tg-presence-dot--primary.is-active {
+  color: #161522;
+}
+
+.tg-presence-dot--deep.is-active {
+  background: var(--ps-action, #2563eb);
+  color: #ffffff;
+}
+
+.tg-presence-dot--ref {
+  background: color-mix(in srgb, #b45309 18%, var(--ps-surface, #ffffff));
+  color: #b45309;
+}
+
+[data-theme='dark'] .tg-presence-dot--ref {
+  background: color-mix(in srgb, #fbbf24 20%, var(--ps-surface, #252827));
+  color: #fbbf24;
+}
+
+.tg-focus-action-group {
+  padding: 2px 4px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--glass-border) 82%, transparent);
+  background: color-mix(in srgb, var(--ps-surface, #ffffff) 62%, transparent);
+}
+
+
 
 
 
