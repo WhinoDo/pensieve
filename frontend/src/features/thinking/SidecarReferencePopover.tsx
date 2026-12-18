@@ -125,6 +125,7 @@ export function SidecarReferencePopover({
   if (!hints.length) return null;
 
   const hasPinned = hints.some((h) => pinnedRefIds.has(h.ref_id));
+  const pinnedCount = hints.filter((h) => pinnedRefIds.has(h.ref_id)).length;
 
   const popoverNode =
     typeof document !== 'undefined'
@@ -140,15 +141,22 @@ export function SidecarReferencePopover({
                 initial={
                   reducedMotion
                     ? { opacity: 0 }
-                    : { opacity: 0, y: -4, scale: 0.96 }
+                    : { opacity: 0, y: -4, scale: 0.97, filter: 'blur(2px)' }
                 }
-                animate={{ opacity: 1, y: 0, scale: 1 }}
+                animate={
+                  reducedMotion
+                    ? { opacity: 1 }
+                    : { opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }
+                }
                 exit={
                   reducedMotion
                     ? { opacity: 0 }
-                    : { opacity: 0, y: -4, scale: 0.96 }
+                    : { opacity: 0, y: -4, scale: 0.97, filter: 'blur(2px)' }
                 }
-                transition={{ duration: reducedMotion ? 0.08 : 0.16, ease: 'easeOut' }}
+                transition={{
+                  duration: reducedMotion ? 0.08 : 0.15,
+                  ease: [0.23, 1, 0.32, 1],
+                }}
                 onMouseEnter={() => {
                   cancelPendingClose();
                   setHoverOpen(true);
@@ -158,7 +166,14 @@ export function SidecarReferencePopover({
               >
                 <div className="tg-rag-popover-head">
                   <div className="tg-rag-popover-title-row">
-                    <strong>过往记录参考</strong>
+                    <div className="tg-rag-popover-title-left">
+                      <strong>过往记录参考</strong>
+                      <span
+                        className={`tg-rag-count-pill${pinnedCount > 0 ? ' has-pinned' : ''}`}
+                      >
+                        已引入 {pinnedCount}/{hints.length}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       className="tg-rag-close"
@@ -175,7 +190,7 @@ export function SidecarReferencePopover({
                 </div>
 
                 <ul className="tg-rag-list">
-                  {hints.map((hint) => {
+                  {hints.map((hint, idx) => {
                     const isPinned = pinnedRefIds.has(hint.ref_id);
                     const isBusy = pinningId === hint.ref_id;
                     const activeRelation: RagRelation =
@@ -185,13 +200,33 @@ export function SidecarReferencePopover({
                     const relationOverridden = isPinned && activeRelation !== hint.relation;
 
                     return (
-                      <li key={hint.ref_id} className="tg-rag-item">
-                        <div className="tg-rag-item-tags">
-                          <span className={`tg-rag-rel tg-rag-rel--${activeRelation}`}>
-                            {RAG_RELATION_LABELS[activeRelation]}
+                      <motion.li
+                        key={hint.ref_id}
+                        className={`tg-rag-item${isPinned ? ' is-pinned' : ' is-isolated'}`}
+                        data-pinned={isPinned ? 'true' : 'false'}
+                        initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={
+                          reducedMotion
+                            ? { duration: 0 }
+                            : {
+                                duration: 0.22,
+                                delay: Math.min(idx, 5) * 0.055,
+                                ease: [0.23, 1, 0.32, 1],
+                              }
+                        }
+                      >
+                        <div className="tg-rag-item-tags tg-rag-item-bar">
+                          <span className="tg-rag-item-tags-left">
+                            <span className={`tg-rag-index-pill${isPinned ? ' is-pinned' : ''}`}>
+                              {idx + 1}
+                            </span>
+                            <span className={`tg-rag-rel tg-rag-rel--${activeRelation}`}>
+                              {RAG_RELATION_LABELS[activeRelation]}
+                            </span>
                           </span>
                           <span className="tg-rag-src">
-                            {SOURCE_LABELS[hint.source_type] ?? '本地记录'}
+                            {SOURCE_LABELS[hint.source_type] ?? '本地记录'} · {hint.snippet.length}字
                           </span>
                         </div>
                         <div className="tg-rag-title">{hint.title}</div>
@@ -280,7 +315,7 @@ export function SidecarReferencePopover({
                             </button>
                           )}
                         </div>
-                      </li>
+                      </motion.li>
                     );
                   })}
                 </ul>
