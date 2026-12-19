@@ -2,6 +2,11 @@ name: Desktop installers
 
 on:
   workflow_dispatch:
+    inputs:
+      sync_existing_tag:
+        description: "仅将已发布的 Release Tag（如 v0.2.4）同步至 Cloudflare R2（留空则执行完整构建）"
+        required: false
+        default: ""
   push:
     tags:
       - "v*"
@@ -77,7 +82,7 @@ jobs:
 
   build:
     needs: [prepare-release]
-    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') && (github.event_name != 'workflow_dispatch' || !github.event.inputs.sync_existing_tag)
     permissions:
       contents: write
     strategy:
@@ -277,3 +282,62 @@ jobs:
             fi
           done
           gh release edit "$TAG" --draft=false --latest
+      - name: Build public download manifest and mirror installers to Cloudflare R2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || secrets.R2_PUBLIC_BASE_URL }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME || secrets.R2_BUCKET_NAME }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          mkdir -p r2-assets
+          cp SHA256SUMS.txt r2-assets/SHA256SUMS.txt
+          gh release download "$TAG" \
+            --pattern "Pensieve-${TAG#v}-arm64.dmg" \
+            --pattern "Pensieve-${TAG#v}-arm64.zip" \
+            --pattern "Pensieve-${TAG#v}-x64.dmg" \
+            --pattern "Pensieve-${TAG#v}-x64.zip" \
+            --pattern "Pensieve-Setup-${TAG#v}-x64.exe" \
+            --dir r2-assets --clobber
+          python3 tools/publish_download_manifest.py build-manifest \
+            --version "${TAG#v}" \
+            --assets-dir r2-assets \
+            --out pensieve-latest.json
+          gh release upload "$TAG" pensieve-latest.json --clobber
+
+          if [ -n "${R2_BUCKET_NAME:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ] && { [ -n "${R2_ACCOUNT_ID:-}" ] || [ -n "${R2_ENDPOINT_URL:-}" ]; }; then
+            python3 tools/publish_download_manifest.py upload-r2 \
+              --version "${TAG#v}" \
+              --assets-dir r2-assets \
+              --out pensieve-latest.json
+          else
+            echo "::notice::Cloudflare R2 credentials not configured; skipped R2 mirror upload (pensieve-latest.json uploaded to GitHub Release)."
+          fi
+
+  sync-r2-release:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.sync_existing_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mirror existing GitHub Release tag to Cloudflare R2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SYNC_TAG: ${{ github.event.inputs.sync_existing_tag }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || secrets.R2_PUBLIC_BASE_URL }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME || secrets.R2_BUCKET_NAME }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 tools/publish_download_manifest.py sync-github-release \
+            --tag "$SYNC_TAG" \
+            --out pensieve-latest.json
+          gh release upload "$SYNC_TAG" pensieve-latest.json --clobber
