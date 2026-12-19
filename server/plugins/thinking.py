@@ -36,6 +36,8 @@ from ..thinking_graph import (
     GateDecision,
     MockThinkingEngine,
     ReconcileDecisionResult,
+    ThinkingBoardError,
+    ThinkingBoardNotFound,
     ThinkingCheckpointError,
     ThinkingCheckpointNotFound,
     ThinkingEngineBundle,
@@ -47,13 +49,17 @@ from ..thinking_graph import (
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
     create_checkpoint,
+    create_thinking_board,
+    delete_thinking_board,
     describe_engine_runtime,
     extract_active_sentence,
     extract_node_ancestor_path,
     get_ancestor_chain,
+    get_thinking_board,
     is_incomplete_trailing_clause,
     is_non_body_origin_node,
     list_checkpoints,
+    list_thinking_boards,
     normalize_graph_state,
     pin_reference_to_checkpoint,
     resolve_divergence_client,
@@ -62,6 +68,7 @@ from ..thinking_graph import (
     select_reasoning_profile,
     should_auto_checkpoint,
     synthesize_graph_to_markdown,
+    update_thinking_board,
 )
 from .imports import require_session
 
@@ -1803,6 +1810,121 @@ def synthesize_thinking_graph(
         body.graph.to_wire_dict(),
         include_reference_footnotes=body.include_reference_footnotes,
     )
+
+
+class ThinkingBoardSummary(BaseModel):
+    board_id: str
+    title: str
+    preview: str = ""
+    node_count: int = 0
+    archived_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class ThinkingBoardDetail(ThinkingBoardSummary):
+    body: str = ""
+    mood: str | None = None
+    energy: str | None = None
+
+
+class ThinkingBoardListResponse(BaseModel):
+    boards: list[ThinkingBoardSummary]
+
+
+class CreateThinkingBoardRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    body: str | None = Field(default=None, max_length=50_000)
+
+
+class UpdateThinkingBoardRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    body: str | None = Field(default=None, max_length=50_000)
+    mood: str | None = Field(default=None, max_length=40)
+    energy: str | None = Field(default=None, max_length=40)
+    archived: bool | None = Field(default=None)
+
+
+class DeleteThinkingBoardResponse(BaseModel):
+    board_id: str
+    deleted: bool = True
+
+
+@router.get("/api/thinking/boards", response_model=ThinkingBoardListResponse)
+def get_thinking_boards(
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    return {"boards": list_thinking_boards(request.app.state.db)}
+
+
+@router.post("/api/thinking/boards", response_model=ThinkingBoardDetail, status_code=201)
+def post_thinking_board(
+    request: Request,
+    body: CreateThinkingBoardRequest | None = None,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    payload = body or CreateThinkingBoardRequest()
+    try:
+        return create_thinking_board(
+            request.app.state.db,
+            title=payload.title,
+            body=payload.body,
+        )
+    except ThinkingBoardError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/api/thinking/boards/{board_id}", response_model=ThinkingBoardDetail)
+def get_thinking_board_detail(
+    board_id: str,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        return get_thinking_board(request.app.state.db, board_id)
+    except ThinkingBoardNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/api/thinking/boards/{board_id}", response_model=ThinkingBoardDetail)
+def put_thinking_board(
+    board_id: str,
+    body: UpdateThinkingBoardRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    fields_set = body.model_fields_set
+    try:
+        return update_thinking_board(
+            request.app.state.db,
+            board_id,
+            title=body.title if "title" in fields_set else None,
+            body=body.body if "body" in fields_set else None,
+            mood=body.mood if "mood" in fields_set else None,
+            energy=body.energy if "energy" in fields_set else None,
+            archived=body.archived if "archived" in fields_set else None,
+            update_mood="mood" in fields_set,
+            update_energy="energy" in fields_set,
+            update_archived="archived" in fields_set,
+        )
+    except ThinkingBoardNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ThinkingBoardError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/api/thinking/boards/{board_id}", response_model=DeleteThinkingBoardResponse)
+def remove_thinking_board(
+    board_id: str,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        delete_thinking_board(request.app.state.db, board_id)
+        return {"board_id": board_id, "deleted": True}
+    except ThinkingBoardNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 module = PensieveModule(name="thinking", routers=[router])

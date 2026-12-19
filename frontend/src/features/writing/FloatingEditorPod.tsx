@@ -259,6 +259,9 @@ export interface FloatingEditorPodProps {
   stageRef: RefObject<HTMLDivElement | null>;
   date: string;
   isToday: boolean;
+  boardTitle?: string;
+  onBoardTitleChange?: (next: string) => void;
+  onBoardTitleCommit?: () => void;
   saveState: string;
   saveStateLabel: string;
   wordCount: number;
@@ -277,6 +280,9 @@ export function FloatingEditorPod({
   stageRef,
   date,
   isToday,
+  boardTitle,
+  onBoardTitleChange,
+  onBoardTitleCommit,
   saveState,
   saveStateLabel,
   wordCount,
@@ -1188,7 +1194,7 @@ export function FloatingEditorPod({
           onToggleExpanded();
         }}
         title={`展开输入框（${toggleShortcut}）· 可拖拽移动球体`}
-        aria-label={`展开悬浮写作舱（${date}，${wordCount} 字）`}
+        aria-label={`展开悬浮写作舱（${boardTitle !== undefined ? (boardTitle.trim() || '未命名思维导图') : date}，${wordCount} 字）`}
       >
         <span ref={rippleRef} className="floating-pod-orb-ripple" aria-hidden="true" />
         <span className="floating-pod-orb-core" aria-hidden="true">
@@ -1204,7 +1210,7 @@ export function FloatingEditorPod({
           </span>
         ) : null}
         <span className="floating-pod-orb-tooltip">
-          <strong className="floating-pod-pill-date">{date}</strong>
+          <strong className="floating-pod-pill-date">{boardTitle !== undefined ? (boardTitle.trim() || '未命名思维导图') : date}</strong>
           <span className="floating-pod-pill-meta">{wordCount} 字 · {saveStateLabel}</span>
           <span className="floating-pod-pill-cta">
             展开 <kbd>{toggleShortcut}</kbd>
@@ -1245,9 +1251,29 @@ export function FloatingEditorPod({
                   ⋮⋮
                 </span>
               ) : null}
-              <strong className={isToday ? 'floating-pod-date' : 'floating-pod-date floating-pod-date--other'}>
-                {date}
-              </strong>
+              {boardTitle !== undefined && onBoardTitleChange ? (
+                <input
+                  type="text"
+                  className="floating-pod-board-title"
+                  aria-label="思维导图标题"
+                  placeholder="未命名思维导图"
+                  maxLength={120}
+                  value={boardTitle}
+                  onChange={(event) => onBoardTitleChange(event.target.value)}
+                  onBlur={() => onBoardTitleCommit?.()}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      event.currentTarget.blur();
+                    }
+                  }}
+                />
+              ) : (
+                <strong className={isToday ? 'floating-pod-date' : 'floating-pod-date floating-pod-date--other'}>
+                  {date}
+                </strong>
+              )}
               <span className="floating-pod-count">{wordCount} 字</span>
             </div>
 

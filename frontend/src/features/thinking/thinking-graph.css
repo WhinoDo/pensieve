@@ -1248,6 +1248,32 @@
   color: var(--accent-text, #564a97);
 }
 
+.floating-pod-board-title {
+  min-width: 84px;
+  max-width: 170px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.floating-pod-board-title:hover {
+  border-color: var(--glass-border);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+
+.floating-pod-board-title:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg);
+}
+
 .floating-pod-count {
   font-size: 11px;
   color: var(--ink-tertiary);

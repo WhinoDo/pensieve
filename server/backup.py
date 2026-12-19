@@ -32,10 +32,12 @@ from .sync.schema import (
 # 迁移 20 的轻量日记状态表（diary_states）让完整备份升到 v12；
 # 迁移 21 的文献偏移分块表（knowledge_document_chunks）、节点文献挂载表（thinking_node_references）
 # 及检查点/知识库元数据扩展列让完整备份升到 v13（派生向量缓存 knowledge_chunk_embeddings 属运行时表，不进备份）；
-# 迁移 22 的思考图谱路由与方案偏好表（thinking_routing_cases）让完整备份升到 v14。
+# 迁移 22 的思考图谱路由与方案偏好表（thinking_routing_cases）让完整备份升到 v14；
+# 迁移 23 的独立思维导图画布表（thinking_boards）让完整备份升到 v15；
+# 迁移 24 的独立画布与日记状态归档列（archived_at）让完整备份升到 v16。
 # v7 的表集与 v8 相同，差别只在 ``diary_drafts`` 的行形状：v7 包恢复时
 # 为 ``accepted_spans_json`` 显式补 NULL（旧来源未知），不给旧包伪造 span。
-VERSION = 14
+VERSION = 16
 V2_TABLES = ('diaries', 'diary_drafts', 'diary_revisions', 'revision_spans', 'candidates',
              'dataset_items', 'questions_v2', 'answers_v2', 'review_events', 'jobs',
              'memory_links', 'memory_index', 'dataset_exports', 'generation_runs')
@@ -74,7 +76,11 @@ NODE_REFERENCE_TABLES = ('knowledge_document_chunks', 'thinking_node_references'
 V13_TABLES = V12_TABLES + NODE_REFERENCE_TABLES
 # 思考图谱路由与方案偏好表（迁移 22）进入 v14。
 ROUTING_DATASET_TABLES = ('thinking_routing_cases',)
-TABLES = V13_TABLES + ROUTING_DATASET_TABLES
+V14_TABLES = V13_TABLES + ROUTING_DATASET_TABLES
+# 独立思维导图画布表（迁移 23）进入 v15；v16 仅为画布与日记状态增加 archived_at 列，表集不变。
+THINKING_BOARD_TABLES = ('thinking_boards',)
+V15_TABLES = V14_TABLES + THINKING_BOARD_TABLES
+TABLES = V15_TABLES
 # v7 之前没有的同步列：旧包按原 shape 校验后显式补“需 bootstrap”默认值，
 # 不给旧版本伪造历史（read_model_version=0 → 首次读请求重建基线）。
 SYNC_V7_DEFAULTS = {
@@ -94,6 +100,11 @@ V11_DEFAULTS = {'thought_checkpoints': {'profile_snapshot': None}}
 V13_DEFAULTS = {
     'knowledge_document_meta': {'summary_text': '', 'outline_json': '[]'},
     'thought_checkpoints': {'trigger_kind': 'text_milestone', 'focus_node_id': None},
+}
+# v16 之前的独立画布与日记状态缺少归档时间戳列：恢复时补 NULL（未归档）。
+V16_DEFAULTS = {
+    'thinking_boards': {'archived_at': None},
+    'diary_states': {'archived_at': None},
 }
 RUNTIME_TABLES = tuple(RUNTIME_SYNC_TABLES)
 # 派生语义向量缓存表：不属于同步表，不进入完整备份包，空库恢复前同步清空并按需懒重建。
@@ -140,12 +151,12 @@ def full_backup(db):
 
 
 def _validate_envelope(backup):
-    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
+    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
         raise SchemaError('不支持的备份版本')
     version = backup['version']
     tables = {2: (*V2_TABLES, 'records'), 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES,
               6: V6_TABLES, 7: V7_TABLES, 8: V7_TABLES, 9: V9_TABLES, 10: V10_TABLES,
-              11: V11_TABLES, 12: V12_TABLES, 13: V13_TABLES, 14: TABLES}[version]
+              11: V11_TABLES, 12: V12_TABLES, 13: V13_TABLES, 14: V14_TABLES, 15: V15_TABLES, 16: TABLES}[version]
     keys = {'format', 'version', 'created_at', 'editorDraft', 'checksum', *tables}
     if version >= 3:
         keys.add('schema_version')
@@ -206,6 +217,8 @@ def _insert(db, table, rows, *, legacy=False, version=None):
         defaults.update({k: v for k, v in V11_DEFAULTS.get(table, {}).items() if k in columns})
     if version is not None and version < 13:
         defaults.update({k: v for k, v in V13_DEFAULTS.get(table, {}).items() if k in columns})
+    if version is not None and version < 16:
+        defaults.update({k: v for k, v in V16_DEFAULTS.get(table, {}).items() if k in columns})
     expected = columns - set(defaults)
     if legacy and table == 'jobs':
         expected = expected - JOB_COLUMNS
@@ -527,6 +540,8 @@ def validate_references(db):
             raise SchemaError('备份日记状态精力字段不合法')
         if conn.execute('SELECT 1 FROM diaries WHERE id=?', (diary_id,)).fetchone() is None:
             raise SchemaError('备份日记状态引用的日记不存在')
+        if row['archived_at'] is not None:
+            validate_timestamp(row['archived_at'])
         validate_timestamp(row['updated_at'])
 
     from .routing_dataset import validate_routing_question_and_gold
@@ -616,6 +631,23 @@ def validate_references(db):
             ):
                 raise SchemaError('备份路由案例生成模型标识不合法或包含本机路径')
         _loads_object(row['context_meta_json'], '路由案例上下文元数据')
+        validate_timestamp(row['created_at'])
+        validate_timestamp(row['updated_at'])
+
+    for row in conn.execute('SELECT * FROM thinking_boards'):
+        board_id = row['board_id']
+        if not isinstance(board_id, str) or not board_id.strip() or len(board_id) > 128 or '\0' in board_id:
+            raise SchemaError('备份思维导图画布缺少有效标识')
+        if not isinstance(row['title'], str) or len(row['title']) > 120 or '\0' in row['title']:
+            raise SchemaError('备份思维导图标题不合法')
+        if not isinstance(row['body'], str) or len(row['body']) > 50_000 or '\0' in row['body']:
+            raise SchemaError('备份思维导图正文不合法')
+        if row['mood'] is not None and (not isinstance(row['mood'], str) or len(row['mood']) > 40 or '\0' in row['mood']):
+            raise SchemaError('备份思维导图心情字段不合法')
+        if row['energy'] is not None and (not isinstance(row['energy'], str) or len(row['energy']) > 40 or '\0' in row['energy']):
+            raise SchemaError('备份思维导图精力字段不合法')
+        if row['archived_at'] is not None:
+            validate_timestamp(row['archived_at'])
         validate_timestamp(row['created_at'])
         validate_timestamp(row['updated_at'])
 
@@ -826,6 +858,8 @@ def restore_backup(db, backup):
         try:
             with stage.transaction():
                 for table in TABLES:
+                    if table in THINKING_BOARD_TABLES and backup['version'] < 15:
+                        continue
                     if table in ROUTING_DATASET_TABLES and backup['version'] < 14:
                         continue
                     if table in NODE_REFERENCE_TABLES and backup['version'] < 13:

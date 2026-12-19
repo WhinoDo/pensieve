@@ -27,7 +27,12 @@ import {
   type CollapsingNodePhantom,
   type ViewportSafeInsets,
 } from '../thinking/ThinkingGraphPane';
-import { fetchKnowledgeDocuments, fetchPersonalProfile } from '../thinking/api';
+import {
+  fetchKnowledgeDocuments,
+  fetchPersonalProfile,
+  fetchThinkingBoard,
+  updateThinkingBoard,
+} from '../thinking/api';
 import { useThinkingSession } from '../thinking/useThinkingSession';
 import {
   utf16OffsetToCodePoint,
@@ -38,13 +43,20 @@ import {
 } from '../thinking/types';
 import { FloatingEditorPod } from './FloatingEditorPod';
 import { JudgmentPanel } from './JudgmentPanel';
-import { writingDraftKey } from './storageKeys';
+import {
+  DIARY_PURGED_EVENT,
+  recordLastEditedThinkingRoute,
+  writingBoardDraftKey,
+  writingDraftKey,
+} from './storageKeys';
 import { ensureDiary, getTodayDiary, getJob, saveDiaryState, saveDraft, submitDiary, openEventStream, retryJob,
   type ConflictError, type Draft, type AcceptedSpan } from './api';
 
 type LocalDraft = {
   body: string;
   baseBody: string;
+  title?: string;
+  baseTitle?: string;
   version: number | null;
   diaryId: string | null;
   spans: AcceptedSpan[];
@@ -132,11 +144,27 @@ export function WritePage({
   onDiaryReady,
 }: WritePageProps = {}) {
   const [params] = useSearchParams();
+  const rawBoard = params.get('board') ?? '';
+  const boardId = /^board-[a-zA-Z0-9_-]{4,64}$/.test(rawBoard) ? rawBoard : null;
   const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date')! : localDate();
+  const [resetEpoch, setResetEpoch] = useState(0);
+
+  useEffect(() => {
+    const onDiaryPurged = (event: Event) => {
+      const detail = (event as CustomEvent<{ diaryDate?: string }>).detail;
+      if (!boardId && detail?.diaryDate === date) {
+        setResetEpoch((prev) => prev + 1);
+      }
+    };
+    window.addEventListener(DIARY_PURGED_EVENT, onDiaryPurged);
+    return () => window.removeEventListener(DIARY_PURGED_EVENT, onDiaryPurged);
+  }, [boardId, date]);
+
   return (
     <Editor
-      key={date}
+      key={`${boardId ?? date}:${resetEpoch}`}
       date={date}
+      boardId={boardId}
       focusMode={focusMode}
       editorExpanded={editorExpanded}
       onToggleEditor={onToggleEditor}
@@ -148,15 +176,19 @@ export function WritePage({
 
 function Editor({
   date,
+  boardId = null,
   editorExpanded = true,
   onToggleEditor,
   onSetEditorExpanded,
   onDiaryReady,
-}: { date: string } & WritePageProps) {
-  const cacheKey = writingDraftKey(date);
+}: { date: string; boardId?: string | null } & WritePageProps) {
+  const isBoardMode = Boolean(boardId);
+  const cacheKey = boardId ? writingBoardDraftKey(boardId) : writingDraftKey(date);
   const cached = useMemo(() => readLocal(cacheKey), [cacheKey]);
   const initial = cached?.body ?? '';
   const [text, setText] = useState(initial);
+  const [boardTitle, setBoardTitle] = useState(cached?.title ?? '未命名思维导图');
+  const [boardMissing, setBoardMissing] = useState(false);
   const [mood, setMood] = useState<string | null>(cached?.mood ?? null);
   const [energy, setEnergy] = useState<string | null>(cached?.energy ?? null);
   const [statePickerOpen, setStatePickerOpen] = useState(false);
@@ -211,13 +243,26 @@ function Editor({
   podExpandedRef.current = podExpanded;
   const freshInsertTimerRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
-  const thinkingDiaryId = `diary-${date}`;
+  const thinkingDiaryId = boardId ?? `diary-${date}`;
   // 触屏没有 Tab / Esc / ⌘↵，提示改为点击说明；快捷键本身仍可用于外接键盘。
   const touch = useTouchInput();
   const textarea = useRef<HTMLTextAreaElement>(null);
   const alive = useRef(true);
   const blocked = useRef(false);
-  const current = useRef<LocalDraft>(cached ?? { body: initial, baseBody: initial, version: null, diaryId: null, spans: [], jobId: null, mood: null, energy: null });
+  const current = useRef<LocalDraft>(
+    cached ?? {
+      body: initial,
+      baseBody: initial,
+      title: '未命名思维导图',
+      baseTitle: '未命名思维导图',
+      version: null,
+      diaryId: boardId,
+      spans: [],
+      jobId: null,
+      mood: null,
+      energy: null,
+    },
+  );
   const inFlight = useRef<Promise<void> | null>(null);
   const stateSyncRef = useRef<Promise<void> | null>(null);
   const stateDirtyRef = useRef(false);
@@ -226,6 +271,9 @@ function Editor({
     try { localStorage.setItem(cacheKey, JSON.stringify(current.current)); return true; }
     catch { setSaveState('storage-error'); return false; }
   }, [cacheKey]);
+  const markEdited = useCallback(() => {
+    recordLastEditedThinkingRoute(boardId ? `/write?board=${boardId}` : `/write?date=${date}`);
+  }, [boardId, date]);
   const acceptServerDraft = useCallback((diaryId: string, server: Draft) => {
     const local = current.current;
     const dirty = local.body !== local.baseBody;
@@ -265,8 +313,16 @@ function Editor({
     current.current.spans = spans;
     setText(value); setJobSucceeded(false); setValidationShown(false);
     if (!current.current.jobId) setMessage('');
+    markEdited();
     if (persist()) setSaveState(blocked.current ? 'conflict' : isApiAvailable() ? 'dirty' : 'offline');
-  }, [persist]);
+  }, [persist, markEdited]);
+
+  const handleBoardTitleChange = useCallback((nextTitle: string) => {
+    current.current.title = nextTitle;
+    setBoardTitle(nextTitle);
+    markEdited();
+    if (persist()) setSaveState(isApiAvailable() ? 'dirty' : 'offline');
+  }, [persist, markEdited]);
 
   const updateDiaryState = useCallback((nextMood: string | null, nextEnergy: string | null) => {
     current.current.mood = nextMood;
@@ -274,6 +330,7 @@ function Editor({
     stateDirtyRef.current = true;
     setMood(nextMood);
     setEnergy(nextEnergy);
+    markEdited();
     persist();
     if (!isApiAvailable()) return;
     const prevSync = stateSyncRef.current;
@@ -281,6 +338,18 @@ function Editor({
       if (prevSync) await prevSync.catch(() => {});
       while (inFlight.current) { await inFlight.current.catch(() => {}); }
       if (!alive.current) return;
+      if (boardId) {
+        try {
+          await updateThinkingBoard(boardId, {
+            mood: current.current.mood ?? null,
+            energy: current.current.energy ?? null,
+          });
+          stateDirtyRef.current = false;
+        } catch {
+          // 状态保存失败不阻断正文写作，本地 localStorage 已保留
+        }
+        return;
+      }
       let targetDiaryId = current.current.diaryId;
       if (!targetDiaryId) {
         try {
@@ -305,7 +374,7 @@ function Editor({
       }
     })();
     stateSyncRef.current = task;
-  }, [date, persist, acceptServerDraft]);
+  }, [boardId, date, persist, markEdited, acceptServerDraft]);
 
   const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
   const [profileSummary, setProfileSummary] = useState({ profileEnabled: false, contextKbCount: 0 });
@@ -900,6 +969,46 @@ function Editor({
   const flush = useCallback(async (): Promise<void> => {
     while (inFlight.current) { await inFlight.current; }
     if (blocked.current || !isApiAvailable()) return;
+    if (boardId) {
+      const runBoard = async () => {
+        while (
+          alive.current &&
+          !blocked.current &&
+          (current.current.body !== current.current.baseBody ||
+            (current.current.title ?? '未命名思维导图') !== (current.current.baseTitle ?? '未命名思维导图'))
+        ) {
+          const body = current.current.body;
+          const nextTitle = (current.current.title ?? '').trim() || '未命名思维导图';
+          setSaveState('saving');
+          try {
+            const saved = await updateThinkingBoard(boardId, {
+              title: nextTitle,
+              body,
+              mood: current.current.mood ?? null,
+              energy: current.current.energy ?? null,
+            });
+            if (!alive.current) return;
+            current.current.baseBody = saved.body;
+            current.current.baseTitle = saved.title;
+            current.current.title = saved.title;
+            setBoardTitle(saved.title);
+            stateDirtyRef.current = false;
+            if (persist()) {
+              const clean = current.current.body === saved.body && (current.current.title ?? '') === saved.title;
+              setSaveState(clean ? 'saved' : 'dirty');
+            }
+            onDiaryReady?.();
+          } catch {
+            setSaveState(!isLocalDesktop && !isApiAvailable() ? 'offline' : 'error');
+            return;
+          }
+        }
+      };
+      const promise = runBoard();
+      inFlight.current = promise;
+      try { await promise; } finally { if (inFlight.current === promise) inFlight.current = null; }
+      return;
+    }
     const run = async () => {
       while (alive.current && !blocked.current && current.current.body !== current.current.baseBody) {
         const body = current.current.body;
@@ -947,12 +1056,60 @@ function Editor({
     };
     const promise = run(); inFlight.current = promise;
     try { await promise; } finally { if (inFlight.current === promise) inFlight.current = null; }
-  }, [date, persist, acceptServerDraft, onDiaryReady]);
+  }, [boardId, date, persist, acceptServerDraft, onDiaryReady]);
 
   useEffect(() => {
     alive.current = true;
     let cancelled = false;
     const connect = async () => {
+      if (boardId) {
+        try {
+          const detail = await fetchThinkingBoard(boardId);
+          if (cancelled) return;
+          setBoardMissing(false);
+          const local = current.current;
+          const bodyDirty = local.body !== local.baseBody;
+          const titleDirty = (local.title ?? '') !== (local.baseTitle ?? '');
+          local.diaryId = detail.board_id;
+          if (!bodyDirty) {
+            local.body = detail.body;
+            setText(detail.body);
+          }
+          if (!titleDirty) {
+            local.title = detail.title;
+            setBoardTitle(detail.title);
+          }
+          local.baseBody = detail.body;
+          local.baseTitle = detail.title;
+          if (detail.mood !== null || detail.energy !== null || (!local.mood && !local.energy)) {
+            local.mood = detail.mood;
+            local.energy = detail.energy;
+            setMood(detail.mood);
+            setEnergy(detail.energy);
+          }
+          if (persist()) {
+            const clean = local.body === detail.body && (local.title ?? '') === detail.title;
+            setSaveState(clean ? 'saved' : 'dirty');
+          }
+          setReady(true);
+          onDiaryReady?.();
+        } catch (err: unknown) {
+          if (cancelled) return;
+          const status = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0;
+          if (status === 404) {
+            blocked.current = true;
+            setBoardMissing(true);
+            setSaveState('error');
+            setReady(true);
+            return;
+          }
+          if (persist()) {
+            setSaveState('offline');
+            setReady(true);
+          }
+        }
+        return;
+      }
       try {
         const today = await getTodayDiary(date);
         if (cancelled) return;
@@ -984,13 +1141,13 @@ function Editor({
     const onOffline = () => { setOnline(false); if (!isApiAvailable() && persist()) setSaveState('offline'); };
     window.addEventListener('online', onOnline); window.addEventListener('offline', onOffline);
     return () => { cancelled = true; alive.current = false; window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
-  }, [date, flush, persist, acceptServerDraft, onDiaryReady]);
+  }, [boardId, date, flush, persist, acceptServerDraft, onDiaryReady]);
 
   useEffect(() => {
     if (!ready || !isApiAvailable() || blocked.current || submitting || composing) return;
     const timer = window.setTimeout(() => void flush(), 1200);
     return () => window.clearTimeout(timer);
-  }, [text, ready, online, submitting, composing, flush, conflict]);
+  }, [text, boardTitle, ready, online, submitting, composing, flush, conflict]);
 
   useEffect(() => {
     if (!jobId) return;
@@ -1020,6 +1177,21 @@ function Editor({
 
   async function submit() {
     if (!ready || submitting) return;
+    if (isBoardMode) {
+      if (boardMissing) return;
+      setSubmitting(true);
+      try {
+        await flush();
+        await thinking.saveCheckpointNow();
+        setMessage('思维导图正文与当前节点快照已保存');
+        onDiaryReady?.();
+      } catch (err: unknown) {
+        setMessage(err instanceof Error ? err.message : '保存快照失败，请重试');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     if (blocked.current) { setMessage('存在两个版本，请先在下方处理冲突，再完成记录。'); return; }
     if (!text.trim()) { setValidationShown(true); setMessage(''); return; }
     setValidationShown(false); setJobSucceeded(false);
@@ -1072,7 +1244,7 @@ function Editor({
   function submitLabel(): string {
     if (!ready) return '正在恢复记录…';
     if (submitting) return '正在保存…';
-    return '完成记录';
+    return isBoardMode ? '保存快照' : '完成记录';
   }
   const labels: Record<SaveState, string> = { loading: '正在恢复记录', dirty: '已保存到此设备，等待同步', saving: '正在同步', saved: isLocalDesktop ? '已保存到本机' : '已保存', offline: '已保存到此设备，联网后同步', conflict: '存在两个版本，自动同步已暂停', error: '同步失败，内容已留在此设备，请重试', 'storage-error': '本地保存失败，请保持页面打开并复制正文' };
   const submitKey = `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} ↵`;
@@ -1190,14 +1362,30 @@ function Editor({
         onAttachReference={handleOpenAttachDialog}
         onOpenReference={handleOpenReferenceReader}
         onToggleCollapse={thinking.toggleCollapseNode}
-        onAddManualNode={thinking.addManualChildNode}
-        onAdoptCandidate={(node, cont) => void handleAdoptCandidate(node, cont)}
-        onCandidateAction={(node, intent) => void handleCandidateAction(node, intent)}
-        onPreferOption={(node) => void handlePreferOptionNode(node)}
+        onAddManualNode={(input) => {
+          markEdited();
+          return thinking.addManualChildNode(input);
+        }}
+        onAdoptCandidate={(node, cont) => {
+          markEdited();
+          void handleAdoptCandidate(node, cont);
+        }}
+        onCandidateAction={(node, intent) => {
+          markEdited();
+          void handleCandidateAction(node, intent);
+        }}
+        onPreferOption={(node) => {
+          markEdited();
+          void handlePreferOptionNode(node);
+        }}
         onWeighIssue={handleWeighIssueNode}
         onInsertNodeToBody={handleInsertNodeToBody}
-        onDismissCandidate={thinking.dismissCandidateNode}
+        onDismissCandidate={(nodeId) => {
+          markEdited();
+          thinking.dismissCandidateNode(nodeId);
+        }}
         onDeleteNode={(nodeId, options) => {
+          markEdited();
           setHoveredNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
           setSelectedNodeId((prev) => (prev === nodeId || options?.cascade ? null : prev));
           void thinking.deleteNode(nodeId, options);
@@ -1224,7 +1412,12 @@ function Editor({
             reducedMotion={reducedMotion}
           />
         }
-        onSaveCheckpoint={() => void thinking.saveCheckpointNow()}
+        onSaveCheckpoint={() => {
+          markEdited();
+          void thinking.saveCheckpointNow().then(() => {
+            if (boardId) onDiaryReady?.();
+          });
+        }}
         savingCheckpoint={thinking.savingCheckpoint}
         onOpenProfileDrawer={() => setProfileDrawerOpen(true)}
         profileEnabled={profileSummary.profileEnabled}
@@ -1249,6 +1442,7 @@ function Editor({
         targetNode={attachDialogState.targetNode}
         onClose={() => setAttachDialogState({ open: false, targetNode: null })}
         onSubmit={async (params) => {
+          markEdited();
           const res = await thinking.attachReference(params);
           const createdSourceOp = res.ops.find(
             (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
@@ -1292,6 +1486,9 @@ function Editor({
           stageRef={stageRef}
           date={date}
           isToday={date === localDate()}
+          boardTitle={isBoardMode ? boardTitle : undefined}
+          onBoardTitleChange={isBoardMode ? handleBoardTitleChange : undefined}
+          onBoardTitleCommit={isBoardMode ? () => void flush() : undefined}
           saveState={saveState}
           saveStateLabel={labels[saveState]}
           wordCount={wordCount}
@@ -1317,7 +1514,10 @@ function Editor({
                 thinking.setFocusedNodeId(id);
                 thinking.requestNodeFocus(id);
               }}
-              onDiverge={thinking.divergeNode}
+              onDiverge={(params) => {
+                markEdited();
+                return thinking.divergeNode(params);
+              }}
               onAttachReference={(n) => handleOpenAttachDialog(n)}
               onOpenReference={(did) => handleOpenReferenceReader(did)}
               onAdoptAllCandidates={async (ids) => {
@@ -1345,7 +1545,7 @@ function Editor({
                 <span>⏱ 正在实时预演检查点快照（松手切换到此步，拖回原位或按 Esc 取消）</span>
               </div>
             ) : null}
-            <label className="sr-only" htmlFor="diary-body">日记正文</label>
+            <label className="sr-only" htmlFor="diary-body">{isBoardMode ? '思维导图正文' : '日记正文'}</label>
             <div className="editor-spotlight-wrap">
               <div className="editor-spotlight-backdrop" aria-hidden="true">
                 <div className="editor-spotlight-inner" style={{ transform: `translateY(${-editorScrollTop}px)` }}>
@@ -1362,9 +1562,11 @@ function Editor({
                 </div>
               </div>
               <textarea id="diary-body" ref={textarea} className="diary-input" value={displayedText}
-                readOnly={Boolean(scrubCkpt)}
+                readOnly={Boolean(scrubCkpt) || boardMissing}
                 data-scrub-preview={scrubCkpt ? 'true' : undefined}
-                placeholder="直接写下今天的进展、想法或纠结的事，停笔自动梳理脉络…"
+                placeholder={isBoardMode
+                  ? '写下你想拆解的议题、思路或背景，停笔自动生成思维导图…'
+                  : '直接写下今天的进展、想法或纠结的事，停笔自动梳理脉络…'}
                 onChange={e => { if (scrubCkpt) return; change(e.target.value); setSelectedNodeId(null); }}
                 onScroll={e => setEditorScrollTop(e.currentTarget.scrollTop)}
                 onSelect={syncCursorToGraph}
@@ -1377,6 +1579,12 @@ function Editor({
                 }}
                 rows={12} spellCheck={false} />
             </div>
+            {boardMissing ? (
+              <div className="submit-banner editor-feedback validation-feedback" role="alert">
+                <span>该思维导图已不存在或已被删除。</span>
+                <Link to="/write">返回今日思考图谱</Link>
+              </div>
+            ) : null}
             {undo && undo.after === text && <button className="link-btn" onClick={() => { change(undo.before, undo.spans); setUndo(null); }}>撤销上次补全</button>}
             {validationShown && !text.trim() && <div className="submit-banner editor-feedback validation-feedback" role="alert">
               <span>还没有正文，直接写下今天的想法、进展或纠结的事即可。</span>
@@ -1409,25 +1617,27 @@ function Editor({
           </div>
         ) : null}
 
-        <div className="floating-judgment-dock">
-          <JudgmentPanel
-            date={date}
-            ready={ready && !submitting}
-            routingDiaryId={thinkingDiaryId}
-            routingRefreshNonce={thinking.routingCasesVersion}
-            reducedMotion={reducedMotion}
-            prepare={async () => {
-              if (blocked.current) throw new Error('请先处理草稿版本冲突');
-              if (!current.current.body.trim()) throw new Error('请先写下今天的经历');
-              await flush();
-              const draft = current.current;
-              if (blocked.current || !draft.diaryId || draft.version === null || draft.body !== draft.baseBody) throw new Error('草稿尚未同步，请联网后重试');
-              if (isLocalDesktop && !navigator.onLine) throw new Error('已保存到本机，联网后再整理');
-              return { diary: draft.diaryId, request: { body: draft.body, capture_mode: 'freeform', expected_version: draft.version,
-                idempotency_key: crypto.randomUUID(), accepted_spans: draft.spans } };
-            }}
-          />
-        </div>
+        {!isBoardMode ? (
+          <div className="floating-judgment-dock">
+            <JudgmentPanel
+              date={date}
+              ready={ready && !submitting}
+              routingDiaryId={thinkingDiaryId}
+              routingRefreshNonce={thinking.routingCasesVersion}
+              reducedMotion={reducedMotion}
+              prepare={async () => {
+                if (blocked.current) throw new Error('请先处理草稿版本冲突');
+                if (!current.current.body.trim()) throw new Error('请先写下今天的经历');
+                await flush();
+                const draft = current.current;
+                if (blocked.current || !draft.diaryId || draft.version === null || draft.body !== draft.baseBody) throw new Error('草稿尚未同步，请联网后重试');
+                if (isLocalDesktop && !navigator.onLine) throw new Error('已保存到本机，联网后再整理');
+                return { diary: draft.diaryId, request: { body: draft.body, capture_mode: 'freeform', expected_version: draft.version,
+                  idempotency_key: crypto.randomUUID(), accepted_spans: draft.spans } };
+              }}
+            />
+          </div>
+        ) : null}
       </div>
 
       {ghostFlight ? (
