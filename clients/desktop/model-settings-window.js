@@ -390,8 +390,20 @@ function applyPreset(preset) {
   }
 }
 
+async function closeModelWindow() {
+  if (window.pensieveDesktop && typeof window.pensieveDesktop.closeModelSettings === 'function') {
+    try {
+      const result = await window.pensieveDesktop.closeModelSettings();
+      if (result && result.ok) return;
+    } catch {
+      /* 主进程通道不可用时直接回退 window.close() */
+    }
+  }
+  window.close();
+}
+
 async function run(action) {
-  const buttons = [...document.querySelectorAll('button')];
+  const buttons = [...document.querySelectorAll('button:not([data-allow-while-busy="true"])')];
   buttons.forEach(button => { button.disabled = true; });
   try { await action(); } catch { message('操作失败，请重新打开设置后重试', true); }
   finally { buttons.forEach(button => { button.disabled = false; }); }
@@ -527,4 +539,14 @@ document.getElementById('clear').addEventListener('click', () => void run(async 
   );
 }));
 restart.addEventListener('click', () => void window.pensieveDesktop.restart());
+const closeWindowBtn = document.getElementById('close-window');
+const cancelBtn = document.getElementById('cancel');
+if (closeWindowBtn) closeWindowBtn.addEventListener('click', () => void closeModelWindow());
+if (cancelBtn) cancelBtn.addEventListener('click', () => void closeModelWindow());
+window.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+    event.preventDefault();
+    void closeModelWindow();
+  }
+});
 void run(refresh);

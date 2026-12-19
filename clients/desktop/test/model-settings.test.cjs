@@ -450,11 +450,15 @@ test('model settings UI exposes three CSP-safe runtime mode presets and curated 
   assert.match(html, /id="preset-cloud"/);
   assert.match(html, /id="provider-preset"/);
   assert.match(html, /id="deep-provider-preset"/);
+  assert.match(html, /id="close-window"/);
+  assert.match(html, /id="cancel"/);
   assert.match(html, /src="provider-presets\.js"/);
   assert.doesNotMatch(html, /\son(click|change|input|submit)=/i);
+  assert.doesNotMatch(html, /border-radius:\s*[1-9]/i);
   assert.match(script, /applyPreset/);
   assert.match(script, /inferPreset/);
   assert.match(script, /applyProviderPreset/);
+  assert.match(script, /closeModelSettings/);
 
   // 校验全部厂商预设合法、ID 唯一、且能通过 validateModelConfig 严格校验
   assert.ok(PROVIDER_PRESET_GROUPS.length >= 3);

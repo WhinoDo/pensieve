@@ -77,10 +77,12 @@ function rememberDiary(raw) {
   try {
     const url = new URL(raw);
     if (!sameAppURL(raw, LOCAL_URL) || url.pathname !== '/write') return;
-    const date = url.searchParams.get('date') || new Date().toLocaleDateString('sv-SE');
-    const location = normalizeLastDiaryPath(`write?date=${date}`);
+    const board = url.searchParams.get('board');
+    const location = board
+      ? normalizeLastDiaryPath(`write?board=${board}`)
+      : normalizeLastDiaryPath(`write?date=${url.searchParams.get('date') || new Date().toLocaleDateString('sv-SE')}`);
     if (location) { workspaceState.lastDiary = location; saveWorkspaceState(); }
-  } catch { /* Only bundled dated diary locations are persisted. */ }
+  } catch { /* Only bundled dated diary or board locations are persisted. */ }
 }
 
 function trustedWindow(event, win, url) {
@@ -91,17 +93,46 @@ function trustedWindow(event, win, url) {
 function createModelWindow() {
   if (modelWindow && !modelWindow.isDestroyed()) { modelWindow.focus(); return; }
   const dark = workspaceState.theme === 'dark';
-  const isMac = process.platform === 'darwin';
+  const hasParent = Boolean(mainWindow && !mainWindow.isDestroyed());
+  const parentBounds = hasParent
+    ? (typeof mainWindow.getBounds === 'function' ? mainWindow.getBounds() : mainWindow.getNormalBounds?.())
+    : null;
+  const displays = screen.getAllDisplays();
+  const workAreas = Array.isArray(displays) ? displays.map(d => d && d.workArea).filter(Boolean) : [];
+  const area = (parentBounds && workAreas.find(a =>
+    parentBounds.x < a.x + a.width && parentBounds.x + parentBounds.width > a.x &&
+    parentBounds.y < a.y + a.height && parentBounds.y + parentBounds.height > a.y
+  )) || workAreas[0];
+  const width = area ? Math.min(580, Math.max(480, area.width - 32)) : 580;
+  const height = area ? Math.min(760, Math.max(520, area.height - 32)) : 760;
+  const anchor = parentBounds && [parentBounds.x, parentBounds.y, parentBounds.width, parentBounds.height].every(Number.isFinite)
+    ? parentBounds
+    : area;
+  const marginX = area && area.width >= width + 16 ? 8 : 0;
+  const marginY = area && area.height >= height + 16 ? 8 : 0;
+  const position = anchor
+    ? {
+        x: area
+          ? Math.max(area.x + marginX, Math.min(Math.round(anchor.x + (anchor.width - width) / 2), area.x + area.width - width - marginX))
+          : Math.round(anchor.x + (anchor.width - width) / 2),
+        y: area
+          ? Math.max(area.y + marginY, Math.min(Math.round(anchor.y + (anchor.height - height) / 2), area.y + area.height - height - marginY))
+          : Math.round(anchor.y + (anchor.height - height) / 2),
+      }
+    : {};
   modelWindow = new BrowserWindow({
-    width: 600, height: 820, minWidth: 500, minHeight: 640, title: 'Pensieve · 模型设置',
-    ...(mainWindow && !mainWindow.isDestroyed() ? { parent: mainWindow, modal: true } : {}),
-    backgroundColor: isMac ? '#00000000' : (dark ? '#1d201f' : '#f4f4f3'),
-    ...(isMac ? {
-      vibrancy: 'under-window',
-      visualEffectState: 'active',
-      titleBarStyle: 'hiddenInset',
-      trafficLightPosition: { x: 16, y: 15 },
-    } : {}),
+    width,
+    height,
+    minWidth: Math.min(500, width),
+    minHeight: Math.min(560, height),
+    ...position,
+    title: 'Pensieve · 模型设置',
+    frame: false,
+    roundedCorners: false,
+    hasShadow: true,
+    acceptFirstMouse: true,
+    ...(hasParent ? { parent: mainWindow } : {}),
+    backgroundColor: dark ? '#1f2221' : '#ffffff',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   modelWindow.setMenuBarVisibility(false);
@@ -731,6 +762,11 @@ for (const action of ['save', 'test', 'clear']) ipcMain.handle(`pensieve:${actio
   } catch (error) {
     return { ok: false, error: error.code ? '设置未能保存，请检查本机数据目录的访问权限' : error.message };
   } finally { modelBusy = false; }
+});
+ipcMain.handle('pensieve:close-model-settings', event => {
+  if (!trustedWindow(event, modelWindow, MODEL_URL)) return { ok: false, error: '设置请求来源不受信任' };
+  modelWindow.close();
+  return { ok: true };
 });
 ipcMain.handle('pensieve:restart', event => {
   if (!trustedWindow(event, modelWindow, MODEL_URL) || modelBusy) return;

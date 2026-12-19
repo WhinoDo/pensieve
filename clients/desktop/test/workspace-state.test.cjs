@@ -39,13 +39,20 @@ test('clamps oversize, off-edge and undersize bounds to the available work area'
     { x: 10, y: 20, width: 400, height: 300 });
 });
 
-test('normalizes only a valid diary date route and handles leap years', () => {
+test('normalizes valid diary date and thinking board routes and rejects malformed ones', () => {
   for (const date of ['2026-10-21', '2024-02-29', '2000-02-29', '0001-01-01', '9999-12-31']) {
     assert.equal(normalizeLastDiaryPath(`write?date=${date}`), `write?date=${date}`);
     assert.equal(normalizeLastDiaryPath(`/write?date=${date}`), `write?date=${date}`);
   }
   for (const date of ['0000-01-01', '1900-02-29', '2025-02-29', '2026-04-31', '2026-00-01', '2026-13-01', '2026-01-00', '2026-1-01']) {
     assert.equal(normalizeLastDiaryPath(`write?date=${date}`), null);
+  }
+  for (const boardId of ['board-abcd', 'board-1234567890ab', 'board-alpha_123-XYZ']) {
+    assert.equal(normalizeLastDiaryPath(`write?board=${boardId}`), `write?board=${boardId}`);
+    assert.equal(normalizeLastDiaryPath(`/write?board=${boardId}`), `write?board=${boardId}`);
+  }
+  for (const bad of ['write?board=board-123', 'write?board=bad-123456', 'write?board=board-abcd&date=2026-10-21', 'write?board=board-abcd#top', 'https://evil.example/write?board=board-abcd']) {
+    assert.equal(normalizeLastDiaryPath(bad), null, bad);
   }
 });
 
