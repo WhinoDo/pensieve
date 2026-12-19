@@ -173,7 +173,13 @@ async function rawJSON<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const detail = isObject(data) && 'detail' in data ? data.detail : null;
-    throw new Error(typeof detail === 'string' ? detail : `请求失败（${res.status}）`);
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : isObject(detail) && typeof detail.message === 'string'
+          ? detail.message
+          : `请求失败（${res.status}）`;
+    throw new Error(message);
   }
   return data as T;
 }
@@ -211,6 +217,58 @@ export async function deleteDiary(id: string, expectedVersion: number): Promise<
   await rawJSON<unknown>(
     `/api/diaries/${encodeURIComponent(id)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
     { method: 'DELETE' },
+  );
+}
+
+export async function archiveDiary(
+  id: string,
+  archived: boolean,
+): Promise<{ diary_id: string; archived_at: string | null }> {
+  const res = await rawJSON<{ diary_id: string; archived_at?: string | null }>(
+    `/api/diaries/${encodeURIComponent(id)}/state`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ archived }),
+    },
+  );
+  if (Boolean(res.archived_at) !== archived) {
+    throw new Error('本地后台服务尚未加载新版归档接口，请完全退出 Pensieve（⌘Q）后重新打开应用');
+  }
+  return { diary_id: res.diary_id, archived_at: res.archived_at ?? null };
+}
+
+export async function withdrawDiary(
+  id: string,
+  expectedVersion: number,
+  reason?: string,
+): Promise<{ ok: boolean; diary_id: string; affected_items: number }> {
+  return rawJSON<{ ok: boolean; diary_id: string; affected_items: number }>(
+    `/api/diaries/${encodeURIComponent(id)}/withdraw`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        expected_version: expectedVersion,
+        ...(reason ? { reason } : {}),
+      }),
+    },
+  );
+}
+
+export async function purgeDiary(
+  id: string,
+  expectedVersion: number,
+  scope: 'all' | 'content_only' = 'all',
+): Promise<{ ok: boolean; scope: string; affected_items: number }> {
+  return rawJSON<{ ok: boolean; scope: string; affected_items: number }>(
+    `/api/diaries/${encodeURIComponent(id)}/purge`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        scope,
+        confirm: true,
+        expected_version: expectedVersion,
+      }),
+    },
   );
 }
 

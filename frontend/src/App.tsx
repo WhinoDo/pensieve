@@ -5,6 +5,7 @@ import { motion, MotionConfig } from 'motion/react';
 import { login, me } from './api/client';
 import { LabelStoreProvider } from './hooks/useLabelStore';
 import { AuroraBackdrop } from './features/writing/AuroraBackdrop';
+import { readLastEditedThinkingRoute } from './features/writing/storageKeys';
 import { WritePage } from './features/writing/WritePage';
 import { isLocalDesktop } from './api/base';
 import { DesktopWorkspace } from './desktop/DesktopWorkspace';
@@ -273,7 +274,7 @@ export function App() {
               <Route path="/label" element={<Navigate to="/answer" replace />} />
               <Route path="/label-legacy" element={<LabelStoreProvider><LabelPage /></LabelStoreProvider>} />
               <Route path="/generate" element={<LabelStoreProvider><GeneratePage /></LabelStoreProvider>} />
-              <Route path="/more" element={<MorePage onDiariesChanged={isLocalDesktop ? diaryReady : undefined} />} />
+              <Route path="/more" element={<MorePage diaryRevision={diaryRevision} onDiariesChanged={isLocalDesktop ? diaryReady : undefined} />} />
               <Route path="*" element={<Navigate to="/write" replace />} />
             </Routes>
           </Suspense>
@@ -292,6 +293,7 @@ export function App() {
           editorExpanded={editorExpanded}
           onToggleEditor={toggleEditor}
           diaryRevision={diaryRevision}
+          onDiariesChanged={diaryReady}
         >
           {content}
         </DesktopWorkspace>
@@ -312,8 +314,9 @@ export function App() {
           <nav className="top-tabs" aria-label="主导航">
             {WEB_NAV_ITEMS.map((item) => {
               const active = item.to === '/write' ? writing : location.pathname === item.to;
+              const targetTo = item.to === '/write' ? (readLastEditedThinkingRoute() ?? '/write') : item.to;
               return (
-                <NavLink key={item.to} to={item.to} className={active ? 'active' : undefined}>
+                <NavLink key={item.to} to={targetTo} className={active ? 'active' : undefined}>
                   {active ? (
                     <motion.span
                       layoutId="web-nav-pill"

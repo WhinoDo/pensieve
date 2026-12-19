@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
+import { archiveDiary, withdrawDiary } from '../../api/client';
 import { isObject } from '../../types/label';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
 import { RoutingDatasetPanel } from '../dataset/RoutingDatasetPanel';
 import { JsonlImport } from '../imports/JsonlImport';
-import { judgmentDraftKey, writingDraftKey } from '../writing/storageKeys';
+import { purgeDiaryClientCache } from '../writing/storageKeys';
 
 type Diary = {
   id: string;
@@ -15,6 +16,8 @@ type Diary = {
   version: number;
   content_preview?: string;
   chars?: number;
+  withdrawn?: boolean;
+  archived_at?: string | null;
 };
 
 type ExportResult = {
@@ -24,6 +27,7 @@ type ExportResult = {
 };
 
 type DataTab = 'transfer' | 'backup' | 'diaries';
+type DiaryArchiveFilter = 'active' | 'archived' | 'all';
 
 const EXPORT_RECIPES = [
   {
@@ -95,11 +99,15 @@ async function readBackup(file: File): Promise<unknown> {
   return parsed;
 }
 
-export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void } = {}) {
+export function MorePage({
+  diaryRevision,
+  onDiariesChanged,
+}: { diaryRevision?: number; onDiariesChanged?: () => void } = {}) {
   const reduced = useReducedMotion();
   const [activeTab, setActiveTab] = useState<DataTab>('transfer');
   const [diaries, setDiaries] = useState<Diary[]>([]);
   const [diaryQuery, setDiaryQuery] = useState('');
+  const [diaryArchiveFilter, setDiaryArchiveFilter] = useState<DiaryArchiveFilter>('active');
   const [itemCount, setItemCount] = useState(0);
   const [datasetVersion, setDatasetVersion] = useState(0);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'info' | 'success' | 'error' } | null>(null);
@@ -122,7 +130,7 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
 
   useEffect(() => {
     void refresh().catch((e: Error) => setFeedback({ text: e.message, tone: 'error' }));
-  }, [refresh]);
+  }, [refresh, diaryRevision]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -136,13 +144,30 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
     }
   }
 
+  const activeDiaryCount = useMemo(
+    () => diaries.filter((d) => !d.archived_at).length,
+    [diaries],
+  );
+  const archivedDiaryCount = diaries.length - activeDiaryCount;
+
+  const diaryFilterOptions: readonly SegmentedOption<DiaryArchiveFilter>[] = [
+    { value: 'active', label: '活跃', count: activeDiaryCount },
+    { value: 'archived', label: '已归档', count: archivedDiaryCount },
+    { value: 'all', label: '全部', count: diaries.length },
+  ];
+
   const visibleDiaries = useMemo(() => {
+    const scoped = diaries.filter((d) => {
+      if (diaryArchiveFilter === 'active') return !d.archived_at;
+      if (diaryArchiveFilter === 'archived') return Boolean(d.archived_at);
+      return true;
+    });
     const q = diaryQuery.trim().toLocaleLowerCase();
-    if (!q) return diaries;
-    return diaries.filter((d) =>
+    if (!q) return scoped;
+    return scoped.filter((d) =>
       `${d.diary_date} ${d.content_preview ?? ''}`.toLocaleLowerCase().includes(q),
     );
-  }, [diaries, diaryQuery]);
+  }, [diaries, diaryArchiveFilter, diaryQuery]);
 
   const tabOptions: readonly SegmentedOption<DataTab>[] = [
     { value: 'transfer', label: '导出与导入' },
@@ -410,7 +435,14 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
             exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
             transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
           >
-            <div className="ps-toolbar">
+            <div className="ps-toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <SegmentedPill
+                options={diaryFilterOptions}
+                value={diaryArchiveFilter}
+                onChange={setDiaryArchiveFilter}
+                ariaLabel="日记归档状态筛选"
+                layoutId="more-diary-archive-filter"
+              />
               <input
                 type="search"
                 className="ps-input ps-search-input"
@@ -427,11 +459,21 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
             {visibleDiaries.length === 0 ? (
               <div className="ps-empty">
                 <span className="ps-empty-orb" aria-hidden="true" />
-                <h3>{diaries.length === 0 ? '还没有历史日记' : '没有匹配的日记'}</h3>
+                <h3>
+                  {diaries.length === 0
+                    ? '还没有历史日记'
+                    : diaryArchiveFilter === 'archived' && !diaryQuery.trim()
+                      ? '暂无已归档日记'
+                      : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
+                        ? '活跃日记均已收纳至「已归档」'
+                        : '没有匹配的日记'}
+                </h3>
                 <p>
                   {diaries.length === 0
                     ? '写下第一篇日记后，会在这里按日期归档展示。'
-                    : '尝试清空日期或关键词筛选。'}
+                    : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
+                      ? '可切换上方「已归档」查看与恢复，或前往思考图谱记录新篇。'
+                      : '尝试切换归档筛选或清空搜索关键词。'}
                 </p>
                 {diaries.length === 0 ? (
                   <Link to="/write" className="ps-btn ps-btn--primary">
@@ -452,12 +494,34 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
                       ) : null}
                     </div>
                     <div className="ps-focus-secondary-actions" style={{ flexShrink: 0 }}>
+                      {d.archived_at ? <span className="ps-badge">已归档</span> : null}
+                      {d.withdrawn ? <span className="ps-badge">已撤回来源</span> : null}
                       {typeof d.chars === 'number' ? (
                         <span className="ps-badge">{d.chars.toLocaleString()} 字</span>
                       ) : null}
                       <button
                         type="button"
                         className="ps-btn ps-btn--ghost ps-btn--sm"
+                        disabled={busy}
+                        onClick={() => {
+                          const nextArchived = !d.archived_at;
+                          void run(async () => {
+                            await archiveDiary(d.id, nextArchived);
+                            onDiariesChanged?.();
+                            await refresh();
+                            setFeedback({
+                              text: nextArchived ? `已归档 ${d.diary_date}` : `已取消归档 ${d.diary_date}`,
+                              tone: 'success',
+                            });
+                          });
+                        }}
+                      >
+                        {d.archived_at ? '取消归档' : '归档'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--ghost ps-btn--sm"
+                        disabled={busy}
                         onClick={() => setDeleting(d)}
                       >
                         清除这篇日记
@@ -479,7 +543,7 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
         }}
       >
         <p>
-          永久清除 {deleting?.diary_date} 的原文和派生条目、题目、答案、记忆。已下载到其他位置的文件需自行删除。
+          永久清除 {deleting?.diary_date} 的原文、关联思考图谱和派生条目、题目、答案、记忆。若只需让该日退出个人数据集与召回但保留原文，可选择「仅撤回来源」。
         </p>
         <div className="ps-modal-actions">
           <button
@@ -491,6 +555,25 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
           >
             取消
           </button>
+          {deleting && !deleting.withdrawn ? (
+            <button
+              type="button"
+              className="ps-btn ps-btn--ghost ps-btn--sm"
+              disabled={busy}
+              onClick={() => {
+                const target = deleting;
+                void run(async () => {
+                  await withdrawDiary(target.id, target.version);
+                  onDiariesChanged?.();
+                  setDeleting(null);
+                  await refresh();
+                  setFeedback({ text: `已撤回 ${target.diary_date} 的来源资格`, tone: 'success' });
+                });
+              }}
+            >
+              仅撤回来源
+            </button>
+          ) : null}
           <button
             type="button"
             className="ps-btn ps-btn--danger ps-btn--sm"
@@ -504,15 +587,8 @@ export function MorePage({ onDiariesChanged }: { onDiariesChanged?: () => void }
                   confirm: true,
                   expected_version: target.version,
                 });
+                purgeDiaryClientCache(target.diary_date);
                 onDiariesChanged?.();
-                for (const key of Object.keys(localStorage)) {
-                  if (
-                    key.startsWith(writingDraftKey(target.diary_date)) ||
-                    key === judgmentDraftKey(target.diary_date)
-                  ) {
-                    localStorage.removeItem(key);
-                  }
-                }
                 setDeleting(null);
                 await refresh();
                 setFeedback({ text: '已永久清除', tone: 'success' });

@@ -5,7 +5,8 @@ import {
   rollbackGatewayTuning,
   runGatewayTuning,
 } from '../thinking/api';
-import type { GatewayTuningStatusResponse } from '../thinking/types';
+import type { GatewayTuningStatusResponse, RoutingCaseItem } from '../thinking/types';
+import { DitherMetricChart } from './DitherMetricChart';
 
 function formatNumber(val: number | null | undefined, digits = 3): string {
   if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
@@ -18,7 +19,13 @@ function formatNumber(val: number | null | undefined, digits = 3): string {
  * - 支持一键触发 3:1 通用锚定混训 + 温度校准 + 双门禁热重载与原子回退基线；
  * - 展示微调前后 dev 软交叉熵、锚定漂移、温度系数及 Before / After 路由翻转对比卡。
  */
-export function GatewayTuningCard({ refreshToken }: { refreshToken: number }) {
+export function GatewayTuningCard({
+  refreshToken,
+  cases = [],
+}: {
+  refreshToken: number;
+  cases?: RoutingCaseItem[];
+}) {
   const [status, setStatus] = useState<GatewayTuningStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -163,6 +170,11 @@ export function GatewayTuningCard({ refreshToken }: { refreshToken: number }) {
               至少需要来自 {status.min_groups_required} 篇不同日记的已确认且开启「训练授权」样本后方可启动防泄漏微调。
             </p>
           ) : null}
+          <DitherMetricChart
+            cases={cases}
+            recentRuns={status.recent_runs}
+            authorizedCount={authSummary?.total_cases ?? 0}
+          />
         </div>
       ) : null}
 

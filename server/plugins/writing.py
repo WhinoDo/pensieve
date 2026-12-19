@@ -151,6 +151,7 @@ class SubmitBody(BaseModel):
 class DiaryStateBody(BaseModel):
     mood: str | None = Field(default=None, max_length=40)
     energy: str | None = Field(default=None, max_length=40)
+    archived: bool | None = Field(default=None)
 
 
 @router.get("/api/templates/diary")
@@ -200,7 +201,7 @@ def get_today_diary(request: Request, diary_date: str | None = None, _: str = De
     database = request.app.state.db
     diary = database.get_diary_by_date(today)
     if not diary:
-        return {"diary_date": today, "diary": None, "draft": None, "state": {"mood": None, "energy": None}, "template": default_template(today)}
+        return {"diary_date": today, "diary": None, "draft": None, "state": {"mood": None, "energy": None, "archived_at": None}, "template": default_template(today)}
     draft = database.get_draft(diary["id"])
     if draft is None and diary.get("content"):
         # 补建必须走原子边界：另一请求已用 expected_version=0 确认的新草稿
@@ -292,11 +293,20 @@ def update_diary_state(
     request: Request,
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
-    """保存日记的轻量心情/精力元信息（独立于正文，不触发正文版本冲突）。"""
+    """保存日记的轻量心情/精力与归档元信息（独立于正文，不触发正文版本冲突）。"""
     database = request.app.state.db
     if not database.get_diary(diary_id):
         raise HTTPException(status_code=404, detail="日记不存在")
-    return database.save_diary_state(diary_id, mood=body.mood, energy=body.energy)
+    fields_set = body.model_fields_set
+    return database.save_diary_state(
+        diary_id,
+        mood=body.mood,
+        energy=body.energy,
+        archived=body.archived,
+        update_mood="mood" in fields_set,
+        update_energy="energy" in fields_set,
+        update_archived="archived" in fields_set,
+    )
 
 
 @router.get("/api/diaries/{diary_id}/revisions")

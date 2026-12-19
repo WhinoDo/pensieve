@@ -849,3 +849,102 @@ export async function rollbackGatewayTuning(): Promise<RollbackGatewayTuningResp
   }
   return (await response.json()) as RollbackGatewayTuningResponse;
 }
+
+export interface ThinkingBoardSummary {
+  board_id: string;
+  title: string;
+  preview: string;
+  node_count: number;
+  archived_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThinkingBoardDetail extends ThinkingBoardSummary {
+  body: string;
+  mood: string | null;
+  energy: string | null;
+}
+
+export async function fetchThinkingBoards(
+  signal?: AbortSignal,
+): Promise<ThinkingBoardSummary[]> {
+  const response = await fetch(apiURL('api/thinking/boards'), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`读取思维导图列表失败（HTTP ${response.status}）`);
+  }
+  const data = (await response.json()) as { boards?: ThinkingBoardSummary[] };
+  return Array.isArray(data.boards) ? data.boards : [];
+}
+
+export async function createThinkingBoard(
+  payload: { title?: string; body?: string } = {},
+): Promise<ThinkingBoardDetail> {
+  const response = await fetch(apiURL('api/thinking/boards'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`创建思维导图失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as ThinkingBoardDetail;
+}
+
+export async function fetchThinkingBoard(
+  boardId: string,
+  signal?: AbortSignal,
+): Promise<ThinkingBoardDetail> {
+  const response = await fetch(apiURL(`api/thinking/boards/${encodeURIComponent(boardId)}`), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+  if (!response.ok) {
+    const err = new Error(`读取思维导图失败（HTTP ${response.status}）`) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
+  }
+  return (await response.json()) as ThinkingBoardDetail;
+}
+
+export async function updateThinkingBoard(
+  boardId: string,
+  payload: {
+    title?: string;
+    body?: string;
+    mood?: string | null;
+    energy?: string | null;
+    archived?: boolean;
+  },
+): Promise<ThinkingBoardDetail> {
+  const response = await fetch(apiURL(`api/thinking/boards/${encodeURIComponent(boardId)}`), {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`保存思维导图失败（HTTP ${response.status}）`);
+  }
+  const detail = (await response.json()) as ThinkingBoardDetail;
+  if (payload.archived !== undefined && Boolean(detail.archived_at) !== payload.archived) {
+    throw new Error('本地后台服务尚未加载新版归档接口，请完全退出 Pensieve（⌘Q）后重新打开应用');
+  }
+  return detail;
+}
+
+export async function deleteThinkingBoard(boardId: string): Promise<void> {
+  const response = await fetch(apiURL(`api/thinking/boards/${encodeURIComponent(boardId)}`), {
+    method: 'DELETE',
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error(`删除思维导图失败（HTTP ${response.status}）`);
+  }
+}

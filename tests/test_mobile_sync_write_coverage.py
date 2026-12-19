@@ -2719,6 +2719,9 @@ WRITE_ROUTE_EXCLUSIONS = {
     ("POST", "/api/thinking/routing-cases/export"): "无持久写副作用的双通道防泄漏 AgentJev 合流导出（只读事务快照）",
     ("POST", "/api/thinking/gateway-tuning/run"): "0.6B 认知网关本地微调、门禁校验与 :30001 热重载（仅写 Git 忽略的 runs.json，不写 SQLite 同步实体）",
     ("POST", "/api/thinking/gateway-tuning/rollback"): "0.6B 认知网关原子回退至通用基线权重（仅更新 runs.json，不写 SQLite 同步实体）",
+    ("POST", "/api/thinking/boards"): "新建独立思维导图画布（thinking_boards 本地思考表，非移动同步实体）",
+    ("PUT", "/api/thinking/boards/{board_id}"): "更新独立思维导图画布标题、正文与状态（thinking_boards 本地思考表，非移动同步实体）",
+    ("DELETE", "/api/thinking/boards/{board_id}"): "删除独立思维导图画布及其检查点与文献挂载（thinking_boards 本地表，非移动同步实体）",
 }
 
 # 读接口里的业务写（T01 §2 第 9 条）：GET today 会补建草稿。
@@ -2785,6 +2788,8 @@ READ_ONLY_ROUTE_CASES = {
     ("GET", "/api/thinking/references/{doc_id}"): "只读思考参考文献全文与分块索引",
     ("GET", "/api/thinking/routing-cases"): "只读思考图谱路由与方案偏好待审/已审样本及题型覆盖统计",
     ("GET", "/api/thinking/gateway-tuning/status"): "只读 0.6B 认知网关进化舱状态、三题型样本覆盖度与最近微调指标",
+    ("GET", "/api/thinking/boards"): "只读独立思维导图画布列表与活跃节点计数",
+    ("GET", "/api/thinking/boards/{board_id}"): "只读单张独立思维导图画布详情",
 }
 
 # 有真实执行用例、但本身不是 HTTP 路由的写入口（后台任务落点 / CLI 运维）。

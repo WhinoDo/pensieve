@@ -31,9 +31,13 @@ function restoreWindowBounds(saved, displays) {
   };
 }
 
-/** Persist only the diary route, never an origin, credentials, extra query or fragment. */
+/** Persist only the writing route (dated diary or thinking board), never an origin, credentials, extra query or fragment. */
 function normalizeLastDiaryPath(value) {
   if (typeof value !== 'string') return null;
+  const boardMatch = /^\/?write\?board=(board-[a-zA-Z0-9_-]{4,64})$/.exec(value);
+  if (boardMatch && boardMatch[0] === value) {
+    return `write?board=${boardMatch[1]}`;
+  }
   const match = /^\/?write\?date=(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!match || match[0] !== value) return null;
   const [year, month, day] = match.slice(1).map(Number);

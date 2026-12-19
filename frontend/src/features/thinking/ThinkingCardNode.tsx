@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
+import { Handle, NodeToolbar, Position, type Node, type NodeProps } from '@xyflow/react';
 import { motion } from 'motion/react';
 import {
   resolveCandidateCardActions,
@@ -18,6 +18,7 @@ import {
 } from './cardActions';
 import {
   CARD_META,
+  type DivergeMode,
   type LayoutMode,
   type NodeReferenceItem,
   type Point2D,
@@ -54,6 +55,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onUnlockPin: (nodeId: string) => void;
   onAcceptGhost: (node: ThinkingNode, rect: DOMRect) => void;
   onFocusDiverge?: (node: ThinkingNode) => void;
+  onQuickDiverge?: (node: ThinkingNode, mode: DivergeMode) => void;
   onAttachReference?: (node: ThinkingNode) => void;
   onOpenReference?: (docId: string, highlight?: { start: number; end: number; quote: string }) => void;
   onToggleCollapse?: (nodeId: string) => void;
@@ -61,6 +63,8 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onStartWheelHold?: (node: ThinkingNode, clientPt: Point2D) => void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
   onCandidateAction?: (node: ThinkingNode, intent: CandidateActionIntent) => void;
+  onPreferOption?: (node: ThinkingNode) => void;
+  onInsertNodeToBody?: (node: ThinkingNode) => void;
   canPreferOption?: boolean;
   canInsertToBody?: boolean;
   onDismissCandidate?: (nodeId: string) => void;
@@ -122,12 +126,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onSelectNode,
     onUnlockPin,
     onAcceptGhost,
+    onQuickDiverge,
+    onAttachReference,
     onOpenReference,
     onToggleCollapse,
     onOpenActionWheel,
     onStartWheelHold,
     onAdoptCandidate,
     onCandidateAction,
+    onPreferOption,
+    onInsertNodeToBody,
     canPreferOption = true,
     canInsertToBody = true,
     onDismissCandidate,
@@ -280,6 +288,15 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   };
 
   const isRadial = layoutMode === 'radial';
+  const showNodeToolbar = Boolean(
+    isFocused &&
+      !isGhost &&
+      !isCandidate &&
+      !isWheelTarget &&
+      !isPreviewDimmed &&
+      !isDeletePreview &&
+      (onQuickDiverge || onAttachReference || (hasChildren && onToggleCollapse) || isPinned),
+  );
 
   return (
     /* 严禁在外框开启 Motion layout：坐标位移由 rAF 阻尼插值器统一驱动，杜绝缩放矩阵冲突 */
@@ -584,6 +601,145 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         className="tg-handle"
         isConnectable={false}
       />
+
+      <NodeToolbar
+        isVisible={showNodeToolbar}
+        position={Position.Bottom}
+        offset={8}
+        align="center"
+        className="tg-node-toolbar nodrag nopan"
+      >
+        {onQuickDiverge ? (
+          <>
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="按当前节点一键深挖细化"
+              aria-label="快捷深挖此节点"
+              onClick={(event) => {
+                event.stopPropagation();
+                onQuickDiverge(node, 'drill_down');
+              }}
+            >
+              <span aria-hidden="true">✦</span>
+              <span>深挖</span>
+            </button>
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="快速探索反例与失效边界"
+              aria-label="快捷探索反例边界"
+              onClick={(event) => {
+                event.stopPropagation();
+                onQuickDiverge(node, 'challenge');
+              }}
+            >
+              <span aria-hidden="true">⚡</span>
+              <span>反例</span>
+            </button>
+          </>
+        ) : null}
+
+        {onAttachReference ? (
+          <>
+            {onQuickDiverge ? <span className="tg-node-toolbar-sep" aria-hidden="true" /> : null}
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="挂载或关联参考文献"
+              aria-label="快捷挂载参考文献"
+              onClick={(event) => {
+                event.stopPropagation();
+                onAttachReference(node);
+              }}
+            >
+              <span aria-hidden="true">📚</span>
+              <span>文献</span>
+            </button>
+          </>
+        ) : null}
+
+        {isSource && primaryDocId && onOpenReference ? (
+          <button
+            type="button"
+            className="tg-node-toolbar-btn"
+            title="打开侧边文献原文阅读器"
+            aria-label="快捷阅读文献原文"
+            onClick={(event) => {
+              event.stopPropagation();
+              const hl =
+                isRefEvidence && node.evidence
+                  ? { start: node.evidence.start, end: node.evidence.end, quote: node.evidence.quote }
+                  : undefined;
+              onOpenReference(primaryDocId, hl);
+            }}
+          >
+            <span aria-hidden="true">📖</span>
+            <span>原文</span>
+          </button>
+        ) : node.kind === 'option' && onPreferOption && canPreferOption ? (
+          <button
+            type="button"
+            className={`tg-node-toolbar-btn${isWeighedSelected ? ' is-active' : ''}`}
+            title={isWeighedSelected ? '取消当前主选倾向' : '标记为当前倾向方案'}
+            aria-label={isWeighedSelected ? '快捷取消方案倾向' : '快捷设为方案倾向'}
+            onClick={(event) => {
+              event.stopPropagation();
+              onPreferOption(node);
+            }}
+          >
+            <span aria-hidden="true">★</span>
+            <span>{isWeighedSelected ? '已倾向' : '倾向'}</span>
+          </button>
+        ) : node.kind === 'action' && onInsertNodeToBody && canInsertToBody ? (
+          <button
+            type="button"
+            className="tg-node-toolbar-btn"
+            title="作为待办项写入日记正文"
+            aria-label="快捷写入正文待办"
+            onClick={(event) => {
+              event.stopPropagation();
+              onInsertNodeToBody(node);
+            }}
+          >
+            <span aria-hidden="true">📝</span>
+            <span>入待办</span>
+          </button>
+        ) : hasChildren && onToggleCollapse ? (
+          <button
+            type="button"
+            className="tg-node-toolbar-btn"
+            title={isCollapsed ? '展开已折叠的子树' : '折叠当前节点子树'}
+            aria-label={isCollapsed ? '快捷展开子树' : '快捷折叠子树'}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleCollapse(node.id);
+            }}
+          >
+            <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+            <span>{isCollapsed ? '展开' : '折叠'}</span>
+          </button>
+        ) : null}
+
+        {isPinned ? (
+          <>
+            <span className="tg-node-toolbar-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="恢复自动排版位置"
+              aria-label="快捷解锁节点位置"
+              onClick={(event) => {
+                event.stopPropagation();
+                onUnlockPin(node.id);
+              }}
+            >
+              <PinLockIcon />
+              <span>解锁</span>
+            </button>
+          </>
+        ) : null}
+      </NodeToolbar>
     </div>
   );
 }

@@ -254,7 +254,7 @@ async function main() {
     await assertAurora(page);
 
     const editor = page.getByRole('textbox', { name: '日记正文' });
-    await page.getByRole('region', { name: '最近日记' }).getByRole('link', { name: date, exact: true }).waitFor();
+    await page.getByRole('region', { name: '最近记录' }).getByRole('link', { name: date, exact: true }).waitFor();
     await page.evaluate(() => { globalThis.pensieveSmokeEditor = document.querySelector('#diary-body'); });
     const pendingBody = `${body}\n尚未等待自动保存就切换布局。`;
     const focusedMedia = await page.context().newCDPSession(page);
@@ -297,11 +297,12 @@ async function main() {
     }
     await page.getByRole('complementary', { name: '工作区侧栏' }).waitFor();
     assert.equal(await page.evaluate(() => globalThis.pensieveSmokeEditor === document.querySelector('#diary-body')), true);
-    await page.getByRole('button', { name: '收起侧栏' }).click();
-    await page.getByRole('button', { name: '展开侧栏' }).click();
+    // Verify the unified sidebar toggle button stays anchored in the titlebar across collapse and expand.
+    await page.locator('.desktop-titlebar').getByRole('button', { name: '收起侧栏' }).click();
+    await page.locator('.desktop-titlebar').getByRole('button', { name: '展开侧栏' }).click();
     await editor.fill(`${pendingBody}\n立即离开日期。`);
-    await page.getByRole('link', { name: '思考图谱', exact: true }).click();
-    await page.getByRole('region', { name: '最近日记' }).getByRole('link', { name: date, exact: true }).click();
+    await page.getByRole('link', { name: '核对', exact: true }).click();
+    await page.getByRole('region', { name: '最近记录' }).getByRole('link', { name: date, exact: true }).click();
     await page.waitForURL(route);
     await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, `${pendingBody}\n立即离开日期。`);
     await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
@@ -309,6 +310,42 @@ async function main() {
     await editor.fill(body);
     await assertSaved(page);
     console.log('PASS recent diary navigation, sidebar, focus mode, hidden Tab and pending draft preservation');
+
+    // Verify single unified '最近记录' list, '+' creates mind-map board, and clicking '思考图谱' returns to last edited mind-map without creating a new one.
+    const recentRegion = page.getByRole('region', { name: '最近记录' });
+    assert.equal(await page.getByRole('region', { name: '最近日记' }).count(), 0);
+    assert.equal(await page.getByRole('region', { name: '思维导图' }).count(), 0);
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '新建思维导图', exact: true }).click();
+    await page.waitForURL(/^pensieve:\/\/app\/write\?board=board-/);
+    const createdBoardUrl = page.url();
+    const boardTitleInput = page.getByRole('textbox', { name: '思维导图标题' });
+    await boardTitleInput.waitFor();
+    await boardTitleInput.fill('系统架构思维导图');
+    await boardTitleInput.press('Enter');
+    await page.getByRole('textbox', { name: '思维导图正文' }).fill('测试独立思维导图持久化。');
+    await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
+    const boardLink = recentRegion.getByRole('link', { name: /系统架构思维导图/ });
+    await boardLink.waitFor();
+    // Navigate away to another tab and click 思考图谱: must restore last edited board without creating a second board.
+    await page.getByRole('link', { name: '核对', exact: true }).click();
+    await page.waitForURL('pensieve://app/answer');
+    await page.getByRole('link', { name: '思考图谱', exact: true }).click();
+    await page.waitForURL(createdBoardUrl);
+    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思维导图持久化。');
+    const boardsAfterReturn = await page.evaluate(() => fetch('/api/thinking/boards').then(r => r.json()));
+    assert.equal(boardsAfterReturn.boards.length, 1, 'Clicking 思考图谱 must not create a new board');
+    // Viewing an older diary without editing must keep the last edited board as the 思考图谱 target.
+    await recentRegion.getByRole('link', { name: date, exact: true }).click();
+    await page.waitForURL(route);
+    await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, body);
+    await page.getByRole('link', { name: '思考图谱', exact: true }).click();
+    await page.waitForURL(createdBoardUrl);
+    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思维导图持久化。');
+    await page.getByRole('button', { name: '删除思维导图 系统架构思维导图' }).click({ force: true });
+    await page.getByRole('button', { name: '确认删除思维导图 系统架构思维导图' }).click();
+    await page.waitForURL(route);
+    await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, body);
+    console.log('PASS unified recent records, return to last edited mind-map, and independent board lifecycle');
 
     console.log('Checking event stream');
     const stream = await page.evaluate(async () => {
@@ -363,7 +400,7 @@ async function main() {
     await page.getByRole('textbox', { name: '标题（可选，最多 300 字）', exact: true }).fill('取消退出后保留的资料');
     await paste.fill('这份临时文本尚未确认导入。');
     await menuCommand('思考图谱');
-    await page.waitForURL('pensieve://app/write');
+    await page.waitForURL(route);
     await menuCommand('资料收件箱与导入');
     await page.waitForURL('pensieve://app/inbox');
     assert.equal(await paste.inputValue(), '这份临时文本尚未确认导入。');
@@ -515,7 +552,7 @@ async function main() {
     } finally { clearTimeout(downloadTimer); }
     const backup = JSON.parse(await fs.readFile(backupFile, 'utf8'));
     assert.equal(backup.format, 'pensieve-personal-backup');
-    assert.equal(backup.version, 14);
+    assert.equal(backup.version, 16);
     assert.equal(backup.inbox_documents.find(document => document.id === inbox.documents[0].id).content, importedText);
     assert.equal(backup.import_batches.length, 3);
     assert.equal(backup.inbox_documents.length, 6);
@@ -536,8 +573,27 @@ async function main() {
       .getByRole('button', { name: '清除这篇日记' }).click();
     await page.getByRole('button', { name: '确认永久清除' }).click();
     await page.getByRole('status').filter({ hasText: /^已永久清除/ }).waitFor();
-    await page.getByRole('region', { name: '最近日记' }).getByRole('link', { name: disposableDate, exact: true }).waitFor({ state: 'detached' });
-    console.log('PASS deleted diaries disappear from the sidebar without navigation');
+    await page.getByRole('region', { name: '最近记录' }).getByRole('link', { name: disposableDate, exact: true }).waitFor({ state: 'detached' });
+
+    // Direct sidebar diary archive -> unarchive -> withdraw -> purge lifecycle inside unified SidebarRecordRow.
+    const sidebarDate = '2026-10-19';
+    await page.goto(`pensieve://app/write?date=${sidebarDate}`);
+    await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
+    await page.getByRole('textbox', { name: '日记正文' }).fill('用于验证侧栏直接归档与删除的日期日记。');
+    await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
+    const recentsRegion = page.getByRole('region', { name: '最近记录' });
+    await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
+    await recentsRegion.getByRole('button', { name: `归档日记 ${sidebarDate}` }).click({ force: true });
+    await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor({ state: 'detached' });
+    const archivedRegion = page.getByRole('region', { name: '已归档记录' });
+    await archivedRegion.getByRole('button', { name: /^已归档/ }).click();
+    await archivedRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
+    await archivedRegion.getByRole('button', { name: `取消归档日记 ${sidebarDate}` }).click({ force: true });
+    await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
+    await recentsRegion.getByRole('button', { name: `清除日记 ${sidebarDate}` }).click({ force: true });
+    await page.getByRole('dialog', { name: `处理日记 ${sidebarDate}？` }).getByRole('button', { name: '确认永久清除' }).click();
+    await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor({ state: 'detached' });
+    console.log('PASS deleted and archived diaries work directly from unified sidebar rows and MorePage');
 
     const requests = [];
     fixture = http.createServer((request, response) => {
@@ -640,8 +696,26 @@ async function main() {
     assert.ok(!encryptedFile.includes('synthetic-smoke-key'));
     assert.ok(JSON.parse(encryptedFile).encryptedKey);
     assert.equal(await settings.locator('#api-key').inputValue(), '');
+    assert.equal(await settings.evaluate(() => getComputedStyle(document.querySelector('main.popup-shell')).borderRadius), '0px');
+    assert.deepEqual(await settings.evaluate(() => {
+      const header = document.querySelector('.sheet-header');
+      const titleWrap = document.querySelector('.sheet-title-wrap');
+      const closeBtn = document.querySelector('#close-window');
+      const region = el => getComputedStyle(el).webkitAppRegion || getComputedStyle(el).appRegion;
+      const t = titleWrap.getBoundingClientRect();
+      const b = closeBtn.getBoundingClientRect();
+      const overlaps = !(b.right <= t.left || b.left >= t.right || b.bottom <= t.top || b.top >= t.bottom);
+      return { header: region(header), title: region(titleWrap), close: region(closeBtn), overlaps };
+    }), { header: 'none', title: 'drag', close: 'no-drag', overlaps: false });
+    assert.equal(await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.getTitle() === 'Pensieve · 模型设置');
+      return Boolean(win && win.hasShadow());
+    }), true);
     await settings.screenshot({ path: path.join(os.tmpdir(), 'pensieve-model-settings-smoke.png') });
-    await settings.close();
+    await Promise.all([
+      settings.waitForEvent('close'),
+      settings.getByRole('button', { name: '关闭', exact: true }).click(),
+    ]);
     const rememberedBounds = await app.evaluate(({ BrowserWindow }) => {
       // Page.close() may resolve before its BrowserWindow leaves the list.
       const win = BrowserWindow.getAllWindows().find(win => !win.isDestroyed()
@@ -669,7 +743,10 @@ async function main() {
     await reopenSettings.getByRole('button', { name: '清除已保存设置' }).click();
     await reopenSettings.getByRole('status').filter({ hasText: /^已清除保存的设置/ }).waitFor();
     await assert.rejects(fs.access(path.join(userData, 'model-config.json')));
-    await reopenSettings.close();
+    await Promise.all([
+      reopenSettings.waitForEvent('close'),
+      reopenSettings.getByRole('button', { name: '取消', exact: true }).click(),
+    ]);
     console.log('PASS OS encrypted model settings, synthetic connection test, clear, window/diary restore and restart');
   } catch (error) {
     console.error('Smoke assertion failed before cleanup:', error);

@@ -714,7 +714,7 @@ export interface paths {
         get?: never;
         /**
          * Update Diary State
-         * @description 保存日记的轻量心情/精力元信息（独立于正文，不触发正文版本冲突）。
+         * @description 保存日记的轻量心情/精力与归档元信息（独立于正文，不触发正文版本冲突）。
          */
         put: operations["update_diary_state_api_diaries__diary_id__state_put"];
         post?: never;
@@ -1677,6 +1677,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/boards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Thinking Boards */
+        get: operations["get_thinking_boards_api_thinking_boards_get"];
+        put?: never;
+        /** Post Thinking Board */
+        post: operations["post_thinking_board_api_thinking_boards_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/boards/{board_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Thinking Board Detail */
+        get: operations["get_thinking_board_detail_api_thinking_boards__board_id__get"];
+        /** Put Thinking Board */
+        put: operations["put_thinking_board_api_thinking_boards__board_id__put"];
+        post?: never;
+        /** Remove Thinking Board */
+        delete: operations["remove_thinking_board_api_thinking_boards__board_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/routing-cases/capture": {
         parameters: {
             query?: never;
@@ -2282,6 +2319,13 @@ export interface components {
             /** Diary Date */
             diary_date?: string | null;
         };
+        /** CreateThinkingBoardRequest */
+        CreateThinkingBoardRequest: {
+            /** Title */
+            title?: string | null;
+            /** Body */
+            body?: string | null;
+        };
         /** DeferAnswer */
         DeferAnswer: {
             /** Expected Case Version */
@@ -2313,6 +2357,16 @@ export interface components {
             /** Expected Version */
             expected_version?: number | null;
         };
+        /** DeleteThinkingBoardResponse */
+        DeleteThinkingBoardResponse: {
+            /** Board Id */
+            board_id: string;
+            /**
+             * Deleted
+             * @default true
+             */
+            deleted: boolean;
+        };
         /** DiaryBody */
         DiaryBody: {
             /** Diary Date */
@@ -2326,6 +2380,8 @@ export interface components {
             mood?: string | null;
             /** Energy */
             energy?: string | null;
+            /** Archived */
+            archived?: boolean | null;
         };
         /** DiaryUpdateBody */
         DiaryUpdateBody: {
@@ -3886,6 +3942,66 @@ export interface components {
             /** Excluded Candidate Count */
             excluded_candidate_count: number;
         };
+        /** ThinkingBoardDetail */
+        ThinkingBoardDetail: {
+            /** Board Id */
+            board_id: string;
+            /** Title */
+            title: string;
+            /**
+             * Preview
+             * @default
+             */
+            preview: string;
+            /**
+             * Node Count
+             * @default 0
+             */
+            node_count: number;
+            /** Archived At */
+            archived_at?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+        };
+        /** ThinkingBoardListResponse */
+        ThinkingBoardListResponse: {
+            /** Boards */
+            boards: components["schemas"]["ThinkingBoardSummary"][];
+        };
+        /** ThinkingBoardSummary */
+        ThinkingBoardSummary: {
+            /** Board Id */
+            board_id: string;
+            /** Title */
+            title: string;
+            /**
+             * Preview
+             * @default
+             */
+            preview: string;
+            /**
+             * Node Count
+             * @default 0
+             */
+            node_count: number;
+            /** Archived At */
+            archived_at?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+        };
         /** ThinkingCapabilitiesResponse */
         ThinkingCapabilitiesResponse: {
             /** Deep Api Configured */
@@ -4002,6 +4118,19 @@ export interface components {
              * @default false
              */
             auto_merge_memories: boolean;
+        };
+        /** UpdateThinkingBoardRequest */
+        UpdateThinkingBoardRequest: {
+            /** Title */
+            title?: string | null;
+            /** Body */
+            body?: string | null;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            /** Archived */
+            archived?: boolean | null;
         };
         /** Usage */
         Usage: {
@@ -8424,6 +8553,175 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SynthesizeGraphResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_thinking_boards_api_thinking_boards_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThinkingBoardListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_thinking_board_api_thinking_boards_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CreateThinkingBoardRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThinkingBoardDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_thinking_board_detail_api_thinking_boards__board_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThinkingBoardDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_thinking_board_api_thinking_boards__board_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateThinkingBoardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThinkingBoardDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_thinking_board_api_thinking_boards__board_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteThinkingBoardResponse"];
                 };
             };
             /** @description Validation Error */

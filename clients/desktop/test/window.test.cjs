@@ -243,6 +243,8 @@ test('first-load theme and diary navigation are remembered before loadURL resolv
   assert.equal(app.getState().lastDiary, 'write?date=2026-10-21');
   app.windows[0].webContents.emit('did-navigate-in-page', {}, 'pensieve://app/write?date=2026-10-22', false);
   assert.equal(app.getState().lastDiary, 'write?date=2026-10-21', 'Subframes cannot change the restored diary');
+  app.windows[0].webContents.emit('did-navigate-in-page', {}, 'pensieve://app/write?board=board-1234567890ab', true);
+  assert.equal(app.getState().lastDiary, 'write?board=board-1234567890ab');
 });
 
 test('closing the previous workspace cannot overwrite the new window state', async () => {
@@ -277,13 +279,15 @@ test('model settings IPC trusts only its current main frame and never returns th
     { sender: model.webContents, senderFrame: null }];
   const initial = { load: app.calls.load, save: app.calls.save.length, test: app.calls.test.length, removed: app.calls.removed.length, relaunch: app.calls.relaunch };
   for (const event of rejected) {
-    for (const action of ['get', 'save', 'test', 'clear']) {
-      const result = await app.handlers.get(`pensieve:${action}-model-config`)(event, app.config);
+    for (const action of ['get', 'save', 'test', 'clear', 'close']) {
+      const channel = action === 'close' ? 'pensieve:close-model-settings' : `pensieve:${action}-model-config`;
+      const result = await app.handlers.get(channel)(event, app.config);
       assert.equal(result.ok, false);
       assert.match(result.error, /不受信任/);
     }
     app.handlers.get('pensieve:restart')(event);
   }
+  assert.equal(model.isDestroyed(), false);
   assert.deepEqual({ load: app.calls.load, save: app.calls.save.length, test: app.calls.test.length, removed: app.calls.removed.length, relaunch: app.calls.relaunch }, initial);
   const result = await app.handlers.get('pensieve:get-model-config')(app.event(model));
   assert.deepEqual(plain(result), { ok: true, baseUrl: app.config.baseUrl, model: app.config.model, hasKey: true, source: 'saved' });
@@ -298,8 +302,15 @@ test('model settings IPC trusts only its current main frame and never returns th
   assert.equal(app.calls.relaunch, 0, 'Restart is scheduled only after windows allow quitting');
   model.webContents.mainFrame.url = 'https://example.com/model-settings.html';
   assert.equal((await app.handlers.get('pensieve:get-model-config')(app.event(model))).ok, false);
+  assert.equal((await app.handlers.get('pensieve:close-model-settings')(app.event(model))).ok, false);
   model.destroy();
   assert.equal((await app.handlers.get('pensieve:get-model-config')(app.event(model))).ok, false);
+
+  app.createModelWindow();
+  const reopenModel = app.windows.at(-1);
+  assert.equal(reopenModel.isDestroyed(), false);
+  assert.deepEqual(plain(await app.handlers.get('pensieve:close-model-settings')(app.event(reopenModel))), { ok: true });
+  assert.equal(reopenModel.isDestroyed(), true);
 });
 
 test('a pending model operation blocks concurrent mutation and restart', async () => {
@@ -435,6 +446,12 @@ test('pensieve:open-model-settings opens model window only for trusted local mai
   openModel(app.event(activeLocal));
   const modelWin = app.windows.find(win => win.options.title === 'Pensieve · 模型设置');
   assert.ok(modelWin);
+  assert.equal(modelWin.options.frame, false);
+  assert.equal(modelWin.options.roundedCorners, false);
+  assert.equal(modelWin.options.hasShadow, true);
+  assert.equal(modelWin.options.modal, undefined);
+  assert.equal(modelWin.options.vibrancy, undefined);
+  assert.equal(modelWin.options.titleBarStyle, undefined);
   assert.equal(modelWin.options.webPreferences.contextIsolation, true);
   assert.equal(modelWin.options.webPreferences.nodeIntegration, false);
   assert.equal(modelWin.options.webPreferences.sandbox, true);

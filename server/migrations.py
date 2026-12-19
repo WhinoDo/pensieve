@@ -531,6 +531,24 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
         "CREATE INDEX IF NOT EXISTS idx_thinking_routing_diary ON thinking_routing_cases(diary_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_thinking_routing_export ON thinking_routing_cases(owner_id, status, training_authorized)",
     ]),
+    # 迁移 23：独立思维导图画布表（支持用户随时创建多张独立思考图谱，与每日日记并行且完全可备份恢复）。
+    (23, "standalone thinking mindmap boards", [
+        """CREATE TABLE IF NOT EXISTS thinking_boards (
+            board_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            mood TEXT,
+            energy TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_thinking_boards_updated ON thinking_boards(updated_at DESC)",
+    ]),
+    # 迁移 24：独立思维导图画布与日记状态的归档时间戳列（工作区收纳，保留原文、图谱与数据集）。
+    (24, "record archival metadata for thinking boards and diary states", [
+        "ALTER TABLE thinking_boards ADD COLUMN archived_at TEXT",
+        "ALTER TABLE diary_states ADD COLUMN archived_at TEXT",
+    ]),
 ]
 
 
