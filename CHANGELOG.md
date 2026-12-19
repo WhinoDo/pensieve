@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-19
+
+### Added
+
+- **Standalone Thinking Mind-Map Boards (`thinking_boards`) & Unified Record Archiving**:
+  - Added SQLite migrations `23`–`24` (`thinking_boards` table and `archived_at` metadata on `thinking_boards` and `diary_states`) and upgraded full backup format to `v16` while keeping `v2`–`v15` restore compatibility.
+  - Added `/api/thinking/boards` CRUD endpoints and unified sidebar record rows (`SidebarRecordRow.tsx`), letting users create multiple standalone mind-map boards alongside daily diaries, return to the last edited board or diary, archive/restore entries from the sidebar or `MorePage`, and keep diary deletion cascades clean across checkpoints, node references, and routing cases.
+- **Thinking Graph & Workspace UI Upgrades**:
+  - Added SVG pulse edges and focused `NodeToolbar` quick actions (`ThinkingEdge.tsx`, `ThinkingCardNode.tsx`).
+  - Added a multi-lane `CheckpointBranchGraph` view inside the archive drawer (`CheckpointBranchGraph.tsx`, `checkpointBranches.ts`).
+  - Upgraded sidecar RAG cards and reader drawer navigation (`SidecarReferencePopover.tsx`, `ReferenceReaderDrawer.tsx`).
+  - Refined `NodeFocusBar` into a grouped floating toolbar with runtime engine presence badges and added 60fps `DitherMetricChart` with desktop `SecureInput` polish.
+- **Frameless Model Settings Window & Board Route Persistence**:
+  - Redesigned the desktop model settings popup as a frameless work-area-centered window with explicit close/`Esc` support (`pensieve:close-model-settings` trusted IPC) and persisted `write?board=` routes in desktop workspace state.
+  - Bumped `hotUpdate.minShellVersion` to `0.2.5` so existing `v0.2.4` desktop shells are guided to install the full `v0.2.5` release rather than applying a shell-incompatible hot update.
+- **Public Download Manifest & Optional Cloudflare R2 Mirror Workflow**:
+  - Added `tools/publish_download_manifest.py` and tests to build `pensieve-latest.json` download manifests and optionally mirror GitHub Release installers to Cloudflare R2 (plus `sync_existing_tag` workflow dispatch support in `.github/workflows/desktop.yml`).
+
 ## [0.2.4] - 2026-12-18
 
 ### Added

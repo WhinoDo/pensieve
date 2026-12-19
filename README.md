@@ -5,7 +5,7 @@
 Pensieve 将日常自由写作、实时语义推演图谱、可回退的思考检查点（Checkpoint）与本人确认的个人判断数据集融为一体。全部记录默认保存在本地 SQLite，结合本地 SGLang 双模型推理与零显存 CPU 检索，既能在写作停笔瞬间丝滑长出思考结构，也能把经本人核对的思考结论沉淀为可审计、可用于小模型路由微调的高质量个人数据集。
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.2.4-brightgreen.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.2.5-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
