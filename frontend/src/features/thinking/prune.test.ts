@@ -10,7 +10,15 @@ import {
   restoreGraphFromTombstones,
   TOMBSTONE_TTL_MS,
 } from './prune.ts';
-import type { PinnedPositionMap, ThinkingGraphState } from './types.ts';
+import { isPersonalEligibleNode } from './routingSampling.ts';
+import {
+  applyGraphOpClient,
+  extractGhostSkeletonPrefix,
+  resolveGhostPromptInBody,
+  updateNodeFieldsClient,
+  type PinnedPositionMap,
+  type ThinkingGraphState,
+} from './types.ts';
 
 test('detectTextDeletion distinguishes append, typos, pure deletion, and equal/longer in-place replacement', () => {
   const base = '核心问题：部署架构选型。\n方案 A：调用云端接口省事但成本很高。';
@@ -255,4 +263,188 @@ test('clear-all tombstone restores inductive body nodes on Cmd+Z while keeping n
     new Set(['n1', 'n_ind', 'n_ref']),
   );
   assert.deepEqual(undone.pinnedPositions.n_ind, { x: 200, y: 180 });
+});
+
+test('updateNodeFieldsClient edits fields, clears note, syncs default edge relation, locks source kind, and preserves origin/personal fence', () => {
+  const graph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'iss_1',
+        kind: 'issue',
+        label: '如何编辑已发散的卡片',
+        parent_id: null,
+        origin: 'body',
+        stage: 'committed',
+        evidence: { start: 0, end: 10, quote: '如何编辑已发散的卡片' },
+      },
+      {
+        id: 'opt_1',
+        kind: 'option',
+        label: '旧方案标题',
+        parent_id: 'iss_1',
+        origin: 'ai_diverged',
+        stage: 'committed',
+        note: '旧备注',
+      },
+      {
+        id: 'ref_1',
+        kind: 'fact',
+        label: '文献事实原摘',
+        parent_id: 'iss_1',
+        origin: 'reference',
+        stage: 'committed',
+      },
+      {
+        id: 'src_1',
+        kind: 'source',
+        label: '参考论文 PDF',
+        parent_id: 'iss_1',
+        origin: 'reference',
+        stage: 'committed',
+      },
+      {
+        id: 'opt_custom',
+        kind: 'option',
+        label: '自定义关系方案',
+        parent_id: 'iss_1',
+        origin: 'ai_diverged',
+        stage: 'committed',
+      },
+    ],
+    edges: [
+      { id: 'e_opt_1', from: 'iss_1', to: 'opt_1', relation: '备选方案', edge_kind: 'tree' },
+      { id: 'e_opt_custom', from: 'iss_1', to: 'opt_custom', relation: '特例路径', edge_kind: 'tree' },
+    ],
+  };
+
+  // 1) 修改发散卡标题、类型并显式清空备注，默认边关系词同步更新
+  const editedOpt = updateNodeFieldsClient(graph, 'opt_1', {
+    label: '  新顾虑标题  ',
+    kind: 'con',
+    note: '   ',
+  });
+  assert.equal(editedOpt.changed, true);
+  const optNode = editedOpt.graph.nodes.find((n) => n.id === 'opt_1');
+  assert.equal(optNode?.label, '新顾虑标题');
+  assert.equal(optNode?.kind, 'con');
+  assert.equal('note' in (optNode ?? {}), false);
+  assert.equal(optNode?.origin, 'ai_diverged');
+  assert.equal(editedOpt.graph.edges.find((e) => e.id === 'e_opt_1')?.relation, '风险顾虑');
+
+  // 2) 自定义边关系词修改类型后不被覆盖
+  const editedCustom = updateNodeFieldsClient(editedOpt.graph, 'opt_custom', { kind: 'action' });
+  assert.equal(editedCustom.graph.edges.find((e) => e.id === 'e_opt_custom')?.relation, '特例路径');
+
+  // 3) 正文卡手改升级为 node_input 后，清空草稿绝不误删
+  const promotedBody = updateNodeFieldsClient(editedCustom.graph, 'iss_1', {
+    label: '手改后的核心议题',
+    origin: 'node_input',
+  });
+  const prunedAfterClear = pruneGraphForText(promotedBody.graph, '');
+  assert.equal(
+    prunedAfterClear.graph.nodes.some((n) => n.id === 'iss_1' && n.label === '手改后的核心议题'),
+    true,
+  );
+  assert.equal(
+    prunedAfterClear.graph.nodes.some((n) => n.id === 'opt_1' && n.label === '新顾虑标题'),
+    true,
+  );
+
+  // 4) 文献派生卡编辑后保留 origin=reference 与个人数据集隔离围栏
+  const editedRef = updateNodeFieldsClient(promotedBody.graph, 'ref_1', {
+    label: '微调后的文献摘要',
+    note: '第 3 节',
+  });
+  const refNode = editedRef.graph.nodes.find((n) => n.id === 'ref_1');
+  assert.equal(refNode?.origin, 'reference');
+  assert.equal(isPersonalEligibleNode(refNode), false);
+
+  // 5) source 文献源节点锁定 kind 不允许改为普通节点，但允许改标题/备注
+  const editedSource = updateNodeFieldsClient(editedRef.graph, 'src_1', {
+    label: '论文精读来源',
+    kind: 'fact',
+  });
+  const srcNode = editedSource.graph.nodes.find((n) => n.id === 'src_1');
+  assert.equal(srcNode?.kind, 'source');
+  assert.equal(srcNode?.label, '论文精读来源');
+  assert.equal(isPersonalEligibleNode(srcNode), false);
+});
+
+test('updateNodeFieldsClient clamps label to 240 code points and note to 400 code points', () => {
+  const graph: ThinkingGraphState = {
+    nodes: [{ id: 'n1', kind: 'fact', label: '短标题', parent_id: null, origin: 'node_input' }],
+    edges: [],
+  };
+  const longEmoji = '💡'.repeat(260);
+  const longNote = '注'.repeat(430);
+  const res = updateNodeFieldsClient(graph, 'n1', { label: longEmoji, note: longNote });
+  assert.equal(Array.from(res.updatedNode?.label ?? '').length, 240);
+  assert.equal(Array.from(res.updatedNode?.note ?? '').length, 400);
+});
+
+test('extractGhostSkeletonPrefix, resolveGhostPromptInBody, and in-place ghost promotion behave deterministically', () => {
+  const ghostNode = {
+    id: 'g_1',
+    kind: 'ghost_question' as const,
+    label: '待思考：FDE 在客户现场的具体职责？',
+    parent_id: 'n_root',
+    insert_skeleton: '我认为 FDE 在客户现场的具体职责是：______',
+  };
+
+  // 1) 自动剥离末尾 ______ 填空占位符
+  const prefix = extractGhostSkeletonPrefix(ghostNode);
+  assert.equal(prefix, '我认为 FDE 在客户现场的具体职责是：');
+
+  // 2) 未插入引导句时 seeded=false；插入引导句或标准「关于…，我的判断是：」后 seeded=true 并返回行尾定位
+  const baseBody = '🚀 帮我分析一下 Palantir 的 FDE 部署逻辑';
+  const unseeded = resolveGhostPromptInBody(baseBody, ghostNode);
+  assert.equal(unseeded.seeded, false);
+  assert.equal(unseeded.skeletonPrefix, '我认为 FDE 在客户现场的具体职责是：');
+
+  const seededBody = `${baseBody}\n关于「FDE 在客户现场的具体职责」，我的判断是：`;
+  const seeded = resolveGhostPromptInBody(seededBody, ghostNode);
+  assert.equal(seeded.seeded, true);
+  assert.equal(seeded.utf16LineEnd, seededBody.length);
+  assert.equal(
+    seededBody.slice(seeded.utf16LineStart, seeded.utf16LineEnd),
+    '关于「FDE 在客户现场的具体职责」，我的判断是：',
+  );
+
+  // 3) 当后端流式将已作答盲点原地 upsert 为 issue 时，客户端自动清除残留 insert_skeleton
+  const initialGraph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n_root', kind: 'issue', label: '主议题', parent_id: null, origin: 'body', stage: 'committed' },
+      ghostNode,
+    ],
+    edges: [{ id: 'e_n_root_g_1', from: 'n_root', to: 'g_1', relation: '待追问', edge_kind: 'tree' }],
+  };
+  const promotedGraph = applyGraphOpClient(initialGraph, {
+    op: 'upsert_node',
+    id: 'g_1',
+    kind: 'issue',
+    label: 'FDE 在客户现场的具体职责？',
+    parent_id: 'n_root',
+    origin: 'body',
+    stage: 'committed',
+  });
+  const promotedNode = promotedGraph.nodes.find((n) => n.id === 'g_1');
+  assert.equal(promotedNode?.kind, 'issue');
+  assert.equal(promotedNode?.insert_skeleton, undefined);
+
+  // 4) conclusion 节点保留 ai_review，改为非 conclusion 类型时自动清除 ai_review
+  const withConclusion = applyGraphOpClient(promotedGraph, {
+    op: 'upsert_node',
+    id: 'c_1',
+    kind: 'conclusion',
+    label: 'FDE 促进产品数据回流与迭代',
+    parent_id: 'g_1',
+    ai_review: '抓住了数据飞轮价值，但需界定驻场定制与标准产品的拆分边界。',
+  });
+  const conclusionNode = withConclusion.nodes.find((n) => n.id === 'c_1');
+  assert.equal(conclusionNode?.kind, 'conclusion');
+  assert.ok(conclusionNode?.ai_review?.includes('拆分边界'));
+
+  const changedToFact = updateNodeFieldsClient(withConclusion, 'c_1', { kind: 'fact' });
+  assert.equal(changedToFact.updatedNode?.kind, 'fact');
+  assert.equal(changedToFact.updatedNode?.ai_review, undefined);
 });

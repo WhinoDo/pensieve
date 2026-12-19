@@ -15,13 +15,14 @@ export const CHECKPOINT_TRIGGER_LABELS: Record<CheckpointTriggerKind, string> = 
 
 const NODE_KIND_PRIORITY: Record<CardKind, number> = {
   option: 1,
-  issue: 2,
-  action: 3,
-  pro: 4,
-  con: 5,
-  fact: 6,
-  source: 7,
-  ghost_question: 8,
+  conclusion: 2,
+  issue: 3,
+  action: 4,
+  pro: 5,
+  con: 6,
+  fact: 7,
+  source: 8,
+  ghost_question: 9,
 };
 
 export interface CheckpointStepDelta {

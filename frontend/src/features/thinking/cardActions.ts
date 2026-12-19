@@ -45,6 +45,7 @@ export interface KindWheelDivergePreset {
 
 export type KindWheelAddId =
   | 'add_fact'
+  | 'add_conclusion'
   | 'add_issue'
   | 'add_action'
   | 'add_option'
@@ -325,6 +326,34 @@ export function resolveCandidateCardActions(
           : []),
       ];
 
+    case 'conclusion':
+      return [
+        {
+          id: 'adopt_conclusion',
+          label: '✓ 采纳',
+          title: '采纳为当前判断结论',
+          variant: 'adopt',
+          accentVar: '--tg-pro',
+          intent: { type: 'adopt_only' },
+        },
+        {
+          id: 'challenge_conclusion',
+          label: '⚡ 审盲区',
+          title: '采纳判断并反向挑刺审视隐含假设与反例边界',
+          variant: 'primary',
+          accentVar: '--tg-con',
+          intent: { type: 'adopt_and_diverge', mode: 'challenge' },
+        },
+        {
+          id: 'actionize_conclusion',
+          label: '▸ 转验证',
+          title: '采纳判断并拆解为最小验证行动步骤',
+          variant: 'utility',
+          accentVar: '--tg-action',
+          intent: { type: 'adopt_and_diverge', mode: 'actionize' },
+        },
+      ];
+
     case 'ghost_question':
     default:
       return [
@@ -513,6 +542,34 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
         },
       ];
 
+    case 'conclusion':
+      return [
+        {
+          id: 'diverge_challenge',
+          mode: 'challenge',
+          label: '审视盲区',
+          shortHint: '审盲区',
+          icon: '⚡',
+          colorVar: '--tg-con',
+        },
+        {
+          id: 'diverge_drill',
+          mode: 'drill_down',
+          label: '补齐依据',
+          shortHint: '补依据',
+          icon: '⚖️',
+          colorVar: '--tg-pro',
+        },
+        {
+          id: 'diverge_action',
+          mode: 'actionize',
+          label: '验证行动',
+          shortHint: '转验证',
+          icon: '▸',
+          colorVar: '--tg-action',
+        },
+      ];
+
     case 'fact':
     case 'ghost_question':
     default:
@@ -558,8 +615,18 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
         defaultKind: 'option',
         presets: [
           { id: 'add_option', kind: 'option', label: '备选方案', shortHint: '方案', icon: '❖', colorVar: '--tg-option' },
+          { id: 'add_conclusion', kind: 'conclusion', label: '判断结论', shortHint: '判断', icon: '💡', colorVar: '--tg-conclusion' },
           { id: 'add_issue', kind: 'issue', label: '子问题', shortHint: '子议题', icon: '🎯', colorVar: '--tg-issue' },
-          { id: 'add_fact', kind: 'fact', label: '事实约束', shortHint: '事实', icon: '◈', colorVar: '--tg-fact' },
+        ],
+      };
+
+    case 'conclusion':
+      return {
+        defaultKind: 'con',
+        presets: [
+          { id: 'add_con', kind: 'con', label: '潜在顾虑', shortHint: '盲区', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_pro', kind: 'pro', label: '支撑论据', shortHint: '论据', icon: '⚖️', colorVar: '--tg-pro' },
+          { id: 'add_action', kind: 'action', label: '验证动作', shortHint: '验证', icon: '▸', colorVar: '--tg-action' },
         ],
       };
 
@@ -716,6 +783,20 @@ export function resolveFocusNodeKindConfig(kind: CardKind): FocusNodeKindConfig 
         ],
       };
 
+    case 'conclusion':
+      return {
+        defaultMode: 'challenge',
+        placeholder: '结合 AI 评价补充你想核验的假设或应用场景，反向挑刺或拆出验证步骤…',
+        refPlaceholder: '结合挂载文献核验该判断结论的适用前提、反例边界与实证支撑…',
+        submitLabel: '✦ 审视判断',
+        modeChips: [
+          { mode: 'challenge', label: '⚡ 反例边界', hint: '结合 AI 评价反向挑刺揭示隐含前提与失效边界' },
+          { mode: 'drill_down', label: '⚖️ 补齐依据', hint: '补充支撑论据与关键约束指标' },
+          { mode: 'actionize', label: '▸ 验证行动', hint: '设计最小成本验证或证伪步骤' },
+          { mode: 'broad_explore', label: '🔀 替代方案', hint: '探索视角不同的备选路线' },
+        ],
+      };
+
     case 'fact':
     case 'ghost_question':
     default:
@@ -747,6 +828,9 @@ export function formatNodeForBodyInsertion(node: ThinkingNode): string {
   }
   if (node.kind === 'issue') {
     return `### ${cleanLabel}`;
+  }
+  if (node.kind === 'conclusion') {
+    return `- 判断结论：${cleanLabel}`;
   }
   if (node.kind === 'option') {
     return `- 备选方案：${cleanLabel}`;

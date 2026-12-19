@@ -39,9 +39,11 @@ import {
 } from './routingSampling';
 import {
   applyGraphOpClient,
+  DEFAULT_TREE_RELATION_BY_KIND,
   EMPTY_GRAPH,
   extractPinnedPositions,
   serializeGraphForWire,
+  updateNodeFieldsClient,
   type CardKind,
   type CheckpointRecord,
   type DivergeMetaPayload,
@@ -989,7 +991,9 @@ export function useThinkingSession({
   }, []);
 
   const removeNodeLocal = useCallback((nodeId: string) => {
-    setGraph((prev) => applyGraphOpClient(prev, { op: 'remove_node', id: nodeId }));
+    const nextGraph = applyGraphOpClient(graphRef.current, { op: 'remove_node', id: nodeId });
+    graphRef.current = nextGraph;
+    setGraph(nextGraph);
   }, []);
 
   const dismissSidecarHint = useCallback(
@@ -1909,21 +1913,12 @@ export function useThinkingSession({
       });
 
       if (options.parentNodeId) {
-        const relationByKind: Partial<Record<CardKind, string>> = {
-          fact: '补充知识',
-          issue: '拆解子问题',
-          option: '备选方案',
-          pro: '支持论据',
-          con: '风险顾虑',
-          action: '落地行动',
-          source: '文献依据',
-        };
         nextGraph = applyGraphOpClient(nextGraph, {
           op: 'upsert_edge',
           id: `e_${options.parentNodeId}_${nodeId}`,
           from: options.parentNodeId,
           to: nodeId,
-          relation: relationByKind[kind] ?? '补充知识',
+          relation: DEFAULT_TREE_RELATION_BY_KIND[kind] ?? '补充知识',
           edge_kind: 'tree',
         });
       }
@@ -1982,6 +1977,136 @@ export function useThinkingSession({
       return nodeId;
     },
     [diaryId, telemetry, emitGenerationFocus, retractMatchingNoisePrunes],
+  );
+
+  const updateNode = useCallback(
+    async (options: {
+      nodeId: string;
+      label: string;
+      note?: string | null;
+      kind?: CardKind;
+      adoptIfCandidate?: boolean;
+    }): Promise<{ updated: boolean; adopted: boolean }> => {
+      const prevNode = graphRef.current.nodes.find((n) => n.id === options.nodeId);
+      if (!prevNode) return { updated: false, adopted: false };
+
+      const cleanLabel = options.label.trim();
+      if (!cleanLabel) return { updated: false, adopted: false };
+
+      const isCandidate = prevNode.stage === 'candidate';
+      const shouldAdopt = isCandidate && Boolean(options.adoptIfCandidate);
+      const kindLocked = prevNode.kind === 'source' || prevNode.kind === 'ghost_question';
+      const nextKind =
+        !kindLocked && options.kind && options.kind !== 'source' && options.kind !== 'ghost_question'
+          ? options.kind
+          : undefined;
+
+      // 先试算字段变化：仅当正文卡确实发生内容修改时升级 origin 为 node_input；
+      // ai_diverged / node_input / reference 均保持原 origin 与 personal_eligible 防污染围栏。
+      const contentCheck = updateNodeFieldsClient(graphRef.current, options.nodeId, {
+        label: cleanLabel,
+        note: options.note,
+        kind: nextKind,
+      });
+      const prevOrigin = prevNode.origin ?? 'body';
+      const promotedOrigin =
+        contentCheck.changed && prevOrigin === 'body' ? 'node_input' : prevNode.origin;
+
+      const applied = updateNodeFieldsClient(graphRef.current, options.nodeId, {
+        label: cleanLabel,
+        note: options.note,
+        kind: nextKind,
+        origin: promotedOrigin,
+        stage: shouldAdopt ? 'committed' : undefined,
+      });
+      if (!applied.changed || !applied.updatedNode) {
+        return { updated: false, adopted: false };
+      }
+
+      const nextGraph = applied.graph;
+      const updatedNode = applied.updatedNode;
+      graphRef.current = nextGraph;
+      setGraph(nextGraph);
+
+      // 若用户手动修改了先前因删卡而被误记的废卡邻域，触发 sibling_edit 30s 自抵消
+      const issueIdForRetract = resolveRootIssueId(nextGraph, updatedNode);
+      retractMatchingNoisePrunes('sibling_edit', {
+        quote: prevNode.evidence?.quote ?? updatedNode.label,
+        nodeId: updatedNode.id,
+        parentNodeId: updatedNode.parent_id,
+        issueNodeId: issueIdForRetract,
+        notifyServer: false,
+      });
+
+      if (!isApiAvailable() || !diaryId) {
+        return { updated: true, adopted: shouldAdopt };
+      }
+
+      const wire = serializeGraphForWire(nextGraph, pinnedRef.current);
+      if (shouldAdopt) {
+        try {
+          const res = await adoptThinkingNodes({
+            diary_id: diaryId,
+            parent_ckpt_id: activeCkptRef.current,
+            focus_node_id: updatedNode.parent_id,
+            diary_body_snapshot: textRef.current,
+            graph: wire,
+            adopt_node_ids: [updatedNode.id],
+            promote_personal: false,
+            dismiss_sibling_candidates: false,
+          });
+          graphRef.current = res.graph;
+          setGraph(res.graph);
+          if (res.checkpoint) {
+            const ckpt = res.checkpoint;
+            activeCkptRef.current = ckpt.ckpt_id;
+            setActiveCkptId(ckpt.ckpt_id);
+            setCheckpoints((prev) => {
+              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+              return [...filtered, ckpt];
+            });
+          }
+          if (res.adopted_ids.length > 0 && recentCapturedPrunesRef.current.length > 0) {
+            bumpRoutingCasesVersion();
+          }
+        } catch {
+          // 离线或接口瞬时异常不回滚本地已完成编辑与转正状态
+        }
+        return { updated: true, adopted: true };
+      }
+
+      if (isCandidate) {
+        return { updated: true, adopted: false };
+      }
+
+      try {
+        const created = await saveManualCheckpoint({
+          diary_id: diaryId,
+          parent_ckpt_id: activeCkptRef.current,
+          diary_body_snapshot: textRef.current,
+          graph: wire,
+          metrics: {
+            gate_ms: telemetry.gateMs ?? undefined,
+            effort: telemetry.effort,
+            thinking_move: telemetry.thinkingMove,
+            entry_mode: telemetry.entryMode,
+            tok_per_sec: telemetry.tokPerSec ?? undefined,
+            cache_hit: Boolean(activeCkptRef.current),
+            ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+          },
+        });
+        activeCkptRef.current = created.ckpt_id;
+        setActiveCkptId(created.ckpt_id);
+        setCheckpoints((prev) => {
+          const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+          return [...filtered, created];
+        });
+      } catch {
+        // 离线或异步打点失败不阻塞本地画布即时保存
+      }
+      return { updated: true, adopted: false };
+    },
+    [diaryId, telemetry, retractMatchingNoisePrunes, bumpRoutingCasesVersion],
   );
 
   const acknowledgeBodyFromGraph = useCallback((nextBody: string) => {
@@ -2136,6 +2261,7 @@ export function useThinkingSession({
     deleteNode,
     attachReference,
     addManualChildNode,
+    updateNode,
     synthesizeToMarkdown,
   };
 }

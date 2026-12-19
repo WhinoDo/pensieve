@@ -42,6 +42,7 @@ export type WheelSubActionId =
   | 'diverge_action'
   | 'diverge_explore'
   | 'add_fact'
+  | 'add_conclusion'
   | 'add_issue'
   | 'add_action'
   | 'add_option'
@@ -1183,6 +1184,7 @@ export function NodeActionWheel({
 }
 
 const MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
+  { kind: 'conclusion', label: '判断·结论' },
   { kind: 'fact', label: '事实·知识' },
   { kind: 'issue', label: '子问题' },
   { kind: 'option', label: '方案' },

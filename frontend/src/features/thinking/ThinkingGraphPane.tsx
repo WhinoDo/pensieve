@@ -77,6 +77,7 @@ import {
   EFFORT_LABELS,
   ENTRY_MODE_LABELS,
   MOVE_LABELS,
+  resolveGhostPromptInBody,
   verifyCodePointEvidenceFromPoints,
   type CardKind,
   type DivergeMode,
@@ -229,6 +230,7 @@ export interface ThinkingGraphPaneProps {
   onExitFocusNode?: () => void;
   cursorMatchedNodeId: string | null;
   onSelectNode: (node: ThinkingNode) => void;
+  onEditNode?: (node: ThinkingNode) => void;
   onAcceptGhost: (node: ThinkingNode, rect: DOMRect) => void;
   focusedNodeId?: string | null;
   generationFocus?: GenerationFocusState | null;
@@ -612,6 +614,7 @@ export function ThinkingGraphPane({
   onExitFocusNode,
   cursorMatchedNodeId,
   onSelectNode,
+  onEditNode,
   onAcceptGhost,
   focusedNodeId = null,
   generationFocus = null,
@@ -1734,6 +1737,8 @@ export function ThinkingGraphPane({
         isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
         isPromotePreview: promotePreviewIds.has(node.id),
         isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
+        isGhostSeeded:
+          node.kind === 'ghost_question' && resolveGhostPromptInBody(rawText, node).seeded,
         hasVerifiedEvidence: verifiedNodeIds.has(node.id),
         hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
         isCollapsed: effectiveCollapsed.has(node.id),
@@ -1744,6 +1749,7 @@ export function ThinkingGraphPane({
         sidecarHints: hintsByNode.get(node.id) ?? EMPTY_RAG_HINTS,
         onHoverNode,
         onSelectNode,
+        onEditNode,
         onUnlockPin,
         onAcceptGhost,
         onFocusDiverge,
@@ -1793,6 +1799,7 @@ export function ThinkingGraphPane({
     deleteBranchPreviewIds,
     promotePreviewIds,
     weighedOptionNodeIds,
+    rawText,
     verifiedNodeIds,
     childrenCountByNode,
     effectiveCollapsed,
@@ -1803,6 +1810,7 @@ export function ThinkingGraphPane({
     hintsByNode,
     onHoverNode,
     onSelectNode,
+    onEditNode,
     onUnlockPin,
     onAcceptGhost,
     onFocusDiverge,

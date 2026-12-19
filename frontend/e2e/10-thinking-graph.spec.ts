@@ -43,13 +43,54 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(page.locator('.editor-spotlight-mark')).toBeVisible();
     await expect(editor).toBeFocused();
 
-    // 点击虚线盲点卡 → 飞行胶囊在可见视口内飞向光标并插入第一人称句式骨架，同时支持撤销
+    // 点击虚线盲点卡（形态 A）→ 飞行胶囊插入干净续写骨架，盲点卡保留在画布并切为「已在左侧待答」；
+    // 再次点击仅定位光标不重复插入；在冒号后补写实质回答并停笔后，原盲点卡原地生长为实线子议题并长出回答子卡
     const beforeValue = await editor.inputValue();
-    await page.locator('.tg-card-shell[data-node-kind="ghost_question"] .tg-card').click();
+    const ghostShell = page.locator('.tg-card-shell[data-node-kind="ghost_question"]').first();
+    const ghostId = await ghostShell.getAttribute('data-node-id');
+    expect(ghostId).toBeTruthy();
+    await ghostShell.locator('.tg-card').click();
     await expect.poll(async () => (await editor.inputValue()).length).toBeGreaterThan(beforeValue.length);
-    await expect(page.locator('.tg-card-shell[data-node-kind="ghost_question"]')).toHaveCount(0);
+    const seededValue = await editor.inputValue();
+    expect(seededValue.includes('______')).toBe(false);
+
+    const sameGhostCard = page.locator(`.tg-card-shell[data-node-id="${ghostId}"]`);
+    await expect(sameGhostCard).toBeVisible();
+    await expect(sameGhostCard).toHaveAttribute('data-node-kind', 'ghost_question');
+    await expect(sameGhostCard).toHaveAttribute('data-ghost-seeded', 'true');
+    await expect(sameGhostCard).toContainText('已在左侧待答');
+
+    // 二次点击同一待答盲点卡：仅聚焦定位到该行末尾，绝不重复插入第二行引导句
+    await sameGhostCard.locator('.tg-card').click();
+    await expect(editor).toHaveValue(seededValue);
+
+    // 支持一键撤销刚插入的引导骨架，盲点卡恢复未种入状态
     await page.getByRole('button', { name: '撤销上次补全' }).click();
     await expect(editor).toHaveValue(beforeValue);
+    await expect(sameGhostCard).toHaveAttribute('data-ghost-seeded', 'false');
+
+    // 再次点击种入引导骨架并在冒号后写下实质回答 → 原盲点卡原地转正为 issue，下方长出回答子卡片
+    await sameGhostCard.locator('.tg-card').click();
+    await expect.poll(async () => (await editor.inputValue()).length).toBeGreaterThan(beforeValue.length);
+    const readyToAnswer = await editor.inputValue();
+    await editor.fill(`${readyToAnswer}重点核对首字延迟与显存峰值指标。`);
+
+    await expect(sameGhostCard).toHaveAttribute('data-node-kind', 'issue', { timeout: 8000 });
+    await expect(
+      page.locator('.tg-card-shell[data-node-kind="action"], .tg-card-shell[data-node-kind="fact"], .tg-card-shell[data-node-kind="conclusion"]').filter({
+        hasText: '重点核对首字延迟与显存峰值指标',
+      }),
+    ).toBeVisible({ timeout: 8000 });
+
+    // 继续写下一句个人判断建议 → 生成「💡 判断结论」卡片并内嵌展示「✦ AI 评价」
+    const afterActionAnswer = await editor.inputValue();
+    await editor.fill(`${afterActionAnswer}\n我的判断是：前线定制反馈必须沉淀进标准产品飞轮。`);
+    const conclusionCard = page.locator('.tg-card-shell[data-node-kind="conclusion"]').filter({
+      hasText: '前线定制反馈必须沉淀进标准产品飞轮',
+    });
+    await expect(conclusionCard).toBeVisible({ timeout: 8000 });
+    await expect(conclusionCard.locator('.tg-card-kind')).toContainText('判断结论');
+    await expect(conclusionCard.locator('.tg-card-ai-review')).toContainText('AI 评价');
   });
 
   test('中文输入法组合零触发与续写抢占保留已上屏卡片不闪烁', async ({ page }) => {
@@ -604,16 +645,20 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       '核心问题：最小化输入框浏览全屏图谱时点击盲点卡会发生什么？\n方案 A：自动展开悬浮写作舱再将追问骨架飞入光标。';
     await editor.fill(seed);
 
-    const ghostCard = page.locator('.tg-card-shell[data-node-kind="ghost_question"] .tg-card');
-    await expect(ghostCard).toBeVisible({ timeout: 8000 });
+    const ghostShell = page.locator('.tg-card-shell[data-node-kind="ghost_question"]').first();
+    await expect(ghostShell).toBeVisible({ timeout: 8000 });
+    const ghostId = await ghostShell.getAttribute('data-node-id');
 
     await pod.getByRole('button', { name: '收起悬浮输入框' }).click();
     await expect(pod).toHaveAttribute('data-pod-state', 'minimized');
 
-    await ghostCard.click();
+    await ghostShell.locator('.tg-card').click();
     await expect(pod).toHaveAttribute('data-pod-state', 'normal', { timeout: 4000 });
     await expect.poll(async () => (await editor.inputValue()).length, { timeout: 6000 }).toBeGreaterThan(seed.length);
-    await expect(page.locator('.tg-card-shell[data-node-kind="ghost_question"]')).toHaveCount(0);
+    const seededGhost = page.locator(`.tg-card-shell[data-node-id="${ghostId}"]`);
+    await expect(seededGhost).toBeVisible();
+    await expect(seededGhost).toHaveAttribute('data-node-kind', 'ghost_question');
+    await expect(seededGhost).toHaveAttribute('data-ghost-seeded', 'true');
   });
 
   test('节点操作轮盘：右键滑选发散、手动添加知识节点、挂载文献源节点深挖与清空正文防误删', async ({ page }) => {
@@ -1155,5 +1200,116 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(
       page.locator('.tg-card-shell[data-selected="true"]'),
     ).toHaveCount(1);
+  });
+
+  test('轮盘发散后单击发散卡片在左侧聚焦舱编辑并采纳，双击正文卡手改后清空草稿不误删', async ({ page }) => {
+    await page.goto('/write?date=2026-12-29');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    let seeded = false;
+    await page.route('**/api/thinking/stream', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number };
+      if (!seeded) {
+        seeded = true;
+        const sse = [
+          `event: gate\ndata: ${JSON.stringify({ seq: payload.seq, should_update: true, thinking_move: 'framing', complexity: 2, label_mass: 0.9, need_rag: false, effort: 'low', gate_ms: 10, fallback: false })}\n\n`,
+          `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'iss_edit_root', kind: 'issue', label: '原始议题标题', parent_id: null, origin: 'body', stage: 'committed', evidence: { start: 0, end: 11, quote: '原始议题：验证左侧编辑' } }, tok_per_sec: 140 })}\n\n`,
+          `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 1, tok_per_sec: 140 })}\n\n`,
+        ].join('');
+        await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+        return;
+      }
+      await route.continue();
+    });
+
+    await editor.fill('原始议题：验证左侧编辑联动体验。');
+    const rootCard = page.locator('.tg-card-shell[data-node-id="iss_edit_root"]');
+    await expect(rootCard).toBeVisible({ timeout: 8000 });
+    await page.unroute('**/api/thinking/stream');
+
+    await page.route('**/api/thinking/diverge', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number; target_node_id: string };
+      const sse = [
+        `event: diverge_meta\ndata: ${JSON.stringify({ seq: payload.seq, target_node_id: payload.target_node_id, mode: 'broad_explore', tier_used: 'local', fallback: false, effort: 'low', ref_count: 0, chunk_hits: 0 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'cand_edit_1', kind: 'fact', label: 'AI 初始发散内容', parent_id: payload.target_node_id, origin: 'ai_diverged', stage: 'candidate' }, tok_per_sec: 150 })}\n\n`,
+        `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 1, tok_per_sec: 150 })}\n\n`,
+      ].join('');
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    });
+
+    // 1) 通过轮盘触发发散生成候选卡
+    await rootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+    await page.getByRole('menuitem', { name: '✦ AI 发散' }).click();
+    const focusPanel = page.locator('.tg-focus-panel');
+    await expect(focusPanel).toBeVisible();
+    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await page.unroute('**/api/thinking/diverge');
+
+    const candCard = page.locator('.tg-card-shell[data-node-id="cand_edit_1"]');
+    await expect(candCard).toBeVisible({ timeout: 6000 });
+
+    // 2) 单击发散候选卡文本区 -> 左侧聚焦舱切换到该卡并在上方展示内容供编辑
+    await candCard.locator('.tg-card-label').click();
+    const cardLabelInput = focusPanel.getByRole('textbox', { name: '当前卡片内容' });
+    await expect(cardLabelInput).toHaveValue('AI 初始发散内容');
+    await expect(focusPanel.locator('.tg-focus-candidate-tag')).toBeVisible();
+
+    // 校验深色模式下卡片编辑框同样透明高对比
+    const prevTheme = await page.evaluate(() => {
+      const prev = document.documentElement.getAttribute('data-theme');
+      document.documentElement.setAttribute('data-theme', 'dark');
+      return prev;
+    });
+    const darkEditStyle = await cardLabelInput.evaluate((el) => {
+      const st = window.getComputedStyle(el);
+      return { bg: st.backgroundColor, color: st.color };
+    });
+    expect(darkEditStyle.bg).toBe('rgba(0, 0, 0, 0)');
+    const editInkRgb = (darkEditStyle.color.match(/\d+/g) ?? []).slice(0, 3).map(Number);
+    expect(Math.min(...editInkRgb)).toBeGreaterThanOrEqual(230);
+    await page.evaluate((prev) => {
+      if (prev) document.documentElement.setAttribute('data-theme', prev);
+      else document.documentElement.removeAttribute('data-theme');
+    }, prevTheme);
+
+    // 3) 切换为「方案」、改文案并添加备注 -> 点击「✓ 保存并采纳」一步转正
+    await focusPanel.getByRole('radio', { name: '方案' }).click();
+    await cardLabelInput.fill('润色后的发散方案');
+    await focusPanel.getByRole('button', { name: '+ 备注' }).click();
+    await focusPanel.getByRole('textbox', { name: '当前卡片备注' }).fill('来自左栏编辑验证');
+    await focusPanel.getByRole('button', { name: '✓ 保存并采纳' }).click();
+
+    await expect(candCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
+    await expect(candCard).toHaveAttribute('data-node-kind', 'option');
+    await expect(candCard).toContainText('润色后的发散方案');
+    await expect(candCard).toContainText('来自左栏编辑验证');
+
+    // 4) 验证切换返回自由写后，再次单击发散卡仍可复编并清空备注
+    await focusPanel.getByRole('button', { name: '返回自由写' }).click();
+    await expect(editor).toBeVisible();
+    await candCard.locator('.tg-card-label').click();
+    await expect(focusPanel.getByRole('textbox', { name: '当前卡片内容' })).toHaveValue('润色后的发散方案');
+    await expect(focusPanel.getByRole('textbox', { name: '当前卡片备注' })).toHaveValue('来自左栏编辑验证');
+    await focusPanel.getByRole('textbox', { name: '当前卡片备注' }).fill('');
+    await focusPanel.getByRole('button', { name: '保存修改' }).click();
+    await expect(candCard.locator('.tg-card-note')).toHaveCount(0);
+
+    // 5) 返回自由写，双击正文卡手改标题并直接返回（触发自动保存 & origin 升级为 node_input）
+    await focusPanel.getByRole('button', { name: '返回自由写' }).click();
+    await expect(editor).toBeVisible();
+    await rootCard.locator('.tg-card-label').dblclick();
+    await expect(focusPanel.getByRole('textbox', { name: '当前卡片内容' })).toHaveValue('原始议题标题');
+    await focusPanel.getByRole('textbox', { name: '当前卡片内容' }).fill('手改后的议题标题');
+    await focusPanel.getByRole('button', { name: '返回自由写' }).click();
+
+    await expect(rootCard).toHaveAttribute('data-node-origin', 'node_input');
+    await expect(rootCard).toContainText('手改后的议题标题');
+
+    // 6) 清空草稿正文，验证手改升级后的议题卡与发散卡均受不变量 #1 保护不被误删
+    await editor.fill('');
+    await page.waitForTimeout(600);
+    await expect(rootCard).toBeVisible();
+    await expect(candCard).toBeVisible();
   });
 });

@@ -59,6 +59,13 @@ test('resolveCandidateCardActions produces distinct per-kind options instead of 
   );
   assert.deepEqual(actionActs[1]?.intent, { type: 'adopt_and_insert_body' });
   assert.deepEqual(actionActs[2]?.intent, { type: 'adopt_and_diverge', mode: 'actionize' });
+
+  const conclusionActs = resolveCandidateCardActions(makeCandidate('conclusion'));
+  assert.deepEqual(
+    conclusionActs.map((a) => a.label),
+    ['✓ 采纳', '⚡ 审盲区', '▸ 转验证'],
+  );
+  assert.deepEqual(conclusionActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'challenge' });
 });
 
 test('candidate option from unpromoted reference respects personal dataset isolation fence', () => {
@@ -101,18 +108,20 @@ test('fact and source candidates expose open_reference when reference document i
 
 test('wheel presets and focus bar defaults adapt to card kind', () => {
   assert.equal(resolveWheelDivergePresets('issue')[0]?.mode, 'broad_explore');
+  assert.equal(resolveWheelDivergePresets('conclusion')[0]?.mode, 'challenge');
   assert.equal(resolveWheelDivergePresets('option')[0]?.mode, 'challenge');
   assert.equal(resolveWheelDivergePresets('con')[0]?.mode, 'actionize');
   assert.equal(resolveWheelDivergePresets('action')[0]?.mode, 'actionize');
   assert.equal(resolveWheelDivergePresets('source')[0]?.mode, 'drill_down');
 
   assert.equal(resolveWheelAddNodePresets('issue').defaultKind, 'option');
+  assert.equal(resolveWheelAddNodePresets('conclusion').defaultKind, 'con');
   assert.equal(resolveWheelAddNodePresets('option').defaultKind, 'pro');
   assert.equal(resolveWheelAddNodePresets('con').defaultKind, 'action');
   assert.equal(resolveWheelAddNodePresets('action').defaultKind, 'action');
   assert.equal(resolveWheelAddNodePresets('fact').defaultKind, 'fact');
 
-  const kinds: CardKind[] = ['issue', 'option', 'con', 'pro', 'action', 'fact', 'source'];
+  const kinds: CardKind[] = ['issue', 'conclusion', 'option', 'con', 'pro', 'action', 'fact', 'source'];
   for (const kind of kinds) {
     const cfg = resolveFocusNodeKindConfig(kind);
     assert.equal(cfg.modeChips[0]?.mode, cfg.defaultMode);

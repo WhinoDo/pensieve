@@ -35,7 +35,7 @@ from .personal import now_iso
 ReasoningEffort = Literal["off", "low", "high", "xhigh"]
 ThinkingMove = Literal["framing", "branching", "weighing", "concluding"]
 EntryMode = Literal["daily_plan", "decision", "reflection"]
-CardKind = Literal["issue", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
+CardKind = Literal["issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
 NodeOrigin = Literal["body", "node_input", "reference", "ai_diverged"]
 NodeStage = Literal["committed", "candidate"]
 DivergeMode = Literal["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"]
@@ -49,7 +49,7 @@ GateMode = Literal["sglang_decisions", "heuristic_only", "mock"]
 VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "low", "high", "xhigh"})
 VALID_THINKING_MOVES: frozenset[str] = frozenset({"framing", "branching", "weighing", "concluding"})
 VALID_ENTRY_MODES: frozenset[str] = frozenset({"daily_plan", "decision", "reflection"})
-VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
+VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
 VALID_NODE_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
 VALID_NODE_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
 VALID_DIVERGE_MODES: frozenset[str] = frozenset({"free_prompt", "drill_down", "challenge", "actionize", "broad_explore"})
@@ -88,11 +88,15 @@ THINKING_SYSTEM_PROMPT = (
     "   - 允许并列多根节点（多主题森林）：当本轮新段落或新句子与画布已有 issue 根节点属于完全无关的新话题（通常空行分段或主体彻底切换，无直接从属关系）时，"
     "必须设 is_new_topic=true，并用全新未占用 id 新建一张 parent_id=null 的并列 issue 根节点，严禁把无关新话题硬挂到旧树下，也不必捏造「今日汇总」虚拟总根，更不可复用旧根 id 覆盖原树。\n"
     "   - 克制建根防碎片化：同一主题下的多项并行待办、同议题的多个方案/论据，仍须挂在同一个 issue 根节点下（常规随笔一般 1-3 个根）。\n"
-    "   - action：明确要做的计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
-    "   - fact：客观背景、状态感受或硬性约束（如当日状态、时间限制、已有事实）。\n"
+    "   - conclusion：用户的个人判断、观点主张、对议题/盲点的回答结论或决策建议（如「我的判断是…」「我认为…」「结论是…」「我建议…」）；"
+    "每张 conclusion 卡片必须同时输出 ai_review 字段（25-80 字客观犀利评价：先用半句点出该判断的合理内核，再一针见血指出潜在漏洞、隐含前提假设、边界失效风险或反例盲区，严禁空泛夸奖）；"
+    "若当前画布已有 conclusion 卡片尚缺 ai_review，请复用该卡片原 id 输出 upsert_node 补齐 ai_review。\n"
+    "   - action：明确要做的具体计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
+    "   - fact：纯客观背景、既有事实、状态感受或外部硬性约束（如当日状态、显存上限、客观现状；勿把用户的主观判断或建议标为 fact）。\n"
     "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B）。\n"
     "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。\n"
-    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton，绝不替用户下结论。\n"
+    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton，绝不替用户下结论；"
+    "严禁对正文中已有实质回答或画布已有同主题实线卡片的问题重复输出 ghost_question；当用户围绕某已有 issue 子议题补充判断或结论时，将新生成的实线卡片挂载在该议题 parent_id 下。\n"
     "2. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
     "3. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
     "必须复用原卡片 id 输出 upsert_node 更新 label 与完整 quote，禁止把同一分句拆成两张平行卡。\n"
@@ -123,6 +127,13 @@ THINKING_SYSTEM_PROMPT = (
     '输出：{"intent":"reflection","active_topic":"对比 Antigravity 与 Codex/Claude","is_new_topic":true,"ops":['
     '{"op":"upsert_node","id":"n5","kind":"issue","label":"对比 Antigravity 与 Codex/Claude","parent_id":null,"quote":"Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚"},'
     '{"op":"upsert_node","id":"n6","kind":"fact","label":"各工具擅长场景不同","parent_id":"n5","quote":"各自擅长场景不一样"}'
+    "]}\n"
+    "\n"
+    "【对照范例 4 · 个人判断建议与 AI 客观评价（conclusion 必带直指盲区与前提假设的 ai_review）】\n"
+    "已有画布含子议题：n4(issue, FDE 与产品团队的边界划分, parent_id=n1)\n"
+    "正文：关于「FDE 与产品团队的边界划分」，我的判断是：FDE 应该能够促进产品团队的产品数据回流和迭代优化。\n"
+    '输出：{"intent":"reflection","active_topic":"FDE 与产品团队边界","is_new_topic":false,"ops":['
+    '{"op":"upsert_node","id":"n2","kind":"conclusion","label":"FDE 促进产品数据回流与迭代","parent_id":"n4","quote":"FDE 应该能够促进产品团队的产品数据回流和迭代优化。","ai_review":"抓住了前线反哺标准产品的正向飞轮，但尚未界定驻场定制代码与通用产品特性的拆分准入标准，交付高压下易退化为单向项目外包。"}'
     "]}"
 )
 
@@ -141,6 +152,20 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "quote": {"type": ["string", "null"]},
             },
             "required": ["op", "id", "kind", "label", "parent_id", "quote"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "op": {"const": "upsert_node"},
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "kind": {"const": "conclusion"},
+                "label": {"type": "string", "minLength": 1, "maxLength": 240},
+                "parent_id": {"type": ["string", "null"]},
+                "quote": {"type": ["string", "null"]},
+                "ai_review": {"type": "string", "minLength": 1, "maxLength": 280},
+            },
+            "required": ["op", "id", "kind", "label", "parent_id", "quote", "ai_review"],
             "additionalProperties": False,
         },
         {
@@ -536,6 +561,7 @@ def parse_and_validate_graph_op(
             raw_stage if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES else default_stage
         )  # type: ignore[assignment]
         raw_note = _clean_text(payload.get("note"), max_len=360)
+        raw_ai_review = _clean_text(payload.get("ai_review"), max_len=280)
         raw_ref_ids = payload.get("ref_doc_ids")
         ref_doc_ids = (
             [str(x).strip() for x in raw_ref_ids if isinstance(x, str) and x.strip()][:8]
@@ -594,6 +620,8 @@ def parse_and_validate_graph_op(
             result["stage"] = stage
         if raw_note:
             result["note"] = raw_note
+        if raw_ai_review:
+            result["ai_review"] = raw_ai_review
         if ref_doc_ids:
             result["ref_doc_ids"] = ref_doc_ids
         return result
@@ -949,7 +977,7 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
             next_node["evidence"] = op["evidence"]
         if "insert_skeleton" in op and op["insert_skeleton"]:
             next_node["insert_skeleton"] = op["insert_skeleton"]
-        for opt_key in ("origin", "stage", "note", "ref_doc_ids", "collapsed"):
+        for opt_key in ("origin", "stage", "note", "ai_review", "ref_doc_ids", "collapsed"):
             if opt_key in op and op[opt_key] is not None:
                 next_node[opt_key] = op[opt_key]
         if idx >= 0:
@@ -958,6 +986,12 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
             for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "ref_doc_ids", "note"):
                 if keep_key in prev and keep_key not in next_node:
                     next_node[keep_key] = prev[keep_key]
+            if (
+                next_node.get("kind") == "conclusion"
+                and "ai_review" in prev
+                and "ai_review" not in next_node
+            ):
+                next_node["ai_review"] = prev["ai_review"]
             nodes[idx] = next_node
         else:
             nodes.append(next_node)
@@ -1390,9 +1424,10 @@ class ClauseContinuationCoalescer:
     自动将其重写为复用前卡 id 的原位 upsert_node，并同步映射后续边与子节点的引用。
     """
 
-    def __init__(self, raw_text: str) -> None:
+    def __init__(self, raw_text: str, *, protected_node_ids: set[str] | None = None) -> None:
         self._raw_text = raw_text
         self._id_remap: dict[str, str] = {}
+        self._protected_ids: set[str] = set(protected_node_ids or set())
 
     def _remap(self, node_id: str | None) -> str | None:
         if not node_id:
@@ -1455,7 +1490,13 @@ class ClauseContinuationCoalescer:
         candidate: dict[str, Any] | None = None
         for prev in reversed(nodes):
             prev_id = str(prev.get("id") or "")
-            if not prev_id or prev.get("kind") == "ghost_question":
+            if (
+                not prev_id
+                or prev_id in self._protected_ids
+                or prev.get("kind") == "ghost_question"
+                or (prev.get("kind") == "issue" and solid_children_count.get(prev_id, 0) > 0)
+                or is_non_body_origin_node(prev)
+            ):
                 continue
             prev_ev = prev.get("evidence")
             if not isinstance(prev_ev, dict):
@@ -1509,6 +1550,702 @@ class ClauseContinuationCoalescer:
             "quote": self._raw_text[merged_start:merged_end],
         }
         return out
+
+
+_GHOST_PREFIX_STRIP_RE = re.compile(r"^(?:待思考|待追问|盲点|追问|问题)[:：\s]+")
+_GHOST_QUESTION_NOISE_RE = re.compile(r"(?:如何|怎么|怎样|哪些|什么|为何|为什么|是否|能否|应该|需要|具体|一下|关于|对于)")
+_QUESTION_OR_BLANK_SENTENCE_RE = re.compile(r"[？?]|_{2,}|＿{2,}")
+_QUESTION_WORD_RE = re.compile(r"(?:如何|怎么|怎样|哪些|什么|为何|为什么|吗|呢)")
+_STATEMENT_INDICATOR_RE = re.compile(r"(?:判断是|认为|应该|应当|负责|承担|通过|采用|决定|结论是|核心是|关键是|在于|能够|可以)")
+
+
+@dataclass(frozen=True)
+class GhostAnswerSpan:
+    """描述某张待思考盲点卡片在草稿正文中已被实质回答的定位切片。"""
+
+    ghost_id: str
+    topic_label: str
+    line_start: int
+    line_end: int
+    prefix_end: int
+    answer_start: int
+    answer_end: int
+    answer_quote: str
+
+
+def clean_ghost_topic(label: str) -> str:
+    """剥离待思考盲点标题的前缀标签与首尾空白，保留可作为实线子议题展示的干净短语。"""
+    cleaned = _GHOST_PREFIX_STRIP_RE.sub("", (label or "").strip()).strip()
+    return cleaned or (label or "").strip()
+
+
+def _normalize_topic_key(text: str) -> str:
+    cleaned = clean_ghost_topic(text).lower()
+    cleaned = re.sub(r"[\s\W_＿]+", "", cleaned, flags=re.UNICODE)
+    return cleaned
+
+
+def _extract_topic_bigrams(topic: str) -> set[str]:
+    core = _GHOST_QUESTION_NOISE_RE.sub("", clean_ghost_topic(topic))
+    core = re.sub(r"[\s\W_＿]+", "", core, flags=re.UNICODE).lower()
+    if len(core) < 2:
+        return {core} if core else set()
+    return {core[i : i + 2] for i in range(len(core) - 1)}
+
+
+def extract_ghost_skeleton_prefix(ghost_node: dict[str, Any]) -> str:
+    """提取盲点卡片对应的干净引导前缀（自动剥离末尾 ______ 填空占位符）。"""
+    topic = clean_ghost_topic(str(ghost_node.get("label") or ""))
+    raw_skel = str(ghost_node.get("insert_skeleton") or "").strip()
+    if raw_skel:
+        blank_match = re.search(r"[_＿]{2,}", raw_skel)
+        if blank_match and blank_match.start() > 0:
+            candidate = raw_skel[: blank_match.start()].rstrip()
+            if candidate:
+                return candidate
+        stripped = re.sub(r"[_＿\s…]+$", "", raw_skel)
+        if stripped:
+            return stripped
+    return f"关于「{topic}」，我的判断是：" if topic else ""
+
+
+_GENERIC_GHOST_SKELETON_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:关于|针对|对于|围绕|如果|假如)[^\n]{2,100}[，,]\s*"
+    r"(?:我的判断是|我认为|我打算[^\n：:]{0,20}|我准备[^\n：:]{0,20}|我的结论是|我的想法是)"
+    r"|"
+    r"(?:我认为|我的判断是|我打算|我准备)[^\n：:]{2,80}"
+    r")[：:]$"
+)
+
+
+def is_unanswered_skeleton_only_text(text: str, graph: dict[str, Any] | None = None) -> bool:
+    """判断文本片段是否仅由尚未填写答案的盲点引导骨架行组成（冒号后无实质内容）。"""
+    if not text or not text.strip():
+        return False
+    known_prefixes: set[str] = set()
+    if isinstance(graph, dict):
+        for n in graph.get("nodes") or []:
+            if isinstance(n, dict) and n.get("kind") == "ghost_question":
+                pfx = extract_ghost_skeleton_prefix(n)
+                if pfx:
+                    known_prefixes.add(pfx)
+    non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not non_empty_lines:
+        return False
+    for ln in non_empty_lines:
+        cleaned = re.sub(r"[_＿\s…]+$", "", ln)
+        if not cleaned.endswith(("：", ":")):
+            return False
+        if cleaned not in known_prefixes and not _GENERIC_GHOST_SKELETON_LINE_RE.match(cleaned):
+            return False
+    return True
+
+
+def _candidate_ghost_prefixes(ghost_node: dict[str, Any]) -> list[str]:
+    topic = clean_ghost_topic(str(ghost_node.get("label") or ""))
+    topic_no_q = topic.rstrip("？?").strip()
+    prefixes: list[str] = []
+    primary = extract_ghost_skeleton_prefix(ghost_node)
+    if primary:
+        prefixes.append(primary)
+    for t in (topic, topic_no_q):
+        if not t:
+            continue
+        for candidate in (
+            f"关于「{t}」，我的判断是：",
+            f"关于「{t}」,我的判断是:",
+            f"关于“{t}”，我的判断是：",
+            f"关于「{t}」",
+        ):
+            if candidate not in prefixes:
+                prefixes.append(candidate)
+    return prefixes
+
+
+def _iter_lines_with_spans(raw_text: str) -> list[tuple[int, int, str]]:
+    lines: list[tuple[int, int, str]] = []
+    pos = 0
+    n = len(raw_text)
+    while pos <= n:
+        nl = raw_text.find("\n", pos)
+        if nl < 0:
+            lines.append((pos, n, raw_text[pos:n]))
+            break
+        lines.append((pos, nl, raw_text[pos:nl]))
+        pos = nl + 1
+    return lines
+
+
+def _validate_substantive_answer_slice(
+    raw_text: str,
+    ans_raw_start: int,
+    ans_raw_end: int,
+) -> tuple[int, int, str] | None:
+    if ans_raw_end <= ans_raw_start:
+        return None
+    segment = raw_text[ans_raw_start:ans_raw_end]
+    lead_ws = len(segment) - len(segment.lstrip())
+    trail_ws = len(segment) - len(segment.rstrip())
+    start = ans_raw_start + lead_ws
+    end = ans_raw_end - trail_ws
+    if end <= start:
+        return None
+    quote = raw_text[start:end]
+    substantive = re.sub(r"[_＿\s…—\-]+", "", quote)
+    if len(substantive) < 4:
+        return None
+    if re.fullmatch(r"[_＿\s…？?。，,：:]+", quote):
+        return None
+    if is_incomplete_clause_text(quote):
+        return None
+    return start, end, quote
+
+
+def detect_ghost_answer_span(raw_text: str, ghost_node: dict[str, Any]) -> GhostAnswerSpan | None:
+    """确定性检测某张虚线盲点卡是否已在草稿正文中获得实质回答。
+
+    - 通道 A：匹配引导骨架（如 ``关于「…」，我的判断是：`` 或自定义 ``insert_skeleton``），
+      校验冒号后是否已写出 >= 4 个实质字符且非未完半句/非下划线占位；
+    - 通道 B：若正文中尚无该盲点的未答引导骨架行，则扫描非疑问、非填空的陈述判断句，
+      检查是否高重合覆盖了该盲点的核心主题词并给出实质论述。
+    """
+    if not raw_text or not raw_text.strip():
+        return None
+    ghost_id = str(ghost_node.get("id") or "").strip()
+    topic_label = clean_ghost_topic(str(ghost_node.get("label") or ""))
+    if not topic_label:
+        return None
+
+    prefixes = _candidate_ghost_prefixes(ghost_node)
+    lines = _iter_lines_with_spans(raw_text)
+    has_unanswered_skeleton_line = False
+
+    # 通道 A：逐行匹配引导骨架前缀（倒序扫描以便优先命中最新作答行）
+    for idx in range(len(lines) - 1, -1, -1):
+        line_start, line_end, line_text = lines[idx]
+        if not line_text.strip():
+            continue
+        for prefix in prefixes:
+            rel_idx = line_text.find(prefix)
+            if rel_idx < 0:
+                continue
+            prefix_abs_start = line_start + rel_idx
+            prefix_abs_end = prefix_abs_start + len(prefix)
+            # 若匹配的是短前缀 ``关于「topic」``，继续跨过紧随其后的 ``，我的判断是：`` 等冒号引导词
+            if not prefix.endswith(("：", ":")):
+                colon_match = re.match(r"^[^。\n]{0,16}[：:]", raw_text[prefix_abs_end:line_end])
+                if not colon_match:
+                    continue
+                prefix_abs_end += colon_match.end()
+
+            same_line_ans = _validate_substantive_answer_slice(raw_text, prefix_abs_end, line_end)
+            if same_line_ans is not None:
+                ans_start, ans_end, ans_quote = same_line_ans
+                return GhostAnswerSpan(
+                    ghost_id=ghost_id,
+                    topic_label=topic_label,
+                    line_start=prefix_abs_start,
+                    line_end=ans_end,
+                    prefix_end=prefix_abs_end,
+                    answer_start=ans_start,
+                    answer_end=ans_end,
+                    answer_quote=ans_quote,
+                )
+
+            # 兼容用户在引导冒号后按回车换到紧邻下一行作答的习惯
+            tail_after_prefix = re.sub(r"[_＿\s]+", "", raw_text[prefix_abs_end:line_end])
+            if not tail_after_prefix and idx + 1 < len(lines):
+                next_start, next_end, next_text = lines[idx + 1]
+                next_stripped = next_text.strip()
+                if (
+                    next_stripped
+                    and not next_stripped.startswith(("关于「", "关于“"))
+                    and "我的判断是：" not in next_stripped
+                    and not _QUESTION_OR_BLANK_SENTENCE_RE.search(next_stripped)
+                ):
+                    next_ans = _validate_substantive_answer_slice(raw_text, next_start, next_end)
+                    if next_ans is not None:
+                        ans_start, ans_end, ans_quote = next_ans
+                        return GhostAnswerSpan(
+                            ghost_id=ghost_id,
+                            topic_label=topic_label,
+                            line_start=prefix_abs_start,
+                            line_end=ans_end,
+                            prefix_end=prefix_abs_end,
+                            answer_start=ans_start,
+                            answer_end=ans_end,
+                            answer_quote=ans_quote,
+                        )
+
+            has_unanswered_skeleton_line = True
+
+    if has_unanswered_skeleton_line:
+        return None
+
+    # 通道 B：未插入引导骨架时，扫描已落地的非疑问陈述句是否直接回答了该盲点主题
+    topic_bigrams = _extract_topic_bigrams(topic_label)
+    if len(topic_bigrams) < 2:
+        return None
+    topic_norm = _normalize_topic_key(topic_label)
+
+    for line_start, line_end, line_text in lines:
+        if not line_text.strip():
+            continue
+        # 按句号/分号切分自然句，逐句判断是否为非填空陈述回答
+        cursor = 0
+        for sent_match in re.finditer(r"[^。！？!?；;\n]+[。！？!?；;]?", line_text):
+            s_rel_start, s_rel_end = sent_match.span()
+            cursor = s_rel_end
+            sent = line_text[s_rel_start:s_rel_end].strip()
+            if not sent:
+                continue
+            if _QUESTION_OR_BLANK_SENTENCE_RE.search(sent):
+                continue
+            if _QUESTION_WORD_RE.search(sent) and not _STATEMENT_INDICATOR_RE.search(sent):
+                continue
+            sent_norm = _normalize_topic_key(sent)
+            if len(sent_norm) < len(topic_norm) + 4:
+                continue
+            hit_count = sum(1 for bg in topic_bigrams if bg in sent_norm)
+            if hit_count < max(2, int(len(topic_bigrams) * 0.6 + 0.999)):
+                continue
+            validated = _validate_substantive_answer_slice(
+                raw_text,
+                line_start + s_rel_start,
+                line_start + s_rel_end,
+            )
+            if validated is not None:
+                ans_start, ans_end, ans_quote = validated
+                return GhostAnswerSpan(
+                    ghost_id=ghost_id,
+                    topic_label=topic_label,
+                    line_start=ans_start,
+                    line_end=ans_end,
+                    prefix_end=ans_start,
+                    answer_start=ans_start,
+                    answer_end=ans_end,
+                    answer_quote=ans_quote,
+                )
+        _ = cursor
+    return None
+
+
+def collect_answered_ghost_spans(
+    raw_text: str,
+    graph: dict[str, Any],
+) -> dict[str, GhostAnswerSpan]:
+    """扫描画布中全部待思考盲点节点，返回已在当前正文中被实质回答的 {ghost_id: GhostAnswerSpan}。"""
+    state = normalize_graph_state(graph)
+    answered: dict[str, GhostAnswerSpan] = {}
+    for node in state["nodes"]:
+        if node.get("kind") != "ghost_question":
+            continue
+        gid = str(node.get("id") or "").strip()
+        if not gid:
+            continue
+        span = detect_ghost_answer_span(raw_text, node)
+        if span is not None:
+            answered[gid] = span
+    return answered
+
+
+def is_ghost_topic_already_resolved(
+    raw_text: str,
+    ghost_op: dict[str, Any],
+    working_graph: dict[str, Any],
+) -> bool:
+    """判断模型欲输出的 ghost_question 是否已在正文中被回答，或画布已存在同主题实线卡片（防盲点复活）。"""
+    if detect_ghost_answer_span(raw_text, ghost_op) is not None:
+        return True
+
+    cand_norm = _normalize_topic_key(str(ghost_op.get("label") or ""))
+    if not cand_norm:
+        return False
+    cand_bigrams = _extract_topic_bigrams(str(ghost_op.get("label") or ""))
+
+    for node in working_graph.get("nodes") or []:
+        if node.get("kind") == "ghost_question":
+            continue
+        existing_norm = _normalize_topic_key(str(node.get("label") or ""))
+        if not existing_norm:
+            continue
+        if cand_norm == existing_norm:
+            return True
+        if len(cand_norm) >= 4 and len(existing_norm) >= 4 and (
+            cand_norm in existing_norm or existing_norm in cand_norm
+        ):
+            return True
+        if len(cand_bigrams) >= 2:
+            existing_bigrams = _extract_topic_bigrams(str(node.get("label") or ""))
+            if existing_bigrams:
+                overlap = len(cand_bigrams & existing_bigrams) / max(1, min(len(cand_bigrams), len(existing_bigrams)))
+                if overlap >= 0.8:
+                    return True
+    return False
+
+
+def _is_node_ancestor_or_same(graph: dict[str, Any], candidate_ancestor_id: str, target_id: str | None) -> bool:
+    if not candidate_ancestor_id or not target_id:
+        return False
+    if candidate_ancestor_id == target_id:
+        return True
+    by_id = {str(n.get("id") or ""): n for n in (graph.get("nodes") or []) if n.get("id")}
+    cursor: str | None = target_id
+    seen: set[str] = set()
+    while cursor and cursor not in seen:
+        seen.add(cursor)
+        if cursor == candidate_ancestor_id:
+            return True
+        node = by_id.get(cursor)
+        parent = node.get("parent_id") if node else None
+        cursor = str(parent) if isinstance(parent, str) and parent else None
+    return False
+
+
+def _allocate_ghost_answer_child_id(ghost_id: str, graph: dict[str, Any]) -> str:
+    existing_ids = {str(n.get("id") or "") for n in (graph.get("nodes") or []) if n.get("id")}
+    base = f"{ghost_id}_ans"
+    if base not in existing_ids:
+        return base
+    idx = 2
+    while f"{base}_{idx}" in existing_ids:
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _summarize_answer_card_label(answer_quote: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (answer_quote or "").strip())
+    cleaned = cleaned.strip("。！？!?；;，,：: ")
+    if len(cleaned) <= 24:
+        return cleaned or "已补充判断"
+    first_clause = re.split(r"[。！？!?；;，,]", cleaned)[0].strip()
+    if 6 <= len(first_clause) <= 26:
+        return first_clause
+    return f"{cleaned[:22]}…"
+
+
+_JUDGMENT_ANSWER_CUE_RE = re.compile(
+    r"(?:判断是|认为|看法是|主张是|结论是|建议|应当|应该|核心是|关键是|在于|定位是)"
+)
+
+
+def build_fallback_conclusion_ai_review(
+    label: str,
+    answer_quote: str = "",
+    topic_label: str = "",
+) -> str:
+    """在离线、Mock 或模型漏填 ai_review 时，为个人判断结论卡片生成建设性边界审视提示。"""
+    combined = f"{topic_label} {label} {answer_quote}"
+    if any(k in combined for k in ("数据", "回流", "迭代", "产品", "边界", "协同", "分工")):
+        return "点出了前线经验反哺迭代的正向价值，但建议进一步界定定制需求与标准产品的准入边界，防止在交付压力下模糊职责。"
+    if any(k in combined for k in ("本地", "离线", "部署", "显存", "模型", "延迟", "架构", "接口")):
+        return "明确了技术主路径，建议同步核验峰值资源约束、极端弱网回退与长期维护耦合度等隐含前提。"
+    if any(k in combined for k in ("优先", "先", "聚焦", "切入", "收敛", "放弃")):
+        return "给出了清晰的取舍优先级，但需明确触发方向切换的量化阈值，避免阶段性权宜策略固化为长期路径依赖。"
+    return "该判断明确了核心主张，建议补充这一结论成立的前置假设与潜在反例边界，确保后续验证有据可依。"
+
+
+def build_answered_ghost_pre_ops(
+    raw_text: str,
+    working_graph: dict[str, Any],
+    answered_ghosts: dict[str, GhostAnswerSpan],
+) -> list[dict[str, Any]]:
+    """形态 A（问答父子生长）流前收编：
+    1. 将已获得实质回答的虚线盲点卡原地转正为实线 issue 子议题卡（保留原坐标与父连接）；
+    2. 自动将画布中已有的、原文切片落在同一问答行内的平级散落回答卡归拢重挂到该子议题卡下方。
+    """
+    if not answered_ghosts:
+        return []
+    ops: list[dict[str, Any]] = []
+    nodes = working_graph.get("nodes") or []
+    by_id = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
+
+    for ghost_id, span in answered_ghosts.items():
+        ghost_node = by_id.get(ghost_id)
+        if not ghost_node:
+            continue
+        parent_id = ghost_node.get("parent_id")
+        ev_end = span.prefix_end if span.prefix_end > span.line_start else span.line_end
+        ev_quote = raw_text[span.line_start : ev_end]
+        promote_op: dict[str, Any] = {
+            "op": "upsert_node",
+            "id": ghost_id,
+            "kind": "issue",
+            "label": span.topic_label[:240],
+            "parent_id": parent_id,
+            "origin": "body",
+            "stage": "committed",
+        }
+        if ev_quote:
+            promote_op["evidence"] = {
+                "start": span.line_start,
+                "end": ev_end,
+                "quote": ev_quote,
+                "source_type": "diary_body",
+            }
+        ops.append(promote_op)
+        if isinstance(parent_id, str) and parent_id:
+            ops.append(
+                {
+                    "op": "upsert_edge",
+                    "id": f"e_{parent_id}_{ghost_id}",
+                    "from": parent_id,
+                    "to": ghost_id,
+                    "relation": "拆解子问题",
+                }
+            )
+
+        # 自愈归拢：将上一轮已生成在画布中、原文证据落在该问答区间内的平级回答实线卡重挂到 ghost_id 下
+        for other in nodes:
+            other_id = str(other.get("id") or "")
+            if (
+                not other_id
+                or other_id == ghost_id
+                or other_id in answered_ghosts
+                or other.get("kind") in ("ghost_question", "source")
+                or other.get("parent_id") == ghost_id
+            ):
+                continue
+            if _is_node_ancestor_or_same(working_graph, other_id, ghost_id):
+                continue
+            ev = other.get("evidence")
+            if not isinstance(ev, dict) or ev.get("source_type") == "inbox_doc":
+                continue
+            ev_s = ev.get("start")
+            ev_e = ev.get("end")
+            if (
+                type(ev_s) is int
+                and type(ev_e) is int
+                and ev_s >= span.line_start
+                and ev_e <= span.line_end + 1
+            ):
+                qa_line_text = raw_text[span.line_start : span.line_end]
+                upgraded_kind = (
+                    "conclusion"
+                    if other.get("kind") == "fact" and _JUDGMENT_ANSWER_CUE_RE.search(qa_line_text)
+                    else other["kind"]
+                )
+                reparent_op: dict[str, Any] = {
+                    "op": "upsert_node",
+                    "id": other_id,
+                    "kind": upgraded_kind,
+                    "label": other["label"],
+                    "parent_id": ghost_id,
+                    "evidence": ev,
+                }
+                for keep in ("origin", "stage", "note", "ai_review", "ref_doc_ids"):
+                    if keep in other and other[keep] is not None:
+                        reparent_op[keep] = other[keep]
+                ops.append(reparent_op)
+                ops.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_{ghost_id}_{other_id}",
+                        "from": ghost_id,
+                        "to": other_id,
+                        "relation": "回答判断",
+                    }
+                )
+    return ops
+
+
+def route_stream_op_for_answered_ghosts(
+    op: dict[str, Any],
+    *,
+    raw_text: str,
+    working_graph: dict[str, Any],
+    answered_ghosts: dict[str, GhostAnswerSpan],
+    dropped_ghost_ids: set[str],
+    redirected_child_to_ghost: dict[str, str],
+) -> dict[str, Any] | None:
+    """流中处理已答盲点的子节点自动归属与防盲点复活：
+    - 拦截任何针对已回答议题重复生成的 ghost_question；
+    - 将模型针对回答区间产出的实线卡片自动挂载在对应已转正子议题 parent_id 下。
+    """
+    op_type = op.get("op")
+    if op_type == "upsert_edge":
+        src = str(op.get("from") or "")
+        dst = str(op.get("to") or "")
+        if src in dropped_ghost_ids or dst in dropped_ghost_ids:
+            return None
+        if dst in redirected_child_to_ghost and op.get("edge_kind") != "reference_link":
+            target_ghost_id = redirected_child_to_ghost[dst]
+            return {
+                **op,
+                "id": f"e_{target_ghost_id}_{dst}",
+                "from": target_ghost_id,
+                "to": dst,
+            }
+        return op
+
+    if op_type != "upsert_node":
+        return op
+
+    node_id = str(op.get("id") or "")
+    node_kind = str(op.get("kind") or "")
+
+    if node_kind == "ghost_question":
+        if node_id in answered_ghosts or is_ghost_topic_already_resolved(raw_text, op, working_graph):
+            if node_id:
+                dropped_ghost_ids.add(node_id)
+            return None
+        return op
+
+    # 拦截模型对尚未作答的空引导骨架行（如「关于…，我的判断是：」）抢跑生成的伪实线卡
+    ev_for_check = op.get("evidence")
+    ev_quote_for_check = ev_for_check.get("quote") if isinstance(ev_for_check, dict) else None
+    if (
+        node_id not in answered_ghosts
+        and isinstance(ev_quote_for_check, str)
+        and is_unanswered_skeleton_only_text(ev_quote_for_check, working_graph)
+    ):
+        if node_id:
+            dropped_ghost_ids.add(node_id)
+        return None
+
+    # 若模型把回答卡片直接复用了刚转正的子议题 id：保留父子议题卡，将该回答拆为它的子卡片
+    if node_id in answered_ghosts:
+        span = answered_ghosts[node_id]
+        if node_kind == "issue" and _normalize_topic_key(str(op.get("label") or "")) == _normalize_topic_key(
+            span.topic_label
+        ):
+            return None
+        child_id = _allocate_ghost_answer_child_id(node_id, working_graph)
+        redirected_child_to_ghost[child_id] = node_id
+        qa_line_text = raw_text[span.line_start : span.line_end]
+        upgraded_kind = (
+            "conclusion"
+            if node_kind == "fact" and _JUDGMENT_ANSWER_CUE_RE.search(qa_line_text)
+            else node_kind
+        )
+        return {
+            **op,
+            "id": child_id,
+            "kind": upgraded_kind,
+            "parent_id": node_id,
+        }
+
+    # 检查新生成的实线卡片原文证据是否落在某个已答盲点的问答区间内
+    if answered_ghosts:
+        ev = op.get("evidence")
+        ev_s = ev.get("start") if isinstance(ev, dict) else None
+        ev_e = ev.get("end") if isinstance(ev, dict) else None
+        if type(ev_s) is int and type(ev_e) is int:
+            for ghost_id, span in answered_ghosts.items():
+                if ev_s >= span.line_start and ev_e <= span.line_end + 1:
+                    if _is_node_ancestor_or_same(working_graph, node_id, ghost_id):
+                        break
+                    cur_parent = op.get("parent_id")
+                    qa_line_text = raw_text[span.line_start : span.line_end]
+                    upgraded_kind = (
+                        "conclusion"
+                        if node_kind == "fact" and _JUDGMENT_ANSWER_CUE_RE.search(qa_line_text)
+                        else node_kind
+                    )
+                    if isinstance(cur_parent, str) and _is_node_ancestor_or_same(working_graph, ghost_id, cur_parent):
+                        # 已经挂在 ghost_id 或其更深层子孙下，保持模型的细粒度层级不拍扁
+                        if upgraded_kind != node_kind:
+                            return {**op, "kind": upgraded_kind}
+                        break
+                    redirected_child_to_ghost[node_id] = ghost_id
+                    return {
+                        **op,
+                        "kind": upgraded_kind,
+                        "parent_id": ghost_id,
+                    }
+    return op
+
+
+def build_answered_ghost_fallback_child_ops(
+    working_graph: dict[str, Any],
+    answered_ghosts: dict[str, GhostAnswerSpan],
+) -> list[dict[str, Any]]:
+    """流末保底：若某张已转正子议题下尚未长出任何实线回答子卡片（如模型漏提或门控短路），自动补齐回答子卡。"""
+    if not answered_ghosts:
+        return []
+    nodes = working_graph.get("nodes") or []
+    ops: list[dict[str, Any]] = []
+    for ghost_id, span in answered_ghosts.items():
+        has_solid_child = any(
+            n.get("parent_id") == ghost_id and n.get("kind") != "ghost_question"
+            for n in nodes
+        )
+        if has_solid_child:
+            continue
+        child_id = _allocate_ghost_answer_child_id(ghost_id, working_graph)
+        is_action = bool(re.search(r"(?:打算|准备|计划|先去|先核对|下一步|落地|执行)", span.answer_quote))
+        child_kind: CardKind = "action" if is_action else "conclusion"
+        child_label = _summarize_answer_card_label(span.answer_quote)
+        child_op: dict[str, Any] = {
+            "op": "upsert_node",
+            "id": child_id,
+            "kind": child_kind,
+            "label": child_label,
+            "parent_id": ghost_id,
+            "origin": "body",
+            "stage": "committed",
+            "evidence": {
+                "start": span.answer_start,
+                "end": span.answer_end,
+                "quote": span.answer_quote,
+                "source_type": "diary_body",
+            },
+        }
+        if child_kind == "conclusion":
+            child_op["ai_review"] = build_fallback_conclusion_ai_review(
+                child_label,
+                answer_quote=span.answer_quote,
+                topic_label=span.topic_label,
+            )
+        ops.append(child_op)
+        ops.append(
+            {
+                "op": "upsert_edge",
+                "id": f"e_{ghost_id}_{child_id}",
+                "from": ghost_id,
+                "to": child_id,
+                "relation": "回答判断",
+            }
+        )
+    return ops
+
+
+def build_missing_conclusion_review_ops(working_graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """流末保底：若画布中存在尚无 ai_review 的 conclusion 判断卡片（如自愈升级或模型漏填），补齐评价。"""
+    nodes = working_graph.get("nodes") or []
+    by_id = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
+    ops: list[dict[str, Any]] = []
+    for node in nodes:
+        if node.get("kind") != "conclusion":
+            continue
+        existing_review = str(node.get("ai_review") or "").strip()
+        if existing_review:
+            continue
+        nid = str(node.get("id") or "")
+        if not nid:
+            continue
+        parent = by_id.get(str(node.get("parent_id") or ""))
+        topic_lbl = str(parent.get("label") or "") if parent else ""
+        ev = node.get("evidence")
+        ev_quote = str(ev.get("quote") or "") if isinstance(ev, dict) else ""
+        fill_op: dict[str, Any] = {
+            "op": "upsert_node",
+            "id": nid,
+            "kind": "conclusion",
+            "label": str(node.get("label") or ""),
+            "parent_id": node.get("parent_id"),
+            "ai_review": build_fallback_conclusion_ai_review(
+                str(node.get("label") or ""),
+                answer_quote=ev_quote,
+                topic_label=topic_lbl,
+            ),
+        }
+        for keep in ("evidence", "origin", "stage", "note", "ref_doc_ids"):
+            if keep in node and node[keep] is not None:
+                fill_op[keep] = node[keep]
+        ops.append(fill_op)
+    return ops
 
 
 def compute_text_delta(previous_text: str, current_text: str) -> str:
@@ -1693,8 +2430,8 @@ _ENTRY_MODE_GUIDANCE: dict[EntryMode, str] = {
         "若本轮是与画布已有根无关的新选型议题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
     ),
     "reflection": (
-        "当前新增内容偏向【复盘与梳理】：提炼本轮核心主题建或续接 issue 节点，拆出关键观察/约束 fact、"
-        "具体行动 action 或探索路径 option，未提及的延伸问题仅放虚线 ghost_question；"
+        "当前新增内容偏向【复盘与梳理】：提炼本轮核心主题建或续接 issue 节点，将用户的个人判断/观点/回答建议归为 conclusion（必附客观犀利的 ai_review），"
+        "纯客观背景归为 fact、具体行动归为 action、竞争备选路径归为 option，未提及的延伸问题仅放虚线 ghost_question；"
         "若本轮切入与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
     ),
 }
@@ -1820,6 +2557,18 @@ def build_prefix_aligned_messages(
         if meta_lines:
             live_lines.extend(meta_lines)
         live_lines.extend(["当前画布状态：", _canonical_graph_summary(current_graph)])
+        unreviewed_conclusions = [
+            f"{n.get('id')}({str(n.get('label') or '')[:32]})"
+            for n in (current_graph.get("nodes") or [])
+            if isinstance(n, dict)
+            and n.get("kind") == "conclusion"
+            and not str(n.get("ai_review") or "").strip()
+        ]
+        if unreviewed_conclusions:
+            live_lines.append(
+                "待补齐 AI 评价的个人判断节点（请复用原 id 输出 upsert_node 补上客观犀利、指出隐含前提或潜在漏洞的 ai_review）："
+                + "、".join(unreviewed_conclusions)
+            )
         if kb_lines:
             live_lines.extend(kb_lines)
         live_lines.append(
@@ -3670,7 +4419,7 @@ DIVERGENCE_SYSTEM_PROMPT = (
     "请严格按 JSON Schema 输出 {\"focus_angle\":\"...\",\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
     "核心规则：\n"
     "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），每条节点操作必须使用 \"op\":\"upsert_node\"，全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
-    "2. 卡片 kind 仅限 issue / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据。\n"
+    "2. 卡片 kind 仅限 issue / conclusion / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据（若输出 conclusion 则附上客观审视 ai_review）。\n"
     "3. 若上下文提供了【参考文献原文片段】：优先基于文献原文进行开卷深挖，quote 必须逐字摘自所提供文献段落并填对应 source_doc_id，绝不可编造文献未写的数据或结论。\n"
     "4. 若当前处于 challenge 模式，重点揭示隐含前提、边界失效条件与潜在代价（优先 con / fact）；"
     "actionize 模式重点拆出可验证的落地步骤（优先 action）；drill_down 模式逐层拆解核心机制与细分子议题（issue / fact / option）；"
@@ -3718,6 +4467,10 @@ _TARGET_KIND_DIVERGE_HINTS: dict[tuple[str, DivergeMode], str] = {
     ("source", "drill_down"): "目标节点为【文献源】，请严格依据文献原文提炼核心论点、关键证据与技术机制（fact / pro / option）。",
     ("source", "challenge"): "目标节点为【文献源】，请剖析文献方法的假设局限、未覆盖场景与迁移风险（con / fact）。",
     ("source", "actionize"): "目标节点为【文献源】，请提取可迁移到当前课题的具体实验或落地步骤（action）。",
+    ("conclusion", "challenge"): "目标节点为【判断结论】，请重点反向挑刺：揭示该判断成立的隐含前提、潜在漏洞、反例场景与边界失效风险（优先 con / fact）。",
+    ("conclusion", "drill_down"): "目标节点为【判断结论】，请补齐支撑该判断所需的实证论据（pro）、底层机制与关键约束指标（fact）。",
+    ("conclusion", "actionize"): "目标节点为【判断结论】，请设计能以最小成本验证或证伪该判断的具体行动步骤（action）。",
+    ("conclusion", "broad_explore"): "目标节点为【判断结论】，请提出与该判断视角不同或可替代的备选方案（option）。",
 }
 
 
@@ -3743,10 +4496,11 @@ def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
                             "properties": {
                                 "op": {"const": "upsert_node"},
                                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
-                                "kind": {"enum": ["issue", "fact", "action", "option", "pro", "con"]},
+                                "kind": {"enum": ["issue", "conclusion", "fact", "action", "option", "pro", "con"]},
                                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                                 "parent_id": {"type": "string", "minLength": 1, "maxLength": 64},
                                 "note": {"type": ["string", "null"], "maxLength": 360},
+                                "ai_review": {"type": ["string", "null"], "maxLength": 280},
                                 "quote": {"type": ["string", "null"]},
                                 "source_doc_id": {"type": ["string", "null"]},
                             },
@@ -4026,6 +4780,7 @@ def synthesize_graph_to_markdown(
 
     kind_prefix = {
         "issue": "议题",
+        "conclusion": "判断",
         "fact": "事实",
         "action": "行动",
         "option": "方案",
@@ -4105,6 +4860,8 @@ def _classify_sentence(sentence: str, *, is_first: bool) -> CardKind:
         return "con"
     if any(k in sentence for k in ("如何", "怎么", "目标", "问题", "思考", "?", "？")):
         return "option"
+    if any(k in sentence for k in ("我的判断是", "我认为", "我的结论是", "结论是", "我的建议是", "建议是", "我的看法是")):
+        return "conclusion"
     return "fact"
 
 
@@ -4298,11 +5055,97 @@ class MockThinkingEngine:
             )
 
             for s_idx, seg in enumerate(segments):
+                # 忽略尚未填写答案的盲点引导骨架空行（如「关于…，我的判断是：」）
+                if is_unanswered_skeleton_only_text(seg, state):
+                    continue
                 # 忽略全文最末尾的悬空未写完半句（如「包括如何借助」）
                 is_last_overall = p_idx == len(paragraph_segments) - 1 and s_idx == len(segments) - 1
                 if is_last_overall and raw_text.rstrip() and raw_text.rstrip()[-1] not in _SENTENCE_END_CHARS:
                     if is_incomplete_clause_text(extract_active_clause(seg)):
                         continue
+                # 若本行属于已转正子议题（issue 的 evidence.quote 为以冒号结尾的引导骨架前缀），将冒号后回答挂为该子议题的子卡片
+                matched_subissue = next(
+                    (
+                        n
+                        for n in reversed(surviving_nodes)
+                        if n.get("kind") == "issue"
+                        and isinstance(n.get("evidence"), dict)
+                        and isinstance(n["evidence"].get("quote"), str)
+                        and n["evidence"]["quote"].rstrip().endswith(("：", ":"))
+                        and seg.startswith(n["evidence"]["quote"])
+                        and len(seg) > len(n["evidence"]["quote"])
+                    ),
+                    None,
+                )
+                if matched_subissue is not None:
+                    sub_id = str(matched_subissue["id"])
+                    sub_prefix = str(matched_subissue["evidence"]["quote"])
+                    ans_seg = seg[len(sub_prefix) :].strip()
+                    if not ans_seg or is_incomplete_clause_text(ans_seg):
+                        continue
+                    if s_idx == 0:
+                        para_root_id = sub_id
+                    kind = _classify_sentence(seg, is_first=False)
+                    label = ans_seg[:80]
+                    if label in existing_by_label and existing_by_label[label] not in removed_node_ids:
+                        if kind == "option":
+                            para_last_option_id = existing_by_label[label]
+                        continue
+                    continued_ans = next(
+                        (
+                            n
+                            for n in reversed(surviving_nodes)
+                            if n.get("parent_id") == sub_id
+                            and n.get("kind") != "ghost_question"
+                            and isinstance(n.get("evidence"), dict)
+                            and isinstance(n["evidence"].get("quote"), str)
+                            and n["evidence"]["quote"]
+                            and ans_seg.startswith(n["evidence"]["quote"])
+                            and len(ans_seg) > len(n["evidence"]["quote"])
+                        ),
+                        None,
+                    )
+                    if continued_ans is not None:
+                        node_id = str(continued_ans["id"])
+                    else:
+                        digest = hashlib.sha1(f"ans:{sub_id}:{ans_seg[:18]}".encode("utf-8")).hexdigest()[:6]
+                        node_id = f"n_{kind}_{digest}"
+                    parent_id = sub_id
+                    if kind == "option":
+                        para_last_option_id = node_id
+                    if (
+                        node_id in existing_by_id
+                        and node_id not in removed_node_ids
+                        and existing_by_id[node_id].get("label") == label
+                    ):
+                        continue
+                    ev = _locate_slice(raw_text, ans_seg)
+                    op = {
+                        "op": "upsert_node",
+                        "id": node_id,
+                        "kind": kind,
+                        "label": label,
+                        "parent_id": parent_id,
+                    }
+                    if ev is not None:
+                        op["evidence"] = ev
+                    if kind == "conclusion":
+                        op["ai_review"] = build_fallback_conclusion_ai_review(
+                            label,
+                            answer_quote=ans_seg,
+                            topic_label=str(matched_subissue.get("label") or ""),
+                        )
+                    ops_to_emit.append(op)
+                    ops_to_emit.append(
+                        {
+                            "op": "upsert_edge",
+                            "id": f"e_{parent_id}_{node_id}",
+                            "from": parent_id,
+                            "to": node_id,
+                            "relation": "回答判断",
+                        }
+                    )
+                    continue
                 kind = _classify_sentence(seg, is_first=(s_idx == 0))
                 label = seg[:80]
                 if label in existing_by_label and existing_by_label[label] not in removed_node_ids:
@@ -4365,9 +5208,12 @@ class MockThinkingEngine:
                 }
                 if ev is not None:
                     op["evidence"] = ev
+                if kind == "conclusion":
+                    op["ai_review"] = build_fallback_conclusion_ai_review(label, answer_quote=seg)
                 ops_to_emit.append(op)
                 if parent_id:
                     rel = {
+                        "conclusion": "核心判断",
                         "action": "行动计划",
                         "option": "备选路径",
                         "pro": "支撑论据",
@@ -4403,10 +5249,18 @@ class MockThinkingEngine:
                     yield validated, simulated_tps
             return
 
-        # 生成最多 1 条紧扣语境的待思考盲点（确保全图 ghost_question <= 2 且文案不重复）
-        existing_ghost_labels = {
-            str(n.get("label", "")) for n in existing_nodes if n.get("kind") == "ghost_question"
-        }
+        # 生成最多 1 条紧扣语境的待思考盲点（确保全图 ghost_question <= 2 且不与已有盲点或已转正议题重复）
+        existing_all_ids = {str(n.get("id", "")) for n in existing_nodes if n.get("id")}
+        existing_topic_labels: set[str] = set()
+        for n in existing_nodes:
+            raw_lbl = str(n.get("label", "")).strip()
+            if not raw_lbl:
+                continue
+            existing_topic_labels.add(raw_lbl)
+            stripped_lbl = raw_lbl.removeprefix("待思考：").removeprefix("待思考:").strip()
+            if stripped_lbl:
+                existing_topic_labels.add(stripped_lbl)
+                existing_topic_labels.add(f"待思考：{stripped_lbl}")
         ghost_templates = [
             (
                 "待思考：这个方向最容易忽略的边界条件或验证指标是什么？",
@@ -4418,15 +5272,26 @@ class MockThinkingEngine:
             ),
         ]
         chosen_ghost = next(
-            (tpl for tpl in ghost_templates if tpl[0] not in existing_ghost_labels),
+            (
+                tpl
+                for tpl in ghost_templates
+                if tpl[0] not in existing_topic_labels
+                and not is_ghost_topic_already_resolved(
+                    raw_text,
+                    {"label": tpl[0], "insert_skeleton": tpl[1]},
+                    {"nodes": existing_nodes},
+                )
+            ),
             None,
         )
         anchor_id = active_anchor_id
         ghost_id = f"g_{hashlib.sha1(raw_text[-40:].encode('utf-8')).hexdigest()[:6]}"
+        if chosen_ghost is not None and ghost_id in existing_all_ids:
+            ghost_id = f"g_{hashlib.sha1((raw_text[-40:] + chosen_ghost[0]).encode('utf-8')).hexdigest()[:6]}"
         if (
             chosen_ghost is not None
             and len(existing_ghost_ids) < MAX_GHOST_QUESTIONS
-            and ghost_id not in existing_ghost_ids
+            and ghost_id not in existing_all_ids
         ):
             ops_to_emit.append(
                 {
@@ -4580,6 +5445,10 @@ class MockThinkingEngine:
                 ("pro", "challenge"): [
                     ("con", f"前提限定：「{focus}」依赖特定分布假设", "输入分布偏移时收益可能明显衰减"),
                     ("fact", f"反例核验：寻找该优势不成立的边界样本", "避免把局部收益外推为全局结论"),
+                ],
+                ("conclusion", "challenge"): [
+                    ("con", f"盲区审视：「{focus}」依赖的隐含前提可能不成立", "核验高压或异常场景下的职责与边界偏移"),
+                    ("fact", f"证伪指标：界定「{focus}」失效的观测阈值", "补充量化准入线以防执行走形"),
                 ],
             }
             templates: dict[DivergeMode, list[tuple[CardKind, str, str]]] = {

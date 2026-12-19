@@ -2842,7 +2842,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "issue" | "fact" | "action" | "option" | "pro" | "con" | "ghost_question" | "source";
+            kind: "issue" | "conclusion" | "fact" | "action" | "option" | "pro" | "con" | "ghost_question" | "source";
             /** Label */
             label: string;
             /** Parent Id */
@@ -2864,6 +2864,8 @@ export interface components {
             collapsed?: boolean | null;
             /** Note */
             note?: string | null;
+            /** Ai Review */
+            ai_review?: string | null;
             /** Ref Doc Ids */
             ref_doc_ids?: string[] | null;
             /** Personal Eligible */

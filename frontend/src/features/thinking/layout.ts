@@ -58,13 +58,14 @@ export interface AutoForestLayout {
 
 const KIND_ORDER: Record<CardKind, number> = {
   issue: 0,
-  source: 1,
-  fact: 2,
-  action: 3,
-  option: 4,
-  pro: 5,
-  con: 6,
-  ghost_question: 7,
+  conclusion: 1,
+  source: 2,
+  fact: 3,
+  action: 4,
+  option: 5,
+  pro: 6,
+  con: 7,
+  ghost_question: 8,
 };
 
 export interface VisibleGraphProjection {

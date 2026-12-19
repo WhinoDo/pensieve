@@ -14,7 +14,8 @@ import {
   type ScrubCommitOptions,
 } from '../thinking/CheckpointTimeline';
 import { IbisWeighingStrip } from '../thinking/IbisWeighingStrip';
-import { NodeFocusBar } from '../thinking/NodeFocusBar';
+import { NodeFocusBar, type CardEditDraft } from '../thinking/NodeFocusBar';
+import { isNonBodyOriginNode } from '../thinking/prune';
 import { PersonalProfileDrawer } from '../thinking/PersonalProfileDrawer';
 import {
   ReferenceReaderDrawer,
@@ -36,6 +37,7 @@ import {
 import { useThinkingSession } from '../thinking/useThinkingSession';
 import {
   computeDeleteNodeImpact,
+  resolveGhostPromptInBody,
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   verifyCodePointEvidenceFromPoints,
@@ -207,6 +209,7 @@ function Editor({
   const navigate = useNavigate();
   const isBoardMode = Boolean(boardId);
   const cacheKey = boardId ? writingBoardDraftKey(boardId) : writingDraftKey(date);
+
   const cached = useMemo(() => readLocal(cacheKey), [cacheKey]);
   const initial = cached?.body ?? '';
   const [text, setText] = useState(initial);
@@ -227,7 +230,11 @@ function Editor({
   const [jobId, setJobId] = useState<string | null>(cached?.jobId ?? null);
   const [jobFailed, setJobFailed] = useState(false);
   const [composing, setComposing] = useState(false);
-  const [undo, setUndo] = useState<{ before: string; after: string; spans: AcceptedSpan[] } | null>(null);
+  const [undo, setUndo] = useState<{
+    before: string;
+    after: string;
+    spans: AcceptedSpan[];
+  } | null>(null);
   const [windowActive, setWindowActive] = useState(() => !document.hidden && document.hasFocus());
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -254,6 +261,11 @@ function Editor({
   const [dockFitNonce, setDockFitNonce] = useState(0);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [focusEntry, setFocusEntry] = useState<{ target: 'edit' | 'diverge' | 'none'; nonce: number }>({
+    target: 'diverge',
+    nonce: 0,
+  });
+  const candidateDraftsRef = useRef<Map<string, CardEditDraft>>(new Map());
   const [cursorMatchedNodeId, setCursorMatchedNodeId] = useState<string | null>(null);
   const [previewCkptId, setPreviewCkptId] = useState<string | null>(null);
   const [scrubCkptId, setScrubCkptId] = useState<string | null>(null);
@@ -517,15 +529,15 @@ function Editor({
 
   const handleSelectGraphNode = useCallback((node: ThinkingNode) => {
     setSelectedNodeId(node.id);
-    if (
-      thinking.focusedNodeId &&
-      thinking.focusedNodeId !== node.id &&
-      node.kind !== 'ghost_question' &&
-      node.stage !== 'candidate'
-    ) {
+    if (node.kind === 'ghost_question') return;
+    if (isNonBodyOriginNode(node) || Boolean(thinking.focusedNodeId)) {
+      // 用户主动最小化写作舱全屏审图时，普通点选或方向键游走绝不强行弹开左侧面板；
+      // 展开状态下同步切换左侧聚焦卡片供即时编辑，但保持画布 DOM 焦点以兼容方向键空间游走。
+      if (!podExpandedRef.current) return;
+      setFocusEntry((prev) => ({ target: 'none', nonce: prev.nonce }));
       thinking.setFocusedNodeId(node.id);
+      return;
     }
-    // 用户主动最小化写作舱全屏审图时，普通点选或方向键游走绝不强行弹开左侧面板
     if (!podExpandedRef.current || !node.evidence) return;
     const verified = verifyCodePointEvidence(current.current.body, node.evidence);
     if (!verified) return;
@@ -551,12 +563,36 @@ function Editor({
     });
   }, [reducedMotion, thinking]);
 
+  const handleEditGraphNode = useCallback((node: ThinkingNode) => {
+    if (node.kind === 'ghost_question') return;
+    setSelectedNodeId(node.id);
+    setFocusEntry((prev) => ({ target: 'edit', nonce: prev.nonce + 1 }));
+    thinking.setFocusedNodeId(node.id);
+    if (!podExpandedRef.current) {
+      setPodExpanded(true);
+    }
+  }, [thinking, setPodExpanded]);
+
+  const flashEditorSpan = useCallback((start: number, end: number) => {
+    setFreshInsertSpan({ start, end });
+    if (freshInsertTimerRef.current !== null) {
+      window.clearTimeout(freshInsertTimerRef.current);
+    }
+    freshInsertTimerRef.current = window.setTimeout(() => {
+      setFreshInsertSpan(null);
+      freshInsertTimerRef.current = null;
+    }, 620);
+  }, []);
+
   const commitGhostInsert = useCallback((nodeId: string, skeleton: string, insertAt: number) => {
     if (composing) return;
     const before = current.current.body;
     const safeAt = Math.max(0, Math.min(before.length, insertAt));
     const needsLeadNewline = safeAt > 0 && before[safeAt - 1] !== '\n';
-    const insertion = `${needsLeadNewline ? '\n' : ''}${skeleton}`;
+    const needsTrailNewline = safeAt < before.length && before[safeAt] !== '\n';
+    const lead = needsLeadNewline ? '\n' : '';
+    const trail = needsTrailNewline ? '\n' : '';
+    const insertion = `${lead}${skeleton}${trail}`;
     const priorSpans = [...current.current.spans];
     const after = before.slice(0, safeAt) + insertion + before.slice(safeAt);
     const delta = insertion.length;
@@ -565,30 +601,62 @@ function Editor({
         ? { ...span, start: span.start + delta, end: span.end + delta }
         : span,
     );
+    const skeletonUtf16Start = safeAt + lead.length;
+    const skeletonUtf16End = skeletonUtf16Start + skeleton.length;
     change(after, shifted);
+    // 形态 A：点击盲点卡仅将干净续写引导句种入草稿，保留画布虚线盲点卡处于「已在左侧待答」状态；
+    // 待用户在冒号后写出实质回答并停笔后，由流式引擎原地转正为实线子议题并长出回答子卡片。
     setUndo({ before, after, spans: priorSpans });
-    thinking.removeNodeLocal(nodeId);
-    setFreshInsertSpan({ start: safeAt, end: safeAt + insertion.length });
-    if (freshInsertTimerRef.current !== null) {
-      window.clearTimeout(freshInsertTimerRef.current);
-    }
-    freshInsertTimerRef.current = window.setTimeout(() => {
-      setFreshInsertSpan(null);
-      freshInsertTimerRef.current = null;
-    }, 620);
+    setSelectedNodeId(nodeId);
+    flashEditorSpan(skeletonUtf16Start, skeletonUtf16End);
     requestAnimationFrame(() => {
       textarea.current?.focus();
-      textarea.current?.setSelectionRange(safeAt + insertion.length, safeAt + insertion.length);
+      textarea.current?.setSelectionRange(skeletonUtf16End, skeletonUtf16End);
     });
-  }, [composing, change, thinking]);
+  }, [composing, change, flashEditorSpan]);
 
   const handleAcceptGhost = useCallback((node: ThinkingNode, fromRect: DOMRect) => {
     if (composing) return;
-    const cleanTopic = node.label.replace(/^待思考[:：]\s*/, '').trim();
-    const skeleton = (node.insert_skeleton ?? '').trim() || `关于「${cleanTopic}」，我的判断是：`;
-    const launch = () => {
+    const wasHiddenTextarea = !podExpandedRef.current || Boolean(thinking.focusedNodeId);
+    if (thinking.focusedNodeId) {
+      thinking.setFocusedNodeId(null);
+    }
+
+    const focusExistingSeededLine = (lineStart: number, lineEnd: number) => {
+      setSelectedNodeId(node.id);
+      flashEditorSpan(lineStart, lineEnd);
       const el = textarea.current;
-      const insertAt = el ? (el.selectionStart ?? current.current.body.length) : current.current.body.length;
+      if (!el) return;
+      const beforeLines = current.current.body.slice(0, lineStart).split('\n').length - 1;
+      const lineHeight = parseFloat(window.getComputedStyle(el).lineHeight) || 28;
+      const targetTop = Math.max(0, beforeLines * lineHeight - el.clientHeight * 0.35);
+      el.scrollTo({
+        top: targetTop,
+        behavior: reducedMotion ? 'instant' : 'smooth',
+      });
+      el.focus();
+      el.setSelectionRange(lineEnd, lineEnd);
+    };
+
+    const launch = () => {
+      const bodyNow = current.current.body;
+      const resolved = resolveGhostPromptInBody(bodyNow, node);
+      if (resolved.seeded) {
+        focusExistingSeededLine(resolved.utf16LineStart, resolved.utf16LineEnd);
+        return;
+      }
+      const skeleton = resolved.skeletonPrefix;
+      const el = textarea.current;
+      let insertAt = bodyNow.length;
+      if (!wasHiddenTextarea && el) {
+        const rawCaret = el.selectionStart ?? bodyNow.length;
+        if (rawCaret < bodyNow.length && bodyNow[rawCaret] !== '\n') {
+          const nextNl = bodyNow.indexOf('\n', rawCaret);
+          insertAt = nextNl >= 0 ? nextNl : bodyNow.length;
+        } else {
+          insertAt = rawCaret;
+        }
+      }
       if (reducedMotion || !el) {
         commitGhostInsert(node.id, skeleton, insertAt);
         return;
@@ -603,14 +671,15 @@ function Editor({
         to: targetPt,
       });
     };
-    // 悬浮写作舱处于最小化胶囊态时先自动展开，下一帧完成光标定位后飞入
-    if (!podExpandedRef.current) {
-      setPodExpanded(true);
+
+    // 悬浮写作舱最小化或刚从节点聚焦面板切回草稿时，等待下一帧完成布局再定位光标并飞入
+    if (wasHiddenTextarea) {
+      if (!podExpandedRef.current) setPodExpanded(true);
       requestAnimationFrame(() => requestAnimationFrame(launch));
       return;
     }
     launch();
-  }, [composing, reducedMotion, commitGhostInsert, setPodExpanded]);
+  }, [composing, reducedMotion, commitGhostInsert, flashEditorSpan, thinking, setPodExpanded]);
 
   const scrubCkpt = useMemo(
     () =>
@@ -801,6 +870,7 @@ function Editor({
   const handleFocusDivergeNode = useCallback(
     (node: ThinkingNode) => {
       setSelectedNodeId(node.id);
+      setFocusEntry((prev) => ({ target: 'diverge', nonce: prev.nonce + 1 }));
       thinking.setFocusedNodeId(node.id);
       const childIds = thinking.graph.nodes
         .filter((n) => n.parent_id === node.id && !thinking.collapsedNodeIds.has(node.id))
@@ -817,6 +887,7 @@ function Editor({
   const handleQuickDivergeNode = useCallback(
     (node: ThinkingNode, mode: 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore') => {
       setSelectedNodeId(node.id);
+      setFocusEntry((prev) => ({ target: 'diverge', nonce: prev.nonce + 1 }));
       thinking.setFocusedNodeId(node.id);
       void thinking.divergeNode({
         targetNodeId: node.id,
@@ -1638,6 +1709,7 @@ function Editor({
         onExitFocusNode={() => thinking.setFocusedNodeId(null)}
         cursorMatchedNodeId={cursorMatchedNodeId}
         onSelectNode={handleSelectGraphNode}
+        onEditNode={handleEditGraphNode}
         onAcceptGhost={handleAcceptGhost}
         focusedNodeId={thinking.focusedNodeId}
         generationFocus={thinking.generationFocus}
@@ -1673,6 +1745,10 @@ function Editor({
         onInsertNodeToBody={handleInsertNodeToBody}
         onDismissCandidate={(nodeId) => {
           markEdited();
+          candidateDraftsRef.current.delete(nodeId);
+          if (thinking.focusedNodeId === nodeId) {
+            thinking.setFocusedNodeId(null);
+          }
           thinking.dismissCandidateNode(nodeId);
         }}
         onDeleteNode={(nodeId, options) => {
@@ -1682,6 +1758,7 @@ function Editor({
             nodeId,
             Boolean(options?.cascade),
           ).removedIds;
+          for (const rid of removed) candidateDraftsRef.current.delete(rid);
           setHoveredNodeId((prev) => (prev && removed.has(prev) ? null : prev));
           setSelectedNodeId((prev) => (prev && removed.has(prev) ? null : prev));
           void thinking.deleteNode(nodeId, options);
@@ -1817,9 +1894,17 @@ function Editor({
               capabilities={thinking.capabilities}
               diverging={thinking.diverging}
               lastDivergeMeta={thinking.lastDivergeMeta}
+              focusTarget={focusEntry.target}
+              focusNonce={focusEntry.nonce}
+              candidateDrafts={candidateDraftsRef.current}
+              onUpdateNode={(params) => {
+                markEdited();
+                return thinking.updateNode(params);
+              }}
               onExitFocus={() => thinking.setFocusedNodeId(null)}
               onSelectFocusNode={(id) => {
                 setSelectedNodeId(id);
+                setFocusEntry((prev) => ({ target: 'edit', nonce: prev.nonce + 1 }));
                 thinking.setFocusedNodeId(id);
                 thinking.requestNodeFocus(id);
               }}
@@ -1831,6 +1916,7 @@ function Editor({
               onOpenReference={(did) => handleOpenReferenceReader(did)}
               onAdoptAllCandidates={async (ids) => {
                 markEdited();
+                for (const cid of ids) candidateDraftsRef.current.delete(cid);
                 await thinking.adoptCandidateNodes({
                   adoptIds: ids,
                   focusNodeId: focusedNode.id,
@@ -1839,7 +1925,10 @@ function Editor({
               }}
               onDismissAllCandidates={(ids) => {
                 markEdited();
-                for (const cid of ids) thinking.dismissCandidateNode(cid);
+                for (const cid of ids) {
+                  candidateDraftsRef.current.delete(cid);
+                  thinking.dismissCandidateNode(cid);
+                }
               }}
               weighedIssueSelections={thinking.weighedIssueSelections}
               weighedOptionNodeIds={weighedOptionNodeIds}
@@ -1896,7 +1985,18 @@ function Editor({
                 <Link to="/write">返回今日思考图谱</Link>
               </div>
             ) : null}
-            {undo && undo.after === text && <button className="link-btn" onClick={() => { change(undo.before, undo.spans); setUndo(null); }}>撤销上次补全</button>}
+            {undo && undo.after === text && (
+              <button
+                className="link-btn"
+                onClick={() => {
+                  change(undo.before, undo.spans);
+                  setSelectedNodeId(null);
+                  setUndo(null);
+                }}
+              >
+                撤销上次补全
+              </button>
+            )}
             {validationShown && !text.trim() && <div className="submit-banner editor-feedback validation-feedback" role="alert">
               <span>还没有正文，直接写下今天的想法、进展或纠结的事即可。</span>
             </div>}

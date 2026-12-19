@@ -2415,6 +2415,419 @@ def test_local_proxy_gateway_cloud_models_use_cloud_dialect_and_short_circuit_ga
     )
 
 
+def test_node_input_cards_are_protected_from_coalescing_and_body_stream_overwrite(tmp_path):
+    """验证用户手写或手改升级为 origin='node_input' 的卡片：
+    1) ClauseContinuationCoalescer 跳过非正文节点，不在同分句续写时合并覆写；
+    2) stream_thinking_graph 主正文 SSE 流拦截模型对既有 node_input 节点的同 id upsert_node 覆写。
+    """
+    from server.thinking_graph import ClauseContinuationCoalescer
+
+    raw_text = "方案选型：本地部署优先并兼顾离线容错能力。"
+    coalescer = ClauseContinuationCoalescer(raw_text)
+    working_graph = {
+        "nodes": [
+            {
+                "id": "n_edited",
+                "kind": "option",
+                "label": "用户手改后的方案名称",
+                "parent_id": None,
+                "origin": "node_input",
+                "evidence": {"start": 0, "end": 11, "quote": "方案选型：本地部署优先"},
+            }
+        ],
+        "edges": [],
+    }
+    continuation_op = {
+        "op": "upsert_node",
+        "id": "n_next",
+        "kind": "option",
+        "label": "兼顾离线容错能力",
+        "parent_id": None,
+        "evidence": {"start": 11, "end": len(raw_text) - 1, "quote": "并兼顾离线容错能力"},
+    }
+    coalesced = coalescer.process(continuation_op, working_graph)
+    assert coalesced is not None
+    # 严禁复用 n_edited 的 id 把用户手改卡片覆盖掉
+    assert coalesced["id"] == "n_next"
+
+    def gate_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "decisions": [
+                    {"name": "should_update", "value": "yes", "label_mass": 0.94},
+                    {"name": "thinking_move", "value": "branching", "label_mass": 0.90},
+                    {"name": "complexity", "value": 2, "label_mass": 0.90},
+                    {"name": "need_rag", "value": "no", "label_mass": 0.92},
+                ]
+            },
+        )
+
+    def llm_tries_to_overwrite_node_input(request: httpx.Request) -> httpx.Response:
+        content = json.dumps(
+            {
+                "intent": "decision",
+                "active_topic": "方案选型",
+                "is_new_topic": False,
+                "ops": [
+                    # 试图同 id 覆盖用户已手改的 node_input 节点
+                    {
+                        "op": "upsert_node",
+                        "id": "n_edited",
+                        "kind": "issue",
+                        "label": "被模型覆盖的旧标题",
+                        "parent_id": None,
+                        "quote": "方案选型：本地部署优先",
+                    },
+                    # 正常新增的另一张正文卡仍应允许上屏
+                    {
+                        "op": "upsert_node",
+                        "id": "n_fresh",
+                        "kind": "fact",
+                        "label": "兼顾离线容错能力",
+                        "parent_id": "n_edited",
+                        "quote": "并兼顾离线容错能力。",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "node-input-guard.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(gate_handler)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(llm_tries_to_overwrite_node_input)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-node-input-guard",
+                "body": raw_text,
+                "prev_body": "方案选型：本地部署优先",
+                "current_graph": working_graph,
+                "seq": 1,
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        ops = [d["op"] for n, d in events if n == "graph_op"]
+        assert all(not (o["op"] == "upsert_node" and o["id"] == "n_edited") for o in ops)
+        assert any(o["op"] == "upsert_node" and o["id"] == "n_fresh" for o in ops)
+
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        edited = next(n for n in ckpt["graph"]["nodes"] if n["id"] == "n_edited")
+        assert edited["label"] == "用户手改后的方案名称"
+        assert edited["kind"] == "option"
+        assert edited["origin"] == "node_input"
+
+
+def test_answered_ghost_promotes_to_subissue_reparents_answer_and_blocks_resurrection(tmp_path):
+    """形态 A 验收：
+    1. 正文中已实质作答的虚线盲点（n4）原地转正为实线 issue 子议题；
+    2. 画布中既有的平级散落回答卡（n2）自动重挂到 n4 下方，形成清晰「总议题 -> 子议题 -> 回答判断」层级；
+    3. 仅插入引导冒号但尚未填写答案的盲点（n3）保持 ghost_question 待答状态，且拦截针对空冒号行抢跑生成的伪实线卡；
+    4. 即使首行仍残留原问题或 ______ 空白，模型试图重复产出的同主题 ghost_question 也被确定性拦截不复活。
+    """
+    line1 = "我想先理清 Palantir 的 FDE 在客户现场承担哪些具体职责、与产品团队的边界如何划分：______帮我分析一下Palantir的FDE部署逻辑"
+    line2_prefix = "关于「FDE 与产品团队的边界划分」，我的判断是："
+    line2_ans = "FDE应该能够促进产品团队的产品数据回流和迭代优化。"
+    line3_unanswered = "关于「FDE 在客户现场的具体职责」，我的判断是："
+    raw_text = f"{line1}\n{line2_prefix}{line2_ans}\n{line3_unanswered}"
+
+    ans_start = raw_text.index(line2_ans)
+    ans_end = ans_start + len(line2_ans)
+    root_quote = "帮我分析一下Palantir的FDE部署逻辑"
+    root_start = raw_text.index(root_quote)
+
+    initial_graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "label": "分析 Palantir 的 FDE 部署逻辑",
+                "parent_id": None,
+                "origin": "body",
+                "stage": "committed",
+                "evidence": {
+                    "start": root_start,
+                    "end": root_start + len(root_quote),
+                    "quote": root_quote,
+                    "source_type": "diary_body",
+                },
+            },
+            {
+                "id": "n2",
+                "kind": "fact",
+                "label": "FDE 促进产品数据回流与迭代",
+                "parent_id": "n1",
+                "origin": "body",
+                "stage": "committed",
+                "evidence": {
+                    "start": ans_start,
+                    "end": ans_end,
+                    "quote": line2_ans,
+                    "source_type": "diary_body",
+                },
+            },
+            {
+                "id": "n3",
+                "kind": "ghost_question",
+                "label": "FDE 在客户现场的具体职责",
+                "parent_id": "n1",
+                "insert_skeleton": "我认为 FDE 在客户现场的具体职责是：______",
+            },
+            {
+                "id": "n4",
+                "kind": "ghost_question",
+                "label": "FDE 与产品团队的边界划分",
+                "parent_id": "n1",
+                "insert_skeleton": "我认为 FDE 与产品团队的边界应当这样划分：______",
+            },
+        ],
+        "edges": [
+            {"id": "e_n1_n2", "from": "n1", "to": "n2", "relation": "补充论据"},
+            {"id": "e_n1_n3", "from": "n1", "to": "n3", "relation": "待追问"},
+            {"id": "e_n1_n4", "from": "n1", "to": "n4", "relation": "待追问"},
+        ],
+    }
+
+    def gate_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "decisions": [
+                    {"name": "should_update", "value": "yes", "label_mass": 0.93},
+                    {"name": "thinking_move", "value": "branching", "label_mass": 0.91},
+                    {"name": "complexity", "value": 2, "label_mass": 0.90},
+                    {"name": "need_rag", "value": "no", "label_mass": 0.95},
+                ]
+            },
+        )
+
+    def llm_tries_duplicate_ghost_and_empty_skeleton(request: httpx.Request) -> httpx.Response:
+        content = json.dumps(
+            {
+                "intent": "reflection",
+                "active_topic": "FDE 部署逻辑",
+                "is_new_topic": False,
+                "ops": [
+                    # 1) 模型被第 1 行的 ______ 误导，试图重新生成已作答议题的 ghost_question -> 应被拦截
+                    {
+                        "op": "upsert_node",
+                        "id": "g_resurrect",
+                        "kind": "ghost_question",
+                        "label": "待思考：FDE 与产品团队的边界如何划分？",
+                        "parent_id": "n1",
+                        "insert_skeleton": "关于「FDE 与产品团队的边界划分」，我的判断是：",
+                    },
+                    {"op": "upsert_edge", "id": "e_n1_g_resurrect", "from": "n1", "to": "g_resurrect", "relation": "待追问"},
+                    # 2) 模型对第 3 行尚未作答的空冒号行抢跑生成实线卡 -> 应被拦截
+                    {
+                        "op": "upsert_node",
+                        "id": "n_premature",
+                        "kind": "issue",
+                        "label": "FDE 现场具体职责待定",
+                        "parent_id": "n1",
+                        "quote": line3_unanswered,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "ghost-form-a.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(gate_handler)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(llm_tries_duplicate_ghost_and_empty_skeleton)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-fde-form-a",
+                "body": raw_text,
+                "prev_body": line1,
+                "current_graph": initial_graph,
+                "seq": 1,
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        nodes_by_id = {n["id"]: n for n in ckpt["graph"]["nodes"]}
+        edges = ckpt["graph"]["edges"]
+
+        # n4 原地转正为实线 issue 子议题，且剥离 insert_skeleton
+        assert nodes_by_id["n4"]["kind"] == "issue"
+        assert nodes_by_id["n4"]["label"] == "FDE 与产品团队的边界划分"
+        assert nodes_by_id["n4"]["parent_id"] == "n1"
+        assert "insert_skeleton" not in nodes_by_id["n4"]
+        assert any(e["from"] == "n1" and e["to"] == "n4" and e["relation"] == "拆解子问题" for e in edges)
+
+        # 既有回答卡 n2 自愈归拢到 n4 下方，自动升级为 conclusion（判断结论）并补齐 ai_review，旧平级边 e_n1_n2 被清理
+        assert nodes_by_id["n2"]["parent_id"] == "n4"
+        assert nodes_by_id["n2"]["kind"] == "conclusion"
+        assert isinstance(nodes_by_id["n2"].get("ai_review"), str) and len(nodes_by_id["n2"]["ai_review"]) >= 12
+        assert any(e["from"] == "n4" and e["to"] == "n2" and e["relation"] == "回答判断" for e in edges)
+        assert not any(e["from"] == "n1" and e["to"] == "n2" for e in edges)
+
+        # 导出个人笔记 Markdown 时输出【判断】标签，且不将 AI 评价混入用户个人正文
+        synth = client.post("/api/thinking/synthesize", json={"graph": ckpt["graph"]})
+        assert synth.status_code == 200
+        md = synth.json()["markdown"]
+        assert "【判断】FDE 促进产品数据回流与迭代" in md
+        assert nodes_by_id["n2"]["ai_review"] not in md
+
+        # 未作答的 n3 保持 ghost_question，且伪实线卡与复活盲点均被拦截
+        assert nodes_by_id["n3"]["kind"] == "ghost_question"
+        assert "g_resurrect" not in nodes_by_id
+        assert "n_premature" not in nodes_by_id
+
+
+def test_seeding_unanswered_skeleton_skips_llm_then_answering_grows_child_card(tmp_path):
+    """验证仅点击盲点种入待答冒号行时 0 模型调用跳过，随后补写实质回答时原地转正并挂上回答子卡。"""
+    base_body = "帮我分析一下 Palantir 的 FDE 部署逻辑。"
+    seeded_body = f"{base_body}\n关于「FDE 在客户现场的具体职责」，我的判断是："
+    answered_body = f"{seeded_body}承担驻场数据接入与业务工作流定制。"
+
+    initial_graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "label": "分析 Palantir 的 FDE 部署逻辑",
+                "parent_id": None,
+                "origin": "body",
+                "stage": "committed",
+            },
+            {
+                "id": "n3",
+                "kind": "ghost_question",
+                "label": "待思考：FDE 在客户现场的具体职责",
+                "parent_id": "n1",
+                "insert_skeleton": "关于「FDE 在客户现场的具体职责」，我的判断是：",
+            },
+        ],
+        "edges": [
+            {"id": "e_n1_n3", "from": "n1", "to": "n3", "relation": "待追问"},
+        ],
+    }
+
+    llm_calls = 0
+
+    def gate_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "decisions": [
+                    {"name": "should_update", "value": "yes", "label_mass": 0.92},
+                    {"name": "thinking_move", "value": "branching", "label_mass": 0.90},
+                    {"name": "complexity", "value": 2, "label_mass": 0.90},
+                    {"name": "need_rag", "value": "no", "label_mass": 0.95},
+                ]
+            },
+        )
+
+    def llm_answer_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        content = json.dumps(
+            {
+                "intent": "reflection",
+                "active_topic": "FDE 现场职责",
+                "is_new_topic": False,
+                "ops": [
+                    {
+                        "op": "upsert_node",
+                        "id": "n_duty_ans",
+                        "kind": "conclusion",
+                        "label": "驻场数据接入与业务工作流定制",
+                        "parent_id": "n1",
+                        "quote": "承担驻场数据接入与业务工作流定制。",
+                        "ai_review": "明确了前线交付抓手，但需划清一次性客户驻场脚本与可沉淀产品模块的职责边界。",
+                    },
+                    {"op": "upsert_edge", "id": "e_n1_n_duty_ans", "from": "n1", "to": "n_duty_ans", "relation": "前提约束"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "ghost-seed-then-answer.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(gate_handler)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(llm_answer_handler)),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        # 第 1 步：仅种入未答骨架行 -> 门控短路跳过，0 次主模型请求
+        r1 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-seed-answer",
+                "body": seeded_body,
+                "prev_body": base_body,
+                "current_graph": initial_graph,
+                "seq": 1,
+            },
+        )
+        assert r1.status_code == 200
+        e1 = _parse_sse(r1.text)
+        gate_evt = next(d for n, d in e1 if n == "gate")
+        assert gate_evt["should_update"] is False
+        assert llm_calls == 0
+
+        # 第 2 步：用户在冒号后写出实质回答 -> n3 原地转正为 issue，且模型产出的回答卡自动收拢挂到 n3 下
+        r2 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-seed-answer",
+                "body": answered_body,
+                "prev_body": seeded_body,
+                "current_graph": initial_graph,
+                "seq": 2,
+            },
+        )
+        assert r2.status_code == 200
+        assert llm_calls == 1
+        e2 = _parse_sse(r2.text)
+        ckpt2 = next(d["checkpoint"] for n, d in e2 if n == "checkpoint")
+        by_id = {n["id"]: n for n in ckpt2["graph"]["nodes"]}
+        assert by_id["n3"]["kind"] == "issue"
+        assert by_id["n_duty_ans"]["kind"] == "conclusion"
+        assert by_id["n_duty_ans"]["parent_id"] == "n3"
+        assert "职责边界" in by_id["n_duty_ans"]["ai_review"]
+        assert any(e["from"] == "n3" and e["to"] == "n_duty_ans" for e in ckpt2["graph"]["edges"])
+
+
+
+
 
 
 

@@ -43,11 +43,16 @@ from ..thinking_graph import (
     ThinkingEngineBundle,
     analyze_body_deletion,
     apply_graph_op,
+    build_answered_ghost_fallback_child_ops,
+    build_answered_ghost_pre_ops,
     build_default_thinking_engine,
+    build_missing_conclusion_review_ops,
     build_node_divergence_messages,
     build_prefix_aligned_messages,
+    collect_answered_ghost_spans,
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
+    compute_text_delta,
     create_checkpoint,
     create_thinking_board,
     delete_thinking_board,
@@ -58,12 +63,14 @@ from ..thinking_graph import (
     get_thinking_board,
     is_incomplete_trailing_clause,
     is_non_body_origin_node,
+    is_unanswered_skeleton_only_text,
     list_checkpoints,
     list_thinking_boards,
     normalize_graph_state,
     pin_reference_to_checkpoint,
     resolve_divergence_client,
     rollback_to_checkpoint,
+    route_stream_op_for_answered_ghosts,
     sanitize_thinking_input,
     select_reasoning_profile,
     should_auto_checkpoint,
@@ -86,7 +93,7 @@ class EvidenceSpan(BaseModel):
 
 class GraphNodeModel(BaseModel):
     id: str = Field(min_length=1, max_length=64)
-    kind: Literal["issue", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
+    kind: Literal["issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
     label: str = Field(min_length=1, max_length=240)
     parent_id: str | None = None
     evidence: EvidenceSpan | None = None
@@ -98,6 +105,7 @@ class GraphNodeModel(BaseModel):
     stage: Literal["committed", "candidate"] | None = None
     collapsed: bool | None = None
     note: str | None = Field(default=None, max_length=400)
+    ai_review: str | None = Field(default=None, max_length=280)
     ref_doc_ids: list[str] | None = None
     personal_eligible: bool | None = None
 
@@ -284,10 +292,24 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _graph_structure_signature(graph: dict[str, Any]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-    """提取图谱节点集合与边集合签名，用于检测前端本地剪枝是否产生需持久化的实质变更。"""
+def _graph_structure_signature(
+    graph: dict[str, Any],
+) -> tuple[tuple[tuple[str, str, str, str, str], ...], tuple[tuple[str, str], ...]]:
+    """提取图谱节点属性与边集合签名，用于检测前端本地剪枝、盲点卡原地转正或字段编辑产生的实质变更。"""
     state = normalize_graph_state(graph)
-    node_ids = tuple(sorted(str(n.get("id") or "") for n in state["nodes"] if n.get("id")))
+    node_sigs = tuple(
+        sorted(
+            (
+                str(n.get("id") or ""),
+                str(n.get("kind") or ""),
+                str(n.get("stage") or "committed"),
+                str(n.get("label") or ""),
+                str(n.get("ai_review") or ""),
+            )
+            for n in state["nodes"]
+            if n.get("id")
+        )
+    )
     edge_pairs = tuple(
         sorted(
             (str(e.get("from") or ""), str(e.get("to") or ""))
@@ -295,7 +317,7 @@ def _graph_structure_signature(graph: dict[str, Any]) -> tuple[tuple[str, ...], 
             if e.get("from") and e.get("to")
         )
     )
-    return node_ids, edge_pairs
+    return node_sigs, edge_pairs
 
 
 @router.post("/api/thinking/stream")
@@ -328,6 +350,11 @@ async def stream_thinking_graph(
 
         deletion = analyze_body_deletion(effective_prev_body, body.body)
         has_initial_nodes = len(initial_graph["nodes"]) > 0
+        answered_ghost_map = collect_answered_ghost_spans(body.body, initial_graph)
+        delta_since_prev = compute_text_delta(sanitized_prev_body, sanitized_body).strip()
+        is_unanswered_skeleton_delta = bool(delta_since_prev) and is_unanswered_skeleton_only_text(
+            delta_since_prev, initial_graph
+        )
         force_deletion_reconcile = has_initial_nodes and deletion.is_significant
         pure_deletion = force_deletion_reconcile and not deletion.added_text.strip()
         reconcile_candidates = (
@@ -377,7 +404,11 @@ async def stream_thinking_graph(
                 return None
 
         # 快路径 A：纯删减且前端已剪净（剩余 body 卡片全部有有效原文证据）→ 0 模型推理，仅落轻量 Checkpoint 防刷新复活
-        if (pure_deletion or (body.pruned_locally and not deletion.added_text.strip())) and not reconcile_candidates:
+        if (
+            (pure_deletion or (body.pruned_locally and not deletion.added_text.strip()))
+            and not reconcile_candidates
+            and not answered_ghost_map
+        ):
             fast_gate = GateDecision(
                 should_update=False,
                 thinking_move="weighing",
@@ -409,7 +440,7 @@ async def stream_thinking_graph(
 
         # 快路径 B：纯删减且存在无 quote 归纳卡 / 失配卡 → 优先走 :30001 0.6B /v1/decisions 零输出逐卡判别（<30ms）
         reconcile_fn = getattr(engine.gate_client, "reconcile_deletion_candidates", None)
-        if pure_deletion and reconcile_candidates and callable(reconcile_fn):
+        if pure_deletion and reconcile_candidates and callable(reconcile_fn) and not answered_ghost_map:
             reconcile_res: ReconcileDecisionResult | None = await reconcile_fn(
                 body=sanitized_body,
                 deleted_text=deletion.deleted_text,
@@ -491,6 +522,7 @@ async def stream_thinking_graph(
                 prev_body=sanitized_prev_body,
                 graph_summary=graph_summary,
             )
+        trailing_incomplete = is_incomplete_trailing_clause(sanitized_prev_body, sanitized_body)
         if force_deletion_reconcile and not gate.should_update:
             gate = GateDecision(
                 should_update=True,
@@ -503,8 +535,8 @@ async def stream_thinking_graph(
                 fallback=gate.fallback,
                 entry_mode=gate.entry_mode,
             )
-        elif not force_deletion_reconcile and gate.should_update and is_incomplete_trailing_clause(sanitized_prev_body, sanitized_body):
-            # 确定性未完半句守卫：防止「包括如何借助」等动宾未闭合残片抢跑出卡
+        elif not force_deletion_reconcile and (trailing_incomplete or is_unanswered_skeleton_delta):
+            # 确定性未完半句/空引导骨架守卫：防止半句残片或仅插入待答冒号行时抢跑调模型出卡
             gate = GateDecision(
                 should_update=False,
                 thinking_move=gate.thinking_move,
@@ -516,12 +548,39 @@ async def stream_thinking_graph(
                 fallback=gate.fallback,
                 entry_mode=gate.entry_mode,
             )
+        elif answered_ghost_map and not gate.should_update:
+            # 用户已完成待思考盲点的实质回答（即使总增量较短），放行进入转正与子卡生长流
+            gate = GateDecision(
+                should_update=True,
+                thinking_move=gate.thinking_move,
+                complexity=gate.complexity,
+                label_mass=gate.label_mass,
+                need_rag=gate.need_rag,
+                profile=gate.profile,
+                gate_ms=gate.gate_ms,
+                fallback=gate.fallback,
+                entry_mode=gate.entry_mode,
+            )
         yield _format_sse("gate", gate.to_event_dict(seq=body.seq))
         if not gate.should_update:
+            working_skip = normalize_graph_state(initial_graph)
+            local_ghost_ops: list[dict[str, Any]] = []
+            if answered_ghost_map:
+                for pre_op in build_answered_ghost_pre_ops(body.body, working_skip, answered_ghost_map):
+                    working_skip = apply_graph_op(working_skip, pre_op)
+                    local_ghost_ops.append(pre_op)
+                for fb_op in build_answered_ghost_fallback_child_ops(working_skip, answered_ghost_map):
+                    working_skip = apply_graph_op(working_skip, fb_op)
+                    local_ghost_ops.append(fb_op)
+                for rev_op in build_missing_conclusion_review_ops(working_skip):
+                    working_skip = apply_graph_op(working_skip, rev_op)
+                    local_ghost_ops.append(rev_op)
+                for g_op in local_ghost_ops:
+                    yield _format_sse("graph_op", {"seq": body.seq, "op": g_op, "tok_per_sec": 0.0})
             saved_skip_ckpt: dict[str, Any] | None = None
-            if local_graph_changed and len(initial_graph["nodes"]) > 0:
+            if (local_graph_changed or (local_ghost_ops and not trailing_incomplete)) and len(working_skip["nodes"]) > 0:
                 saved_skip_ckpt = await _save_pruned_checkpoint(
-                    initial_graph,
+                    working_skip,
                     gate_ms=gate.gate_ms,
                     thinking_move=gate.thinking_move,
                     entry_mode=gate.entry_mode,
@@ -533,8 +592,8 @@ async def stream_thinking_graph(
                 "done",
                 {
                     "seq": body.seq,
-                    "skipped": not local_graph_changed,
-                    "ops_count": 0,
+                    "skipped": not (local_graph_changed or bool(local_ghost_ops)),
+                    "ops_count": len(local_ghost_ops),
                     **({"ckpt_id": saved_skip_ckpt["ckpt_id"]} if saved_skip_ckpt else {}),
                 },
             )
@@ -640,12 +699,41 @@ async def stream_thinking_graph(
             )
 
         working_graph = normalize_graph_state(initial_graph)
-        coalescer = ClauseContinuationCoalescer(body.body)
+        coalescer = ClauseContinuationCoalescer(
+            body.body,
+            protected_node_ids=set(answered_ghost_map.keys()),
+        )
+        dropped_ghost_ids: set[str] = set()
+        redirected_child_to_ghost: dict[str, str] = {}
         ops_count = 0
         latest_tps = 0.0
         sidecar_finished = sidecar_task is None
         upserted_quotes: list[str] = []
         upserted_parent_ids: set[str] = set()
+
+        # 形态 A（问答父子生长）流前收编：将已实质回答的虚线盲点原地转正为实线子议题，并自动重挂画布中已有的平级回答卡
+        if answered_ghost_map:
+            for pre_ghost_op in build_answered_ghost_pre_ops(body.body, working_graph, answered_ghost_map):
+                working_graph = apply_graph_op(working_graph, pre_ghost_op)
+                ops_count += 1
+                if pre_ghost_op.get("op") == "upsert_node" and pre_ghost_op.get("id"):
+                    pg_id = str(pre_ghost_op["id"])
+                    if pre_ghost_op.get("parent_id"):
+                        upserted_parent_ids.add(str(pre_ghost_op["parent_id"]))
+                    pg_ev = pre_ghost_op.get("evidence")
+                    if isinstance(pg_ev, dict) and isinstance(pg_ev.get("quote"), str) and pg_ev["quote"].strip():
+                        upserted_quotes.append(pg_ev["quote"].strip())
+                    if pre_ghost_op.get("kind") == "issue":
+                        turn_issue_node_id = pg_id
+                        upserted_parent_ids.add(pg_id)
+                yield _format_sse(
+                    "graph_op",
+                    {
+                        "seq": body.seq,
+                        "op": pre_ghost_op,
+                        "tok_per_sec": 0.0,
+                    },
+                )
 
         # 删改并存（删 A 写 B）时，先毫秒级推 0.6B 判出的失效归纳卡 remove_node，再送入 :30000 增量生成新卡
         if pre_reconcile_result is not None and pre_reconcile_result.remove_node_ids:
@@ -717,6 +805,16 @@ async def stream_thinking_graph(
                 op = coalescer.process(raw_op, working_graph)
                 if op is None:
                     continue
+                op = route_stream_op_for_answered_ghosts(
+                    op,
+                    raw_text=body.body,
+                    working_graph=working_graph,
+                    answered_ghosts=answered_ghost_map,
+                    dropped_ghost_ids=dropped_ghost_ids,
+                    redirected_child_to_ghost=redirected_child_to_ghost,
+                )
+                if op is None:
+                    continue
                 if op.get("op") == "remove_node":
                     # 后端硬守卫（Spec v2 不变量 #1）：正文删减对账绝不误删非正文来源卡片，且跳过重复/不存在节点
                     target_id = str(op.get("id") or "")
@@ -726,6 +824,32 @@ async def stream_thinking_graph(
                     )
                     if target_node is None or is_non_body_origin_node(target_node):
                         continue
+                elif op.get("op") == "upsert_node":
+                    # 保护用户手动创建/手改升级的 node_input 卡片，且严禁将已转正的实线卡片同 id 降级回 ghost_question
+                    target_id = str(op.get("id") or "")
+                    target_node = next(
+                        (n for n in working_graph["nodes"] if str(n.get("id") or "") == target_id),
+                        None,
+                    )
+                    if target_node is not None:
+                        if op.get("kind") == "ghost_question" and target_node.get("kind") != "ghost_question":
+                            continue
+                        if target_node.get("origin") == "node_input":
+                            if (
+                                target_node.get("kind") == "conclusion"
+                                and not target_node.get("ai_review")
+                                and op.get("ai_review")
+                            ):
+                                op = {
+                                    "op": "upsert_node",
+                                    "id": target_id,
+                                    "kind": "conclusion",
+                                    "label": target_node["label"],
+                                    "parent_id": target_node.get("parent_id"),
+                                    "ai_review": op["ai_review"],
+                                }
+                            else:
+                                continue
                 ops_count += 1
                 latest_tps = tok_per_sec
                 working_graph = apply_graph_op(working_graph, op)
@@ -775,6 +899,39 @@ async def stream_thinking_graph(
             yield _format_sse("done", {"seq": body.seq, "skipped": False, "ops_count": ops_count})
             return
 
+        # 流末保底：若某张已转正子议题下尚未长出任何实线回答子卡（如模型漏提），确定性补齐回答子卡
+        if answered_ghost_map:
+            for fb_op in build_answered_ghost_fallback_child_ops(working_graph, answered_ghost_map):
+                working_graph = apply_graph_op(working_graph, fb_op)
+                ops_count += 1
+                if fb_op.get("op") == "upsert_node" and fb_op.get("id"):
+                    if fb_op.get("parent_id"):
+                        upserted_parent_ids.add(str(fb_op["parent_id"]))
+                    fb_ev = fb_op.get("evidence")
+                    if isinstance(fb_ev, dict) and isinstance(fb_ev.get("quote"), str) and fb_ev["quote"].strip():
+                        upserted_quotes.append(fb_ev["quote"].strip())
+                yield _format_sse(
+                    "graph_op",
+                    {
+                        "seq": body.seq,
+                        "op": fb_op,
+                        "tok_per_sec": round(latest_tps, 1),
+                    },
+                )
+
+        # 流末保底：若画布中存在尚无 ai_review 的 conclusion 判断结论卡片，确定性补齐评价提示
+        for rev_op in build_missing_conclusion_review_ops(working_graph):
+            working_graph = apply_graph_op(working_graph, rev_op)
+            ops_count += 1
+            yield _format_sse(
+                "graph_op",
+                {
+                    "seq": body.seq,
+                    "op": rev_op,
+                    "tok_per_sec": round(latest_tps, 1),
+                },
+            )
+
         # 仅在句末闭合或达到实质里程碑时自动落 Checkpoint，避免半句检查点切碎后续增量
         saved_ckpt: dict[str, Any] | None = None
         last_ckpt_snapshot = str(ancestor_chain[-1].get("diary_body_snapshot") or "") if ancestor_chain else ""
@@ -784,11 +941,14 @@ async def stream_thinking_graph(
             force_deletion_reconcile=force_deletion_reconcile,
             has_existing_checkpoints=bool(ancestor_chain),
         )
+        answered_ghost_milestone = bool(answered_ghost_map) and not is_incomplete_trailing_clause(
+            last_ckpt_snapshot, body.body
+        )
         if (
             body.auto_checkpoint
             and len(working_graph["nodes"]) > 0
             and (
-                (checkpoint_eligible and ops_count > 0)
+                ((checkpoint_eligible or answered_ghost_milestone) and ops_count > 0)
                 or ((force_deletion_reconcile or body.pruned_locally) and local_graph_changed)
             )
         ):

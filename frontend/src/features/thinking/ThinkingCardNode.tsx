@@ -49,6 +49,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isDeleteBranchPreview?: boolean;
   isPromotePreview?: boolean;
   isWeighedSelected?: boolean;
+  isGhostSeeded?: boolean;
   hasVerifiedEvidence: boolean;
   hasChildren?: boolean;
   isCollapsed?: boolean;
@@ -59,6 +60,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   sidecarHints: RagHintItem[];
   onHoverNode: (nodeId: string | null) => void;
   onSelectNode: (node: ThinkingNode) => void;
+  onEditNode?: (node: ThinkingNode) => void;
   onUnlockPin: (nodeId: string) => void;
   onAcceptGhost: (node: ThinkingNode, rect: DOMRect) => void;
   onFocusDiverge?: (node: ThinkingNode) => void;
@@ -109,6 +111,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const cardRef = useRef<HTMLDivElement>(null);
   const labelRef = useRef<HTMLParagraphElement>(null);
   const noteRef = useRef<HTMLParagraphElement>(null);
+  const aiReviewRef = useRef<HTMLParagraphElement>(null);
   const quoteRef = useRef<HTMLDivElement>(null);
   const refQuoteRef = useRef<HTMLButtonElement>(null);
   const {
@@ -132,6 +135,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isDeleteBranchPreview = false,
     isPromotePreview = false,
     isWeighedSelected = false,
+    isGhostSeeded = false,
     hasVerifiedEvidence,
     hasChildren = false,
     isCollapsed = false,
@@ -142,6 +146,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     sidecarHints,
     onHoverNode,
     onSelectNode,
+    onEditNode,
     onUnlockPin,
     onAcceptGhost,
     onFocusDiverge,
@@ -190,11 +195,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     const checkOverflow = () => {
       const labelEl = labelRef.current;
       const noteEl = noteRef.current;
+      const aiReviewEl = aiReviewRef.current;
       const quoteEl = quoteRef.current;
       const refQuoteEl = refQuoteRef.current;
       const truncated =
         Boolean(labelEl && labelEl.scrollHeight > labelEl.clientHeight + 1) ||
         Boolean(noteEl && noteEl.scrollHeight > noteEl.clientHeight + 1) ||
+        Boolean(aiReviewEl && aiReviewEl.scrollHeight > aiReviewEl.clientHeight + 1) ||
         Boolean(quoteEl && quoteEl.scrollWidth > quoteEl.clientWidth + 1) ||
         Boolean(refQuoteEl && refQuoteEl.scrollWidth > refQuoteEl.clientWidth + 1);
       setDomTruncated((prev) => (prev === truncated ? prev : truncated));
@@ -209,6 +216,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isExpanded,
     node.label,
     node.note,
+    node.ai_review,
     node.evidence?.quote,
     hasVerifiedEvidence,
     isRefEvidence,
@@ -238,6 +246,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     Array.from(node.label).length > 46 ||
     node.label.includes('\n') ||
     Boolean(node.note && (Array.from(node.note).length > 32 || node.note.includes('\n'))) ||
+    Boolean(node.ai_review && (Array.from(node.ai_review).length > 52 || node.ai_review.includes('\n'))) ||
     Boolean(shownQuote && (Array.from(shownQuote).length > 16 || shownQuote.includes('\n')));
   const canToggleExpand =
     Boolean(onToggleExpand) && (isExpanded || domTruncated || heuristicLong || hasExtraRefs);
@@ -265,7 +274,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const handleCardDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
     if (target?.closest('.nodrag')) return;
-    if (isGhost || isCandidate) return;
+    if (isGhost) return;
+    if (onEditNode) {
+      event.stopPropagation();
+      onEditNode(node);
+      return;
+    }
+    if (isCandidate) return;
     event.stopPropagation();
     onFocusDiverge?.(node);
   };
@@ -350,7 +365,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       !isWheelTarget &&
       !isPreviewDimmed &&
       !isDeletePreview &&
-      (onQuickDiverge || onAttachReference || (hasChildren && onToggleCollapse) || isPinned),
+      (onEditNode || onQuickDiverge || onAttachReference || (hasChildren && onToggleCollapse) || isPinned),
   );
 
   return (
@@ -364,6 +379,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       data-node-origin={node.origin ?? 'body'}
       data-root={isRootNode ? 'true' : 'false'}
       data-selected={isSelected ? 'true' : 'false'}
+      data-ghost-seeded={isGhost ? (isGhostSeeded ? 'true' : 'false') : undefined}
       data-focused={isFocused ? 'true' : 'false'}
       data-expanded={isExpanded ? 'true' : 'false'}
       data-folding={isFoldingOut ? 'true' : undefined}
@@ -388,7 +404,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ref={cardRef}
         role={isGhost ? 'button' : undefined}
         tabIndex={isFoldingOut ? -1 : 0}
-        className={`tg-card tg-card--${node.kind}${isRootNode ? ' tg-card--root' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
         data-wheel-target={isWheelTarget ? 'true' : 'false'}
         data-delete-preview={isDeletePreview ? 'true' : 'false'}
@@ -527,6 +543,19 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </div>
         ) : null}
 
+        {node.ai_review ? (
+          <div className="tg-card-ai-review" aria-label="AI 评价">
+            <span className="tg-card-ai-review-tag">✦ AI 评价</span>
+            <p
+              ref={aiReviewRef}
+              className={`tg-card-ai-review-text${isExpanded ? ' is-expanded' : ''}`}
+              title={isExpanded ? undefined : node.ai_review}
+            >
+              {node.ai_review}
+            </p>
+          </div>
+        ) : null}
+
         {isRefEvidence && node.evidence && node.evidence.source_id ? (
           <button
             ref={refQuoteRef}
@@ -653,8 +682,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ) : null}
 
         {isGhost ? (
-          <div className="tg-ghost-cta">
-            <span>点击飞入光标处续写</span>
+          <div className={`tg-ghost-cta${isGhostSeeded ? ' tg-ghost-cta--seeded' : ''}`}>
+            <span>{isGhostSeeded ? '✍️ 已在左侧待答 · 点击定位' : '点击飞入光标处续写'}</span>
             <kbd>↵</kbd>
           </div>
         ) : null}
@@ -706,6 +735,27 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         align="center"
         className="tg-node-toolbar nodrag nopan"
       >
+        {onEditNode ? (
+          <>
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="在左侧面板编辑此卡片内容（双击卡片也可直达）"
+              aria-label="快捷编辑此节点"
+              onClick={(event) => {
+                event.stopPropagation();
+                onEditNode(node);
+              }}
+            >
+              <span aria-hidden="true">✎</span>
+              <span>编辑</span>
+            </button>
+            {onQuickDiverge || onAttachReference ? (
+              <span className="tg-node-toolbar-sep" aria-hidden="true" />
+            ) : null}
+          </>
+        ) : null}
+
         {onQuickDiverge ? (
           <>
             <button

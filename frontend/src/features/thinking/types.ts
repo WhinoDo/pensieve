@@ -1,4 +1,4 @@
-export type CardKind = 'issue' | 'fact' | 'action' | 'option' | 'pro' | 'con' | 'ghost_question' | 'source';
+export type CardKind = 'issue' | 'conclusion' | 'fact' | 'action' | 'option' | 'pro' | 'con' | 'ghost_question' | 'source';
 export type NodeOrigin = 'body' | 'node_input' | 'reference' | 'ai_diverged';
 export type NodeStage = 'committed' | 'candidate';
 export type DivergeMode = 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore';
@@ -87,6 +87,7 @@ export interface ThinkingNode {
   stage?: NodeStage;
   collapsed?: boolean;
   note?: string;
+  ai_review?: string;
   ref_doc_ids?: string[];
   personal_eligible?: boolean;
 }
@@ -117,6 +118,7 @@ export type GraphOp =
       origin?: NodeOrigin;
       stage?: NodeStage;
       note?: string;
+      ai_review?: string;
       ref_doc_ids?: string[];
     }
   | {
@@ -640,6 +642,7 @@ export const CARD_META: Record<
   { icon: string; badge: string; accentVar: string }
 > = {
   issue: { icon: '🎯', badge: '核心议题', accentVar: 'var(--tg-issue)' },
+  conclusion: { icon: '💡', badge: '判断结论', accentVar: 'var(--tg-conclusion)' },
   source: { icon: '📚', badge: '文献源', accentVar: 'var(--tg-source)' },
   fact: { icon: '📌', badge: '事实约束', accentVar: 'var(--tg-fact)' },
   action: { icon: '✅', badge: '行动计划', accentVar: 'var(--tg-action)' },
@@ -892,10 +895,17 @@ export function applyGraphOpClient(
         label: op.label,
         parent_id: op.parent_id,
         evidence: op.evidence ?? existing.evidence,
-        insert_skeleton: op.insert_skeleton ?? existing.insert_skeleton,
+        insert_skeleton:
+          op.kind === 'ghost_question'
+            ? (op.insert_skeleton ?? existing.insert_skeleton)
+            : undefined,
         origin: op.origin ?? existing.origin,
         stage: op.stage ?? existing.stage,
         note: op.note ?? existing.note,
+        ai_review:
+          op.kind === 'conclusion'
+            ? (op.ai_review ?? existing.ai_review)
+            : op.ai_review,
         ref_doc_ids: op.ref_doc_ids ?? existing.ref_doc_ids,
       };
     } else {
@@ -909,6 +919,7 @@ export function applyGraphOpClient(
         origin: op.origin,
         stage: op.stage,
         note: op.note,
+        ai_review: op.ai_review,
         ref_doc_ids: op.ref_doc_ids,
         bornAt: nowMs,
       });
@@ -1014,6 +1025,247 @@ export function applyGraphOpClient(
   return { nodes: nextNodes, edges: nextEdges };
 }
 
+export const DEFAULT_TREE_RELATION_BY_KIND: Partial<Record<CardKind, string>> = {
+  fact: '补充知识',
+  conclusion: '核心判断',
+  issue: '拆解子问题',
+  option: '备选方案',
+  pro: '支持论据',
+  con: '风险顾虑',
+  action: '落地行动',
+  source: '文献依据',
+};
+
+export interface UpdateNodeFieldsPatch {
+  label?: string;
+  kind?: CardKind;
+  note?: string | null;
+  origin?: NodeOrigin;
+  stage?: NodeStage;
+}
+
+export interface UpdateNodeFieldsResult {
+  graph: ThinkingGraphState;
+  changed: boolean;
+  updatedNode: ThinkingNode | null;
+}
+
+/** 截断字符串到最多 maxCp 个 Unicode Code Point（与后端 Pydantic max_length 口径一致）。 */
+function clampCodePoints(value: string, maxCp: number): string {
+  const chars = Array.from(value);
+  return chars.length > maxCp ? chars.slice(0, maxCp).join('') : value;
+}
+
+/**
+ * 不可变更新指定节点的标题、类型、备注、来源或阶段：
+ * - 显式支持清空备注（note 为空字符串或 null 时删除字段，而非沿用旧值）；
+ * - 若节点为 source / ghost_question，锁定其 kind 不被误改；
+ * - 若 kind 改变且父子树边 relation 仍是旧类型的默认关系词，同步更新为新类型关系词。
+ */
+export function updateNodeFieldsClient(
+  prev: ThinkingGraphState,
+  nodeId: string,
+  patch: UpdateNodeFieldsPatch,
+): UpdateNodeFieldsResult {
+  const index = prev.nodes.findIndex((n) => n.id === nodeId);
+  const existing = index >= 0 ? prev.nodes[index] : undefined;
+  if (!existing) {
+    return { graph: prev, changed: false, updatedNode: null };
+  }
+
+  let nextLabel = existing.label;
+  if (patch.label !== undefined) {
+    const cleaned = clampCodePoints(patch.label.trim(), 240);
+    if (cleaned) {
+      nextLabel = cleaned;
+    }
+  }
+
+  const kindLocked = existing.kind === 'source' || existing.kind === 'ghost_question';
+  const nextKind: CardKind =
+    !kindLocked && patch.kind && patch.kind !== 'source' && patch.kind !== 'ghost_question'
+      ? patch.kind
+      : existing.kind;
+
+  let nextNote = existing.note;
+  if (patch.note !== undefined) {
+    const cleanedNote =
+      patch.note === null ? '' : clampCodePoints(patch.note.trim(), 400);
+    nextNote = cleanedNote ? cleanedNote : undefined;
+  }
+
+  const nextOrigin = patch.origin ?? existing.origin;
+  const nextStage = patch.stage ?? existing.stage;
+
+  const changed =
+    nextLabel !== existing.label ||
+    nextKind !== existing.kind ||
+    nextNote !== existing.note ||
+    nextOrigin !== existing.origin ||
+    nextStage !== existing.stage;
+
+  if (!changed) {
+    return { graph: prev, changed: false, updatedNode: existing };
+  }
+
+  const updatedNode: ThinkingNode = { ...existing };
+  updatedNode.label = nextLabel;
+  updatedNode.kind = nextKind;
+  if (nextNote !== undefined) updatedNode.note = nextNote;
+  else delete updatedNode.note;
+  if (nextKind !== 'conclusion') {
+    delete updatedNode.ai_review;
+  }
+  if (nextOrigin !== undefined) updatedNode.origin = nextOrigin;
+  if (nextStage !== undefined) updatedNode.stage = nextStage;
+
+  const nextNodes = [...prev.nodes];
+  nextNodes[index] = updatedNode;
+
+  let nextEdges = prev.edges;
+  if (nextKind !== existing.kind && existing.parent_id) {
+    const oldDefault = DEFAULT_TREE_RELATION_BY_KIND[existing.kind];
+    const newDefault = DEFAULT_TREE_RELATION_BY_KIND[nextKind];
+    if (oldDefault && newDefault) {
+      let edgesChanged = false;
+      const mapped = prev.edges.map((edge) => {
+        if (
+          edge.edge_kind !== 'reference_link' &&
+          edge.from === existing.parent_id &&
+          edge.to === existing.id &&
+          edge.relation === oldDefault
+        ) {
+          edgesChanged = true;
+          return { ...edge, relation: newDefault };
+        }
+        return edge;
+      });
+      if (edgesChanged) nextEdges = mapped;
+    }
+  }
+
+  return {
+    graph: { nodes: nextNodes, edges: nextEdges },
+    changed: true,
+    updatedNode,
+  };
+}
+
+const GHOST_TOPIC_PREFIX_RE = /^(?:待思考|待追问|盲点|追问|问题)[:：\s]+/;
+
+/** 剥离待思考盲点标题的前缀标签与首尾空白。 */
+export function cleanGhostTopicLabel(label: string): string {
+  const cleaned = label.trim().replace(GHOST_TOPIC_PREFIX_RE, '').trim();
+  return cleaned || label.trim();
+}
+
+/** 提取盲点卡片插入草稿时的干净引导前缀（自动剥离末尾 ______ 填空占位符）。 */
+export function extractGhostSkeletonPrefix(
+  node: Pick<ThinkingNode, 'label' | 'insert_skeleton'>,
+): string {
+  const topic = cleanGhostTopicLabel(node.label);
+  const rawSkel = (node.insert_skeleton ?? '').trim();
+  if (rawSkel) {
+    const blankMatch = /[_＿]{2,}/.exec(rawSkel);
+    if (blankMatch && blankMatch.index > 0) {
+      const prefix = rawSkel.slice(0, blankMatch.index).trimEnd();
+      if (prefix) return prefix;
+    }
+    const stripped = rawSkel.replace(/[_＿\s…]+$/u, '');
+    if (stripped) return stripped;
+  }
+  return topic ? `关于「${topic}」，我的判断是：` : '';
+}
+
+export interface ResolvedGhostPromptInBody {
+  seeded: boolean;
+  skeletonPrefix: string;
+  /** 命中引导行在 rawText 中的 UTF-16 起始偏移（未命中为 -1） */
+  utf16LineStart: number;
+  /** 命中引导前缀末尾的 UTF-16 偏移（未命中为 -1） */
+  utf16PrefixEnd: number;
+  /** 命中引导行末尾的 UTF-16 偏移，供光标一键定位续写（未命中为 -1） */
+  utf16LineEnd: number;
+}
+
+/**
+ * 检测某张虚线盲点卡的续写引导骨架是否已存在于当前草稿正文中：
+ * - 若已存在，再次点击该盲点卡时直接聚焦定位到该行末尾，避免重复插入多行相同引导句；
+ * - 同时供画布盲点卡展示「✍️ 已在左侧待答 · 点击定位」待答提示态。
+ */
+export function resolveGhostPromptInBody(
+  rawText: string,
+  node: Pick<ThinkingNode, 'label' | 'insert_skeleton'>,
+): ResolvedGhostPromptInBody {
+  const skeletonPrefix = extractGhostSkeletonPrefix(node);
+  const topic = cleanGhostTopicLabel(node.label);
+  const topicNoQ = topic.replace(/[？?]+$/u, '').trim();
+  const candidates: string[] = [];
+  if (skeletonPrefix) {
+    candidates.push(skeletonPrefix);
+  }
+  for (const t of [topic, topicNoQ]) {
+    if (!t) continue;
+    for (const cand of [
+      `关于「${t}」，我的判断是：`,
+      `关于「${t}」,我的判断是:`,
+      `关于“${t}”，我的判断是：`,
+    ]) {
+      if (!candidates.includes(cand)) {
+        candidates.push(cand);
+      }
+    }
+  }
+
+  if (!rawText || candidates.length === 0) {
+    return {
+      seeded: false,
+      skeletonPrefix,
+      utf16LineStart: -1,
+      utf16PrefixEnd: -1,
+      utf16LineEnd: -1,
+    };
+  }
+
+  const lines: Array<{ start: number; end: number; text: string }> = [];
+  let cursor = 0;
+  while (cursor <= rawText.length) {
+    const nl = rawText.indexOf('\n', cursor);
+    if (nl < 0) {
+      lines.push({ start: cursor, end: rawText.length, text: rawText.slice(cursor) });
+      break;
+    }
+    lines.push({ start: cursor, end: nl, text: rawText.slice(cursor, nl) });
+    cursor = nl + 1;
+  }
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (!line || !line.text.trim()) continue;
+    for (const cand of candidates) {
+      const rel = line.text.indexOf(cand);
+      if (rel >= 0) {
+        const matchStart = line.start + rel;
+        return {
+          seeded: true,
+          skeletonPrefix,
+          utf16LineStart: matchStart,
+          utf16PrefixEnd: matchStart + cand.length,
+          utf16LineEnd: line.end,
+        };
+      }
+    }
+  }
+
+  return {
+    seeded: false,
+    skeletonPrefix,
+    utf16LineStart: -1,
+    utf16PrefixEnd: -1,
+    utf16LineEnd: -1,
+  };
+}
+
 /** 剥离纯前端瞬态字段（如 bornAt），构造可发送给后端与持久化的规范图谱快照。 */
 export function serializeGraphForWire(
   graph: ThinkingGraphState,
@@ -1034,6 +1286,7 @@ export function serializeGraphForWire(
       if (node.stage) base.stage = node.stage;
       if (node.collapsed) base.collapsed = true;
       if (node.note) base.note = node.note;
+      if (node.ai_review) base.ai_review = node.ai_review;
       if (node.ref_doc_ids && node.ref_doc_ids.length > 0) base.ref_doc_ids = node.ref_doc_ids;
       if (node.personal_eligible) base.personal_eligible = true;
       if (pinned) {
