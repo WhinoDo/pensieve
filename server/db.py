@@ -791,6 +791,25 @@ class Database:
             ).fetchall()
             # 迁移 2 的 lineage 修复会走这条路径，那时同步表还不存在；没有行就不查版本。
             versions = entity_versions(self, "diary") if rows else {}
+            diary_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(diaries)")} if rows else set()
+            withdrawn_by_id: dict[str, bool] = {}
+            if rows and "withdrawn" in diary_cols:
+                withdrawn_by_id = {
+                    r["id"]: bool(r["withdrawn"])
+                    for r in self._conn.execute("SELECT id, withdrawn FROM diaries").fetchall()
+                }
+            archived_by_id: dict[str, str | None] = {}
+            if rows and self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='diary_states'"
+            ).fetchone():
+                state_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(diary_states)")}
+                if "archived_at" in state_cols:
+                    archived_by_id = {
+                        r["diary_id"]: r["archived_at"]
+                        for r in self._conn.execute(
+                            "SELECT diary_id, archived_at FROM diary_states WHERE archived_at IS NOT NULL"
+                        ).fetchall()
+                    }
         by_group = {row["group_id"]: int(row[1]) for row in counts}
         items = [self._diary_item(row) for row in rows]
         for item, row in zip(items, rows):
@@ -798,6 +817,8 @@ class Database:
             item["chars"] = len(row["preview_body"])
             item["extracted_count"] = by_group.get(f"dia-{item['diary_date']}", 0)
             item["version"] = versions.get(item["id"], 0)
+            item["withdrawn"] = withdrawn_by_id.get(item["id"], False)
+            item["archived_at"] = archived_by_id.get(item["id"])
         return items
 
     def get_diary(self, diary_id: str) -> dict[str, Any] | None:
@@ -829,6 +850,26 @@ class Database:
             item["extracted_rows"] = extracted_rows
             # 同一读事务内读版本：与上面的正文行同属一个快照。
             item["version"] = current_entity_version(self, "diary", diary_id)
+            diary_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(diaries)")}
+            if "withdrawn" in diary_cols:
+                w_row = self._conn.execute(
+                    "SELECT withdrawn FROM diaries WHERE id=?", (diary_id,)
+                ).fetchone()
+                item["withdrawn"] = bool(w_row and w_row["withdrawn"])
+            else:
+                item["withdrawn"] = False
+            archived_at: str | None = None
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='diary_states'"
+            ).fetchone():
+                state_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(diary_states)")}
+                if "archived_at" in state_cols:
+                    st_row = self._conn.execute(
+                        "SELECT archived_at FROM diary_states WHERE diary_id=?", (diary_id,)
+                    ).fetchone()
+                    if st_row:
+                        archived_at = st_row["archived_at"]
+            item["archived_at"] = archived_at
         return item
 
     def get_diary_by_date(self, diary_date: str) -> dict[str, Any] | None:
@@ -2406,18 +2447,25 @@ class Database:
             )
 
     def get_diary_state(self, diary_id: str) -> dict[str, Any]:
-        """读取日记的轻量心情/精力状态（未设置时返回全 None）。"""
+        """读取日记的轻量心情/精力与归档状态（未设置时返回全 None）。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT diary_id, mood, energy, updated_at FROM diary_states WHERE diary_id=?",
+                "SELECT diary_id, mood, energy, archived_at, updated_at FROM diary_states WHERE diary_id=?",
                 (diary_id,),
             ).fetchone()
         if not row:
-            return {"diary_id": diary_id, "mood": None, "energy": None, "updated_at": None}
+            return {
+                "diary_id": diary_id,
+                "mood": None,
+                "energy": None,
+                "archived_at": None,
+                "updated_at": None,
+            }
         return {
             "diary_id": row["diary_id"],
             "mood": row["mood"],
             "energy": row["energy"],
+            "archived_at": row["archived_at"],
             "updated_at": row["updated_at"],
         }
 
@@ -2427,32 +2475,68 @@ class Database:
         *,
         mood: str | None = None,
         energy: str | None = None,
+        archived: bool | None = None,
+        update_mood: bool = True,
+        update_energy: bool = True,
+        update_archived: bool = False,
     ) -> dict[str, Any]:
-        """更新日记的轻量心情/精力状态；两项均为空时清理行。"""
-        clean_mood = mood.strip()[:40] if isinstance(mood, str) and mood.strip() else None
-        clean_energy = energy.strip()[:40] if isinstance(energy, str) and energy.strip() else None
+        """更新日记的轻量心情/精力/归档状态；三项均为空时清理行。"""
         updated_at = _now()
         with self.transaction():
             if not self.get_diary(diary_id):
                 raise SchemaError("日记不存在")
-            if clean_mood is None and clean_energy is None:
+            existing = self._conn.execute(
+                "SELECT mood, energy, archived_at FROM diary_states WHERE diary_id=?",
+                (diary_id,),
+            ).fetchone()
+            clean_mood = (
+                (mood.strip()[:40] if isinstance(mood, str) and mood.strip() else None)
+                if update_mood
+                else (existing["mood"] if existing else None)
+            )
+            clean_energy = (
+                (energy.strip()[:40] if isinstance(energy, str) and energy.strip() else None)
+                if update_energy
+                else (existing["energy"] if existing else None)
+            )
+            if update_archived:
+                if archived:
+                    next_archived_at = (
+                        existing["archived_at"]
+                        if existing and existing["archived_at"]
+                        else updated_at
+                    )
+                else:
+                    next_archived_at = None
+            else:
+                next_archived_at = existing["archived_at"] if existing else None
+
+            if clean_mood is None and clean_energy is None and next_archived_at is None:
                 self._conn.execute("DELETE FROM diary_states WHERE diary_id=?", (diary_id,))
-                return {"diary_id": diary_id, "mood": None, "energy": None, "updated_at": None}
+                return {
+                    "diary_id": diary_id,
+                    "mood": None,
+                    "energy": None,
+                    "archived_at": None,
+                    "updated_at": None,
+                }
             self._conn.execute(
                 """
-                INSERT INTO diary_states(diary_id, mood, energy, updated_at)
-                VALUES (?,?,?,?)
+                INSERT INTO diary_states(diary_id, mood, energy, archived_at, updated_at)
+                VALUES (?,?,?,?,?)
                 ON CONFLICT(diary_id) DO UPDATE SET
                     mood = excluded.mood,
                     energy = excluded.energy,
+                    archived_at = excluded.archived_at,
                     updated_at = excluded.updated_at
                 """,
-                (diary_id, clean_mood, clean_energy, updated_at),
+                (diary_id, clean_mood, clean_energy, next_archived_at, updated_at),
             )
         return {
             "diary_id": diary_id,
             "mood": clean_mood,
             "energy": clean_energy,
+            "archived_at": next_archived_at,
             "updated_at": updated_at,
         }
 
@@ -2524,7 +2608,30 @@ class Database:
             # 待删除的旧正文当成新详情再发布一次（T14 生产接线缺口）。
             self._conn.execute("DELETE FROM source_segments WHERE diary_id=?", (diary_id,))
             self._conn.execute("DELETE FROM diary_states WHERE diary_id=?", (diary_id,))
-            self._conn.execute("DELETE FROM thinking_routing_cases WHERE diary_id=?", (diary_id,))
+            thinking_keys = [diary_id]
+            diary_date_val = diary.get("diary_date")
+            if isinstance(diary_date_val, str) and diary_date_val:
+                date_graph_id = f"diary-{diary_date_val}"
+                if date_graph_id != diary_id:
+                    thinking_keys.append(date_graph_id)
+            placeholders = ",".join("?" for _ in thinking_keys)
+            key_params = tuple(thinking_keys)
+            self._conn.execute(
+                f"DELETE FROM thinking_routing_cases WHERE diary_id IN ({placeholders})",
+                key_params,
+            )
+            self._conn.execute(
+                f"UPDATE thought_checkpoints SET parent_ckpt_id = NULL WHERE diary_id IN ({placeholders})",
+                key_params,
+            )
+            self._conn.execute(
+                f"DELETE FROM thought_checkpoints WHERE diary_id IN ({placeholders})",
+                key_params,
+            )
+            self._conn.execute(
+                f"DELETE FROM thinking_node_references WHERE diary_id IN ({placeholders})",
+                key_params,
+            )
             if content_only:
                 self._conn.execute("UPDATE diaries SET content='', withdrawn=1 WHERE id=?", (diary_id,))
                 self._conn.execute("UPDATE diary_revisions SET raw_text='' WHERE diary_id=?", (diary_id,))

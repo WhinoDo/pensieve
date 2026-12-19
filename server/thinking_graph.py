@@ -1859,6 +1859,229 @@ class ThinkingCheckpointNotFound(LookupError):
     """目标检查点不存在。"""
 
 
+class ThinkingBoardError(ValueError):
+    """独立思维导图画布领域异常。"""
+
+
+class ThinkingBoardNotFound(LookupError):
+    """目标思维导图画布不存在。"""
+
+
+BOARD_TITLE_MAX = 120
+BOARD_BODY_MAX = 50_000
+DEFAULT_BOARD_TITLE = "未命名思维导图"
+
+
+def _normalize_board_title(raw: str | None) -> str:
+    clean = (raw or "").replace("\0", "").strip()
+    if not clean:
+        return DEFAULT_BOARD_TITLE
+    if len(clean) > BOARD_TITLE_MAX:
+        raise ThinkingBoardError(f"思维导图标题不能超过 {BOARD_TITLE_MAX} 字")
+    return clean
+
+
+def _normalize_board_body(raw: str | None) -> str:
+    body = (raw or "").replace("\0", "")
+    if len(body) > BOARD_BODY_MAX:
+        raise ThinkingBoardError(f"思维导图正文不能超过 {BOARD_BODY_MAX} 字")
+    return body
+
+
+def _normalize_optional_tag(raw: str | None, label: str) -> str | None:
+    if raw is None:
+        return None
+    clean = raw.replace("\0", "").strip()
+    if not clean:
+        return None
+    if len(clean) > 40:
+        raise ThinkingBoardError(f"{label}不能超过 40 字")
+    return clean
+
+
+def _board_preview(body: str) -> str:
+    compact = " ".join(body.split())
+    return compact[:80]
+
+
+def _count_board_active_nodes(conn: Any, board_id: str) -> int:
+    row = conn.execute(
+        """
+        SELECT graph_json FROM thought_checkpoints
+        WHERE diary_id = ? AND status = 'active'
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1
+        """,
+        (board_id,),
+    ).fetchone()
+    if row is None:
+        return 0
+    try:
+        graph = json.loads(row["graph_json"] or "{}")
+        nodes = graph.get("nodes") if isinstance(graph, dict) else None
+        return len(nodes) if isinstance(nodes, list) else 0
+    except Exception:
+        return 0
+
+
+def _row_to_board_detail(row: Any, node_count: int = 0) -> dict[str, Any]:
+    body = row["body"] or ""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    return {
+        "board_id": row["board_id"],
+        "title": row["title"] or DEFAULT_BOARD_TITLE,
+        "body": body,
+        "preview": _board_preview(body),
+        "mood": row["mood"],
+        "energy": row["energy"],
+        "node_count": node_count,
+        "archived_at": row["archived_at"] if "archived_at" in keys else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_thinking_boards(db: Any) -> list[dict[str, Any]]:
+    with db._lock:
+        rows = db._conn.execute(
+            """
+            SELECT board_id, title, body, mood, energy, archived_at, created_at, updated_at
+            FROM thinking_boards
+            ORDER BY updated_at DESC, rowid DESC
+            """
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            node_count = _count_board_active_nodes(db._conn, row["board_id"])
+            results.append(
+                {
+                    "board_id": row["board_id"],
+                    "title": row["title"] or DEFAULT_BOARD_TITLE,
+                    "preview": _board_preview(row["body"] or ""),
+                    "node_count": node_count,
+                    "archived_at": row["archived_at"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+            )
+    return results
+
+
+def create_thinking_board(
+    db: Any,
+    *,
+    title: str | None = None,
+    body: str | None = None,
+) -> dict[str, Any]:
+    clean_title = _normalize_board_title(title)
+    clean_body = _normalize_board_body(body)
+    board_id = f"board-{uuid.uuid4().hex[:12]}"
+    ts = now_iso()
+    with db.transaction():
+        db._conn.execute(
+            """
+            INSERT INTO thinking_boards(board_id, title, body, mood, energy, archived_at, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (board_id, clean_title, clean_body, None, None, None, ts, ts),
+        )
+    return get_thinking_board(db, board_id)
+
+
+def get_thinking_board(db: Any, board_id: str) -> dict[str, Any]:
+    clean_id = (board_id or "").strip()
+    if not clean_id:
+        raise ThinkingBoardNotFound("思维导图不存在")
+    with db._lock:
+        row = db._conn.execute(
+            """
+            SELECT board_id, title, body, mood, energy, archived_at, created_at, updated_at
+            FROM thinking_boards
+            WHERE board_id = ?
+            LIMIT 1
+            """,
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
+        node_count = _count_board_active_nodes(db._conn, clean_id)
+    return _row_to_board_detail(row, node_count=node_count)
+
+
+def update_thinking_board(
+    db: Any,
+    board_id: str,
+    *,
+    title: str | None = None,
+    body: str | None = None,
+    mood: str | None = None,
+    energy: str | None = None,
+    archived: bool | None = None,
+    update_mood: bool = False,
+    update_energy: bool = False,
+    update_archived: bool = False,
+) -> dict[str, Any]:
+    clean_id = (board_id or "").strip()
+    if not clean_id:
+        raise ThinkingBoardNotFound("思维导图不存在")
+    with db.transaction():
+        row = db._conn.execute(
+            """
+            SELECT board_id, title, body, mood, energy, archived_at, created_at, updated_at
+            FROM thinking_boards
+            WHERE board_id = ?
+            LIMIT 1
+            """,
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
+        next_title = _normalize_board_title(title) if title is not None else (row["title"] or DEFAULT_BOARD_TITLE)
+        next_body = _normalize_board_body(body) if body is not None else (row["body"] or "")
+        next_mood = _normalize_optional_tag(mood, "心情") if update_mood else row["mood"]
+        next_energy = _normalize_optional_tag(energy, "精力") if update_energy else row["energy"]
+        ts = now_iso()
+        if update_archived:
+            next_archived_at = (row["archived_at"] or ts) if archived else None
+        else:
+            next_archived_at = row["archived_at"]
+        content_touched = (
+            title is not None or body is not None or update_mood or update_energy
+        )
+        next_updated_at = ts if content_touched else row["updated_at"]
+        db._conn.execute(
+            """
+            UPDATE thinking_boards
+            SET title = ?, body = ?, mood = ?, energy = ?, archived_at = ?, updated_at = ?
+            WHERE board_id = ?
+            """,
+            (next_title, next_body, next_mood, next_energy, next_archived_at, next_updated_at, clean_id),
+        )
+    return get_thinking_board(db, clean_id)
+
+
+def delete_thinking_board(db: Any, board_id: str) -> bool:
+    clean_id = (board_id or "").strip()
+    if not clean_id:
+        raise ThinkingBoardNotFound("思维导图不存在")
+    with db.transaction():
+        exists = db._conn.execute(
+            "SELECT 1 FROM thinking_boards WHERE board_id = ? LIMIT 1",
+            (clean_id,),
+        ).fetchone()
+        if exists is None:
+            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
+        # 先断开 parent_ckpt_id 自引用再删除检查点，避免外键顺序冲突
+        db._conn.execute(
+            "UPDATE thought_checkpoints SET parent_ckpt_id = NULL WHERE diary_id = ?",
+            (clean_id,),
+        )
+        db._conn.execute("DELETE FROM thought_checkpoints WHERE diary_id = ?", (clean_id,))
+        db._conn.execute("DELETE FROM thinking_node_references WHERE diary_id = ?", (clean_id,))
+        db._conn.execute("DELETE FROM thinking_boards WHERE board_id = ?", (clean_id,))
+    return True
+
+
 def _row_to_checkpoint(row: Any) -> dict[str, Any]:
     keys = row.keys() if hasattr(row, "keys") else ()
     return {
@@ -2010,6 +2233,12 @@ def create_checkpoint(
                 created_at,
             ),
         )
+        clean_diary_id = diary_id.strip()
+        if clean_diary_id.startswith("board-"):
+            db._conn.execute(
+                "UPDATE thinking_boards SET updated_at = ? WHERE board_id = ?",
+                (created_at, clean_diary_id),
+            )
     created = get_checkpoint(db, ckpt_id)
     assert created is not None
     return created

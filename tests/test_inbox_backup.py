@@ -45,7 +45,7 @@ def sign(backup):
 
 
 def test_inbox_v9_roundtrip_preserves_original_bytes_metadata_and_undone_batches(tmp_path, inbox_backup):
-    assert inbox_backup["version"] == inbox_backup["schema_version"] == 14
+    assert inbox_backup["version"] == inbox_backup["schema_version"] == 16
     restored = Database(tmp_path / "restored.db")
     try:
         counts = restored.restore_backup(inbox_backup)
@@ -139,7 +139,7 @@ def test_v5_migration_and_restore_preserve_existing_rows_with_empty_inbox(tmp_pa
     upgraded = Database(path)
     restored = Database(tmp_path / "restored.db")
     try:
-        assert upgraded.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        assert upgraded.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
         counts = restored.restore_backup(old)
         for database in (upgraded, restored):
             after = database.full_backup()
@@ -176,7 +176,7 @@ def test_inbox_migration_rolls_back_ddl_on_failure_and_v5_cannot_write_v6(tmp_pa
         assert connection.execute("SELECT name FROM sqlite_master WHERE name IN ('import_batches','inbox_documents')").fetchall() == []
         assert connection.execute("SELECT content FROM diaries").fetchone()[0] == old["diaries"][0]["content"]
     upgraded = Database(path)
-    assert upgraded.migrations_applied == [17, 18, 19, 20, 21, 22]
+    assert upgraded.migrations_applied == [17, 18, 19, 20, 21, 22, 23, 24]
     upgraded.close()
     before = path.read_bytes()
     with monkeypatch.context() as patch:

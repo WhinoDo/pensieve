@@ -17,6 +17,10 @@ export type DiarySummary = {
   updated_at: string;
   /** 同步投影的日记版本：PUT/DELETE/purge 的 CAS 令牌。 */
   version: number;
+  /** 是否已撤回来源（保留原文但退出数据集与旁路召回）。 */
+  withdrawn?: boolean;
+  /** 工作区归档时间戳（null/undefined 表示活跃）。 */
+  archived_at?: string | null;
 };
 
 /** 该日记已拆出的场景摘要（详情接口返回；与标注页记录一一对应）。 */
@@ -51,7 +55,9 @@ function isDiarySummary(value: unknown): value is DiarySummary {
     typeof value.created_at === 'string' &&
     typeof value.updated_at === 'string' &&
     typeof value.version === 'number' &&
-    (value.last_extracted_at === null || typeof value.last_extracted_at === 'string')
+    (value.last_extracted_at === null || typeof value.last_extracted_at === 'string') &&
+    (value.withdrawn === undefined || typeof value.withdrawn === 'boolean') &&
+    (value.archived_at === undefined || value.archived_at === null || typeof value.archived_at === 'string')
   );
 }
 

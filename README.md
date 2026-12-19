@@ -33,7 +33,7 @@ flowchart LR
 
   subgraph Core["本地服务底座 (FastAPI + SQLite :8095)"]
     API["server/main.py + PensieveModule 插件<br/>thinking / routing_dataset / writing / diary / review / inbox / export / sync"]
-    DB[("本地 SQLite<br/>schema v22 · backup v14")]
+    DB[("本地 SQLite<br/>schema v24 · backup v16")]
     RAG["旁路离线检索 (0 显存)<br/>SQLite FTS/词法 + CPU ONNX bge-small-zh"]
     PI["Pi Agent 运行时<br/>agent-runtime (无外部工具执行权限)"]
     API --> DB

@@ -125,6 +125,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export type DiaryState = {
   mood: string | null;
   energy: string | null;
+  archived_at?: string | null;
   updated_at?: string | null;
 };
 
@@ -140,7 +141,7 @@ export function getTodayDiary(date?: string): Promise<{
 
 export function saveDiaryState(
   diaryId: string,
-  state: { mood: string | null; energy: string | null },
+  state: { mood?: string | null; energy?: string | null; archived?: boolean },
 ): Promise<DiaryState & { diary_id: string }> {
   return request(`/api/diaries/${encodeURIComponent(diaryId)}/state`, {
     method: 'PUT',
