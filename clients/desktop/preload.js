@@ -8,5 +8,6 @@ contextBridge.exposeInMainWorld('pensieveDesktop', {
   saveModelConfig: value => ipcRenderer.invoke('pensieve:save-model-config', value),
   testModelConfig: value => ipcRenderer.invoke('pensieve:test-model-config', value),
   clearModelConfig: () => ipcRenderer.invoke('pensieve:clear-model-config'),
+  closeModelSettings: () => ipcRenderer.invoke('pensieve:close-model-settings'),
   restart: () => ipcRenderer.invoke('pensieve:restart'),
 });
