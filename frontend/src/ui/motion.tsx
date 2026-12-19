@@ -1,6 +1,7 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
+import { useEscapeLayer } from './escapeLayer';
 
 export const EASE_OUT_EXPO = [0.22, 1, 0.36, 1] as const;
 
@@ -174,17 +175,11 @@ export function SideDrawer({
     }
   }, [open, pathname]);
 
+  useEscapeLayer(open, () => closeRef.current());
+
   useEffect(() => {
     if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       const prev = previousFocusRef.current;
       if (
         prev &&
@@ -281,7 +276,17 @@ export function ConfirmDialog({
     }
     openedPathRef.current = pathname;
     const previous = document.activeElement;
-    if (element && !element.open) element.showModal();
+    if (element && !element.open) {
+      element.showModal();
+      // React 的 autoFocus 在 <dialog> 尚未 open 时提交会被浏览器忽略，showModal() 默认会落到顶栏「关闭」按钮；
+      // 打开后显式聚焦主体操作区的首个安全按钮（或带 data-autofocus 的元素），让所有确认框的默认安全焦点真正生效。
+      const preferred =
+        element.querySelector<HTMLElement>('[data-autofocus], [autofocus]') ??
+        element.querySelector<HTMLElement>(
+          '.ps-modal-actions button:not(:disabled), .ps-modal-body button:not(:disabled)',
+        );
+      preferred?.focus();
+    }
     return () => {
       if (element?.open) element.close();
       if (

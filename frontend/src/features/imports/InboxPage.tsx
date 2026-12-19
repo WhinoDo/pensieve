@@ -477,7 +477,6 @@ export function InboxPage() {
             </div>
           ) : !loading && !listError && inventory.length === 0 ? (
             <div className="ps-empty">
-              <span className="ps-empty-orb" aria-hidden="true" />
               <h3>还没有收集原文</h3>
               <p>从右侧拖入一份笔记或文档开始。导入只保存原文，不会改写日记或自动批准个人数据。</p>
             </div>
@@ -581,11 +580,6 @@ export function InboxPage() {
                   exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
                   transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
                 >
-                  <p>
-                    {isLocalDesktop
-                      ? 'CSV、TSV、XLSX、DOCX、PDF 在本机提取文本，无需上传服务器。Markdown 和 TXT 直接读取。'
-                      : 'CSV、TSV、XLSX、DOCX、PDF 会上传到已连接的服务器提取文本。Markdown 和 TXT 直接读取。'}
-                  </p>
                   <p>
                     每个文件保存为一条原文（Excel 含全部工作表，PDF 标注页码）；不保存原文件与排版，不支持 OCR 及旧版 .xls / .doc。
                   </p>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import {
   extractReferenceBinaryFile,
   fetchKnowledgeDocuments,
@@ -44,15 +45,9 @@ export function AttachReferenceDialog({
     setError(null);
     setCreateSourceNode(true);
     setInboxQuery('');
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
+
+  useEscapeLayer(open, onClose);
 
   useEffect(() => {
     if (!open || tab !== 'inbox') return;
@@ -62,9 +57,9 @@ export function AttachReferenceDialog({
       .then((res) => {
         if (!controller.signal.aborted) {
           setInboxDocs(res.documents);
-          if (res.documents[0] && !selectedDocId) {
-            setSelectedDocId(res.documents[0].id);
-          }
+          // 仅在尚未选择时默认选中第一篇；不把选择项放进依赖，避免每点一项就重新请求、列表闪烁
+          const first = res.documents[0];
+          if (first) setSelectedDocId((prev) => prev || first.id);
         }
       })
       .catch((err: unknown) => {
@@ -76,7 +71,7 @@ export function AttachReferenceDialog({
         if (!controller.signal.aborted) setLoadingInbox(false);
       });
     return () => controller.abort();
-  }, [open, tab, selectedDocId]);
+  }, [open, tab]);
 
   if (!open) return null;
 

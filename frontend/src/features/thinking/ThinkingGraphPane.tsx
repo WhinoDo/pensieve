@@ -27,6 +27,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { hasActiveEscapeLayer } from '../../ui/escapeLayer';
 import {
   resolveWheelAddNodePresets,
   resolveWheelDivergePresets,
@@ -550,6 +551,53 @@ function FlowViewport({
       duration: reducedMotion ? 0 : 320,
     });
   }, [focusNodeRequest, fitView, reducedMotion]);
+
+  // 窗口或画布尺寸变化后（含悬浮写作舱随之改变安全区），若已有卡片被挤出未遮挡安全视口，
+  // 自动重新适配；卡片仍完整可见时不动镜头，尊重用户手动平移缩放。生成中交给局部聚焦逻辑。
+  const isGeneratingRef = useRef(isGenerating);
+  isGeneratingRef.current = isGenerating;
+  useEffect(() => {
+    const wrapEl = canvasWrapRef.current;
+    if (!wrapEl || typeof ResizeObserver === 'undefined') return;
+    let timer: number | null = null;
+    let lastWidth = wrapEl.clientWidth;
+    let lastHeight = wrapEl.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const width = wrapEl.clientWidth;
+      const height = wrapEl.clientHeight;
+      if (Math.abs(width - lastWidth) < 8 && Math.abs(height - lastHeight) < 8) return;
+      lastWidth = width;
+      lastHeight = height;
+      if (timer !== null) window.clearTimeout(timer);
+      // 等悬浮写作舱按新窗口尺寸回报安全区后再判断
+      timer = window.setTimeout(() => {
+        timer = null;
+        const nodes = flowNodesRef.current;
+        if (nodes.length === 0 || isGeneratingRef.current) return;
+        const visible = areNodesReadableInSafeViewport(
+          nodes.map((n) => n.id),
+          targetPositionsRef.current,
+          measuredSizesRef.current,
+          getViewport(),
+          { width: wrapEl.clientWidth, height: wrapEl.clientHeight },
+          safeInsetsRef.current,
+          0,
+        );
+        if (visible) return;
+        void fitView({
+          padding: toFlowPadding(safeInsetsRef.current),
+          maxZoom: 1.08,
+          minZoom: 0.28,
+          duration: reducedMotion ? 0 : 280,
+        });
+      }, 240);
+    });
+    observer.observe(wrapEl);
+    return () => {
+      observer.disconnect();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [canvasWrapRef, fitView, getViewport, reducedMotion]);
 
   const initialFitOptions = useMemo(
     () => ({
@@ -1080,6 +1128,17 @@ export function ThinkingGraphPane({
     return verified;
   }, [graph.nodes, rawText]);
 
+  const seededGhostNodeIds = useMemo<ReadonlySet<string>>(() => {
+    if (!rawText || graph.nodes.length === 0) return new Set();
+    const seeded = new Set<string>();
+    for (const node of graph.nodes) {
+      if (node.kind === 'ghost_question' && resolveGhostPromptInBody(rawText, node).seeded) {
+        seeded.add(node.id);
+      }
+    }
+    return seeded;
+  }, [graph.nodes, rawText]);
+
   const handleAttachNodeReference = useCallback(
     (node: ThinkingNode) => {
       onAttachReference?.(node);
@@ -1356,7 +1415,7 @@ export function ThinkingGraphPane({
       }
 
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        if (document.querySelector('.tg-ref-reader-drawer')) return;
+        if (hasActiveEscapeLayer() || document.querySelector('.tg-ref-reader-drawer')) return;
         if (focusedNodeId && onExitFocusNode) {
           event.preventDefault();
           onExitFocusNode();
@@ -1737,8 +1796,7 @@ export function ThinkingGraphPane({
         isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
         isPromotePreview: promotePreviewIds.has(node.id),
         isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
-        isGhostSeeded:
-          node.kind === 'ghost_question' && resolveGhostPromptInBody(rawText, node).seeded,
+        isGhostSeeded: seededGhostNodeIds.has(node.id),
         hasVerifiedEvidence: verifiedNodeIds.has(node.id),
         hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
         isCollapsed: effectiveCollapsed.has(node.id),
@@ -1799,7 +1857,7 @@ export function ThinkingGraphPane({
     deleteBranchPreviewIds,
     promotePreviewIds,
     weighedOptionNodeIds,
-    rawText,
+    seededGhostNodeIds,
     verifiedNodeIds,
     childrenCountByNode,
     effectiveCollapsed,

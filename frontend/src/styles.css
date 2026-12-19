@@ -260,6 +260,18 @@ button.primary:hover {
   top: calc(12px + env(safe-area-inset-top, 0px));
   z-index: 20;
 }
+/* 悬浮顶栏上方留白处的遮罩：长页面滚动时内容不再从顶栏上方与圆角外侧透出（写作页为全屏画布，不需要） */
+.app-layout:not(.app-layout--writing)::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 19;
+  height: calc(30px + env(safe-area-inset-top, 0px));
+  background: linear-gradient(to bottom, var(--bg) 0, var(--bg) calc(100% - 16px), transparent);
+  pointer-events: none;
+}
 .brand {
   display: flex;
   align-items: center;

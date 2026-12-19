@@ -588,7 +588,8 @@ export function NodeFocusBar({
               handleExit();
               return;
             }
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+            // 只接管 ⌘S；⌘⇧S 留给全局「打点」（保存检查点）
+            if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
               e.preventDefault();
               e.stopPropagation();
               void handleSaveCard();

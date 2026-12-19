@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import {
   RAG_RELATION_LABELS,
   RAG_RELATION_ORDER,
@@ -100,23 +101,20 @@ export function SidecarReferencePopover({
       setHoverOpen(false);
       setClickLockedOpen(false);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setHoverOpen(false);
-        setClickLockedOpen(false);
-      }
-    };
     window.addEventListener('resize', onResizeOrScroll);
     window.addEventListener('scroll', onResizeOrScroll, true);
     window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('resize', onResizeOrScroll);
       window.removeEventListener('scroll', onResizeOrScroll, true);
       window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown);
     };
   }, [open, updatePosition]);
+
+  useEscapeLayer(open, () => {
+    setHoverOpen(false);
+    setClickLockedOpen(false);
+  });
 
   useEffect(() => {
     return () => cancelPendingClose();

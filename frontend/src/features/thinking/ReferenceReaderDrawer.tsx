@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import { fetchReferenceDetail } from './api';
 import {
   codePointToUtf16Offset,
@@ -72,20 +73,7 @@ export function ReferenceReaderDrawer({
     return () => controller.abort();
   }, [docId]);
 
-  useEffect(() => {
-    if (!docId) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (document.querySelector('dialog[open], [role="dialog"]')) return;
-      if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [docId, onClose]);
+  useEscapeLayer(Boolean(docId), onClose);
 
   useEffect(() => {
     setActiveOutlineIdx(null);

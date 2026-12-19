@@ -4,7 +4,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import { isObject } from '../../types/guards';
 import { errorMessage } from '../../ui/errors';
-import { EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
+import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { PayloadEditor } from '../data/PayloadEditor';
 import { JudgmentReview } from '../dataset/JudgmentReview';
 import { JUDGMENT_PAGE_SIZE, listJudgments, type Judgment } from '../writing/api';
@@ -129,6 +129,16 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+/** 焦点停在可交互控件上时，Enter / 空格应触发该控件本身，不能被全局快捷键抢走。 */
+function isInteractiveElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest(
+      'button, a[href], summary, label, [role="button"], [role="tab"], [role="link"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="option"]',
+    ),
+  );
+}
+
 export function AnswerPage() {
   const reduced = useReducedMotion();
   const [activeTab, setActiveTab] = useState<ReviewTab>('pending');
@@ -146,6 +156,8 @@ export function AnswerPage() {
   const [sessionDone, setSessionDone] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
   const [exitDir, setExitDir] = useState<ExitDirection>('confirm');
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<SettledItem | null>(null);
 
   // 判断选择（支持跨分页全量待核对统计与筛选，保持单页 10 条分页浏览）
   const [judgmentRows, setJudgmentRows] = useState<JudgmentRow[]>([]);
@@ -166,13 +178,21 @@ export function AnswerPage() {
   const [editingSettledId, setEditingSettledId] = useState<string | null>(null);
   const [expandedSettledId, setExpandedSettledId] = useState<string | null>(null);
 
-  const loadPending = useCallback(async () => {
-    setState('loading');
+  /**
+   * 读取待确认队列。
+   * - 默认（首次进入 / 手动刷新）：显示加载态，并先触发一次出题。
+   * - silent（答题或批量处理后）：保留当前卡片与退场动画，不重复出题，避免每答一题整页闪烁。
+   */
+  const loadPending = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
+    if (!silent) setState('loading');
     try {
-      try {
-        await fetchJSON(ENDPOINTS.generate, { method: 'POST' });
-      } catch (cause) {
-        console.warn('题目生成失败（不阻塞加载）', cause);
+      if (!silent) {
+        try {
+          await fetchJSON(ENDPOINTS.generate, { method: 'POST' });
+        } catch (cause) {
+          console.warn('题目生成失败（不阻塞加载）', cause);
+        }
       }
       const [qData, cData] = await Promise.all([
         fetchJSON<{ question: Question | null; remaining: number }>(ENDPOINTS.nextQuestion),
@@ -274,7 +294,7 @@ export function AnswerPage() {
         const labels = { answer: '已回答并记录', skip: '已暂时跳过', dismiss: '已忽略该问题' };
         setSessionDone((n) => n + 1);
         setFeedback({ text: labels[action], tone: 'success' });
-        await loadPending();
+        await loadPending({ silent: true });
       } catch (cause) {
         setFeedback({ text: cause instanceof Error ? cause.message : '操作失败', tone: 'error' });
       } finally {
@@ -341,21 +361,51 @@ export function AnswerPage() {
         text: `已批量确认 ${result.approved} 条${result.errors ? `，另有 ${result.errors} 条需逐条更正` : ''}`,
         tone: result.errors ? 'info' : 'success',
       });
-      await Promise.all([loadPending(), loadSettled()]);
+      await Promise.all([loadPending({ silent: true }), loadSettled()]);
     } catch (cause) {
       setFeedback({ text: cause instanceof Error ? cause.message : '批量确认失败', tone: 'error' });
-      await loadPending();
+      await loadPending({ silent: true });
     } finally {
       setBusy(null);
     }
   }, [busy, candidates, loadPending, loadSettled]);
 
+  const confirmRevokeSettled = useCallback(async () => {
+    const item = revokeTarget;
+    if (!item || busy !== null) return;
+    setBusy(item.id);
+    try {
+      await fetchJSON(ENDPOINTS.revokeItem(item.id), {
+        method: 'POST',
+        body: JSON.stringify({ expected_item_version: item.item_version }),
+      });
+      setRevokeTarget(null);
+      setFeedback({ text: '已撤回该条目，它将退出后续导出', tone: 'info' });
+      await loadSettled();
+    } catch (cause) {
+      setRevokeTarget(null);
+      setFeedback({ text: errorMessage(cause), tone: 'error' });
+    } finally {
+      setBusy(null);
+    }
+  }, [revokeTarget, busy, loadSettled]);
+
   // 待确认聚焦流快捷键（不拦截输入框内打字）
   useEffect(() => {
-    if (activeTab !== 'pending' || state !== 'ready' || busy !== null || editingCandidateId !== null) return;
+    if (
+      activeTab !== 'pending' ||
+      state !== 'ready' ||
+      busy !== null ||
+      editingCandidateId !== null ||
+      batchConfirmOpen
+    ) {
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
       if (isEditableElement(event.target)) return;
+      // 焦点在按钮等控件上时，Enter / 空格交给控件自身（例如聚焦「不准确」按 Enter 必须是驳回而不是接受）
+      if ((event.key === 'Enter' || event.key === ' ') && isInteractiveElement(event.target)) return;
 
       if (question) {
         if (question.options && question.options.length > 0) {
@@ -395,7 +445,7 @@ export function AnswerPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, state, busy, editingCandidateId, question, activeCandidate, answerQuestion, reviewCandidate]);
+  }, [activeTab, state, busy, editingCandidateId, batchConfirmOpen, question, activeCandidate, answerQuestion, reviewCandidate]);
 
   const pendingTotal = remainingQuestions + candidates.length;
   const judgmentSourceRows = allJudgmentRows ?? judgmentRows;
@@ -540,7 +590,6 @@ export function AnswerPage() {
               </div>
             ) : !question && !activeCandidate ? (
               <div className="ps-empty">
-                <span className="ps-empty-orb" aria-hidden="true" />
                 <h3>待确认队列已清空</h3>
                 <p>在思考写作中点击「完成记录」后，整理出的问题与提取信息会汇聚到这里供你快速确认。</p>
                 <div className="ps-focus-primary-actions">
@@ -576,7 +625,7 @@ export function AnswerPage() {
                         type="button"
                         className="ps-btn ps-btn--soft ps-btn--sm"
                         disabled={busy !== null}
-                        onClick={() => void batchApprove()}
+                        onClick={() => setBatchConfirmOpen(true)}
                       >
                         全部准确
                       </button>
@@ -629,9 +678,14 @@ export function AnswerPage() {
                                 type="button"
                                 className="ps-btn"
                                 disabled={busy !== null}
+                                aria-keyshortcuts={idx < 9 ? String(idx + 1) : undefined}
                                 onClick={() => void answerQuestion('answer', opt)}
                               >
-                                {idx < 9 ? <span className="ps-kbd" aria-hidden="true">{idx + 1}</span> : null}
+                                {idx < 9 ? (
+                                  <span className="ps-kbd" aria-hidden="true">
+                                    {idx + 1}
+                                  </span>
+                                ) : null}
                                 <span>{opt}</span>
                               </button>
                             ))}
@@ -642,10 +696,13 @@ export function AnswerPage() {
                               type="button"
                               className="ps-btn ps-btn--primary"
                               disabled={busy !== null}
+                              aria-keyshortcuts="Enter"
                               onClick={() => void answerQuestion('answer', '是')}
                             >
                               <span>确认</span>
-                              <span className="ps-kbd" aria-hidden="true">↵</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                ↵
+                              </span>
                             </button>
                             <button
                               type="button"
@@ -667,10 +724,13 @@ export function AnswerPage() {
                               type="button"
                               className="ps-btn ps-btn--ghost ps-btn--sm"
                               disabled={busy !== null}
+                              aria-keyshortcuts="S"
                               onClick={() => void answerQuestion('skip')}
                             >
                               <span>暂时跳过</span>
-                              <span className="ps-kbd" aria-hidden="true">S</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                S
+                              </span>
                             </button>
                             <button
                               type="button"
@@ -753,15 +813,19 @@ export function AnswerPage() {
                               type="button"
                               className="ps-btn ps-btn--primary"
                               disabled={busy !== null}
+                              aria-keyshortcuts="Enter"
                               onClick={() => void reviewCandidate(activeCandidate.id, 'approve')}
                             >
                               <span>确认</span>
-                              <span className="ps-kbd" aria-hidden="true">↵</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                ↵
+                              </span>
                             </button>
                             <button
                               type="button"
                               className="ps-btn"
                               disabled={busy !== null}
+                              aria-keyshortcuts="E"
                               onClick={() =>
                                 setEditingCandidateId((prev) =>
                                   prev === activeCandidate.id ? null : activeCandidate.id,
@@ -769,7 +833,9 @@ export function AnswerPage() {
                               }
                             >
                               <span>{editingCandidateId === activeCandidate.id ? '收起更正' : '更正后确认'}</span>
-                              <span className="ps-kbd" aria-hidden="true">E</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                E
+                              </span>
                             </button>
                           </div>
                           <div className="ps-focus-secondary-actions">
@@ -777,19 +843,25 @@ export function AnswerPage() {
                               type="button"
                               className="ps-btn ps-btn--ghost ps-btn--sm"
                               disabled={busy !== null}
+                              aria-keyshortcuts="X"
                               onClick={() => void reviewCandidate(activeCandidate.id, 'reject')}
                             >
                               <span>不准确</span>
-                              <span className="ps-kbd" aria-hidden="true">X</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                X
+                              </span>
                             </button>
                             <button
                               type="button"
                               className="ps-btn ps-btn--ghost ps-btn--sm"
                               disabled={busy !== null}
+                              aria-keyshortcuts="S"
                               onClick={() => void reviewCandidate(activeCandidate.id, 'skip')}
                             >
                               <span>跳过</span>
-                              <span className="ps-kbd" aria-hidden="true">S</span>
+                              <span className="ps-kbd" aria-hidden="true">
+                                S
+                              </span>
                             </button>
                           </div>
                         </div>
@@ -901,7 +973,6 @@ export function AnswerPage() {
               </div>
             ) : visibleJudgments.length === 0 ? (
               <div className="ps-empty">
-                <span className="ps-empty-orb" aria-hidden="true" />
                 <h3>暂无匹配的判断案例</h3>
                 <p>在写作页点击右下角「整理判断」生成候选案例后，可在此集中完成认可选择与训练用途授权。</p>
                 <Link to="/write" className="ps-btn ps-btn--primary">
@@ -1065,8 +1136,7 @@ export function AnswerPage() {
               </div>
             ) : visibleSettled.length === 0 ? (
               <div className="ps-empty">
-                <span className="ps-empty-orb" aria-hidden="true" />
-                <h3>{settledItems.length === 0 ? '还没有已沉淀条目' : '没有匹配的记录'}</h3>
+                <h3>{settledItems.length === 0 ? '还没有已沉淀条目' : '没有匹配的条目'}</h3>
                 <p>
                   {settledItems.length === 0
                     ? '在「待确认」中核对通过的内容会进入这里，并作为后续导出的个人数据集来源。'
@@ -1135,21 +1205,7 @@ export function AnswerPage() {
                               type="button"
                               className="ps-btn ps-btn--danger ps-btn--sm"
                               disabled={busy !== null}
-                              onClick={() => {
-                                setBusy(item.id);
-                                void fetchJSON(ENDPOINTS.revokeItem(item.id), {
-                                  method: 'POST',
-                                  body: JSON.stringify({ expected_item_version: item.item_version }),
-                                })
-                                  .then(() => {
-                                    setFeedback({ text: '已撤回该条目', tone: 'info' });
-                                    return loadSettled();
-                                  })
-                                  .catch((cause) =>
-                                    setFeedback({ text: errorMessage(cause), tone: 'error' }),
-                                  )
-                                  .finally(() => setBusy(null));
-                              }}
+                              onClick={() => setRevokeTarget(item)}
                             >
                               撤回
                             </button>
@@ -1214,6 +1270,72 @@ export function AnswerPage() {
           </motion.section>
         )}
       </AnimatePresence>
+
+      <ConfirmDialog
+        open={batchConfirmOpen}
+        title={`全部确认 ${candidates.length} 条候选？`}
+        onClose={() => setBatchConfirmOpen(false)}
+      >
+        <p>
+          这 {candidates.length} 条候选会一次性进入个人数据集，包括还没逐条看过的。之后只能在「已沉淀」里逐条更正或撤回。
+        </p>
+        {candidates.length > 0 ? (
+          <ul className="ps-stack" style={{ margin: 0, paddingLeft: 18, fontSize: 12.5 }}>
+            {candidates.slice(0, 5).map((c) => (
+              <li key={c.id}>{c.display_text ?? JSON.stringify(c.payload)}</li>
+            ))}
+            {candidates.length > 5 ? <li className="muted">……另有 {candidates.length - 5} 条</li> : null}
+          </ul>
+        ) : null}
+        <div className="ps-modal-actions">
+          <button type="button" className="ps-btn ps-btn--sm" autoFocus onClick={() => setBatchConfirmOpen(false)}>
+            逐条核对
+          </button>
+          <button
+            type="button"
+            className="ps-btn ps-btn--primary ps-btn--sm"
+            disabled={busy !== null}
+            onClick={() => {
+              setBatchConfirmOpen(false);
+              void batchApprove();
+            }}
+          >
+            全部确认
+          </button>
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        title="撤回这条数据条目？"
+        onClose={() => {
+          if (busy === null) setRevokeTarget(null);
+        }}
+      >
+        <p>
+          撤回后，这条条目会失效并退出后续导出。它只作用于这一条，不会影响来源日记和其他条目。
+        </p>
+        {revokeTarget ? <blockquote className="ps-quote">{revokeTarget.display_text}</blockquote> : null}
+        <div className="ps-modal-actions">
+          <button
+            type="button"
+            className="ps-btn ps-btn--sm"
+            autoFocus
+            disabled={busy !== null}
+            onClick={() => setRevokeTarget(null)}
+          >
+            保留
+          </button>
+          <button
+            type="button"
+            className="ps-btn ps-btn--danger ps-btn--sm"
+            disabled={busy !== null}
+            onClick={() => void confirmRevokeSettled()}
+          >
+            {busy !== null ? '正在撤回…' : '确认撤回'}
+          </button>
+        </div>
+      </ConfirmDialog>
     </div>
   );
 }

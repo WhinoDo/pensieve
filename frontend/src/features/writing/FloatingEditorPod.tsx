@@ -1366,7 +1366,7 @@ export function FloatingEditorPod({
                   aria-label={tall ? '恢复标准高度' : '拉高写作区'}
                   onClick={toggleTall}
                 >
-                  {tall ? '标准' : '扩写'}
+                  {tall ? '标准' : '加高'}
                 </button>
               ) : null}
               <button

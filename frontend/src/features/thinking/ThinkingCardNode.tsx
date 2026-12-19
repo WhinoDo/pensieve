@@ -295,13 +295,38 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   }, [node.id, onRegisterCardDom]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if ((event.key === 'Enter' || event.key === ' ') && event.target === cardRef.current) {
+    // 轮盘打开时按键全部交给轮盘，卡片自身不再响应，避免一次按键触发两个动作
+    if (isWheelTarget || event.nativeEvent.isComposing) return;
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.target === cardRef.current
+    ) {
       if (isGhost || (!isSelected && !isCandidate)) {
         event.preventDefault();
         event.stopPropagation();
         handleCardActivate();
         return;
       }
+    }
+    if (
+      !isSelected &&
+      (event.key === 'Delete' || event.key === 'Backspace') &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.target === cardRef.current &&
+      (isCandidate ? Boolean(onDismissCandidate) : Boolean(onDeleteNode))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (isCandidate) onDismissCandidate?.(node.id);
+      else onDeleteNode?.(node.id);
+      return;
     }
     if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && canSummonWheel) {
       event.preventDefault();

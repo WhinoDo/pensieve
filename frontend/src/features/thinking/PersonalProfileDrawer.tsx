@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import {
   fetchKnowledgeDocuments,
   fetchPersonalProfile,
@@ -104,17 +105,7 @@ export function PersonalProfileDrawer({
     return () => controller.abort();
   }, [open, loadAll]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  useEscapeLayer(open, onClose);
 
   const handleAddTerm = () => {
     setGlossary((prev) => [...prev, { term: '', definition: '' }]);

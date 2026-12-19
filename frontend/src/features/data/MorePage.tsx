@@ -598,7 +598,6 @@ export function MorePage({
                 </p>
               ) : (
                 <div className="ps-empty">
-                  <span className="ps-empty-orb" aria-hidden="true" />
                   <h3>
                     {diaries.length === 0
                       ? '还没有历史日记'

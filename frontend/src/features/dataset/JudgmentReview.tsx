@@ -32,13 +32,17 @@ export function JudgmentReview({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<CasePreview | null>(null);
+  /** 危险动作的就地二次确认：撤回本人确认，或驳回为无效判断。 */
+  const [confirming, setConfirming] = useState<'revoke' | 'reject' | null>(null);
 
   // item 变化（切换案例或服务端返回新版本）时重新同步本地状态，避免沿用上一个案例的旧值。
+  // 已保存过的选择回填到单选框，用户能直接看到当前选的是哪一项。
   useEffect(() => {
-    setOption('');
+    setOption(item.label?.option_id ?? '');
     setChecked(false);
     setTraining(item.usage.training);
     setPreview(null);
+    setConfirming(null);
   }, [item]);
 
   async function run(action: () => Promise<void>) {
@@ -98,7 +102,7 @@ export function JudgmentReview({
             return (
               <label
                 key={o.option_id}
-                className={`judgment-choice ps-choice-row${selected ? ' is-selected' : ''}`}
+                className={`ps-choice-row judgment-choice${selected ? ' is-selected' : ''}`}
               >
                 <input
                   type="radio"
@@ -115,7 +119,7 @@ export function JudgmentReview({
           <button
             type="button"
             className="ps-btn ps-btn--primary ps-btn--sm"
-            disabled={!option}
+            disabled={!option || option === item.label?.option_id}
             onClick={() => void run(async () => onChange(await answerJudgment(item, 'select', option)))}
           >
             保存选择
@@ -188,8 +192,8 @@ export function JudgmentReview({
           <button
             type="button"
             className="ps-btn ps-btn--danger ps-btn--sm"
-            disabled={busy}
-            onClick={() => void run(async () => onChange(await reviewJudgment(item, 'revoke')))}
+            disabled={busy || confirming !== null}
+            onClick={() => setConfirming('revoke')}
           >
             撤回确认
           </button>
@@ -198,13 +202,48 @@ export function JudgmentReview({
           <button
             type="button"
             className="ps-btn ps-btn--ghost ps-btn--sm"
-            disabled={busy}
-            onClick={() => void run(async () => onChange(await reviewJudgment(item, 'reject')))}
+            disabled={busy || confirming !== null}
+            onClick={() => setConfirming('reject')}
           >
             这不是有效判断
           </button>
         ) : null}
       </div>
+
+      {confirming ? (
+        <div className="ps-banner ps-banner--warn" role="group" aria-label="二次确认">
+          <span>
+            {confirming === 'revoke'
+              ? '撤回后，这条判断不再算本人确认，已生成的导出会失效。'
+              : '标记为无效后，这条案例不再进入核对和训练。'}
+          </span>
+          <span className="ps-focus-secondary-actions">
+            <button
+              type="button"
+              className="ps-btn ps-btn--sm"
+              autoFocus
+              disabled={busy}
+              onClick={() => setConfirming(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="ps-btn ps-btn--danger ps-btn--sm"
+              disabled={busy}
+              onClick={() => {
+                const action = confirming;
+                void run(async () => {
+                  onChange(await reviewJudgment(item, action));
+                  setConfirming(null);
+                });
+              }}
+            >
+              {confirming === 'revoke' ? '确认撤回' : '确认标记无效'}
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       {preview ? (
         <div className="ps-card-muted ps-stack">

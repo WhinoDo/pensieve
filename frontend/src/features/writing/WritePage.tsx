@@ -1,10 +1,11 @@
 import './writing-scene.css';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
+import { DeletionUndoToast } from '../thinking/DeletionUndoToast';
 import {
   formatNodeForBodyInsertion,
   type CandidateActionIntent,
@@ -141,7 +142,11 @@ type WritePageProps = {
   onDiaryReady?: () => void;
 };
 
-export function WritePage({
+/** 自动保存触发的外壳刷新（最近记录、徽章）最小间隔。 */
+const AUTOSAVE_SHELL_NOTIFY_INTERVAL_MS = 20_000;
+
+// memo：App 层的日记刷新计数等无关状态变化时，不重渲染整棵写作与图谱子树（props 均为稳定引用）。
+export const WritePage = memo(function WritePage({
   focusMode = false,
   editorExpanded = true,
   onToggleEditor,
@@ -189,7 +194,7 @@ export function WritePage({
       onDiaryReady={onDiaryReady}
     />
   );
-}
+});
 
 function Editor({
   date,
@@ -210,6 +215,37 @@ function Editor({
   const isBoardMode = Boolean(boardId);
   const cacheKey = boardId ? writingBoardDraftKey(boardId) : writingDraftKey(date);
 
+  // 自动保存成功后通知外壳刷新最近记录：节流到每 20 秒最多一次（首次立即、其余尾随补发），
+  // 避免连续写作时每次停顿都触发整树重渲染与侧栏 4 个接口重拉；卸载时若有待发通知立即补发。
+  const onDiaryReadyRef = useRef(onDiaryReady);
+  onDiaryReadyRef.current = onDiaryReady;
+  const lastDiaryNotifyAtRef = useRef(0);
+  const trailingDiaryNotifyRef = useRef<number | null>(null);
+  const notifyDiaryChangedSoon = useCallback(() => {
+    if (!onDiaryReadyRef.current) return;
+    const elapsed = Date.now() - lastDiaryNotifyAtRef.current;
+    if (elapsed >= AUTOSAVE_SHELL_NOTIFY_INTERVAL_MS) {
+      lastDiaryNotifyAtRef.current = Date.now();
+      onDiaryReadyRef.current();
+      return;
+    }
+    if (trailingDiaryNotifyRef.current !== null) return;
+    trailingDiaryNotifyRef.current = window.setTimeout(() => {
+      trailingDiaryNotifyRef.current = null;
+      lastDiaryNotifyAtRef.current = Date.now();
+      onDiaryReadyRef.current?.();
+    }, AUTOSAVE_SHELL_NOTIFY_INTERVAL_MS - elapsed);
+  }, []);
+  useEffect(
+    () => () => {
+      if (trailingDiaryNotifyRef.current !== null) {
+        window.clearTimeout(trailingDiaryNotifyRef.current);
+        trailingDiaryNotifyRef.current = null;
+        onDiaryReadyRef.current?.();
+      }
+    },
+    [],
+  );
   const cached = useMemo(() => readLocal(cacheKey), [cacheKey]);
   const initial = cached?.body ?? '';
   const [text, setText] = useState(initial);
@@ -1241,7 +1277,7 @@ function Editor({
               const clean = current.current.body === saved.body && (current.current.title ?? '') === saved.title;
               setSaveState(clean ? 'saved' : 'dirty');
             }
-            onDiaryReady?.();
+            notifyDiaryChangedSoon();
           } catch {
             setSaveState(!isLocalDesktop && !isApiAvailable() ? 'offline' : 'error');
             return;
@@ -1279,7 +1315,7 @@ function Editor({
               })
               .catch(() => {});
           }
-          onDiaryReady?.();
+          notifyDiaryChangedSoon();
         } catch (error) {
           const err = error as ConflictError;
           if (err.status === 409) {
@@ -1806,6 +1842,16 @@ function Editor({
         contextKbCount={profileSummary.contextKbCount}
         fitViewNonce={thinking.fitViewNonce + dockFitNonce}
         windowActive={windowActive}
+        reducedMotion={reducedMotion}
+      />
+
+      <DeletionUndoToast
+        undo={thinking.deletionUndo}
+        onUndo={(token) => {
+          markEdited();
+          void thinking.undoDelete(token);
+        }}
+        onDismiss={thinking.dismissDeletionUndo}
         reducedMotion={reducedMotion}
       />
 

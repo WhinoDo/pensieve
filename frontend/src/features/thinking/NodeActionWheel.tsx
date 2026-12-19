@@ -10,10 +10,12 @@ import {
 } from 'react';
 import { CARD_META, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
 import {
+  ARROW_KEY_ANGLE_DEG,
   clampWheelAnchor,
   computeSubSliceAngles,
   computeTwoTierWheelHit,
   computeWheelSector,
+  pickSectorByArrow,
   rimArcPath,
   roundedWedgePath,
   WHEEL_DEADZONE_R,
@@ -826,6 +828,14 @@ export function NodeActionWheel({
     const handleKeyDown = (e: KeyboardEvent) => {
       const rt = runtimeRef.current;
       if (!rt.open) return;
+      // 轮盘是最上层浮层：在 window 捕获阶段拦截并停止传播，
+      // 防止同一次按键穿透到仍持有焦点的卡片（Enter 打开编辑、Delete 直接删卡）或其他层的 Esc。
+      if (e.isComposing) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -844,27 +854,26 @@ export function NodeActionWheel({
         if (subs && subs.length > 0) {
           if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
             e.preventDefault();
+            e.stopPropagation();
             syncSelection(rt.activeIndex, (rt.activeSubIndex + 1) % subs.length, true);
             return;
           }
           if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
             e.preventDefault();
+            e.stopPropagation();
             syncSelection(rt.activeIndex, (rt.activeSubIndex - 1 + subs.length) % subs.length, true);
             return;
           }
         }
       }
 
-      const keyMap: Record<string, number> = {
-        ArrowUp: 0,
-        ArrowRight: 1,
-        ArrowDown: 2,
-        ArrowLeft: 3,
-      };
-      if (Object.prototype.hasOwnProperty.call(keyMap, e.key)) {
-        const mapped = keyMap[e.key];
-        if (typeof mapped === 'number' && mapped < acts.length) {
-          e.preventDefault();
+      const arrowAngle = ARROW_KEY_ANGLE_DEG[e.key];
+      if (typeof arrowAngle === 'number') {
+        e.preventDefault();
+        e.stopPropagation();
+        // 按扇区实际角度匹配方向，而不是按数组下标；同向再按在该方向的候选间轮换
+        const mapped = pickSectorByArrow(acts, arrowAngle, rt.activeIndex);
+        if (mapped >= 0) {
           rt.mode = 'sticky';
           rt.sticky = true;
           setIsStickyUI(true);
@@ -874,6 +883,7 @@ export function NodeActionWheel({
       }
       if ((e.key === 'Enter' || e.key === ' ') && rt.activeIndex >= 0) {
         e.preventDefault();
+        e.stopPropagation();
         const cur = acts[rt.activeIndex];
         if (
           rt.activeSubIndex < 0 &&
@@ -888,6 +898,12 @@ export function NodeActionWheel({
           return;
         }
         commitSector(rt.activeIndex, rt.activeSubIndex);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        // 尚未选中扇区时吞掉确认键，避免穿透到卡片触发编辑
+        e.preventDefault();
+        e.stopPropagation();
       }
     };
 
@@ -896,7 +912,7 @@ export function NodeActionWheel({
     window.addEventListener('pointerdown', handlePointerDownCapture, true);
     window.addEventListener('pointerup', handlePointerUpCapture, true);
     window.addEventListener('click', handleClickCapture, true);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove, true);
@@ -904,7 +920,7 @@ export function NodeActionWheel({
       window.removeEventListener('pointerdown', handlePointerDownCapture, true);
       window.removeEventListener('pointerup', handlePointerUpCapture, true);
       window.removeEventListener('click', handleClickCapture, true);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [containerRef, closeWheel, commitSector, syncSelection]);
 

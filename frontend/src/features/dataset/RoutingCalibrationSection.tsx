@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   batchReviewRoutingCases,
   patchRoutingCase,
@@ -657,18 +657,17 @@ export function RoutingCalibrationSection({
     [cases],
   );
 
-  // 新待审标准样本到达时默认勾选（严禁包含删废卡），已离队的自动清理
+  // 新到达的待审标准样本默认勾选（严禁包含删废卡）；已见过的样本保留用户的勾选状态，已离队的自动清理。
+  // 以「是否见过」区分新样本，避免用户主动清空选择后，刷新列表又被整批重新勾上。
+  const seenEligibleIdsRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    const eligibleSet = new Set(batchEligibleCases.map((c) => c.case_id));
+    const eligibleIds = batchEligibleCases.map((c) => c.case_id);
+    const seen = seenEligibleIdsRef.current;
+    seenEligibleIdsRef.current = new Set(eligibleIds);
     setSelectedIds((prev) => {
       const next = new Set<string>();
-      for (const cid of eligibleSet) {
-        if (prev.size === 0 || prev.has(cid)) {
-          next.add(cid);
-        }
-      }
-      if (next.size === 0 && eligibleSet.size > 0 && prev.size === 0) {
-        return eligibleSet;
+      for (const cid of eligibleIds) {
+        if (!seen.has(cid) || prev.has(cid)) next.add(cid);
       }
       return next;
     });

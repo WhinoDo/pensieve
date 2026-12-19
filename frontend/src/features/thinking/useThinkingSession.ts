@@ -20,6 +20,7 @@ import {
   computeThinkingDebounceMs,
   shouldDeferCloudIncrementalSync,
 } from './debounce';
+import { applyGraphDeletionUndo, diffGraphDeletion, type GraphDeletionPatch } from './deleteUndo';
 import {
   capturePrunedTombstones,
   detectTextDeletion,
@@ -202,6 +203,15 @@ export function useThinkingSession({
   const generatorModelRef = useRef<string | null>(null);
   const pendingPrunesRef = useRef<PendingNoisePrune[]>([]);
   const recentCapturedPrunesRef = useRef<RecentCapturedPrune[]>([]);
+  /** 最近一次删卡的反向差异：供「撤销删除」使用，只保留最新一次。 */
+  const lastDeletionRef = useRef<{
+    token: number;
+    patch: GraphDeletionPatch;
+    pins: PinnedPositionMap;
+    saved: Promise<void> | null;
+  } | null>(null);
+  const deletionTokenRef = useRef(0);
+  const [deletionUndo, setDeletionUndo] = useState<{ token: number; label: string; count: number } | null>(null);
   const tombstonesRef = useRef<PrunedNodeTombstone[]>([]);
 
   textRef.current = text;
@@ -320,6 +330,8 @@ export function useThinkingSession({
     clearPendingPrunes();
     recentCapturedPrunesRef.current = [];
     tombstonesRef.current = [];
+    lastDeletionRef.current = null;
+    setDeletionUndo(null);
     lastGatePredictionRef.current = null;
     nodeGatePredictionRef.current.clear();
     generatorModelRef.current = null;
@@ -1141,6 +1153,9 @@ export function useThinkingSession({
         });
         const target = res.active_checkpoint;
         tombstonesRef.current = [];
+        // 回退整图替换后，旧的删卡差异已失去参照，撤销入口作废
+        lastDeletionRef.current = null;
+        setDeletionUndo(null);
         setCheckpoints(res.checkpoints);
         setActiveCkptId(target.ckpt_id);
         graphRef.current = target.graph;
@@ -1658,6 +1673,18 @@ export function useThinkingSession({
       });
       const aliveIds = new Set(nextGraph.nodes.map((n) => n.id));
 
+      // 记录反向差异与被删卡片的固定坐标，所有删除入口（× / 删除键 / 轮盘）统一可撤销
+      const deletionPatch = diffGraphDeletion(graphRef.current, nextGraph);
+      const removedPins: PinnedPositionMap = {};
+      for (const [id, pos] of Object.entries(pinnedRef.current)) {
+        if (!aliveIds.has(id)) removedPins[id] = pos;
+      }
+      deletionTokenRef.current += 1;
+      const deletionToken = deletionTokenRef.current;
+      const deletionEntry = { token: deletionToken, patch: deletionPatch, pins: removedPins, saved: null as Promise<void> | null };
+      lastDeletionRef.current = deletionEntry;
+      setDeletionUndo({ token: deletionToken, label: targetNode.label, count: deletionPatch.removedNodes.length });
+
       graphRef.current = nextGraph;
       setGraph(nextGraph);
 
@@ -1772,13 +1799,71 @@ export function useThinkingSession({
       }
 
       if (isApiAvailable() && diaryId) {
+        const savePromise = (async () => {
+          try {
+            const wire = serializeGraphForWire(nextGraph, pinnedRef.current);
+            const created = await saveManualCheckpoint({
+              diary_id: diaryId,
+              parent_ckpt_id: activeCkptRef.current,
+              diary_body_snapshot: textRef.current,
+              graph: wire,
+              metrics: {
+                gate_ms: telemetry.gateMs ?? undefined,
+                effort: telemetry.effort,
+                thinking_move: telemetry.thinkingMove,
+                entry_mode: telemetry.entryMode,
+                tok_per_sec: telemetry.tokPerSec ?? undefined,
+                cache_hit: Boolean(activeCkptRef.current),
+                ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+              },
+            });
+            setActiveCkptId(created.ckpt_id);
+            setCheckpoints((prev) => {
+              const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+              return [...filtered, created];
+            });
+          } catch {
+            // 离线或异步打点失败不阻塞本地画布即时删卡
+          }
+        })();
+        deletionEntry.saved = savePromise;
+        await savePromise;
+      }
+    },
+    [diaryId, telemetry, bumpRoutingCasesVersion],
+  );
+
+  /** 撤销最近一次删卡：反向套用删除差异、恢复固定坐标、抵消待确认的废卡样本，并打一个新检查点。 */
+  const undoDelete = useCallback(
+    async (token: number): Promise<boolean> => {
+      const entry = lastDeletionRef.current;
+      if (!entry || entry.token !== token) return false;
+      lastDeletionRef.current = null;
+      setDeletionUndo(null);
+
+      const restored = applyGraphDeletionUndo(graphRef.current, entry.patch);
+      graphRef.current = restored;
+      setGraph(restored);
+      if (Object.keys(entry.pins).length > 0) {
+        const nextPins = { ...pinnedRef.current, ...entry.pins };
+        pinnedRef.current = nextPins;
+        setPinnedPositions(nextPins);
+      }
+      for (const { node } of entry.patch.removedNodes) {
+        retractMatchingNoisePrunes('manual_create', { nodeId: node.id });
+      }
+      lastStreamedBodyRef.current = textRef.current;
+      lastSyncedBodyRef.current = textRef.current;
+
+      if (isApiAvailable() && diaryId) {
+        // 等删除时的检查点先落盘，再以它为父节点打点，避免出现意外分叉
+        if (entry.saved) await entry.saved;
         try {
-          const wire = serializeGraphForWire(nextGraph, pinnedRef.current);
           const created = await saveManualCheckpoint({
             diary_id: diaryId,
             parent_ckpt_id: activeCkptRef.current,
             diary_body_snapshot: textRef.current,
-            graph: wire,
+            graph: serializeGraphForWire(graphRef.current, pinnedRef.current),
             metrics: {
               gate_ms: telemetry.gateMs ?? undefined,
               effort: telemetry.effort,
@@ -1795,12 +1880,18 @@ export function useThinkingSession({
             return [...filtered, created];
           });
         } catch {
-          // 离线或异步打点失败不阻塞本地画布即时删卡
+          // 离线时只恢复本地画布，下一次打点会带上恢复后的图谱
         }
       }
+      return true;
     },
-    [diaryId, telemetry, bumpRoutingCasesVersion],
+    [diaryId, telemetry, retractMatchingNoisePrunes],
   );
+
+  const dismissDeletionUndo = useCallback((token: number) => {
+    if (lastDeletionRef.current?.token === token) lastDeletionRef.current = null;
+    setDeletionUndo((prev) => (prev?.token === token ? null : prev));
+  }, []);
 
   const attachReference = useCallback(
     async (
@@ -2259,6 +2350,9 @@ export function useThinkingSession({
     adoptCandidateNodes,
     dismissCandidateNode,
     deleteNode,
+    undoDelete,
+    dismissDeletionUndo,
+    deletionUndo,
     attachReference,
     addManualChildNode,
     updateNode,

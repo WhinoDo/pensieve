@@ -15,6 +15,7 @@ import {
 import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
 import { CARD_META, EFFORT_LABELS, type CheckpointRecord } from './types';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
 
 type ArchiveDrawerView = 'list' | 'graph';
@@ -303,39 +304,30 @@ export function CheckpointTimeline({
     }
   }, [archivedGroups.length, archiveDrawerOpen]);
 
-  // 按 Escape 快捷取消拖动预演、退出回退确认态或收起抽屉
-  useEffect(() => {
-    if (!isScrubbing && !selectedRollbackId && !archiveDrawerOpen && !postScrubArchive) {
+  // 按 Escape 快捷取消拖动预演、退出回退确认态或收起抽屉（经全局 Esc 层级栈，只在最上层时响应）
+  useEscapeLayer(Boolean(isScrubbing || selectedRollbackId || archiveDrawerOpen || postScrubArchive), () => {
+    if (dragSessionRef.current || isScrubbing) {
+      cleanupWindowDragRef.current?.();
+      dragSessionRef.current = null;
+      setIsScrubbing(false);
+      setScrubTargetId(null);
+      onScrubChangeRef.current?.(null);
       return;
     }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (dragSessionRef.current || isScrubbing) {
-          cleanupWindowDragRef.current?.();
-          dragSessionRef.current = null;
-          setIsScrubbing(false);
-          setScrubTargetId(null);
-          onScrubChangeRef.current?.(null);
-          return;
-        }
-        if (selectedRollbackId) {
-          setSelectedRollbackId(null);
-          onPreviewChange(null);
-        }
-        if (archiveDrawerOpen) {
-          setArchiveDrawerOpen(false);
-          setHoveredForkCkptId(null);
-          onPreviewChange(null);
-        }
-        if (postScrubArchive) {
-          setPostScrubArchive(null);
-          setPostScrubNote('');
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isScrubbing, selectedRollbackId, archiveDrawerOpen, postScrubArchive, onPreviewChange]);
+    if (selectedRollbackId) {
+      setSelectedRollbackId(null);
+      onPreviewChange(null);
+    }
+    if (archiveDrawerOpen) {
+      setArchiveDrawerOpen(false);
+      setHoveredForkCkptId(null);
+      onPreviewChange(null);
+    }
+    if (postScrubArchive) {
+      setPostScrubArchive(null);
+      setPostScrubNote('');
+    }
+  });
 
   const scrubTargetIndex = useMemo(
     () =>

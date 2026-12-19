@@ -298,7 +298,83 @@ test('本人确认与训练授权分开保存，预览导出后撤回立即阻�
   expect((await page.request.get(url!)).status()).toBe(200);
   await page.goto('/write?date=2026-10-17');
   await review.getByRole('button', { name: '撤回确认', exact: true }).click();
+  // 撤回前先就地二次确认，默认焦点在「取消」
+  await expect(review.getByRole('button', { name: '取消', exact: true })).toBeFocused();
+  await review.getByRole('button', { name: '确认撤回', exact: true }).click();
   await expect(review).toContainText('确认已撤回');
   expect((await page.request.get(url!)).status()).toBe(409);
   await page.screenshot({ path: '/tmp/pensieve-review-mobile.png', fullPage: true });
+});
+
+test('核对页聚焦次级按钮按回车不误确认，批量确认与撤回条目需二次确认', async ({ page }) => {
+  // 先清空前序用例遗留的待答追问与待审候选，确保本用例只核对 2026-09-19 / 2026-09-20 的生成结果
+  for (let guard = 0; guard < 16; guard += 1) {
+    const nextQ = (await (await page.request.get('/api/questions/next')).json()) as {
+      question: { id: string; entity_version: number } | null;
+    };
+    if (!nextQ.question) break;
+    await page.request.post(`/api/questions/${nextQ.question.id}/answers`, {
+      data: {
+        response: '',
+        action: 'skip',
+        expected_entity_version: nextQ.question.entity_version,
+      },
+    });
+  }
+  const leftover = (await (await page.request.get('/api/candidates/pending')).json()) as {
+    candidates: Array<{ id: string; entity_version: number }>;
+  };
+  for (const cand of leftover.candidates ?? []) {
+    await page.request.post(`/api/candidates/${cand.id}/review`, {
+      data: { action: 'reject', expected_entity_version: cand.entity_version },
+    });
+  }
+
+  await page.goto('/write?date=2026-09-19');
+  await page.getByRole('textbox', { name: '日记正文' }).fill(sample('2026-09-19'));
+  await page.getByRole('button', { name: '完成记录', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '整理完成，可以去答题确认结果' })).toBeVisible({ timeout: 20000 });
+
+  await page.getByRole('link', { name: '核对', exact: true }).click();
+  // 先跳过汇总追问，进入单条候选聚焦流（等待旧问题卡退场动画结束）
+  await page.getByRole('button', { name: '暂时跳过', exact: true }).click();
+  await expect(page.getByRole('button', { name: '暂时跳过', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '不准确', exact: true })).toBeVisible();
+
+  // 批量确认必须先弹确认框且默认焦点在「逐条核对」，取消不落库
+  await page.getByRole('button', { name: '全部准确', exact: true }).click();
+  const batchDialog = page.getByRole('dialog', { name: /全部确认 \d+ 条候选/ });
+  await expect(batchDialog.getByRole('button', { name: '逐条核对', exact: true })).toBeFocused();
+  await batchDialog.getByRole('button', { name: '逐条核对', exact: true }).click();
+  await expect(batchDialog).toHaveCount(0);
+
+  // 键盘聚焦「不准确」按 Enter 必须执行驳回，不能被全局 Enter 抢走误批入库
+  const beforeItems = ((await (await page.request.get('/api/items')).json()).items as Array<{ source?: { diary_date?: string } }>)
+    .filter(item => item.source?.diary_date === '2026-09-19');
+  const rejectBtn = page.getByRole('button', { name: '不准确', exact: true });
+  await rejectBtn.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('已标记为不准确')).toBeVisible();
+  const afterRejectItems = ((await (await page.request.get('/api/items')).json()).items as Array<{ source?: { diary_date?: string } }>)
+    .filter(item => item.source?.diary_date === '2026-09-19');
+  expect(afterRejectItems).toHaveLength(beforeItems.length);
+
+  // 再为另一日生成候选，验证批量确认通过后在「已沉淀」撤回条目同样需要二次确认
+  await page.goto('/write?date=2026-09-20');
+  await page.getByRole('textbox', { name: '日记正文' }).fill(sample('2026-09-20'));
+  await page.getByRole('button', { name: '完成记录', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '整理完成，可以去答题确认结果' })).toBeVisible({ timeout: 20000 });
+  await page.getByRole('link', { name: '核对', exact: true }).click();
+  await page.getByRole('button', { name: '暂时跳过', exact: true }).click();
+  await expect(page.getByRole('button', { name: '暂时跳过', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '全部准确', exact: true }).click();
+  await page.getByRole('dialog', { name: /全部确认 \d+ 条候选/ }).getByRole('button', { name: '全部确认', exact: true }).click();
+
+  await page.getByRole('tab', { name: /已沉淀/ }).click();
+  const row = page.locator('.ps-archive-item').filter({ hasText: '2026-09-20' }).first();
+  await row.getByRole('button', { name: '撤回', exact: true }).click();
+  const revokeDialog = page.getByRole('dialog', { name: '撤回这条数据条目？' });
+  await expect(revokeDialog.getByRole('button', { name: '保留', exact: true })).toBeFocused();
+  await revokeDialog.getByRole('button', { name: '确认撤回', exact: true }).click();
+  await expect(page.getByText(/已撤回该条目/)).toBeVisible();
 });

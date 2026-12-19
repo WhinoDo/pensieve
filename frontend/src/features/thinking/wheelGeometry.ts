@@ -144,6 +144,35 @@ function normalizeAngleDelta(deg: number): number {
   return d;
 }
 
+/** 方向键对应的屏幕角度（y 轴向下：上 -90°、右 0°、下 90°、左 180°）。 */
+export const ARROW_KEY_ANGLE_DEG: Readonly<Record<string, number>> = {
+  ArrowUp: -90,
+  ArrowRight: 0,
+  ArrowDown: 90,
+  ArrowLeft: 180,
+};
+
+/**
+ * 按方向键在一级扇区间选择：只考虑与按键方向夹角 < 90° 的扇区，按夹角由近到远排序。
+ * 若当前选中项已在候选中，再按同一方向键依次轮换到下一候选，保证每个扇区都能用键盘到达，
+ * 且选中位置与视觉方向一致（避免「按左却选中左下的删除」）。
+ * 无候选时返回 -1。
+ */
+export function pickSectorByArrow(
+  slices: readonly PolarAngleSlice[],
+  arrowAngleDeg: number,
+  currentIndex: number,
+): number {
+  const candidates = slices
+    .map((slice, index) => ({ index, diff: Math.abs(normalizeAngleDelta(slice.angleDeg - arrowAngleDeg)) }))
+    .filter((item) => item.diff < 90)
+    .sort((a, b) => a.diff - b.diff || a.index - b.index);
+  if (candidates.length === 0) return -1;
+  const at = candidates.findIndex((item) => item.index === currentIndex);
+  if (at < 0) return candidates[0]?.index ?? -1;
+  return candidates[(at + 1) % candidates.length]?.index ?? -1;
+}
+
 /** 计算挂在某个一级父扇片外缘的局部外环子片角度排布（2 片各 50°，3 片各 40°）。 */
 export function computeSubSliceAngles(parentAngleDeg: number, count: number): SubSliceAngleGeom[] {
   if (count <= 0) return [];

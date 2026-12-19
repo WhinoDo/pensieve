@@ -2066,10 +2066,9 @@
   padding: 6px 11px;
   border-radius: 999px;
   border: 1px solid var(--pod-border);
-  background: var(--pod-bg);
+  /* 实底：气泡位于已模糊的悬浮球内，再叠 backdrop-filter 属于嵌套模糊（AGENTS 2.2 禁止） */
+  background: color-mix(in srgb, var(--ps-surface) 96%, transparent);
   color: var(--ink);
-  backdrop-filter: blur(18px) saturate(1.2);
-  -webkit-backdrop-filter: blur(18px) saturate(1.2);
   box-shadow: var(--pod-shadow);
   font-size: 11.5px;
   white-space: nowrap;
@@ -6625,6 +6624,70 @@ button.tg-ref-outline-chip.is-active {
 
 
 
+/* 删卡撤销提示：位于舞台顶部居中，所有删除入口共用；实底不叠 backdrop-filter */
+.tg-undo-toast-slot {
+  position: absolute;
+  top: 72px;
+  left: 50%;
+  z-index: 30;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.tg-undo-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 5px 6px 5px 14px;
+  border: 1px solid var(--ps-border-strong);
+  border-radius: 999px;
+  background: var(--ps-surface);
+  box-shadow: var(--ps-modal-shadow);
+  color: var(--ink);
+  font-size: 12.5px;
+  pointer-events: auto;
+}
+
+.tg-undo-toast-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tg-undo-toast-action,
+.tg-undo-toast-close {
+  flex: 0 0 auto;
+  min-height: 26px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tg-undo-toast-action {
+  padding: 0 12px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.tg-undo-toast-action:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.tg-undo-toast-close {
+  width: 26px;
+  padding: 0;
+  background: transparent;
+  color: var(--ink-tertiary);
+}
+
+.tg-undo-toast-close:hover {
+  background: var(--ps-surface-subtle);
+  color: var(--ink);
+}
+
 .tg-focus-ai-review {
   margin-top: 6px;
   padding: 7px 9px;
@@ -6681,3 +6744,35 @@ button.tg-ref-outline-chip.is-active {
   color: var(--tg-ink-secondary);
 }
 
+/* 窄窗口（≤760px）：图谱顶栏保持单行、横向滚动，避免折成两行后被前景写作舱压住第二行按钮 */
+@media (max-width: 760px) {
+  .tg-pane--fullscreen .tg-header {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .tg-pane--fullscreen .tg-header::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tg-pane--fullscreen .tg-title-group,
+  .tg-pane--fullscreen .tg-telemetry-row,
+  .tg-pane--fullscreen .tg-header-actions {
+    flex-shrink: 0;
+  }
+
+  .tg-pane--fullscreen .tg-telemetry-row {
+    margin-left: 0;
+  }
+
+  /* 横向滚动会裁掉溢出边界外 1px 的流式进度条，收回到边框内 */
+  .tg-pane--fullscreen .tg-header-stream-bar {
+    bottom: 0;
+  }
+
+  .tg-undo-toast-slot {
+    top: 56px;
+  }
+}
