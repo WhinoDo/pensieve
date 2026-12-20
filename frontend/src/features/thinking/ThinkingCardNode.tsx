@@ -18,6 +18,7 @@ import {
 } from './cardActions';
 import {
   CARD_META,
+  extractGhostSkeletonPrefix,
   type DivergeMode,
   type LayoutMode,
   type NodeReferenceItem,
@@ -604,7 +605,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         {isGhost && isExpanded && node.insert_skeleton ? (
           <div className="tg-card-skeleton-preview">
-            续写骨架：{node.insert_skeleton}
+            <span>续写骨架：{extractGhostSkeletonPrefix(node)}</span>
+            <span className="tg-card-skeleton-slot" aria-hidden="true" />
           </div>
         ) : null}
 
@@ -877,20 +879,29 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
             <span aria-hidden="true">📝</span>
             <span>入待办</span>
           </button>
-        ) : hasChildren && onToggleCollapse ? (
-          <button
-            type="button"
-            className="tg-node-toolbar-btn"
-            title={isCollapsed ? '展开已折叠的子树' : '折叠当前节点子树'}
-            aria-label={isCollapsed ? '快捷展开子树' : '快捷折叠子树'}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleCollapse(node.id);
-            }}
-          >
-            <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
-            <span>{isCollapsed ? '展开' : '折叠'}</span>
-          </button>
+        ) : null}
+
+        {hasChildren && onToggleCollapse ? (
+          <>
+            {((isSource && primaryDocId && onOpenReference) ||
+              (node.kind === 'option' && onPreferOption && canPreferOption) ||
+              (node.kind === 'action' && onInsertNodeToBody && canInsertToBody)) ? (
+              <span className="tg-node-toolbar-sep" aria-hidden="true" />
+            ) : null}
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title={isCollapsed ? '展开已折叠的子树' : '折叠当前节点子树'}
+              aria-label={isCollapsed ? '快捷展开子树' : '快捷折叠子树'}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleCollapse(node.id);
+              }}
+            >
+              <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+              <span>{isCollapsed ? '展开' : '折叠'}</span>
+            </button>
+          </>
         ) : null}
 
         {isPinned ? (

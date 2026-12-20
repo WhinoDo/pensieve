@@ -11,6 +11,7 @@ import {
   type RefObject,
 } from 'react';
 import type { ViewportSafeInsets } from '../thinking/ThinkingGraphPane';
+import { playUiSound } from '../../ui/sound';
 
 export type FloatingDockMode = 'left' | 'bottom' | 'free';
 
@@ -955,9 +956,9 @@ export function FloatingEditorPod({
   );
 
   const measureCurrentEditorHeight = useCallback((): number => {
-    const textarea = surfaceRef.current?.querySelector<HTMLTextAreaElement>('.diary-input');
-    if (textarea && textarea.getBoundingClientRect().height > 0) {
-      return Math.round(textarea.getBoundingClientRect().height);
+    const stackOrTextarea = surfaceRef.current?.querySelector<HTMLElement>('.tg-cell-stack, .diary-input');
+    if (stackOrTextarea && stackOrTextarea.getBoundingClientRect().height > 0) {
+      return Math.round(stackOrTextarea.getBoundingClientRect().height);
     }
     if (effectiveEditorHeight !== null) return effectiveEditorHeight;
     return effectiveDock === 'bottom' ? DEFAULT_BOTTOM_HEIGHT : DEFAULT_LEFT_HEIGHT;
@@ -1139,6 +1140,7 @@ export function FloatingEditorPod({
 
   const switchDock = useCallback(
     (mode: 'left' | 'bottom') => {
+      playUiSound('pill');
       setDockMode(mode);
       setFreePos(null);
       setEditorHeight(null);

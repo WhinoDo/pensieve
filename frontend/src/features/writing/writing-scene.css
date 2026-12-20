@@ -52,7 +52,8 @@ body::before { display: none; }
 .app-layout--writing .top-tabs a.active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--glass-border); color: var(--ink); }
 .app-layout--writing .header-actions { gap: 14px; }
 .app-layout--writing .header-actions > a { font-size: 13px; text-decoration: none; }
-.app-layout--writing .theme-toggle { width: 34px; height: 34px; min-height: 34px; min-width: 34px; border: 0; background: var(--accent-soft); }
+.app-layout--writing .theme-toggle,
+.app-layout--writing .sound-toggle { width: 34px; height: 34px; min-height: 34px; min-width: 34px; border: 0; background: var(--accent-soft); }
 .app-layout--writing .shell-main { position: relative; z-index: 1; flex: 1 1 auto; min-height: 0; width: 100%; max-width: none; padding: 0; overflow: hidden; display: flex; }
 .write-page { padding: 0; flex: 1 1 auto; min-height: 0; }
 .app-layout--writing .write-editor {
@@ -109,7 +110,8 @@ body::before { display: none; }
   .app-layout--writing .top-tabs a { font-size: 12px; padding: 6px 10px; }
   .app-layout--writing .header-actions { gap: 9px; }
   .app-layout--writing .header-actions > a { font-size: 11px; padding: 4px 0; }
-  .app-layout--writing .theme-toggle { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
+  .app-layout--writing .theme-toggle,
+  .app-layout--writing .sound-toggle { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
   .app-layout--writing .shell-main { padding: 0; }
   .app-layout--writing .write-editor { border-radius: 21px; }
   .diary-input { height: 284px; min-height: min(240px, 65dvh); padding: 20px 20px 14px; font-size: 16px; line-height: 1.55; }

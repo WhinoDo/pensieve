@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import { CARD_META, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
+import { playUiSound, playWheelHoverSound } from '../../ui/sound.ts';
 import {
   ARROW_KEY_ANGLE_DEG,
   clampWheelAnchor,
@@ -333,8 +334,19 @@ export function NodeActionWheel({
         setExpandedParentIndex(nextExpanded);
       }
 
+      const resolvedNextSub = hasSubs ? nextSubIdx : -1;
+      if (
+        rt.open &&
+        nextPrimaryIdx >= 0 &&
+        (rt.activeIndex !== nextPrimaryIdx || rt.activeSubIndex !== resolvedNextSub)
+      ) {
+        const isDanger = nextAct?.id === 'delete_node';
+        const toneIdx = resolvedNextSub >= 0 ? nextPrimaryIdx + resolvedNextSub + 1 : nextPrimaryIdx;
+        playWheelHoverSound(toneIdx, isDanger);
+      }
+
       rt.activeIndex = nextPrimaryIdx;
-      rt.activeSubIndex = hasSubs ? nextSubIdx : -1;
+      rt.activeSubIndex = resolvedNextSub;
       rt.ring2Locked = hasSubs ? nextLocked : false;
       rt.subRingOpen = hasSubs;
 
@@ -577,6 +589,7 @@ export function NodeActionWheel({
         rt.mode = 'sticky';
         rt.sticky = true;
         setIsStickyUI(true);
+        playUiSound('pill');
         syncSelection(primaryIdx, -1, false);
         if (!reducedRef.current) {
           rt.subRingBloom.vx = 2.8;
@@ -595,6 +608,14 @@ export function NodeActionWheel({
       }
 
       const anchor: Point2D = { x: rt.anchorX, y: rt.anchorY };
+      const delegatesOwnSound =
+        chosen.id === 'delete_node' ||
+        subChosen?.id === 'inspect_insert_body' ||
+        subChosen?.id === 'inspect_prefer_option' ||
+        subChosen?.id === 'inspect_pin';
+      if (!delegatesOwnSound) {
+        playUiSound('wheel_confirm');
+      }
       closeWheel(primaryIdx, subChosen ? subIdx : -1);
       onTriggerRef.current(chosen.id, targetNode, anchor, subChosen?.id);
     },
@@ -617,6 +638,7 @@ export function NodeActionWheel({
 
     const rt = runtimeRef.current;
     rt.open = true;
+    playUiSound('wheel_open');
     rt.closing = false;
     rt.mode = request.mode;
     rt.sticky = request.mode === 'sticky';

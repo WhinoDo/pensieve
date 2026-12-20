@@ -28,6 +28,7 @@ import {
   type RefObject,
 } from 'react';
 import { hasActiveEscapeLayer } from '../../ui/escapeLayer';
+import { playUiSound } from '../../ui/sound';
 import {
   resolveWheelAddNodePresets,
   resolveWheelDivergePresets,
@@ -230,6 +231,7 @@ export interface ThinkingGraphPaneProps {
   onClearSelection?: () => void;
   onExitFocusNode?: () => void;
   cursorMatchedNodeId: string | null;
+  highlightedNodeIds?: ReadonlySet<string>;
   onSelectNode: (node: ThinkingNode) => void;
   onEditNode?: (node: ThinkingNode) => void;
   onAcceptGhost: (node: ThinkingNode, rect: DOMRect) => void;
@@ -661,6 +663,7 @@ export function ThinkingGraphPane({
   onClearSelection,
   onExitFocusNode,
   cursorMatchedNodeId,
+  highlightedNodeIds,
   onSelectNode,
   onEditNode,
   onAcceptGhost,
@@ -1789,7 +1792,8 @@ export function ThinkingGraphPane({
         isFoldingOut: foldingAncestorByNode.has(node.id),
         isGeneratingTarget: activeGeneratingNodeId === node.id,
         isWheelTarget: wheelTargetId === node.id,
-        isCursorLinked: cursorMatchedNodeId === node.id,
+        isCursorLinked:
+          cursorMatchedNodeId === node.id || Boolean(highlightedNodeIds?.has(node.id)),
         isPreviewDimmed: Boolean(previewDimmedNodeIds?.has(node.id)),
         isPreviewTarget: Boolean(previewTargetNodeIds?.has(node.id)),
         isDeletePreview: deletePreviewIds.has(node.id),
@@ -1851,6 +1855,7 @@ export function ThinkingGraphPane({
     activeGeneratingNodeId,
     wheelTargetId,
     cursorMatchedNodeId,
+    highlightedNodeIds,
     previewDimmedNodeIds,
     previewTargetNodeIds,
     deletePreviewIds,
@@ -1980,7 +1985,7 @@ export function ThinkingGraphPane({
             selectedNodeId === edge.to ||
             focusedNodeId === edge.from ||
             focusedNodeId === edge.to ||
-            cursorMatchedNodeId === edge.to,
+            cursorMatchedNodeId === edge.to || Boolean(highlightedNodeIds?.has(edge.to)),
           isStreamingTarget: Boolean(
             activeGeneratingNodeId &&
               (activeGeneratingNodeId === edge.from || activeGeneratingNodeId === edge.to),
@@ -2027,6 +2032,7 @@ export function ThinkingGraphPane({
     focusedNodeId,
     activeGeneratingNodeId,
     cursorMatchedNodeId,
+    highlightedNodeIds,
     previewDimmedNodeIds,
     reducedMotion,
     windowActive,
@@ -2724,6 +2730,7 @@ export function ThinkingGraphPane({
                       aria-pressed={active}
                       title={opt.title}
                       onClick={(e) => {
+                        if (!active) playUiSound('pill');
                         setLayoutMode(opt.key);
                         if (e.detail > 0 && selectedNodeId) {
                           focusCardDom(selectedNodeId);

@@ -173,7 +173,8 @@ body:has(.desktop-workspace)::after { display: none; }
 .desktop-breadcrumb strong { font-weight: 600; }
 .desktop-breadcrumb :is(span, small) { opacity: .75; }
 .desktop-toolbar-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
-.desktop-toolbar-actions .theme-toggle { width: 28px; height: 28px; min-height: 28px; font-size: 17px; }
+.desktop-toolbar-actions .theme-toggle,
+.desktop-toolbar-actions .sound-toggle { width: 28px; height: 28px; min-height: 28px; min-width: 28px; font-size: 17px; }
 .desktop-titlebar button.desktop-update-pill {
   display: inline-flex;
   align-items: center;

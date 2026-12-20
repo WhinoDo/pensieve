@@ -95,7 +95,7 @@ THINKING_SYSTEM_PROMPT = (
     "   - fact：纯客观背景、既有事实、状态感受或外部硬性约束（如当日状态、显存上限、客观现状；勿把用户的主观判断或建议标为 fact）。\n"
     "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B）。\n"
     "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。\n"
-    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton，绝不替用户下结论；"
+    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton（以冒号结尾的干净引导前缀，勿附带 ______ 等下划线填空符），绝不替用户下结论；"
     "严禁对正文中已有实质回答或画布已有同主题实线卡片的问题重复输出 ghost_question；当用户围绕某已有 issue 子议题补充判断或结论时，将新生成的实线卡片挂载在该议题 parent_id 下。\n"
     "2. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
     "3. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
@@ -573,7 +573,12 @@ def parse_and_validate_graph_op(
             if node_id not in existing_ghost_ids and len(existing_ghost_ids) >= MAX_GHOST_QUESTIONS:
                 return None
             existing_ghost_ids.add(node_id)
-            skeleton = _clean_text(payload.get("insert_skeleton"), max_len=360)
+            raw_skeleton = _clean_text(payload.get("insert_skeleton"), max_len=360)
+            skeleton = (
+                extract_ghost_skeleton_prefix({"label": label, "insert_skeleton": raw_skeleton})
+                if raw_skeleton
+                else ""
+            )
             result: dict[str, Any] = {
                 "op": "upsert_node",
                 "id": node_id,
@@ -3510,6 +3515,71 @@ def _lexical_should_remove_node(
     raw_ratio = raw_hits / len(grams)
     del_ratio = del_hits / len(grams)
     return raw_ratio < 0.35 and (del_ratio >= 0.35 or len(norm_raw) < 6)
+
+
+def reconcile_deletion_lexical(
+    graph: dict[str, Any],
+    *,
+    raw_text: str,
+    deleted_text: str,
+    candidates: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """在无 :30001 决策网关（云端/代理模式）或网关超时时，确定性筛出失效 body 节点及悬空盲点 ID。
+
+    严格遵守 Spec v2 不变量 #1：绝不移除任何非正文来源节点（node_input / reference / ai_diverged / source / candidate）。
+    """
+    state = normalize_graph_state(graph)
+    nodes = state["nodes"]
+    if not nodes:
+        return []
+    by_id = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
+
+    if not (raw_text or "").strip():
+        return [
+            str(n["id"])
+            for n in nodes
+            if n.get("id") and not is_non_body_origin_node(n)
+        ]
+
+    pool = (
+        candidates
+        if candidates is not None
+        else collect_reconcile_candidate_nodes(state, raw_text)
+    )
+    remove_ids: list[str] = []
+    removed_set: set[str] = set()
+    for node in pool:
+        nid = str(node.get("id") or "")
+        if not nid or nid in removed_set:
+            continue
+        if is_non_body_origin_node(node):
+            continue
+        if _lexical_should_remove_node(node, raw_text=raw_text, deleted_text=deleted_text):
+            remove_ids.append(nid)
+            removed_set.add(nid)
+
+    # 级联回收挂在待删父节点下的 body 盲点卡（以及正文几乎全删且父节点已消失的悬空盲点）
+    expanded = True
+    while expanded:
+        expanded = False
+        for node in nodes:
+            nid = str(node.get("id") or "")
+            if not nid or nid in removed_set or is_non_body_origin_node(node):
+                continue
+            if node.get("kind") != "ghost_question":
+                continue
+            parent_id = node.get("parent_id")
+            if isinstance(parent_id, str) and parent_id in removed_set:
+                remove_ids.append(nid)
+                removed_set.add(nid)
+                expanded = True
+                continue
+            if (not parent_id or parent_id not in by_id) and len(_normalize_for_quote_match(raw_text)) < 6:
+                remove_ids.append(nid)
+                removed_set.add(nid)
+                expanded = True
+
+    return remove_ids
 
 
 def build_sglang_sidecar_questions(candidates: list[SidecarCandidate]) -> list[dict[str, Any]]:

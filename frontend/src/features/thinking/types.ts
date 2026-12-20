@@ -1152,6 +1152,8 @@ export function updateNodeFieldsClient(
 }
 
 const GHOST_TOPIC_PREFIX_RE = /^(?:待思考|待追问|盲点|追问|问题)[:：\s]+/;
+const GHOST_QUESTION_OR_BLANK_RE = /[？?]|[_＿]{2,}/u;
+const GHOST_TRAILING_BLANK_RE = /[_＿\s]+$/u;
 
 /** 剥离待思考盲点标题的前缀标签与首尾空白。 */
 export function cleanGhostTopicLabel(label: string): string {
@@ -1184,14 +1186,19 @@ export interface ResolvedGhostPromptInBody {
   utf16LineStart: number;
   /** 命中引导前缀末尾的 UTF-16 偏移（未命中为 -1） */
   utf16PrefixEnd: number;
-  /** 命中引导行末尾的 UTF-16 偏移，供光标一键定位续写（未命中为 -1） */
+  /** 回答输入范围在 rawText 中的 UTF-16 起始偏移（未命中为 -1） */
+  utf16AnswerStart: number;
+  /** 回答输入范围在 rawText 中的 UTF-16 结束偏移（空槽位时等于 utf16AnswerStart，未命中为 -1） */
+  utf16AnswerEnd: number;
+  /** 命中引导行（或紧邻下一行回答）末尾的 UTF-16 偏移，供光标一键定位续写（未命中为 -1） */
   utf16LineEnd: number;
 }
 
 /**
  * 检测某张虚线盲点卡的续写引导骨架是否已存在于当前草稿正文中：
  * - 若已存在，再次点击该盲点卡时直接聚焦定位到该行末尾，避免重复插入多行相同引导句；
- * - 同时供画布盲点卡展示「✍️ 已在左侧待答 · 点击定位」待答提示态。
+ * - 若引导冒号后为空但紧邻下一行已写下非疑问陈述回答，则回答范围自动延伸至下一行（与后端 detect_ghost_answer_span 一致）；
+ * - 同时供画布盲点卡展示「✍️ 已在左侧待答 · 点击定位」待答提示态与编辑器动态下划输入槽定位。
  */
 export function resolveGhostPromptInBody(
   rawText: string,
@@ -1223,6 +1230,8 @@ export function resolveGhostPromptInBody(
       skeletonPrefix,
       utf16LineStart: -1,
       utf16PrefixEnd: -1,
+      utf16AnswerStart: -1,
+      utf16AnswerEnd: -1,
       utf16LineEnd: -1,
     };
   }
@@ -1246,11 +1255,39 @@ export function resolveGhostPromptInBody(
       const rel = line.text.indexOf(cand);
       if (rel >= 0) {
         const matchStart = line.start + rel;
+        const prefixEnd = matchStart + cand.length;
+        const sameLineTail = rawText.slice(prefixEnd, line.end);
+        const hasSameLineContent = sameLineTail.replace(GHOST_TRAILING_BLANK_RE, '').replace(/^[\s_＿]+/u, '').length > 0;
+        if (!hasSameLineContent && i + 1 < lines.length) {
+          const nextLine = lines[i + 1];
+          const nextTrimmed = nextLine?.text.trim() ?? '';
+          if (
+            nextLine
+            && nextTrimmed
+            && !nextTrimmed.startsWith('关于「')
+            && !nextTrimmed.startsWith('关于“')
+            && !nextTrimmed.includes('我的判断是：')
+            && !GHOST_QUESTION_OR_BLANK_RE.test(nextTrimmed)
+          ) {
+            const leadWs = nextLine.text.length - nextLine.text.trimStart().length;
+            return {
+              seeded: true,
+              skeletonPrefix,
+              utf16LineStart: matchStart,
+              utf16PrefixEnd: prefixEnd,
+              utf16AnswerStart: nextLine.start + leadWs,
+              utf16AnswerEnd: nextLine.end,
+              utf16LineEnd: nextLine.end,
+            };
+          }
+        }
         return {
           seeded: true,
           skeletonPrefix,
           utf16LineStart: matchStart,
-          utf16PrefixEnd: matchStart + cand.length,
+          utf16PrefixEnd: prefixEnd,
+          utf16AnswerStart: prefixEnd,
+          utf16AnswerEnd: line.end,
           utf16LineEnd: line.end,
         };
       }
@@ -1262,8 +1299,233 @@ export function resolveGhostPromptInBody(
     skeletonPrefix,
     utf16LineStart: -1,
     utf16PrefixEnd: -1,
+    utf16AnswerStart: -1,
+    utf16AnswerEnd: -1,
     utf16LineEnd: -1,
   };
+}
+
+export interface GhostInputSlot {
+  nodeId: string;
+  prefixStart: number;
+  prefixEnd: number;
+  answerStart: number;
+  answerEnd: number;
+  isEmpty: boolean;
+  isCaretInside: boolean;
+  isFresh: boolean;
+}
+
+export interface EditorSpotlightSpan {
+  start: number;
+  end: number;
+  fresh: boolean;
+}
+
+export type EditorBackdropSegment =
+  | {
+      kind: 'text';
+      key: string;
+      text: string;
+      spotlight: 'normal' | 'fresh' | null;
+      ghostRole: 'prefix' | 'slot' | null;
+      ghostNodeId: string | null;
+      ghostActive: boolean;
+      ghostFresh: boolean;
+    }
+  | {
+      kind: 'ghost-empty-anchor';
+      key: string;
+      ghostNodeId: string;
+      ghostActive: boolean;
+      ghostFresh: boolean;
+    };
+
+/**
+ * 汇总当前正文中已种入的全部待思考盲点输入槽位（去重重叠行，按文本偏移升序）。
+ * 输入槽位仅由活跃的 `ghost_question` 节点驱动；盲点原地转正为实线卡后自动撤下下划范围。
+ */
+export function resolveGhostInputSlots(
+  rawText: string,
+  nodes: ReadonlyArray<Pick<ThinkingNode, 'id' | 'kind' | 'label' | 'insert_skeleton'>>,
+  options?: {
+    caretUtf16?: number | null;
+    editorFocused?: boolean;
+    freshGhostNodeId?: string | null;
+  },
+): GhostInputSlot[] {
+  if (!rawText || nodes.length === 0) return [];
+  const caret = options?.caretUtf16 ?? null;
+  const focused = Boolean(options?.editorFocused);
+  const freshId = options?.freshGhostNodeId ?? null;
+  const slots: GhostInputSlot[] = [];
+  const seenPrefixRanges = new Set<string>();
+
+  for (const node of nodes) {
+    if (node.kind !== 'ghost_question') continue;
+    const resolved = resolveGhostPromptInBody(rawText, node);
+    if (!resolved.seeded || resolved.utf16LineStart < 0 || resolved.utf16PrefixEnd < resolved.utf16LineStart) {
+      continue;
+    }
+    const prefixKey = `${resolved.utf16LineStart}:${resolved.utf16PrefixEnd}`;
+    if (seenPrefixRanges.has(prefixKey)) continue;
+    seenPrefixRanges.add(prefixKey);
+
+    const prefixStart = Math.max(0, Math.min(rawText.length, resolved.utf16LineStart));
+    const prefixEnd = Math.max(prefixStart, Math.min(rawText.length, resolved.utf16PrefixEnd));
+    const answerStart = Math.max(0, Math.min(rawText.length, resolved.utf16AnswerStart));
+    const answerEnd = Math.max(answerStart, Math.min(rawText.length, resolved.utf16AnswerEnd));
+    const isEmpty = answerEnd <= answerStart;
+    const isCaretInside =
+      focused
+      && caret !== null
+      && (caret >= prefixStart && caret <= Math.max(prefixEnd, answerEnd));
+
+    slots.push({
+      nodeId: node.id,
+      prefixStart,
+      prefixEnd,
+      answerStart,
+      answerEnd,
+      isEmpty,
+      isCaretInside,
+      isFresh: freshId === node.id,
+    });
+  }
+
+  slots.sort((a, b) => a.prefixStart - b.prefixStart || a.answerStart - b.answerStart);
+  return slots;
+}
+
+/**
+ * 将原文证据微光高亮（`activeSpotlight`）与盲点输入槽（`ghostSlots`）拆分为互不重叠的渲染切片。
+ * 不变量：按顺序拼接全部 `kind === 'text'` 切片的 `text` 严格等于原始 `text`。
+ */
+export function buildEditorBackdropSegments(
+  text: string,
+  activeSpotlight: EditorSpotlightSpan | null,
+  ghostSlots: ReadonlyArray<GhostInputSlot>,
+): EditorBackdropSegment[] {
+  if (!text) return [];
+  const safeSpot =
+    activeSpotlight && activeSpotlight.end > activeSpotlight.start
+      ? {
+          start: Math.max(0, Math.min(text.length, activeSpotlight.start)),
+          end: Math.max(0, Math.min(text.length, activeSpotlight.end)),
+          fresh: activeSpotlight.fresh,
+        }
+      : null;
+  const spotValid = safeSpot && safeSpot.end > safeSpot.start ? safeSpot : null;
+
+  if (!spotValid && ghostSlots.length === 0) {
+    return [
+      {
+        kind: 'text',
+        key: `t-0-${text.length}`,
+        text,
+        spotlight: null,
+        ghostRole: null,
+        ghostNodeId: null,
+        ghostActive: false,
+        ghostFresh: false,
+      },
+    ];
+  }
+
+  const boundarySet = new Set<number>([0, text.length]);
+  if (spotValid) {
+    boundarySet.add(spotValid.start);
+    boundarySet.add(spotValid.end);
+  }
+  const emptyAnchorsByOffset = new Map<number, GhostInputSlot[]>();
+  for (const slot of ghostSlots) {
+    boundarySet.add(slot.prefixStart);
+    boundarySet.add(slot.prefixEnd);
+    boundarySet.add(slot.answerStart);
+    boundarySet.add(slot.answerEnd);
+    if (slot.isEmpty) {
+      const bucket = emptyAnchorsByOffset.get(slot.answerStart);
+      if (bucket) bucket.push(slot);
+      else emptyAnchorsByOffset.set(slot.answerStart, [slot]);
+    }
+  }
+
+  const boundaries = Array.from(boundarySet).sort((a, b) => a - b);
+  const segments: EditorBackdropSegment[] = [];
+
+  for (let i = 0; i < boundaries.length - 1; i += 1) {
+    const start = boundaries[i]!;
+    const end = boundaries[i + 1]!;
+    const anchors = emptyAnchorsByOffset.get(start);
+    if (anchors) {
+      for (const slot of anchors) {
+        segments.push({
+          kind: 'ghost-empty-anchor',
+          key: `ge-${slot.nodeId}-${start}`,
+          ghostNodeId: slot.nodeId,
+          ghostActive: slot.isCaretInside,
+          ghostFresh: slot.isFresh,
+        });
+      }
+    }
+    if (end <= start) continue;
+
+    const spotlight =
+      spotValid && start >= spotValid.start && end <= spotValid.end
+        ? (spotValid.fresh ? 'fresh' : 'normal')
+        : null;
+
+    let ghostRole: 'prefix' | 'slot' | null = null;
+    let ghostNodeId: string | null = null;
+    let ghostActive = false;
+    let ghostFresh = false;
+    for (const slot of ghostSlots) {
+      if (!slot.isEmpty && start >= slot.answerStart && end <= slot.answerEnd) {
+        ghostRole = 'slot';
+        ghostNodeId = slot.nodeId;
+        ghostActive = slot.isCaretInside;
+        ghostFresh = slot.isFresh;
+        break;
+      }
+    }
+    if (!ghostRole) {
+      for (const slot of ghostSlots) {
+        if (start >= slot.prefixStart && end <= slot.prefixEnd) {
+          ghostRole = 'prefix';
+          ghostNodeId = slot.nodeId;
+          ghostActive = slot.isCaretInside;
+          ghostFresh = slot.isFresh;
+          break;
+        }
+      }
+    }
+
+    segments.push({
+      kind: 'text',
+      key: `t-${start}-${end}`,
+      text: text.slice(start, end),
+      spotlight,
+      ghostRole,
+      ghostNodeId,
+      ghostActive,
+      ghostFresh,
+    });
+  }
+
+  const endAnchors = emptyAnchorsByOffset.get(text.length);
+  if (endAnchors) {
+    for (const slot of endAnchors) {
+      segments.push({
+        kind: 'ghost-empty-anchor',
+        key: `ge-${slot.nodeId}-${text.length}`,
+        ghostNodeId: slot.nodeId,
+        ghostActive: slot.isCaretInside,
+        ghostFresh: slot.isFresh,
+      });
+    }
+  }
+
+  return segments;
 }
 
 /** 剥离纯前端瞬态字段（如 bornAt），构造可发送给后端与持久化的规范图谱快照。 */

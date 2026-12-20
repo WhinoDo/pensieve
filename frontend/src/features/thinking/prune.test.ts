@@ -13,7 +13,9 @@ import {
 import { isPersonalEligibleNode } from './routingSampling.ts';
 import {
   applyGraphOpClient,
+  buildEditorBackdropSegments,
   extractGhostSkeletonPrefix,
+  resolveGhostInputSlots,
   resolveGhostPromptInBody,
   updateNodeFieldsClient,
   type PinnedPositionMap,
@@ -263,6 +265,23 @@ test('clear-all tombstone restores inductive body nodes on Cmd+Z while keeping n
     new Set(['n1', 'n_ind', 'n_ref']),
   );
   assert.deepEqual(undone.pinnedPositions.n_ind, { x: 200, y: 180 });
+
+  // 清空后 20s 内重新输入不同话题（即便局部撞上 5+ 字或 1-2 字编辑距离），严禁从 clearAllBatch 墓碑误复活带 quote 的旧卡
+  const unrelatedNewBody = '今天改写新话题：如何让本地写作更流畅，顺便调研向量库。';
+  assert.equal(hasMatchingPrunedTombstone(tombstones, cleared.graph, unrelatedNewBody, t0 + 2_000), false);
+  const noGhostRestore = restoreGraphFromTombstones({
+    graph: cleared.graph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: unrelatedNewBody,
+    tombstones,
+    nowMs: t0 + 2_000,
+  });
+  assert.equal(noGhostRestore.changed, false);
+  assert.deepEqual(
+    noGhostRestore.graph.nodes.map((n) => n.id),
+    ['n_ref'],
+  );
 });
 
 test('updateNodeFieldsClient edits fields, clears note, syncs default edge relation, locks source kind, and preserves origin/personal fence', () => {
@@ -447,4 +466,91 @@ test('extractGhostSkeletonPrefix, resolveGhostPromptInBody, and in-place ghost p
   const changedToFact = updateNodeFieldsClient(withConclusion, 'c_1', { kind: 'fact' });
   assert.equal(changedToFact.updatedNode?.kind, 'fact');
   assert.equal(changedToFact.updatedNode?.ai_review, undefined);
+});
+
+test('resolveGhostInputSlots and buildEditorBackdropSegments track dynamic empty, growing, multiline, and overlapping slots', () => {
+  const ghostA = {
+    id: 'g_a',
+    kind: 'ghost_question' as const,
+    label: '待思考：验证指标是什么？',
+    parent_id: 'n_root',
+    insert_skeleton: '关于「验证指标是什么」，我的判断是：______',
+  };
+  const ghostB = {
+    id: 'g_b',
+    kind: 'ghost_question' as const,
+    label: '待思考：回退方案怎么设计？',
+    parent_id: 'n_root',
+    insert_skeleton: '如果前提变化，我准备：',
+  };
+  const solidNode = {
+    id: 'n_root',
+    kind: 'issue' as const,
+    label: '主议题',
+    parent_id: null,
+  };
+
+  // 1) 刚种入空骨架：isEmpty=true，并在 prefix 末尾生成 zero-width ghost-empty-anchor，文本拼接严格守恒
+  const emptyText = '主议题说明\n关于「验证指标是什么」，我的判断是：';
+  const emptySlots = resolveGhostInputSlots(emptyText, [solidNode, ghostA], {
+    caretUtf16: emptyText.length,
+    editorFocused: true,
+    freshGhostNodeId: 'g_a',
+  });
+  assert.equal(emptySlots.length, 1);
+  assert.equal(emptySlots[0]?.isEmpty, true);
+  assert.equal(emptySlots[0]?.isCaretInside, true);
+  assert.equal(emptySlots[0]?.isFresh, true);
+  assert.equal(emptySlots[0]?.answerStart, emptyText.length);
+  assert.equal(emptySlots[0]?.answerEnd, emptyText.length);
+
+  const emptySegments = buildEditorBackdropSegments(
+    emptyText,
+    { start: 0, end: 5, fresh: false },
+    emptySlots,
+  );
+  assert.equal(
+    emptySegments.filter((s) => s.kind === 'text').map((s) => s.text).join(''),
+    emptyText,
+  );
+  assert.equal(emptySegments.some((s) => s.kind === 'text' && s.spotlight === 'normal' && s.text === '主议题说明'), true);
+  assert.equal(emptySegments.some((s) => s.kind === 'text' && s.ghostRole === 'prefix' && s.ghostFresh), true);
+  assert.equal(emptySegments.some((s) => s.kind === 'ghost-empty-anchor' && s.ghostNodeId === 'g_a' && s.ghostActive), true);
+
+  // 2) 随用户输入逐步延长（包括长句与回车后的下一行回答）
+  const shortAnsText = `${emptyText}先看首字`;
+  const longAnsText = `${emptyText}先看首字延迟和显存峰值，并且补充冷启动与多轮前缀缓存命中率。`;
+  const shortSlot = resolveGhostInputSlots(shortAnsText, [ghostA], { caretUtf16: shortAnsText.length, editorFocused: true })[0]!;
+  const longSlot = resolveGhostInputSlots(longAnsText, [ghostA], { caretUtf16: longAnsText.length, editorFocused: true })[0]!;
+  assert.equal(shortSlot.isEmpty, false);
+  assert.equal(longSlot.isEmpty, false);
+  assert.ok(longSlot.answerEnd - longSlot.answerStart > shortSlot.answerEnd - shortSlot.answerStart);
+  assert.equal(
+    longAnsText.slice(longSlot.answerStart, longSlot.answerEnd),
+    '先看首字延迟和显存峰值，并且补充冷启动与多轮前缀缓存命中率。',
+  );
+
+  // 3) 冒号后回车换到下一行作答，下划范围自动延伸至下一行非疑问陈述回答；双盲点并存与文本守恒
+  const nextLineText = '关于「验证指标是什么」，我的判断是：\n  首字延迟低于 300ms。\n如果前提变化，我准备：';
+  const bothSlots = resolveGhostInputSlots(nextLineText, [ghostA, ghostB], {
+    caretUtf16: nextLineText.length,
+    editorFocused: true,
+  });
+  assert.equal(bothSlots.length, 2);
+  assert.equal(nextLineText.slice(bothSlots[0]!.answerStart, bothSlots[0]!.answerEnd), '首字延迟低于 300ms。');
+  assert.equal(bothSlots[0]!.isCaretInside, false);
+  assert.equal(bothSlots[1]!.isEmpty, true);
+  assert.equal(bothSlots[1]!.isCaretInside, true);
+
+  const bothSegments = buildEditorBackdropSegments(nextLineText, null, bothSlots);
+  assert.equal(
+    bothSegments.filter((s) => s.kind === 'text').map((s) => s.text).join(''),
+    nextLineText,
+  );
+  assert.equal(bothSegments.some((s) => s.kind === 'text' && s.ghostRole === 'slot' && s.text === '首字延迟低于 300ms。'), true);
+  assert.equal(bothSegments.some((s) => s.kind === 'ghost-empty-anchor' && s.ghostNodeId === 'g_b'), true);
+
+  // 4) 盲点原地转正为实线 issue 后，专属输入槽自动撤下
+  const promotedSlots = resolveGhostInputSlots(longAnsText, [{ ...ghostA, kind: 'issue' }]);
+  assert.equal(promotedSlots.length, 0);
 });

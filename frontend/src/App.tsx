@@ -1,5 +1,5 @@
 import { errorMessage } from './ui/errors';
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { motion, MotionConfig } from 'motion/react';
 import { login, logout, me } from './api/client';
@@ -14,6 +14,12 @@ import { WebRecordSwitcher } from './features/writing/WebRecordSwitcher';
 import { isLocalDesktop } from './api/base';
 import { DesktopWorkspace } from './desktop/DesktopWorkspace';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
+import {
+  installSoundGestureUnlock,
+  isSoundEnabled,
+  subscribeSoundEnabled,
+  toggleSoundEnabled,
+} from './ui/sound';
 const AnswerPage = lazy(() => import('./features/answering/AnswerPage').then(m => ({ default: m.AnswerPage })));
 const MorePage = lazy(() => import('./features/data/MorePage').then(m => ({ default: m.MorePage })));
 const InboxPage = lazy(() => import('./features/imports/InboxPage').then(m => ({ default: m.InboxPage })));
@@ -146,6 +152,46 @@ function LoginGate({ onAuthed }: { onAuthed: () => void }) {
   );
 }
 
+function SoundButton({ enabled, onToggle }: { enabled: boolean; onToggle: () => void }) {
+  const tip = enabled ? '交互音效：温润木质（点击静音）' : '交互音效：已静音（点击开启）';
+  return (
+    <button
+      type="button"
+      className="sound-toggle"
+      data-muted={enabled ? undefined : 'true'}
+      data-tip={tip}
+      title={isLocalDesktop ? undefined : tip}
+      onClick={onToggle}
+      aria-label={enabled ? '交互音效已开启，点击静音' : '交互音效已静音，点击开启'}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        width="16"
+        height="16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M11 5L6.5 8.8H3.5v6.4h3L11 19V5z" />
+        {enabled ? (
+          <>
+            <path d="M15.2 8.8a4.8 4.8 0 0 1 0 6.4" />
+            <path d="M18.2 6.2a8.5 8.5 0 0 1 0 11.6" />
+          </>
+        ) : (
+          <>
+            <path d="M16 9.5l5 5" />
+            <path d="M21 9.5l-5 5" />
+          </>
+        )}
+      </svg>
+    </button>
+  );
+}
+
 function ThemeButton({ theme, onCycle }: { theme: Theme; onCycle: () => void }) {
   const meta = THEME_META[theme];
   return (
@@ -186,6 +232,12 @@ export function App() {
     };
   }, []);
   const { theme, cycle } = useTheme();
+  const soundEnabled = useSyncExternalStore(subscribeSoundEnabled, isSoundEnabled, () => true);
+  const handleToggleSound = useCallback(() => {
+    toggleSoundEnabled();
+  }, []);
+
+  useEffect(() => installSoundGestureUnlock(), []);
   const handleLogout = useCallback(async () => {
     if (loggingOut) return;
     setLoggingOut(true);
@@ -207,6 +259,7 @@ export function App() {
   const [diaryRevision, setDiaryRevision] = useState(0);
   const [inboxOpened, setInboxOpened] = useState(inInbox);
   const diaryReady = useCallback(() => setDiaryRevision(value => value + 1), []);
+  const soundButton = <SoundButton enabled={soundEnabled} onToggle={handleToggleSound} />;
   const themeButton = <ThemeButton theme={theme} onCycle={cycle} />;
 
   useEffect(() => {
@@ -254,6 +307,7 @@ export function App() {
         {isLocalDesktop ? (
           <DesktopWorkspace
             authenticated={false}
+            soundButton={soundButton}
             themeButton={themeButton}
             focused={false}
             onFocusChange={setFocusMode}
@@ -321,6 +375,7 @@ export function App() {
     return (
       <MotionConfig reducedMotion="user">
         <DesktopWorkspace
+          soundButton={soundButton}
           themeButton={themeButton}
           focused={writing && focusMode}
           onFocusChange={setFocusMode}
@@ -366,6 +421,7 @@ export function App() {
           </nav>
           <div className="header-actions">
             <WebRecordSwitcher diaryRevision={diaryRevision} />
+            {soundButton}
             <ThemeButton theme={theme} onCycle={cycle} />
             <button
               type="button"

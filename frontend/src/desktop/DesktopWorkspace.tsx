@@ -152,8 +152,8 @@ const SIDEBAR_EXPAND_SPRING = { type: 'spring' as const, duration: 0.28, bounce:
 const SIDEBAR_COLLAPSE_SHELL = { duration: 0.22, ease: SIDEBAR_EASE_OUT };
 const SIDEBAR_INSTANT = { duration: 0 };
 
-export function DesktopWorkspace({ children, themeButton, focused, onFocusChange, editorExpanded = true, onToggleEditor, diaryRevision, onDiariesChanged, authenticated = true }: {
-  children: ReactNode; themeButton: ReactNode; focused: boolean; onFocusChange: (value: boolean) => void;
+export function DesktopWorkspace({ children, soundButton, themeButton, focused, onFocusChange, editorExpanded = true, onToggleEditor, diaryRevision, onDiariesChanged, authenticated = true }: {
+  children: ReactNode; soundButton?: ReactNode; themeButton: ReactNode; focused: boolean; onFocusChange: (value: boolean) => void;
   editorExpanded?: boolean; onToggleEditor?: () => void; diaryRevision: number; onDiariesChanged?: () => void; authenticated?: boolean;
 }) {
   const location = useLocation();
@@ -948,6 +948,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         {openModelSettings && <button type="button" aria-label="模型设置" data-tip={`模型设置与 API Key（${shortcut},）`}
           aria-keyshortcuts={platform === 'mac' ? 'Meta+,' : 'Control+,'}
           onClick={() => openModelSettings()}><Icon kind="settings" /></button>}
+        {soundButton}
         {themeButton}
       </div>
     </header>

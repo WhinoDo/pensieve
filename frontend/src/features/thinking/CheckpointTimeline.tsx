@@ -17,6 +17,7 @@ import { detectRollbackOptionContrast } from './routingSampling';
 import { CARD_META, EFFORT_LABELS, type CheckpointRecord } from './types';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
+import { playCheckpointTickSound } from '../../ui/sound';
 
 type ArchiveDrawerView = 'list' | 'graph';
 
@@ -563,9 +564,14 @@ export function CheckpointTimeline({
       const clampedFloat = Math.max(0, Math.min(session.centers.length - 1, pos.floatIndex));
       fillWidth.set(STEP_PITCH_PX * clampedFloat);
       if (pos.snappedId && (!wasMoved || pos.snappedId !== session.currentTargetId)) {
+        const prevTargetId = session.currentTargetId;
         session.currentTargetId = pos.snappedId;
         setScrubTargetId(pos.snappedId);
         onScrubChangeRef.current?.(pos.snappedId);
+        if (pos.snappedId !== prevTargetId) {
+          const stepIdx = session.centers.findIndex((c) => c.ckptId === pos.snappedId);
+          playCheckpointTickSound(Math.max(0, stepIdx), session.centers.length);
+        }
       }
     };
 
@@ -887,6 +893,9 @@ export function CheckpointTimeline({
                               return;
                             }
                             const next = isSelected ? null : ckpt.ckpt_id;
+                            if (next) {
+                              playCheckpointTickSound(Math.max(0, stepNumber - 1), checkpoints.length);
+                            }
                             setSelectedRollbackId(next);
                             onPreviewChange(next);
                           }}

@@ -43,16 +43,19 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(page.locator('.editor-spotlight-mark')).toBeVisible();
     await expect(editor).toBeFocused();
 
-    // 点击虚线盲点卡（形态 A）→ 飞行胶囊插入干净续写骨架，盲点卡保留在画布并切为「已在左侧待答」；
+    // 点击虚线盲点卡（形态 A）→ 默认思考格模式下在下方新建专属回答格并插入干净续写骨架，盲点卡保留在画布并切为「已在左侧待答」；
     // 再次点击仅定位光标不重复插入；在冒号后补写实质回答并停笔后，原盲点卡原地生长为实线子议题并长出回答子卡
     const beforeValue = await editor.inputValue();
     const ghostShell = page.locator('.tg-card-shell[data-node-kind="ghost_question"]').first();
     const ghostId = await ghostShell.getAttribute('data-node-id');
     expect(ghostId).toBeTruthy();
     await ghostShell.locator('.tg-card').click();
-    await expect.poll(async () => (await editor.inputValue()).length).toBeGreaterThan(beforeValue.length);
-    const seededValue = await editor.inputValue();
-    expect(seededValue.includes('______')).toBe(false);
+    const answerCell = page.getByRole('textbox', { name: '思考格 2' });
+    await expect(answerCell).toBeVisible({ timeout: 4000 });
+    await expect.poll(async () => (await answerCell.inputValue()).length).toBeGreaterThan(0);
+    const seededAnswer = await answerCell.inputValue();
+    expect(seededAnswer.includes('______')).toBe(false);
+    expect(await editor.inputValue()).toBe(beforeValue);
 
     const sameGhostCard = page.locator(`.tg-card-shell[data-node-id="${ghostId}"]`);
     await expect(sameGhostCard).toBeVisible();
@@ -60,22 +63,46 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(sameGhostCard).toHaveAttribute('data-ghost-seeded', 'true');
     await expect(sameGhostCard).toContainText('已在左侧待答');
 
-    // 二次点击同一待答盲点卡：仅聚焦定位到该行末尾，绝不重复插入第二行引导句
-    await sameGhostCard.locator('.tg-card').click();
-    await expect(editor).toHaveValue(seededValue);
+    // 专属动态下划输入槽：空槽位即时呈现（无 ___ 文本），且随输入字数增加而延长
+    const emptyGhostSlot = page.locator(`[data-ghost-slot-id="${ghostId}"][data-ghost-slot-state="empty"]`);
+    await expect(emptyGhostSlot).toBeAttached();
+    const emptyAfterMetrics = await emptyGhostSlot.evaluate((el) => {
+      const style = window.getComputedStyle(el, '::after');
+      return { width: parseFloat(style.width), height: parseFloat(style.height), bg: style.backgroundImage };
+    });
+    expect(emptyAfterMetrics.width).toBeGreaterThan(20);
+    expect(emptyAfterMetrics.height).toBeGreaterThanOrEqual(2);
+    expect(emptyAfterMetrics.bg).toContain('gradient');
 
-    // 支持一键撤销刚插入的引导骨架，盲点卡恢复未种入状态
+    // 二次点击同一待答盲点卡：仅聚焦定位到专属回答格末尾，绝不重复插入第二格或第二行引导句
+    await sameGhostCard.locator('.tg-card').click();
+    await expect(page.locator('.tg-cell-row')).toHaveCount(2);
+    await expect(answerCell).toHaveValue(seededAnswer);
+
+    // 支持一键撤销刚插入的引导骨架，恢复为单格且盲点卡恢复未种入状态、下划输入槽移除
     await page.getByRole('button', { name: '撤销上次补全' }).click();
+    await expect(page.locator('.tg-cell-row')).toHaveCount(1);
     await expect(editor).toHaveValue(beforeValue);
     await expect(sameGhostCard).toHaveAttribute('data-ghost-seeded', 'false');
+    await expect(page.locator(`[data-ghost-slot-id="${ghostId}"]`)).toHaveCount(0);
 
-    // 再次点击种入引导骨架并在冒号后写下实质回答 → 原盲点卡原地转正为 issue，下方长出回答子卡片
+    // 再次点击种入引导骨架，验证下划范围随输入内容实时延长，并在停笔转正后自动撤下
     await sameGhostCard.locator('.tg-card').click();
-    await expect.poll(async () => (await editor.inputValue()).length).toBeGreaterThan(beforeValue.length);
-    const readyToAnswer = await editor.inputValue();
-    await editor.fill(`${readyToAnswer}重点核对首字延迟与显存峰值指标。`);
+    await expect(answerCell).toBeVisible({ timeout: 4000 });
+    await expect.poll(async () => (await answerCell.inputValue()).length).toBeGreaterThan(0);
+    const readyToAnswer = await answerCell.inputValue();
+
+    await answerCell.fill(`${readyToAnswer}先看`);
+    const filledGhostSlot = page.locator(`[data-ghost-slot-id="${ghostId}"][data-ghost-slot-state="filled"]`);
+    await expect(filledGhostSlot).toBeVisible();
+    const shortSlotWidth = await filledGhostSlot.evaluate((el) => el.getBoundingClientRect().width);
+
+    await answerCell.fill(`${readyToAnswer}重点核对首字延迟与显存峰值指标。`);
+    const longerSlotWidth = await filledGhostSlot.evaluate((el) => el.getBoundingClientRect().width);
+    expect(longerSlotWidth).toBeGreaterThan(shortSlotWidth + 60);
 
     await expect(sameGhostCard).toHaveAttribute('data-node-kind', 'issue', { timeout: 8000 });
+    await expect(page.locator(`[data-ghost-slot-id="${ghostId}"]`)).toHaveCount(0);
     await expect(
       page.locator('.tg-card-shell[data-node-kind="action"], .tg-card-shell[data-node-kind="fact"], .tg-card-shell[data-node-kind="conclusion"]').filter({
         hasText: '重点核对首字延迟与显存峰值指标',
@@ -83,8 +110,8 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     ).toBeVisible({ timeout: 8000 });
 
     // 继续写下一句个人判断建议 → 生成「💡 判断结论」卡片并内嵌展示「✦ AI 评价」
-    const afterActionAnswer = await editor.inputValue();
-    await editor.fill(`${afterActionAnswer}\n我的判断是：前线定制反馈必须沉淀进标准产品飞轮。`);
+    const afterActionAnswer = await answerCell.inputValue();
+    await answerCell.fill(`${afterActionAnswer}\n我的判断是：前线定制反馈必须沉淀进标准产品飞轮。`);
     const conclusionCard = page.locator('.tg-card-shell[data-node-kind="conclusion"]').filter({
       hasText: '前线定制反馈必须沉淀进标准产品飞轮',
     });
@@ -133,9 +160,9 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       }
     });
 
-    await editor.fill('核心议题：测试流式抢占。方案 A：第一轮扩展。');
+    await editor.fill('拼音组合进行中尚未选词确认的临时文本，核心议题：测试流式抢占。');
     await page.waitForTimeout(700); // 触发第二轮在飞请求
-    await editor.fill('核心议题：测试流式抢占。方案 A：第一轮扩展。优势是立即让路且保留既有卡片。');
+    await editor.fill('拼音组合进行中尚未选词确认的临时文本，核心议题：测试流式抢占。优势是立即让路且保留既有卡片。');
     // 抢占瞬间已上屏卡片不归零
     expect(await cards.count()).toBeGreaterThanOrEqual(countAfterFirst);
     await expect.poll(() => aborted, { timeout: 4000 }).toBe(true);
@@ -439,10 +466,12 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const ghost = page.locator('.tg-card-shell[data-node-kind="ghost_question"] .tg-card');
     await expect(ghost).toBeVisible({ timeout: 8000 });
 
-    // 降级模式下点击虚线盲点卡不出现飞行层，直接落地插入
+    // 降级模式下点击虚线盲点卡不出现飞行层，直接新建回答格落地插入
     await ghost.click();
     await expect(page.locator('.tg-ghost-flight')).toHaveCount(0);
-    await expect.poll(async () => await editor.inputValue()).toContain('边界条件');
+    const answerCell = page.getByRole('textbox', { name: '思考格 2' });
+    await expect(answerCell).toBeVisible({ timeout: 4000 });
+    await expect.poll(async () => await answerCell.inputValue()).toContain('边界条件');
   });
 
   test('双层删除同步：错字容错不误删、部分删句零延迟剪枝、无 evidence 归纳卡语义移除及清空后时间轴找回', async ({ page }) => {
@@ -477,19 +506,29 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(solidCards).toHaveCount(3);
     await page.unroute('**/api/thinking/stream');
 
-    // 2) 部分删除 s3：先人为延迟后端响应 700ms，验证停笔 350ms 瞬间 s3 已被本地零延迟剪枝，不等后端返回
+    // 2) 部分删除 s3：先人为延迟后端响应 700ms，验证 s3 已被本地零延迟剪枝，不等后端返回
     let capturedDeletionReq: Record<string, unknown> | null = null;
+    let resolveDelayedRoute: (() => void) | null = null;
+    const delayedRouteDone = new Promise<void>((resolve) => {
+      resolveDelayedRoute = resolve;
+    });
     await page.route('**/api/thinking/stream', async (route) => {
       capturedDeletionReq = route.request().postDataJSON() as Record<string, unknown>;
       await new Promise((resolve) => setTimeout(resolve, 700));
-      await route.continue();
+      try {
+        await route.continue();
+      } catch {
+        // 请求若已被提前取消或解绑，忽略竞态报错
+      } finally {
+        resolveDelayedRoute?.();
+      }
     });
 
     await editor.fill(`${s1}\n${s2}`);
     await expect(solidCards).toHaveCount(2, { timeout: 650 });
     await expect(page.locator('.tg-card-shell', { hasText: '明显卡顿闪烁' })).toHaveCount(0);
-    await page.waitForTimeout(800);
-    expect(capturedDeletionReq).not.toBeNull();
+    await expect.poll(() => capturedDeletionReq !== null, { timeout: 2500 }).toBe(true);
+    await delayedRouteDone;
     expect(String(capturedDeletionReq?.prev_body ?? '')).toContain('明显卡顿闪烁');
     await page.unroute('**/api/thinking/stream');
 
@@ -654,7 +693,10 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     await ghostShell.locator('.tg-card').click();
     await expect(pod).toHaveAttribute('data-pod-state', 'normal', { timeout: 4000 });
-    await expect.poll(async () => (await editor.inputValue()).length, { timeout: 6000 }).toBeGreaterThan(seed.length);
+    const answerCell = page.getByRole('textbox', { name: '思考格 2' });
+    await expect(answerCell).toBeVisible({ timeout: 6000 });
+    await expect.poll(async () => (await answerCell.inputValue()).length, { timeout: 6000 }).toBeGreaterThan(0);
+    expect(await editor.inputValue()).toBe(seed);
     const seededGhost = page.locator(`.tg-card-shell[data-node-id="${ghostId}"]`);
     await expect(seededGhost).toBeVisible();
     await expect(seededGhost).toHaveAttribute('data-node-kind', 'ghost_question');
@@ -1123,6 +1165,27 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await actCard.getByRole('button', { name: '📝 入正文' }).click();
     await expect(actCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
     await expect(editor).toHaveValue(/- \[ \] 补齐各卡片类型单元测试与回归校验/);
+
+    // 3) 备选方案卡挂载子节点后，浮层工具栏同时展示「已倾向」与「折叠」，可直接折叠/展开子树
+    await optCard.locator('.tg-card').click();
+    await optCard.locator('.tg-port-add-btn').click();
+    const childDialog = page.getByRole('dialog', { name: '手动添加知识节点' });
+    await expect(childDialog).toBeVisible();
+    await childDialog.getByLabel('知识节点内容').fill('子步骤：验证配置复用率');
+    await childDialog.getByRole('button', { name: '添加节点' }).click();
+    await expect(childDialog).toBeHidden();
+
+    const optChildCard = page.locator('.tg-card-shell').filter({ hasText: '子步骤：验证配置复用率' });
+    await expect(optChildCard).toBeVisible({ timeout: 5000 });
+    await optCard.locator('.tg-card').click();
+    await expect(page.getByRole('button', { name: '快捷取消方案倾向' })).toBeVisible();
+    const collapseBtn = page.getByRole('button', { name: '快捷折叠子树' });
+    await expect(collapseBtn).toBeVisible();
+    await collapseBtn.click();
+    await expect(optChildCard).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '快捷展开子树' })).toBeVisible();
+    await page.getByRole('button', { name: '快捷展开子树' }).click();
+    await expect(optChildCard).toBeVisible();
   });
 
   test('空白画布直建核心议题、横向自左向右思维导图流向与空间键盘快捷键游走', async ({ page }) => {
@@ -1306,10 +1369,66 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(rootCard).toHaveAttribute('data-node-origin', 'node_input');
     await expect(rootCard).toContainText('手改后的议题标题');
 
-    // 6) 清空草稿正文，验证手改升级后的议题卡与发散卡均受不变量 #1 保护不被误删
+    // 6) 清空草稿正文，验证手改升级后的议题卡与发散卡均受不变量 #1 保护不被误删，且底栏提供一键归档清空提示
     await editor.fill('');
-    await page.waitForTimeout(600);
     await expect(rootCard).toBeVisible();
     await expect(candCard).toBeVisible();
+    const residualBanner = page.locator('.tg-residual-banner');
+    await expect(residualBanner).toBeVisible();
+    await residualBanner.getByRole('button', { name: '归档并清空画布' }).click();
+    await expect(rootCard).toHaveCount(0);
+    await expect(candCard).toHaveCount(0);
+  });
+
+  test('Jupyter 思考格默认视图、手动运行模式、单格删格精确消卡与清空重置', async ({ page }) => {
+    await page.goto('/write?date=2026-12-30');
+    const toolbar = page.getByRole('toolbar', { name: '输入舱模式与同步控制' });
+    await expect(toolbar).toBeVisible();
+    await expect(toolbar.getByRole('button', { name: '▦ 思考格' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(toolbar.getByRole('button', { name: '⚡ 自动' })).toHaveAttribute('aria-pressed', 'true');
+
+    // 1) 切为手动运行模式：输入不自动发起流式请求，需按 Shift+Enter 推进运行
+    let streamHits = 0;
+    await page.route('**/api/thinking/stream', async (route) => {
+      streamHits += 1;
+      await route.continue();
+    });
+    await toolbar.getByRole('button', { name: '▶ 手动' }).click();
+    const cell1 = page.getByRole('textbox', { name: '日记正文' });
+    await cell1.fill('核心议题：验证 Jupyter 思考格分块同步设计。');
+    await page.waitForTimeout(750);
+    expect(streamHits).toBe(0);
+    await expect(page.locator('.tg-cell-row').first()).toHaveAttribute('data-cell-status', 'dirty');
+
+    // Shift+Enter 运行第 1 格并自动创建第 2 格
+    await cell1.press('Shift+Enter');
+    await expect.poll(() => streamHits, { timeout: 6000 }).toBeGreaterThanOrEqual(1);
+    const cell2 = page.getByRole('textbox', { name: '思考格 2' });
+    await expect(cell2).toBeVisible();
+    await expect(cell2).toBeFocused();
+    await expect(page.locator('.tg-card-shell', { hasText: '思考格分块同步设计' })).toBeVisible({ timeout: 8000 });
+
+    // 2) 在第 2 格输入新方案并按 Cmd/Ctrl+Enter 原地运行
+    await cell2.fill('方案 A：单格删除零延迟移除该格卡片，不误伤其他格。');
+    await cell2.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter');
+    await expect(page.locator('.tg-card-shell', { hasText: '单格删除零延迟移除' })).toBeVisible({ timeout: 8000 });
+
+    // 3) 删除第 2 格：第 2 格归属卡片 0ms 消失，第 1 格卡片完好保留
+    await page.getByRole('button', { name: '删除思考格 2' }).click();
+    await expect(page.locator('.tg-cell-row')).toHaveCount(1);
+    await expect(page.locator('.tg-card-shell', { hasText: '单格删除零延迟移除' })).toHaveCount(0);
+    await expect(page.locator('.tg-card-shell', { hasText: '思考格分块同步设计' })).toBeVisible();
+
+    // 4) 显式点击「清空重置」：归档检查点并一键清净画布，且在时间轴保留可回退检查点
+    await toolbar.getByRole('button', { name: '清空重置' }).click();
+    await expect(cell1).toHaveValue('');
+    await expect(page.locator('.tg-card-shell')).toHaveCount(0);
+    await expect(page.locator('.tg-ckpt-dot').first()).toBeVisible();
+
+    // 5) 切换回自动模式与全文视图，确认状态可正常互切
+    await toolbar.getByRole('button', { name: '⚡ 自动' }).click();
+    await toolbar.getByRole('button', { name: '≡ 全文' }).click();
+    await expect(page.locator('.editor-spotlight-wrap .diary-input')).toBeVisible();
+    await page.unroute('**/api/thinking/stream');
   });
 });

@@ -338,7 +338,8 @@ button.primary:hover {
   gap: 8px;
 }
 
-.theme-toggle {
+.theme-toggle,
+.sound-toggle {
   width: 32px;
   height: 32px;
   min-width: 32px;
@@ -352,9 +353,16 @@ button.primary:hover {
   background: var(--ps-surface);
   color: var(--ink-secondary);
 }
-.theme-toggle:hover {
+.theme-toggle:hover,
+.sound-toggle:hover {
   color: var(--ink);
   border-color: var(--accent);
+}
+.sound-toggle[data-muted='true'] {
+  opacity: 0.65;
+}
+.sound-toggle[data-muted='true']:hover {
+  opacity: 1;
 }
 
 .shell-main {

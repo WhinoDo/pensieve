@@ -1,8 +1,9 @@
 import './writing-scene.css';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
+import { playUiSound } from '../../ui/sound';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
 import { DeletionUndoToast } from '../thinking/DeletionUndoToast';
@@ -37,15 +38,37 @@ import {
 } from '../thinking/api';
 import { useThinkingSession } from '../thinking/useThinkingSession';
 import {
+  buildEditorBackdropSegments,
   computeDeleteNodeImpact,
+  resolveGhostInputSlots,
   resolveGhostPromptInBody,
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   verifyCodePointEvidenceFromPoints,
+  type EditorSpotlightSpan,
   type Point2D,
   type RagHintItem,
   type ThinkingNode,
 } from '../thinking/types';
+import {
+  buildCellNodeIndex,
+  computeCellSpans,
+  createThinkingCell,
+  findCellSpanForUtf16Offset,
+  planGhostInsertionInCells,
+  readStoredEditorSyncMode,
+  readStoredEditorViewMode,
+  restoreCellsForBody,
+  saveStoredEditorSyncMode,
+  saveStoredEditorViewMode,
+  serializeCells,
+  splitBodyIntoCells,
+  type EditorSyncMode,
+  type EditorViewMode,
+  type ThinkingCell,
+} from './thinkingCells';
+import { ThinkingCellList, type CellFocusRequest } from './ThinkingCellList';
+import { detectTextDeletion } from '../thinking/prune';
 import { FloatingEditorPod } from './FloatingEditorPod';
 import { JudgmentPanel } from './JudgmentPanel';
 import {
@@ -61,6 +84,7 @@ import { ensureDiary, getTodayDiary, getJob, getDiaryRevisionDetail, listDiaryRe
 type LocalDraft = {
   body: string;
   baseBody: string;
+  cells?: ThinkingCell[];
   title?: string;
   baseTitle?: string;
   version: number | null;
@@ -79,6 +103,7 @@ type GhostFlightState = {
   label: string;
   skeleton: string;
   insertAt: number;
+  targetCellId?: string | null;
   from: Point2D;
   to: Point2D;
 };
@@ -248,7 +273,23 @@ function Editor({
   );
   const cached = useMemo(() => readLocal(cacheKey), [cacheKey]);
   const initial = cached?.body ?? '';
+  const initialCells = useMemo(
+    () => restoreCellsForBody(initial, cached?.cells),
+    [initial, cached],
+  );
   const [text, setText] = useState(initial);
+  const [cells, setCells] = useState<ThinkingCell[]>(initialCells);
+  const cellsRef = useRef<ThinkingCell[]>(initialCells);
+  cellsRef.current = cells;
+  const [editorViewMode, setEditorViewMode] = useState<EditorViewMode>(() => readStoredEditorViewMode());
+  const [editorSyncMode, setEditorSyncMode] = useState<EditorSyncMode>(() => readStoredEditorSyncMode());
+  const [activeCellId, setActiveCellId] = useState<string | null>(initialCells[0]?.id ?? null);
+  const [hoveredCellId, setHoveredCellId] = useState<string | null>(null);
+  const [cellFocusRequest, setCellFocusRequest] = useState<CellFocusRequest | null>(null);
+  const focusNonceRef = useRef(0);
+  const [syncedCellTexts, setSyncedCellTexts] = useState<Record<string, string>>({});
+  const editorViewModeRef = useRef<EditorViewMode>(editorViewMode);
+  editorViewModeRef.current = editorViewMode;
   const [boardTitle, setBoardTitle] = useState(cached?.title ?? '未命名思考画板');
   const [boardMissing, setBoardMissing] = useState(false);
   const [mood, setMood] = useState<string | null>(cached?.mood ?? null);
@@ -270,6 +311,7 @@ function Editor({
     before: string;
     after: string;
     spans: AcceptedSpan[];
+    beforeCells?: ThinkingCell[];
   } | null>(null);
   const [windowActive, setWindowActive] = useState(() => !document.hidden && document.hasFocus());
   const [reducedMotion, setReducedMotion] = useState(() =>
@@ -306,10 +348,14 @@ function Editor({
   const [previewCkptId, setPreviewCkptId] = useState<string | null>(null);
   const [scrubCkptId, setScrubCkptId] = useState<string | null>(null);
   const [editorScrollTop, setEditorScrollTop] = useState(0);
-  const [freshInsertSpan, setFreshInsertSpan] = useState<{ start: number; end: number } | null>(null);
+  const [editorCaret, setEditorCaret] = useState(0);
+  const [editorFocused, setEditorFocused] = useState(false);
+  const [editorClientWidth, setEditorClientWidth] = useState<number | null>(null);
+  const [freshInsertSpan, setFreshInsertSpan] = useState<{ start: number; end: number; ghostNodeId?: string } | null>(null);
   const [ghostFlight, setGhostFlight] = useState<GhostFlightState | null>(null);
   const [collapsingNodes, setCollapsingNodes] = useState<CollapsingNodePhantom[]>([]);
   const stageRef = useRef<HTMLDivElement>(null);
+  const spotlightBackdropRef = useRef<HTMLDivElement>(null);
   const podExpandedRef = useRef(podExpanded);
   podExpandedRef.current = podExpanded;
   const freshInsertTimerRef = useRef<number | null>(null);
@@ -324,6 +370,7 @@ function Editor({
     cached ?? {
       body: initial,
       baseBody: initial,
+      cells: initialCells,
       title: '未命名思考画板',
       baseTitle: '未命名思考画板',
       version: null,
@@ -333,6 +380,26 @@ function Editor({
       mood: null,
       energy: null,
     },
+  );
+  const requestCellFocus = useCallback((cellId: string, offset: number) => {
+    focusNonceRef.current += 1;
+    setActiveCellId(cellId);
+    setCellFocusRequest({ cellId, offset, nonce: focusNonceRef.current });
+  }, []);
+  const applyCellsState = useCallback((nextCells: ThinkingCell[]) => {
+    const safe = nextCells.length > 0 ? nextCells : [createThinkingCell('')];
+    cellsRef.current = safe;
+    current.current.cells = safe;
+    setCells(safe);
+    setActiveCellId((prev) => (prev && safe.some((c) => c.id === prev) ? prev : safe[0]!.id));
+  }, []);
+  const syncCellsFromBody = useCallback(
+    (nextBody: string, preferredCells?: unknown) => {
+      const nextCells = restoreCellsForBody(nextBody, preferredCells);
+      applyCellsState(nextCells);
+      return nextCells;
+    },
+    [applyCellsState],
   );
   const inFlight = useRef<Promise<void> | null>(null);
   const stateSyncRef = useRef<Promise<void> | null>(null);
@@ -353,13 +420,17 @@ function Editor({
     if (dirty && local.body !== server.body && local.version !== server.draft_version && local.baseBody !== server.body) {
       blocked.current = true; setConflict(server); setSaveState('conflict');
     } else {
-      if (!dirty) { local.body = server.body; setText(server.body); }
+      if (!dirty) {
+        local.body = server.body;
+        setText(server.body);
+        syncCellsFromBody(server.body, local.cells);
+      }
       local.version = server.draft_version; local.baseBody = server.body;
       if (persist()) setSaveState(local.body === server.body ? 'saved' : 'dirty');
     }
-  }, [persist]);
+  }, [persist, syncCellsFromBody]);
 
-  const change = useCallback((value: string, spans?: AcceptedSpan[]) => {
+  const change = useCallback((value: string, spans?: AcceptedSpan[], nextCellsOverride?: ThinkingCell[]) => {
     const old = current.current.body;
     if (!spans) {
       // Preserve unchanged accepted text through a single editing operation.
@@ -380,8 +451,22 @@ function Editor({
         return parts;
       });
     }
+    const resolvedCells =
+      nextCellsOverride && serializeCells(nextCellsOverride) === value
+        ? nextCellsOverride
+        : serializeCells(cellsRef.current) === value
+          ? cellsRef.current
+          : restoreCellsForBody(value, nextCellsOverride);
     current.current.body = value;
+    current.current.cells = resolvedCells;
     current.current.spans = spans;
+    if (resolvedCells !== cellsRef.current) {
+      cellsRef.current = resolvedCells;
+      setCells(resolvedCells);
+      setActiveCellId((prev) =>
+        prev && resolvedCells.some((c) => c.id === prev) ? prev : (resolvedCells[0]?.id ?? null),
+      );
+    }
     setText(value); setJobSucceeded(false); setValidationShown(false);
     if (!current.current.jobId) setMessage('');
     markEdited();
@@ -498,10 +583,42 @@ function Editor({
     windowActive,
     mood,
     energy,
+    manualMode: editorSyncMode === 'manual',
+    activeCellId,
     onRestoreBody: (restoredBody) => {
-      change(restoredBody, []);
+      change(restoredBody, [], restoreCellsForBody(restoredBody));
     },
   });
+
+  // 同步「已推演思考格」文本快照（供手动运行模式与 [1•] 待同步标记使用）
+  useEffect(() => {
+    if (!thinking.syncedBody.trim()) {
+      setSyncedCellTexts({});
+      return;
+    }
+    if (thinking.syncedBody === current.current.body) {
+      const next: Record<string, string> = {};
+      for (const cell of cellsRef.current) {
+        if (cell.text.trim()) next[cell.id] = cell.text;
+      }
+      setSyncedCellTexts(next);
+    }
+  }, [thinking.syncedBody]);
+
+  const handleToggleViewMode = useCallback((mode: EditorViewMode) => {
+    saveStoredEditorViewMode(mode);
+    setEditorViewMode(mode);
+    playUiSound('pill');
+    if (mode === 'cells') {
+      syncCellsFromBody(current.current.body, current.current.cells);
+    }
+  }, [syncCellsFromBody]);
+
+  const handleToggleSyncMode = useCallback((mode: EditorSyncMode) => {
+    saveStoredEditorSyncMode(mode);
+    setEditorSyncMode(mode);
+    playUiSound('pill');
+  }, []);
 
   useEffect(() => {
     const updateActive = () => setWindowActive(!document.hidden && document.hasFocus());
@@ -542,11 +659,17 @@ function Editor({
   const syncCursorToGraph = useCallback(() => {
     const el = textarea.current;
     const body = current.current.body;
-    if (!el || !body || !thinking.graph.nodes.length) {
+    if (!el) {
       setCursorMatchedNodeId(null);
       return;
     }
-    const cpOffset = utf16OffsetToCodePoint(body, el.selectionStart ?? 0);
+    const selStart = el.selectionStart ?? 0;
+    setEditorCaret(selStart);
+    if (!body || !thinking.graph.nodes.length) {
+      setCursorMatchedNodeId(null);
+      return;
+    }
+    const cpOffset = utf16OffsetToCodePoint(body, selStart);
     const chars = Array.from(body);
     let matched: string | null = null;
     for (const node of thinking.graph.nodes) {
@@ -609,8 +732,8 @@ function Editor({
     }
   }, [thinking, setPodExpanded]);
 
-  const flashEditorSpan = useCallback((start: number, end: number) => {
-    setFreshInsertSpan({ start, end });
+  const flashEditorSpan = useCallback((start: number, end: number, ghostNodeId?: string) => {
+    setFreshInsertSpan({ start, end, ghostNodeId });
     if (freshInsertTimerRef.current !== null) {
       window.clearTimeout(freshInsertTimerRef.current);
     }
@@ -623,13 +746,49 @@ function Editor({
   const commitGhostInsert = useCallback((nodeId: string, skeleton: string, insertAt: number) => {
     if (composing) return;
     const before = current.current.body;
+    const beforeCells = cellsRef.current.map((c) => ({ ...c }));
+    const priorSpans = [...current.current.spans];
+
+    if (editorViewModeRef.current === 'cells') {
+      const resolvedExisting = resolveGhostPromptInBody(before, {
+        label: '',
+        insert_skeleton: skeleton,
+      });
+      const plan = planGhostInsertionInCells(
+        beforeCells,
+        skeleton,
+        resolvedExisting.seeded ? resolvedExisting.utf16LineStart : -1,
+        resolvedExisting.seeded ? resolvedExisting.utf16LineEnd : -1,
+      );
+      const after = serializeCells(plan.cells);
+      const safeAt = Math.max(0, Math.min(before.length, plan.utf16LineStart));
+      const delta = after.length - before.length;
+      const shifted =
+        delta === 0
+          ? priorSpans
+          : priorSpans.map((span) =>
+              span.start >= safeAt
+                ? { ...span, start: span.start + delta, end: span.end + delta }
+                : span,
+            );
+      applyCellsState(plan.cells);
+      change(after, shifted, plan.cells);
+      setUndo({ before, after, spans: priorSpans, beforeCells });
+      setSelectedNodeId(nodeId);
+      setActiveCellId(plan.cellId);
+      setEditorCaret(plan.utf16LineEnd);
+      setEditorFocused(true);
+      flashEditorSpan(plan.utf16LineStart, plan.utf16LineEnd, nodeId);
+      requestCellFocus(plan.cellId, plan.focusUtf16Offset);
+      return;
+    }
+
     const safeAt = Math.max(0, Math.min(before.length, insertAt));
     const needsLeadNewline = safeAt > 0 && before[safeAt - 1] !== '\n';
     const needsTrailNewline = safeAt < before.length && before[safeAt] !== '\n';
     const lead = needsLeadNewline ? '\n' : '';
     const trail = needsTrailNewline ? '\n' : '';
     const insertion = `${lead}${skeleton}${trail}`;
-    const priorSpans = [...current.current.spans];
     const after = before.slice(0, safeAt) + insertion + before.slice(safeAt);
     const delta = insertion.length;
     const shifted = priorSpans.map((span) =>
@@ -642,14 +801,17 @@ function Editor({
     change(after, shifted);
     // 形态 A：点击盲点卡仅将干净续写引导句种入草稿，保留画布虚线盲点卡处于「已在左侧待答」状态；
     // 待用户在冒号后写出实质回答并停笔后，由流式引擎原地转正为实线子议题并长出回答子卡片。
-    setUndo({ before, after, spans: priorSpans });
+    setUndo({ before, after, spans: priorSpans, beforeCells });
     setSelectedNodeId(nodeId);
-    flashEditorSpan(skeletonUtf16Start, skeletonUtf16End);
+    setEditorCaret(skeletonUtf16End);
+    setEditorFocused(true);
+    flashEditorSpan(skeletonUtf16Start, skeletonUtf16End, nodeId);
     requestAnimationFrame(() => {
       textarea.current?.focus();
       textarea.current?.setSelectionRange(skeletonUtf16End, skeletonUtf16End);
+      setEditorCaret(skeletonUtf16End);
     });
-  }, [composing, change, flashEditorSpan]);
+  }, [composing, change, flashEditorSpan, applyCellsState, requestCellFocus]);
 
   const handleAcceptGhost = useCallback((node: ThinkingNode, fromRect: DOMRect) => {
     if (composing) return;
@@ -660,7 +822,17 @@ function Editor({
 
     const focusExistingSeededLine = (lineStart: number, lineEnd: number) => {
       setSelectedNodeId(node.id);
-      flashEditorSpan(lineStart, lineEnd);
+      setEditorCaret(lineEnd);
+      setEditorFocused(true);
+      flashEditorSpan(lineStart, lineEnd, node.id);
+      if (editorViewModeRef.current === 'cells') {
+        const spansNow = computeCellSpans(cellsRef.current);
+        const hitSpan = findCellSpanForUtf16Offset(spansNow, lineStart);
+        if (hitSpan) {
+          requestCellFocus(hitSpan.id, Math.max(0, lineEnd - hitSpan.utf16Start));
+          return;
+        }
+      }
       const el = textarea.current;
       if (!el) return;
       const beforeLines = current.current.body.slice(0, lineStart).split('\n').length - 1;
@@ -684,7 +856,12 @@ function Editor({
       const skeleton = resolved.skeletonPrefix;
       const el = textarea.current;
       let insertAt = bodyNow.length;
-      if (!wasHiddenTextarea && el) {
+      let targetCellId: string | null = null;
+      if (editorViewModeRef.current === 'cells') {
+        const plan = planGhostInsertionInCells(cellsRef.current, skeleton, -1, -1);
+        targetCellId = plan.cellId;
+        insertAt = plan.utf16LineStart;
+      } else if (!wasHiddenTextarea && el) {
         const rawCaret = el.selectionStart ?? bodyNow.length;
         if (rawCaret < bodyNow.length && bodyNow[rawCaret] !== '\n') {
           const nextNl = bodyNow.indexOf('\n', rawCaret);
@@ -693,16 +870,27 @@ function Editor({
           insertAt = rawCaret;
         }
       }
+      playUiSound('pin_adopt');
       if (reducedMotion || !el) {
         commitGhostInsert(node.id, skeleton, insertAt);
         return;
       }
-      const targetPt = measureTextareaCaretPoint(el, insertAt);
+      const isTargetPrimaryCell = cellsRef.current[0]?.id === targetCellId;
+      const targetCellEl =
+        editorViewModeRef.current === 'cells' && targetCellId && !isTargetPrimaryCell
+          ? (document.getElementById(`diary-cell-${targetCellId}`) as HTMLTextAreaElement | null)
+          : null;
+      const measureEl = targetCellEl ?? el;
+      const targetPt = measureTextareaCaretPoint(
+        measureEl,
+        targetCellEl ? 0 : Math.min(measureEl.value.length, insertAt),
+      );
       setGhostFlight({
         id: node.id,
         label: node.label,
         skeleton,
         insertAt,
+        targetCellId,
         from: { x: fromRect.left, y: fromRect.top },
         to: targetPt,
       });
@@ -715,7 +903,7 @@ function Editor({
       return;
     }
     launch();
-  }, [composing, reducedMotion, commitGhostInsert, flashEditorSpan, thinking, setPodExpanded]);
+  }, [composing, reducedMotion, commitGhostInsert, flashEditorSpan, thinking, setPodExpanded, requestCellFocus]);
 
   const scrubCkpt = useMemo(
     () =>
@@ -732,8 +920,25 @@ function Editor({
     setPreviewCkptId(null);
   }, [date]);
 
-  const activeSpotlight = useMemo<{ start: number; end: number; fresh: boolean } | null>(() => {
+  const freshGhostNodeId = !scrubCkpt ? (freshInsertSpan?.ghostNodeId ?? null) : null;
+  const ghostSlots = useMemo(
+    () =>
+      resolveGhostInputSlots(displayedText, displayedGraph.nodes, {
+        caretUtf16: scrubCkpt ? null : editorCaret,
+        editorFocused: !scrubCkpt && editorFocused,
+        freshGhostNodeId,
+      }),
+    [displayedText, displayedGraph.nodes, scrubCkpt, editorCaret, editorFocused, freshGhostNodeId],
+  );
+
+  const activeSpotlight = useMemo<EditorSpotlightSpan | null>(() => {
     if (!scrubCkpt && freshInsertSpan && freshInsertSpan.end <= displayedText.length) {
+      if (
+        freshInsertSpan.ghostNodeId
+        && ghostSlots.some((slot) => slot.nodeId === freshInsertSpan.ghostNodeId)
+      ) {
+        return null;
+      }
       return { start: freshInsertSpan.start, end: freshInsertSpan.end, fresh: true };
     }
     const focusNodeId = hoveredNodeId ?? selectedNodeId;
@@ -743,7 +948,356 @@ function Editor({
     const verified = verifyCodePointEvidence(displayedText, target.evidence);
     if (!verified) return null;
     return { start: verified.utf16Start, end: verified.utf16End, fresh: false };
-  }, [scrubCkpt, freshInsertSpan, hoveredNodeId, selectedNodeId, displayedGraph.nodes, displayedText]);
+  }, [scrubCkpt, freshInsertSpan, ghostSlots, hoveredNodeId, selectedNodeId, displayedGraph.nodes, displayedText]);
+
+  const backdropSegments = useMemo(
+    () => buildEditorBackdropSegments(displayedText, activeSpotlight, ghostSlots),
+    [displayedText, activeSpotlight, ghostSlots],
+  );
+
+  // 思考格区间映射与卡片双向归属索引
+  const displayedCells = useMemo(
+    () => (scrubCkpt ? splitBodyIntoCells(scrubCkpt.diary_body_snapshot) : cells),
+    [scrubCkpt, cells],
+  );
+  const displayedCellSpans = useMemo(
+    () => computeCellSpans(displayedCells),
+    [displayedCells],
+  );
+  const displayedNodesById = useMemo(
+    () => new Map(displayedGraph.nodes.map((n) => [n.id, n])),
+    [displayedGraph.nodes],
+  );
+  const { nodeIdsByCellId, cellIdByNodeId } = useMemo(
+    () => buildCellNodeIndex(displayedGraph, displayedCellSpans, thinking.cellOwnerMap),
+    [displayedGraph, displayedCellSpans, thinking.cellOwnerMap],
+  );
+  const linkedCellId = useMemo(() => {
+    const focusNodeId = hoveredNodeId ?? selectedNodeId;
+    if (!focusNodeId) return null;
+    return cellIdByNodeId.get(focusNodeId) ?? null;
+  }, [hoveredNodeId, selectedNodeId, cellIdByNodeId]);
+  const highlightedNodeIds = useMemo<ReadonlySet<string> | undefined>(() => {
+    if (!hoveredCellId || editorViewMode !== 'cells') return undefined;
+    const ids = nodeIdsByCellId.get(hoveredCellId);
+    if (!ids || ids.length === 0) return undefined;
+    return new Set(ids);
+  }, [hoveredCellId, editorViewMode, nodeIdsByCellId]);
+  const { dirtyCellIds, syncedCellIds } = useMemo(() => {
+    const dirty = new Set<string>();
+    const synced = new Set<string>();
+    for (const cell of cells) {
+      const hasText = cell.text.trim().length > 0;
+      const prevSyncedText = syncedCellTexts[cell.id];
+      if (prevSyncedText !== undefined && cell.text === prevSyncedText && hasText) {
+        synced.add(cell.id);
+      } else if (
+        hasText &&
+        ((prevSyncedText !== undefined && cell.text !== prevSyncedText) ||
+          (editorSyncMode === 'manual' && prevSyncedText === undefined))
+      ) {
+        dirty.add(cell.id);
+      }
+    }
+    return { dirtyCellIds: dirty, syncedCellIds: synced };
+  }, [cells, syncedCellTexts, editorSyncMode]);
+  const residualProtectedInfo = useMemo(() => {
+    if (scrubCkpt || text.trim().length > 0 || thinking.graph.nodes.length === 0) {
+      return null;
+    }
+    const protectedNodes = thinking.graph.nodes.filter((n) => isNonBodyOriginNode(n));
+    if (protectedNodes.length === 0) return null;
+    const hasSources = protectedNodes.some((n) => n.kind === 'source');
+    const hasNonSources = protectedNodes.some((n) => n.kind !== 'source');
+    return {
+      count: protectedNodes.length,
+      hasSources,
+      hasNonSources,
+    };
+  }, [scrubCkpt, text, thinking.graph.nodes]);
+
+  const handleCellChange = useCallback(
+    (cellId: string, nextCellText: string, caretInCell: number) => {
+      if (scrubCkpt) return;
+      const prevCells = cellsRef.current;
+      const prevCell = prevCells.find((c) => c.id === cellId);
+      if (!prevCell) return;
+      const prevSpans = computeCellSpans(prevCells);
+      const nextCells = prevCells.map((c) =>
+        c.id === cellId ? { ...c, text: nextCellText } : c,
+      );
+      const nextSpans = computeCellSpans(nextCells);
+      const nextBody = serializeCells(nextCells);
+      const targetNextSpan = nextSpans.find((s) => s.id === cellId);
+      setActiveCellId(cellId);
+      setEditorCaret((targetNextSpan?.utf16Start ?? 0) + caretInCell);
+
+      if (!nextBody.trim()) {
+        applyCellsState(nextCells);
+        change('', undefined, nextCells);
+        setSelectedNodeId(null);
+        return;
+      }
+
+      if (!nextCellText.trim()) {
+        thinking.applyCellPruneLocal({
+          prevSpans,
+          nextSpans,
+          nextBody,
+          changedCellId: cellId,
+          action: 'clear',
+          prevBody: serializeCells(prevCells),
+        });
+      } else if (detectTextDeletion(prevCell.text, nextCellText).hasRemovalOrEdit) {
+        thinking.applyCellPruneLocal({
+          prevSpans,
+          nextSpans,
+          nextBody,
+          changedCellId: cellId,
+          action: 'replace',
+          prevBody: serializeCells(prevCells),
+        });
+      } else {
+        thinking.shiftEvidenceForCellEditLocal({
+          prevSpans,
+          nextSpans,
+          nextBody,
+        });
+      }
+
+      applyCellsState(nextCells);
+      change(nextBody, undefined, nextCells);
+      setSelectedNodeId(null);
+    },
+    [scrubCkpt, applyCellsState, change, thinking],
+  );
+
+  const handleCellFocus = useCallback((cellId: string, caretInCell: number) => {
+    setEditorFocused(true);
+    setActiveCellId(cellId);
+    const span = computeCellSpans(cellsRef.current).find((s) => s.id === cellId);
+    setEditorCaret((span?.utf16Start ?? 0) + caretInCell);
+  }, []);
+
+  const handleCellSelect = useCallback(
+    (cellId: string, caretInCell: number) => {
+      setActiveCellId(cellId);
+      const span = computeCellSpans(cellsRef.current).find((s) => s.id === cellId);
+      const globalUtf16 = (span?.utf16Start ?? 0) + caretInCell;
+      setEditorCaret(globalUtf16);
+      const body = current.current.body;
+      if (!body || !thinking.graph.nodes.length) {
+        setCursorMatchedNodeId(null);
+        return;
+      }
+      const cpOffset = utf16OffsetToCodePoint(body, globalUtf16);
+      const chars = Array.from(body);
+      let matched: string | null = null;
+      for (const node of thinking.graph.nodes) {
+        if (node.kind === 'ghost_question' || !node.evidence) continue;
+        if (
+          cpOffset >= node.evidence.start &&
+          cpOffset <= node.evidence.end &&
+          verifyCodePointEvidenceFromPoints(chars, node.evidence)
+        ) {
+          matched = node.id;
+          break;
+        }
+      }
+      setCursorMatchedNodeId(matched);
+    },
+    [thinking.graph.nodes],
+  );
+
+  const handleClearCell = useCallback(
+    (cellId: string) => {
+      const prevCells = cellsRef.current;
+      const target = prevCells.find((c) => c.id === cellId);
+      if (!target || !target.text) return;
+      const prevSpans = computeCellSpans(prevCells);
+      const nextCells = prevCells.map((c) => (c.id === cellId ? { ...c, text: '' } : c));
+      const nextSpans = computeCellSpans(nextCells);
+      const nextBody = serializeCells(nextCells);
+      if (!nextBody.trim()) {
+        applyCellsState(nextCells);
+        change('', undefined, nextCells);
+        requestCellFocus(cellId, 0);
+        return;
+      }
+      thinking.applyCellPruneLocal({
+        prevSpans,
+        nextSpans,
+        nextBody,
+        changedCellId: cellId,
+        action: 'clear',
+        prevBody: serializeCells(prevCells),
+      });
+      applyCellsState(nextCells);
+      change(nextBody, undefined, nextCells);
+      requestCellFocus(cellId, 0);
+    },
+    [applyCellsState, change, thinking, requestCellFocus],
+  );
+
+  const handleDeleteCell = useCallback(
+    (cellId: string) => {
+      const prevCells = cellsRef.current;
+      if (prevCells.length <= 1) {
+        handleClearCell(cellId);
+        return;
+      }
+      const idx = prevCells.findIndex((c) => c.id === cellId);
+      if (idx < 0) return;
+      const prevSpans = computeCellSpans(prevCells);
+      const nextCells = prevCells.filter((c) => c.id !== cellId);
+      const nextSpans = computeCellSpans(nextCells);
+      const nextBody = serializeCells(nextCells);
+      const focusTarget = nextCells[Math.max(0, idx - 1)]!;
+      if (!nextBody.trim()) {
+        applyCellsState(nextCells);
+        change('', undefined, nextCells);
+        requestCellFocus(focusTarget.id, focusTarget.text.length);
+        return;
+      }
+      thinking.applyCellPruneLocal({
+        prevSpans,
+        nextSpans,
+        nextBody,
+        changedCellId: cellId,
+        action: 'delete',
+        prevBody: serializeCells(prevCells),
+      });
+      applyCellsState(nextCells);
+      change(nextBody, undefined, nextCells);
+      requestCellFocus(focusTarget.id, focusTarget.text.length);
+    },
+    [applyCellsState, change, thinking, handleClearCell, requestCellFocus],
+  );
+
+  const handleInsertCellBelow = useCallback(
+    (cellId: string) => {
+      const prevCells = cellsRef.current;
+      const idx = prevCells.findIndex((c) => c.id === cellId);
+      const newCell = createThinkingCell('');
+      const nextCells =
+        idx >= 0
+          ? [...prevCells.slice(0, idx + 1), newCell, ...prevCells.slice(idx + 1)]
+          : [...prevCells, newCell];
+      const nextBody = serializeCells(nextCells);
+      applyCellsState(nextCells);
+      change(nextBody, undefined, nextCells);
+      requestCellFocus(newCell.id, 0);
+    },
+    [applyCellsState, change, requestCellFocus],
+  );
+
+  const handleAppendCell = useCallback(() => {
+    const newCell = createThinkingCell('');
+    const nextCells = [...cellsRef.current, newCell];
+    applyCellsState(nextCells);
+    change(serializeCells(nextCells), undefined, nextCells);
+    requestCellFocus(newCell.id, 0);
+  }, [applyCellsState, change, requestCellFocus]);
+
+  const handleRunCell = useCallback(
+    (cellId: string, mode: 'stay' | 'advance' | 'insert-below') => {
+      const prevCells = cellsRef.current;
+      const idx = prevCells.findIndex((c) => c.id === cellId);
+      const currentCell = idx >= 0 ? prevCells[idx] : undefined;
+      let nextCells = prevCells;
+      let focusId: string | null = null;
+      let focusOffset = 0;
+
+      if (mode === 'insert-below') {
+        const newCell = createThinkingCell('');
+        nextCells =
+          idx >= 0
+            ? [...prevCells.slice(0, idx + 1), newCell, ...prevCells.slice(idx + 1)]
+            : [...prevCells, newCell];
+        focusId = newCell.id;
+        focusOffset = 0;
+      } else if (mode === 'advance') {
+        if (idx >= 0 && idx < prevCells.length - 1) {
+          focusId = prevCells[idx + 1]!.id;
+          focusOffset = prevCells[idx + 1]!.text.length;
+        } else if (currentCell && currentCell.text.trim().length > 0) {
+          const newCell = createThinkingCell('');
+          nextCells = [...prevCells, newCell];
+          focusId = newCell.id;
+          focusOffset = 0;
+        }
+      }
+
+      const nextBody = serializeCells(nextCells);
+      if (nextCells !== prevCells) {
+        applyCellsState(nextCells);
+        change(nextBody, undefined, nextCells);
+      }
+      if (currentCell && currentCell.text.trim().length > 0) {
+        thinking.runSyncNow({ targetCellId: cellId, bodyOverride: nextBody });
+      }
+      if (focusId) {
+        requestCellFocus(focusId, focusOffset);
+      }
+    },
+    [applyCellsState, change, thinking, requestCellFocus],
+  );
+
+  const handleRunAllPending = useCallback(() => {
+    const bodyNow = current.current.body;
+    if (!bodyNow.trim()) return;
+    const targetId =
+      activeCellId ??
+      cellsRef.current.find((c) => dirtyCellIds.has(c.id))?.id ??
+      cellsRef.current[cellsRef.current.length - 1]?.id ??
+      null;
+    thinking.runSyncNow({ targetCellId: targetId, bodyOverride: bodyNow });
+  }, [activeCellId, dirtyCellIds, thinking]);
+
+  const handleResetAllCells = useCallback(async () => {
+    await thinking.archiveAndResetCanvas({ keepSources: true });
+    const fresh = createThinkingCell('');
+    const nextCells = [fresh];
+    setSyncedCellTexts({});
+    applyCellsState(nextCells);
+    change('', [], nextCells);
+    setSelectedNodeId(null);
+    setHoveredNodeId(null);
+    requestCellFocus(fresh.id, 0);
+  }, [thinking, applyCellsState, change, requestCellFocus]);
+
+  const syncBackdropMetrics = useCallback(() => {
+    const el = textarea.current;
+    const backdrop = spotlightBackdropRef.current;
+    if (!el || !backdrop) return;
+    const cw = el.clientWidth;
+    if (cw > 0) {
+      setEditorClientWidth((prev) => (prev === cw ? prev : cw));
+    }
+    const anchors = backdrop.querySelectorAll<HTMLElement>('.editor-ghost-slot--empty');
+    if (anchors.length === 0) return;
+    const bRect = backdrop.getBoundingClientRect();
+    const padRight = parseFloat(window.getComputedStyle(backdrop).paddingRight) || 18;
+    const usableRight = (cw > 0 ? bRect.left + cw : bRect.right) - padRight;
+    for (const anchor of anchors) {
+      const aRect = anchor.getBoundingClientRect();
+      const avail = Math.max(0, usableRight - aRect.left);
+      const clampedW = Math.max(16, Math.min(104, Math.floor(avail)));
+      anchor.style.setProperty('--tg-ghost-empty-w', `${clampedW}px`);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    syncBackdropMetrics();
+  }, [syncBackdropMetrics, displayedText, ghostSlots, editorClientWidth]);
+
+  useEffect(() => {
+    const el = textarea.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncBackdropMetrics());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncBackdropMetrics]);
 
   const { previewDimmedNodeIds, previewTargetNodeIds } = useMemo<{
     previewDimmedNodeIds: ReadonlySet<string>;
@@ -1354,6 +1908,7 @@ function Editor({
           if (!bodyDirty) {
             local.body = detail.body;
             setText(detail.body);
+            syncCellsFromBody(detail.body, local.cells);
           }
           if (!titleDirty) {
             local.title = detail.title;
@@ -1443,6 +1998,7 @@ function Editor({
               local.title = detail.title;
               local.baseTitle = detail.title;
               setText(detail.body);
+              syncCellsFromBody(detail.body);
               setBoardTitle(detail.title);
               persist();
               onDiaryReady?.();
@@ -1544,6 +2100,7 @@ function Editor({
       current.current.baseBody = result.draft.body;
       current.current.jobId = result.job_id; persist();
       setJobFailed(false); setJobId(result.job_id); setMessage('记录已保存，正在整理');
+      playUiSound('milestone');
     } catch (error) {
       const err = error as ConflictError;
       if (err.status === 409 && err.serverDraft) { blocked.current = true; setConflict(err.serverDraft); setSaveState('conflict'); }
@@ -1744,6 +2301,7 @@ function Editor({
         onClearSelection={() => setSelectedNodeId(null)}
         onExitFocusNode={() => thinking.setFocusedNodeId(null)}
         cursorMatchedNodeId={cursorMatchedNodeId}
+        highlightedNodeIds={highlightedNodeIds}
         onSelectNode={handleSelectGraphNode}
         onEditNode={handleEditGraphNode}
         onAcceptGhost={handleAcceptGhost}
@@ -1991,19 +2549,188 @@ function Editor({
                 <span>⏱ 正在实时预演历史检查点（松手切换到此步，拖回原位或按 Esc 取消）</span>
               </div>
             ) : null}
+            <div className="tg-cell-toolbar" role="toolbar" aria-label="输入舱模式与同步控制">
+              <div className="tg-cell-toolbar-left">
+                <div className="tg-cell-seg" role="group" aria-label="输入视图模式">
+                  <button
+                    type="button"
+                    className={editorViewMode === 'cells' ? 'is-active' : ''}
+                    aria-pressed={editorViewMode === 'cells'}
+                    title="按思考格分块编辑与精确消卡"
+                    onClick={() => handleToggleViewMode('cells')}
+                  >
+                    ▦ 思考格
+                  </button>
+                  <button
+                    type="button"
+                    className={editorViewMode === 'full' ? 'is-active' : ''}
+                    aria-pressed={editorViewMode === 'full'}
+                    title="切换为单一连续全文编辑"
+                    onClick={() => handleToggleViewMode('full')}
+                  >
+                    ≡ 全文
+                  </button>
+                </div>
+                <div className="tg-cell-seg" role="group" aria-label="思考图谱同步方式">
+                  <button
+                    type="button"
+                    className={editorSyncMode === 'auto' ? 'is-active' : ''}
+                    aria-pressed={editorSyncMode === 'auto'}
+                    title="停笔后自动流式更新思考图谱"
+                    onClick={() => handleToggleSyncMode('auto')}
+                  >
+                    ⚡ 自动
+                  </button>
+                  <button
+                    type="button"
+                    className={editorSyncMode === 'manual' ? 'is-active' : ''}
+                    aria-pressed={editorSyncMode === 'manual'}
+                    title="打字期间静默不请求，按 Shift+Enter 或 ▶ 才同步更新图谱"
+                    onClick={() => handleToggleSyncMode('manual')}
+                  >
+                    ▶ 手动
+                  </button>
+                </div>
+              </div>
+              {!scrubCkpt && !boardMissing ? (
+                <div className="tg-cell-toolbar-right">
+                  {editorSyncMode === 'manual' ? (
+                    <button
+                      type="button"
+                      className="tg-cell-tool-btn tg-cell-tool-btn--run"
+                      disabled={!text.trim()}
+                      title="立即将当前草稿同步推演至思考图谱"
+                      onClick={handleRunAllPending}
+                    >
+                      {dirtyCellIds.size > 0 ? `▶ 同步 (${dirtyCellIds.size})` : '▶ 同步'}
+                    </button>
+                  ) : null}
+                  {editorViewMode === 'cells' ? (
+                    <button
+                      type="button"
+                      className="tg-cell-tool-btn"
+                      title="在末尾新建空白思考格"
+                      onClick={handleAppendCell}
+                    >
+                      + 格
+                    </button>
+                  ) : null}
+                  {text.trim() || thinking.graph.nodes.length > 0 ? (
+                    <button
+                      type="button"
+                      className="tg-cell-tool-btn tg-cell-tool-btn--danger"
+                      title="自动归档当前检查点，并清空所有思考格与正文/手改/发散卡片（保留文献源节点）"
+                      onClick={() => void handleResetAllCells()}
+                    >
+                      清空重置
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <label className="sr-only" htmlFor="diary-body">{isBoardMode ? '思考画板正文' : '日记正文'}</label>
+            {editorViewMode === 'cells' ? (
+              <ThinkingCellList
+                cells={displayedCells}
+                cellSpans={displayedCellSpans}
+                nodesById={displayedNodesById}
+                nodeIdsByCellId={nodeIdsByCellId}
+                syncMode={editorSyncMode}
+                runningCellId={thinking.runningCellId}
+                dirtyCellIds={dirtyCellIds}
+                syncedCellIds={syncedCellIds}
+                activeCellId={activeCellId}
+                linkedCellId={linkedCellId}
+                isBoardMode={isBoardMode}
+                readOnly={Boolean(scrubCkpt) || boardMissing}
+                composing={composing}
+                ghostSlots={ghostSlots}
+                activeSpotlight={activeSpotlight}
+                displayedText={displayedText}
+                focusRequest={cellFocusRequest}
+                primaryTextareaRef={textarea}
+                onCellChange={handleCellChange}
+                onCellFocus={handleCellFocus}
+                onCellBlur={() => setEditorFocused(false)}
+                onCellSelect={handleCellSelect}
+                onCellHover={setHoveredCellId}
+                onRunCell={handleRunCell}
+                onClearCell={handleClearCell}
+                onDeleteCell={handleDeleteCell}
+                onInsertCellBelow={handleInsertCellBelow}
+                onAppendCell={handleAppendCell}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onSubmitAll={() => void submit()}
+              />
+            ) : (
             <div className="editor-spotlight-wrap">
-              <div className="editor-spotlight-backdrop" aria-hidden="true">
-                <div className="editor-spotlight-inner" style={{ transform: `translateY(${-editorScrollTop}px)` }}>
-                  {activeSpotlight ? (
-                    <>
-                      {displayedText.slice(0, activeSpotlight.start)}
-                      <mark className={`editor-spotlight-mark${activeSpotlight.fresh ? ' editor-spotlight-mark--fresh' : ''}`}>
-                        {displayedText.slice(activeSpotlight.start, activeSpotlight.end)}
-                      </mark>
-                      {displayedText.slice(activeSpotlight.end)}
-                    </>
-                  ) : displayedText}
+              <div
+                ref={spotlightBackdropRef}
+                className="editor-spotlight-backdrop"
+                style={{ width: editorClientWidth ? `${editorClientWidth}px` : undefined }}
+                aria-hidden="true"
+              >
+                <div
+                  className="editor-spotlight-inner"
+                  style={{ transform: `translateY(${-editorScrollTop}px)` }}
+                >
+                  {backdropSegments.map((seg) => {
+                    if (seg.kind === 'ghost-empty-anchor') {
+                      const cls = [
+                        'editor-ghost-slot',
+                        'editor-ghost-slot--empty',
+                        seg.ghostActive ? 'editor-ghost-slot--active' : '',
+                        seg.ghostFresh ? 'editor-ghost-slot--fresh' : '',
+                      ].filter(Boolean).join(' ');
+                      return (
+                        <span
+                          key={seg.key}
+                          className={cls}
+                          data-ghost-slot-id={seg.ghostNodeId}
+                          data-ghost-slot-state="empty"
+                          data-ghost-slot-active={seg.ghostActive ? 'true' : 'false'}
+                        />
+                      );
+                    }
+                    if (!seg.spotlight && !seg.ghostRole) {
+                      return seg.text;
+                    }
+                    const classes = [
+                      seg.spotlight ? 'editor-spotlight-mark' : '',
+                      seg.spotlight === 'fresh' ? 'editor-spotlight-mark--fresh' : '',
+                      seg.ghostRole === 'prefix' ? 'editor-ghost-prefix' : '',
+                      seg.ghostRole === 'prefix' && seg.ghostActive ? 'editor-ghost-prefix--active' : '',
+                      seg.ghostRole === 'prefix' && seg.ghostFresh ? 'editor-ghost-prefix--fresh' : '',
+                      seg.ghostRole === 'slot' ? 'editor-ghost-slot editor-ghost-slot--filled' : '',
+                      seg.ghostRole === 'slot' && seg.ghostActive ? 'editor-ghost-slot--active' : '',
+                      seg.ghostRole === 'slot' && seg.ghostFresh ? 'editor-ghost-slot--fresh' : '',
+                    ].filter(Boolean).join(' ');
+                    if (seg.spotlight) {
+                      return (
+                        <mark
+                          key={seg.key}
+                          className={classes}
+                          data-ghost-slot-id={seg.ghostRole === 'slot' ? (seg.ghostNodeId ?? undefined) : undefined}
+                          data-ghost-slot-state={seg.ghostRole === 'slot' ? 'filled' : undefined}
+                          data-ghost-slot-active={seg.ghostRole === 'slot' ? (seg.ghostActive ? 'true' : 'false') : undefined}
+                        >
+                          {seg.text}
+                        </mark>
+                      );
+                    }
+                    return (
+                      <span
+                        key={seg.key}
+                        className={classes}
+                        data-ghost-slot-id={seg.ghostRole === 'slot' ? (seg.ghostNodeId ?? undefined) : undefined}
+                        data-ghost-slot-state={seg.ghostRole === 'slot' ? 'filled' : undefined}
+                        data-ghost-slot-active={seg.ghostRole === 'slot' ? (seg.ghostActive ? 'true' : 'false') : undefined}
+                      >
+                        {seg.text}
+                      </span>
+                    );
+                  })}
                   {'\n'}
                 </div>
               </div>
@@ -2013,8 +2740,18 @@ function Editor({
                 placeholder={isBoardMode
                   ? '写下你想拆解的议题、思路或背景，停笔自动生长思考图谱…'
                   : '直接写下今天的进展、想法或纠结的事，停笔自动梳理脉络…'}
-                onChange={e => { if (scrubCkpt) return; change(e.target.value); setSelectedNodeId(null); }}
+                onChange={e => {
+                  if (scrubCkpt) return;
+                  setEditorCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+                  change(e.target.value);
+                  setSelectedNodeId(null);
+                }}
                 onScroll={e => setEditorScrollTop(e.currentTarget.scrollTop)}
+                onFocus={e => {
+                  setEditorFocused(true);
+                  setEditorCaret(e.currentTarget.selectionStart ?? 0);
+                }}
+                onBlur={() => setEditorFocused(false)}
                 onSelect={syncCursorToGraph}
                 onKeyUp={syncCursorToGraph}
                 onClick={syncCursorToGraph}
@@ -2025,6 +2762,27 @@ function Editor({
                 }}
                 rows={12} spellCheck={false} />
             </div>
+            )}
+            {residualProtectedInfo ? (
+              <div className="tg-residual-banner" role="status" aria-live="polite">
+                <span>
+                  草稿已清空，画布保留 {residualProtectedInfo.count} 张
+                  {residualProtectedInfo.hasNonSources ? '手改/发散' : '文献源'}卡片
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void thinking.archiveAndResetCanvas({
+                      keepSources: residualProtectedInfo.hasNonSources && residualProtectedInfo.hasSources,
+                    });
+                    setSelectedNodeId(null);
+                    setHoveredNodeId(null);
+                  }}
+                >
+                  {residualProtectedInfo.hasNonSources ? '归档并清空画布' : '清空文献源'}
+                </button>
+              </div>
+            ) : null}
             {boardMissing ? (
               <div className="submit-banner editor-feedback validation-feedback" role="alert">
                 <span>该思考画板已不存在或已被删除。</span>
@@ -2035,7 +2793,7 @@ function Editor({
               <button
                 className="link-btn"
                 onClick={() => {
-                  change(undo.before, undo.spans);
+                  change(undo.before, undo.spans, undo.beforeCells);
                   setSelectedNodeId(null);
                   setUndo(null);
                 }}

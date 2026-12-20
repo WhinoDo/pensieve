@@ -68,6 +68,7 @@ from ..thinking_graph import (
     list_thinking_boards,
     normalize_graph_state,
     pin_reference_to_checkpoint,
+    reconcile_deletion_lexical,
     resolve_divergence_client,
     rollback_to_checkpoint,
     route_stream_op_for_answered_ghosts,
@@ -403,6 +404,56 @@ async def stream_thinking_graph(
             except (ThinkingCheckpointError, ThinkingCheckpointNotFound):
                 return None
 
+        # 快路径 0：正文已清空且画布仍有 body 节点 → 确定性 0 模型开销清除全部正文节点并保护非正文节点
+        if not sanitized_body.strip() and has_initial_nodes:
+            clear_remove_ids = reconcile_deletion_lexical(
+                initial_graph,
+                raw_text="",
+                deleted_text=effective_prev_body,
+            )
+            working_empty = normalize_graph_state(initial_graph)
+            clear_ops: list[dict[str, Any]] = []
+            for rid in clear_remove_ids:
+                target_node = next(
+                    (n for n in working_empty["nodes"] if str(n.get("id") or "") == rid),
+                    None,
+                )
+                if target_node is None or is_non_body_origin_node(target_node):
+                    continue
+                op = {"op": "remove_node", "id": rid}
+                working_empty = apply_graph_op(working_empty, op)
+                clear_ops.append(op)
+            empty_gate = GateDecision(
+                should_update=bool(clear_ops),
+                thinking_move="weighing",
+                complexity=1,
+                label_mass=1.0,
+                need_rag=False,
+                profile=select_reasoning_profile(1, 1.0),
+                gate_ms=0.0,
+                fallback=False,
+                entry_mode="reflection",
+            )
+            yield _format_sse("gate", empty_gate.to_event_dict(seq=body.seq))
+            for op in clear_ops:
+                yield _format_sse("graph_op", {"seq": body.seq, "op": op, "tok_per_sec": 0.0})
+            saved_empty_ckpt: dict[str, Any] | None = None
+            if (clear_ops or local_graph_changed) and len(working_empty["nodes"]) > 0:
+                saved_empty_ckpt = await _save_pruned_checkpoint(working_empty, gate_ms=0.0)
+                if saved_empty_ckpt is not None:
+                    yield _format_sse("checkpoint", {"seq": body.seq, "checkpoint": saved_empty_ckpt})
+            yield _format_sse(
+                "done",
+                {
+                    "seq": body.seq,
+                    "skipped": False,
+                    "ops_count": len(clear_ops),
+                    "ckpt_id": saved_empty_ckpt["ckpt_id"] if saved_empty_ckpt else None,
+                    "tok_per_sec": 0.0,
+                },
+            )
+            return
+
         # 快路径 A：纯删减且前端已剪净（剩余 body 卡片全部有有效原文证据）→ 0 模型推理，仅落轻量 Checkpoint 防刷新复活
         if (
             (pure_deletion or (body.pruned_locally and not deletion.added_text.strip()))
@@ -438,14 +489,31 @@ async def stream_thinking_graph(
             )
             return
 
-        # 快路径 B：纯删减且存在无 quote 归纳卡 / 失配卡 → 优先走 :30001 0.6B /v1/decisions 零输出逐卡判别（<30ms）
+        # 快路径 B：纯删减且存在无 quote 归纳卡 / 失配卡 → 优先走 :30001 0.6B /v1/decisions 零输出逐卡判别（<30ms），
+        # 未启用 :30001（纯云端/代理模式）时直接回退确定性词法预删，不依赖主模型自觉发 remove_node
+        gate_enabled = bool(getattr(engine.gate_client, "enabled", True))
         reconcile_fn = getattr(engine.gate_client, "reconcile_deletion_candidates", None)
-        if pure_deletion and reconcile_candidates and callable(reconcile_fn) and not answered_ghost_map:
-            reconcile_res: ReconcileDecisionResult | None = await reconcile_fn(
-                body=sanitized_body,
-                deleted_text=deletion.deleted_text,
-                candidates=reconcile_candidates,
-            )
+        if pure_deletion and reconcile_candidates and not answered_ghost_map:
+            reconcile_res: ReconcileDecisionResult | None = None
+            if callable(reconcile_fn):
+                reconcile_res = await reconcile_fn(
+                    body=sanitized_body,
+                    deleted_text=deletion.deleted_text,
+                    candidates=reconcile_candidates,
+                )
+            if reconcile_res is None and not gate_enabled:
+                lexical_remove_ids = reconcile_deletion_lexical(
+                    initial_graph,
+                    raw_text=sanitized_body,
+                    deleted_text=deletion.deleted_text,
+                    candidates=reconcile_candidates,
+                )
+                reconcile_res = ReconcileDecisionResult(
+                    remove_node_ids=lexical_remove_ids,
+                    reconcile_ms=0.0,
+                    checked_count=len(reconcile_candidates),
+                    source="mock_lexical",
+                )
             if reconcile_res is not None:
                 working_fast = normalize_graph_state(initial_graph)
                 valid_remove_ops: list[dict[str, Any]] = []
@@ -522,6 +590,26 @@ async def stream_thinking_graph(
                 prev_body=sanitized_prev_body,
                 graph_summary=graph_summary,
             )
+        if (
+            pre_reconcile_result is None
+            and force_deletion_reconcile
+            and not pure_deletion
+            and reconcile_candidates
+            and not gate_enabled
+        ):
+            lexical_ids = reconcile_deletion_lexical(
+                initial_graph,
+                raw_text=sanitized_body,
+                deleted_text=deletion.deleted_text,
+                candidates=reconcile_candidates,
+            )
+            if lexical_ids:
+                pre_reconcile_result = ReconcileDecisionResult(
+                    remove_node_ids=lexical_ids,
+                    reconcile_ms=0.0,
+                    checked_count=len(reconcile_candidates),
+                    source="mock_lexical",
+                )
         trailing_incomplete = is_incomplete_trailing_clause(sanitized_prev_body, sanitized_body)
         if force_deletion_reconcile and not gate.should_update:
             gate = GateDecision(
@@ -710,6 +798,7 @@ async def stream_thinking_graph(
         sidecar_finished = sidecar_task is None
         upserted_quotes: list[str] = []
         upserted_parent_ids: set[str] = set()
+        model_removed_any = False
 
         # 形态 A（问答父子生长）流前收编：将已实质回答的虚线盲点原地转正为实线子议题，并自动重挂画布中已有的平级回答卡
         if answered_ghost_map:
@@ -824,6 +913,7 @@ async def stream_thinking_graph(
                     )
                     if target_node is None or is_non_body_origin_node(target_node):
                         continue
+                    model_removed_any = True
                 elif op.get("op") == "upsert_node":
                     # 保护用户手动创建/手改升级的 node_input 卡片，且严禁将已转正的实线卡片同 id 降级回 ghost_question
                     target_id = str(op.get("id") or "")
@@ -898,6 +988,44 @@ async def stream_thinking_graph(
                 sidecar_task.cancel()
             yield _format_sse("done", {"seq": body.seq, "skipped": False, "ops_count": ops_count})
             return
+
+        # 流末保底：若 :30001 网关超时/返回 None 且主模型在大幅删改轮次未发出任何 remove_node，
+        # 使用确定性词法支撑度兜底清理失效 body 卡片与悬空盲点
+        if (
+            force_deletion_reconcile
+            and pre_reconcile_result is None
+            and not model_removed_any
+            and reconcile_candidates
+            and not answered_ghost_map
+        ):
+            fallback_remove_ids = reconcile_deletion_lexical(
+                working_graph,
+                raw_text=sanitized_body,
+                deleted_text=deletion.deleted_text,
+                candidates=[
+                    n
+                    for n in working_graph["nodes"]
+                    if any(str(c.get("id") or "") == str(n.get("id") or "") for c in reconcile_candidates)
+                ],
+            )
+            for rid in fallback_remove_ids:
+                target_node = next(
+                    (n for n in working_graph["nodes"] if str(n.get("id") or "") == rid),
+                    None,
+                )
+                if target_node is None or is_non_body_origin_node(target_node):
+                    continue
+                fb_rm_op = {"op": "remove_node", "id": rid}
+                working_graph = apply_graph_op(working_graph, fb_rm_op)
+                ops_count += 1
+                yield _format_sse(
+                    "graph_op",
+                    {
+                        "seq": body.seq,
+                        "op": fb_rm_op,
+                        "tok_per_sec": round(latest_tps, 1),
+                    },
+                )
 
         # 流末保底：若某张已转正子议题下尚未长出任何实线回答子卡（如模型漏提），确定性补齐回答子卡
         if answered_ghost_map:

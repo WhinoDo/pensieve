@@ -138,7 +138,7 @@ def test_ndjson_streaming_parser_ghost_limit_and_unicode_evidence():
             ensure_ascii=False,
         ),
         "{malformed json line",
-        json.dumps({"op": "upsert_node", "id": "g1", "kind": "ghost_question", "label": "盲点1", "parent_id": "n1", "insert_skeleton": "我觉得："}, ensure_ascii=False),
+        json.dumps({"op": "upsert_node", "id": "g1", "kind": "ghost_question", "label": "盲点1", "parent_id": "n1", "insert_skeleton": "我觉得：______"}, ensure_ascii=False),
         json.dumps({"op": "upsert_node", "id": "g2", "kind": "ghost_question", "label": "盲点2", "parent_id": "n1"}, ensure_ascii=False),
         json.dumps({"op": "upsert_node", "id": "g3", "kind": "ghost_question", "label": "盲点3应被拦截", "parent_id": "n1"}, ensure_ascii=False),
         "```",
@@ -155,6 +155,7 @@ def test_ndjson_streaming_parser_ghost_limit_and_unicode_evidence():
     assert ids == ["n1", "n2", "g1", "g2"]
     assert collected[0]["evidence"]["quote"] == good_quote
     assert "evidence" not in collected[1]  # 坏切片已降级隐藏
+    assert collected[2]["insert_skeleton"] == "我觉得："
 
 
 def test_http_dual_port_clients_skip_on_gate_no_and_stream_on_yes(tmp_path):
@@ -2824,6 +2825,149 @@ def test_seeding_unanswered_skeleton_skips_llm_then_answering_grows_child_card(t
         assert by_id["n_duty_ans"]["parent_id"] == "n3"
         assert "职责边界" in by_id["n_duty_ans"]["ai_review"]
         assert any(e["from"] == "n3" and e["to"] == "n_duty_ans" for e in ckpt2["graph"]["edges"])
+
+
+def test_no_decision_gate_lexical_reconcile_and_empty_body_fast_path(tmp_path):
+    """验证无 :30001 网关（云端/代理模式）时的确定性词法预删、悬空盲点回收与空正文快路径 0。"""
+    llm_calls: list[dict[str, Any]] = []
+
+    def llm_append_only(request: httpx.Request) -> httpx.Response:
+        llm_calls.append(json.loads(request.content.decode("utf-8")))
+        content = json.dumps(
+            {
+                "intent": "decision",
+                "active_topic": "本地思考引擎",
+                "is_new_topic": False,
+                "ops": [
+                    {
+                        "op": "upsert_node",
+                        "id": "n_new_b",
+                        "kind": "option",
+                        "label": "方案 B：本地思考引擎",
+                        "parent_id": "n1",
+                        "quote": "方案 B：改用本地思考引擎并保持离线。",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "no-gate-lexical.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(enabled=False),
+        stream_client=ThinkingStreamClient(
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-chat",
+            api_key="sk-test",
+            transport=httpx.MockTransport(llm_append_only),
+        ),
+    )
+
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        base_graph = {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "issue",
+                    "label": "架构选型",
+                    "parent_id": None,
+                    "origin": "body",
+                    "evidence": {"start": 0, "end": 5, "quote": "架构选型。"},
+                },
+                {
+                    "id": "n_stale_cloud",
+                    "kind": "con",
+                    "label": "外部云端接口成本偏高",
+                    "parent_id": "n1",
+                    "origin": "body",
+                },
+                {
+                    "id": "g_stale",
+                    "kind": "ghost_question",
+                    "label": "待思考：云端预算多少？",
+                    "parent_id": "n_stale_cloud",
+                },
+                {
+                    "id": "n_manual_keep",
+                    "kind": "fact",
+                    "label": "本地显存 12GB",
+                    "parent_id": "n1",
+                    "origin": "node_input",
+                },
+            ],
+            "edges": [
+                {"id": "e1", "from": "n1", "to": "n_stale_cloud", "relation": "顾虑"},
+                {"id": "e2", "from": "n_stale_cloud", "to": "g_stale", "relation": "盲点"},
+                {"id": "e3", "from": "n1", "to": "n_manual_keep", "relation": "约束"},
+            ],
+        }
+
+        # 1) 删改并存（删云端写本地）且无 :30001：主模型即使未输出 remove_node，流前词法预删仍精确清除旧归纳卡及悬空盲点
+        r_replace = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-no-gate",
+                "body": "架构选型。\n方案 B：改用本地思考引擎并保持离线。",
+                "prev_body": "架构选型。\n方案 A：调用外部云端接口省事但成本偏高。",
+                "current_graph": base_graph,
+                "seq": 1,
+            },
+        )
+        assert r_replace.status_code == 200
+        ev_rep = _parse_sse(r_replace.text)
+        ops_rep = [d["op"] for n, d in ev_rep if n == "graph_op"]
+        assert ops_rep[0] == {"op": "remove_node", "id": "n_stale_cloud"}
+        ckpt_rep = next(d["checkpoint"] for n, d in ev_rep if n == "checkpoint")
+        rep_ids = {n["id"] for n in ckpt_rep["graph"]["nodes"]}
+        assert rep_ids == {"n1", "n_manual_keep", "n_new_b"}
+
+        # 2) 纯删减且无 :30001：走快路径 B 词法兜底，0 次主模型请求
+        calls_before = len(llm_calls)
+        r_pure_del = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-no-gate",
+                "body": "架构选型。",
+                "prev_body": "架构选型。\n方案 A：调用外部云端接口省事但成本偏高。",
+                "current_graph": base_graph,
+                "seq": 2,
+            },
+        )
+        assert r_pure_del.status_code == 200
+        assert len(llm_calls) == calls_before
+        ev_del = _parse_sse(r_pure_del.text)
+        del_ops = [d["op"] for n, d in ev_del if n == "graph_op"]
+        assert del_ops[0] == {"op": "remove_node", "id": "n_stale_cloud"}
+
+        # 3) 正文彻底清空：走快路径 0，0 次主模型请求，清除全部 body 节点并保护 node_input
+        r_empty = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-no-gate",
+                "body": "",
+                "prev_body": "架构选型。",
+                "current_graph": base_graph,
+                "seq": 3,
+            },
+        )
+        assert r_empty.status_code == 200
+        assert len(llm_calls) == calls_before
+        ev_empty = _parse_sse(r_empty.text)
+        empty_ops = [d["op"] for n, d in ev_empty if n == "graph_op"]
+        removed_ids = {o["id"] for o in empty_ops if o["op"] == "remove_node"}
+        # g_stale 随父节点 n_stale_cloud 的 remove_node 在后端与前端均自动级联清理，不重复下发冗余操作
+        assert removed_ids == {"n1", "n_stale_cloud"}
+        ckpt_empty = next(d["checkpoint"] for n, d in ev_empty if n == "checkpoint")
+        assert [n["id"] for n in ckpt_empty["graph"]["nodes"]] == ["n_manual_keep"]
+
 
 
 

@@ -645,15 +645,14 @@ export function hasMatchingPrunedTombstone(
   for (const entry of tombstones) {
     if (nowMs - entry.prunedAt > TOMBSTONE_TTL_MS) continue;
     if (existingIds.has(entry.node.id)) continue;
+    if (entry.clearAllBatch) {
+      if (areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)) {
+        return true;
+      }
+      continue;
+    }
     const quote = entry.node.evidence?.quote;
     if (quote && isEvidenceQuoteSupported(rawText, quote)) {
-      return true;
-    }
-    if (
-      !quote &&
-      entry.clearAllBatch &&
-      areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)
-    ) {
       return true;
     }
   }
@@ -707,6 +706,19 @@ export function restoreGraphFromTombstones(params: {
     if (existingIds.has(entry.node.id)) {
       continue;
     }
+    if (entry.clearAllBatch) {
+      if (areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)) {
+        matched.push(entry);
+        const quote = entry.node.evidence?.quote;
+        if (quote) {
+          const normQ = normalizeForEvidenceMatch(quote);
+          if (normQ) existingBodyNormQuotes.add(normQ);
+        }
+        continue;
+      }
+      remaining.push(entry);
+      continue;
+    }
     const quote = entry.node.evidence?.quote;
     if (quote) {
       const normQ = normalizeForEvidenceMatch(quote);
@@ -719,12 +731,6 @@ export function restoreGraphFromTombstones(params: {
         if (normQ) existingBodyNormQuotes.add(normQ);
         continue;
       }
-    } else if (
-      entry.clearAllBatch &&
-      areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)
-    ) {
-      matched.push(entry);
-      continue;
     }
     remaining.push(entry);
   }

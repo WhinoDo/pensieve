@@ -21,6 +21,12 @@ import {
   shouldDeferCloudIncrementalSync,
 } from './debounce';
 import { applyGraphDeletionUndo, diffGraphDeletion, type GraphDeletionPatch } from './deleteUndo';
+import { playUiSound } from '../../ui/sound';
+import {
+  pruneGraphForCellChange,
+  shiftGraphEvidenceForCellEdit,
+  type ThinkingCellSpan,
+} from '../writing/thinkingCells';
 import {
   capturePrunedTombstones,
   detectTextDeletion,
@@ -75,7 +81,21 @@ export interface UseThinkingSessionParams {
   windowActive: boolean;
   mood?: string | null;
   energy?: string | null;
+  manualMode?: boolean;
+  activeCellId?: string | null;
   onRestoreBody?: (body: string) => void;
+}
+
+function computeGraphSignature(graph: ThinkingGraphState): string {
+  const nodeSigs = graph.nodes
+    .map((n) => `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.label}`)
+    .sort()
+    .join(';');
+  const edgeSigs = graph.edges
+    .map((e) => `${e.from}->${e.to}:${e.edge_kind ?? 'tree'}`)
+    .sort()
+    .join(';');
+  return `${nodeSigs}#${edgeSigs}`;
 }
 
 const NOISE_PRUNE_CONFIRM_DELAY_MS = 3000;
@@ -142,6 +162,8 @@ export function useThinkingSession({
   windowActive: _windowActive,
   mood = null,
   energy = null,
+  manualMode = false,
+  activeCellId = null,
   onRestoreBody,
 }: UseThinkingSessionParams) {
   const [graph, setGraph] = useState<ThinkingGraphState>(EMPTY_GRAPH);
@@ -179,6 +201,11 @@ export function useThinkingSession({
   const [weighedIssueSelections, setWeighedIssueSelections] = useState<
     Record<string, WeighedIssueSelection>
   >({});
+  const [syncedBody, setSyncedBody] = useState('');
+  const [runningCellId, setRunningCellId] = useState<string | null>(null);
+  const [cellOwnerMap, setCellOwnerMap] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
 
   const latestSeqRef = useRef(0);
   const generationBatchRef = useRef(0);
@@ -196,7 +223,19 @@ export function useThinkingSession({
   const activeCkptRef = useRef<string | null>(activeCkptId);
   const moodRef = useRef<string | null>(mood);
   const energyRef = useRef<string | null>(energy);
+  const manualModeRef = useRef<boolean>(manualMode);
+  const activeCellIdRef = useRef<string | null>(activeCellId);
+  const activeRunCellIdRef = useRef<string | null>(null);
+  const cellOwnerMapRef = useRef<Map<string, string>>(new Map());
+  const pendingInitCkptRef = useRef<{
+    diaryId: string;
+    active: CheckpointRecord;
+  } | null>(null);
+  const appliedInitCkptDiaryRef = useRef<string | null>(null);
+  const lastClearedCkptIdRef = useRef<string | null>(null);
+  const lastClearArchiveSigRef = useRef<string>('');
   const skipNextAutoTriggerRef = useRef(false);
+  const skipPreemptForBodyRef = useRef<string | null>(null);
   const diaryIdRef = useRef(diaryId);
   const lastGatePredictionRef = useRef<GatePredictionSnapshot | null>(null);
   const nodeGatePredictionRef = useRef<Map<string, GatePredictionSnapshot>>(new Map());
@@ -223,7 +262,20 @@ export function useThinkingSession({
   activeCkptRef.current = activeCkptId;
   moodRef.current = mood;
   energyRef.current = energy;
+  manualModeRef.current = manualMode;
+  activeCellIdRef.current = activeCellId;
   diaryIdRef.current = diaryId;
+
+  const commitCellOwnerMap = useCallback((nextMap: Map<string, string>) => {
+    cellOwnerMapRef.current = nextMap;
+    setCellOwnerMap(new Map(nextMap));
+  }, []);
+
+  const clearCellOwnerMap = useCallback(() => {
+    if (cellOwnerMapRef.current.size === 0) return;
+    cellOwnerMapRef.current = new Map();
+    setCellOwnerMap(new Map());
+  }, []);
 
   const bumpRoutingCasesVersion = useCallback(() => {
     setRoutingCasesVersion((prev) => prev + 1);
@@ -325,6 +377,106 @@ export function useThinkingSession({
     [bumpRoutingCasesVersion],
   );
 
+  const reconcileInitialCheckpoint = useCallback(
+    (targetDiaryId: string, active: CheckpointRecord) => {
+      if (diaryIdRef.current !== targetDiaryId) return;
+      if (appliedInitCkptDiaryRef.current === targetDiaryId) return;
+      if (!readyRef.current) return;
+      appliedInitCkptDiaryRef.current = targetDiaryId;
+      pendingInitCkptRef.current = null;
+      if (active.metrics.generator_model) {
+        generatorModelRef.current = active.metrics.generator_model;
+      }
+      if (graphRef.current.nodes.length > 0) {
+        return;
+      }
+      const liveText = textRef.current;
+      // 启动时若当前已加载正文为空：严禁复活旧正文卡；若全部都是正文卡则同步断开 activeCkptId 开新根分支
+      if (liveText.trim().length === 0) {
+        const reconciledEmpty = pruneGraphForText(active.graph, '');
+        if (reconciledEmpty.graph.nodes.length === 0) {
+          activeCkptRef.current = null;
+          setActiveCkptId(null);
+          lastStreamedBodyRef.current = '';
+          lastSyncedBodyRef.current = '';
+          setSyncedBody('');
+          return;
+        }
+        graphRef.current = reconciledEmpty.graph;
+        setGraph(reconciledEmpty.graph);
+        const restoredPinned = extractPinnedPositions(reconciledEmpty.graph);
+        pinnedRef.current = restoredPinned;
+        setPinnedPositions(restoredPinned);
+        const restoredCollapsed = new Set(
+          reconciledEmpty.graph.nodes.filter((n) => n.collapsed).map((n) => n.id),
+        );
+        collapsedRef.current = restoredCollapsed;
+        setCollapsedNodeIds(restoredCollapsed);
+        lastStreamedBodyRef.current = '';
+        lastSyncedBodyRef.current = '';
+        setSyncedBody('');
+        setTelemetry((prev) => ({
+          ...prev,
+          phase: 'ready',
+          gateMs: active.metrics.gate_ms ?? prev.gateMs,
+          effort: active.metrics.effort ?? prev.effort,
+          thinkingMove: active.metrics.thinking_move ?? prev.thinkingMove,
+          entryMode: active.metrics.entry_mode ?? prev.entryMode,
+          tokPerSec: active.metrics.tok_per_sec ?? prev.tokPerSec,
+          cacheHit: Boolean(active.metrics.cache_hit),
+        }));
+        setFitViewNonce((v) => v + 1);
+        return;
+      }
+
+      if (active.graph.nodes.length === 0) {
+        return;
+      }
+
+      // 若当前已加载正文相对最新 Checkpoint 已发生删减，启动恢复时同步按正文剪枝防刷新复活
+      let restoredGraph = active.graph;
+      if (liveText !== active.diary_body_snapshot) {
+        const reconciled = pruneGraphForText(active.graph, liveText);
+        if (reconciled.changed) {
+          restoredGraph = reconciled.graph;
+        }
+        if (restoredGraph.nodes.length === 0) {
+          activeCkptRef.current = null;
+          setActiveCkptId(null);
+          lastStreamedBodyRef.current = '';
+          lastSyncedBodyRef.current = '';
+          setSyncedBody('');
+          return;
+        }
+      }
+      graphRef.current = restoredGraph;
+      setGraph(restoredGraph);
+      const restoredPinned = extractPinnedPositions(restoredGraph);
+      pinnedRef.current = restoredPinned;
+      setPinnedPositions(restoredPinned);
+      const restoredCollapsed = new Set(
+        restoredGraph.nodes.filter((n) => n.collapsed).map((n) => n.id),
+      );
+      collapsedRef.current = restoredCollapsed;
+      setCollapsedNodeIds(restoredCollapsed);
+      lastStreamedBodyRef.current = active.diary_body_snapshot;
+      lastSyncedBodyRef.current = active.diary_body_snapshot;
+      setSyncedBody(active.diary_body_snapshot);
+      setTelemetry((prev) => ({
+        ...prev,
+        phase: 'ready',
+        gateMs: active.metrics.gate_ms ?? prev.gateMs,
+        effort: active.metrics.effort ?? prev.effort,
+        thinkingMove: active.metrics.thinking_move ?? prev.thinkingMove,
+        entryMode: active.metrics.entry_mode ?? prev.entryMode,
+        tokPerSec: active.metrics.tok_per_sec ?? prev.tokPerSec,
+        cacheHit: Boolean(active.metrics.cache_hit),
+      }));
+      setFitViewNonce((v) => v + 1);
+    },
+    [],
+  );
+
   // 切换日记时加载已有 Checkpoint 分支历史、节点文献绑定与引擎能力状态
   useEffect(() => {
     clearPendingPrunes();
@@ -335,6 +487,14 @@ export function useThinkingSession({
     lastGatePredictionRef.current = null;
     nodeGatePredictionRef.current.clear();
     generatorModelRef.current = null;
+    pendingInitCkptRef.current = null;
+    appliedInitCkptDiaryRef.current = null;
+    lastClearedCkptIdRef.current = null;
+    lastClearArchiveSigRef.current = '';
+    activeRunCellIdRef.current = null;
+    setRunningCellId(null);
+    setSyncedBody('');
+    clearCellOwnerMap();
     setWeighedIssueSelections({});
     if (!diaryId || !isApiAvailable()) return;
     const controller = new AbortController();
@@ -356,56 +516,15 @@ export function useThinkingSession({
         if (controller.signal.aborted) return;
         setCheckpoints(res.checkpoints);
         setActiveCkptId(res.active_ckpt_id);
+        activeCkptRef.current = res.active_ckpt_id;
         const active = res.checkpoints.find(
           (item) => item.ckpt_id === res.active_ckpt_id,
         );
-        if (active?.metrics.generator_model) {
-          generatorModelRef.current = active.metrics.generator_model;
-        }
-        if (
-          active &&
-          active.graph.nodes.length > 0 &&
-          graphRef.current.nodes.length === 0 &&
-          !(
-            readyRef.current &&
-            textRef.current.trim().length === 0 &&
-            active.graph.nodes.every((n) => (!n.origin || n.origin === 'body') && n.kind !== 'source')
-          )
-        ) {
-          // 若当前已加载正文相对最新 Checkpoint 已发生删减，启动恢复时同步按正文剪枝防刷新复活
-          let restoredGraph = active.graph;
-          if (
-            readyRef.current &&
-            textRef.current !== active.diary_body_snapshot
-          ) {
-            const reconciled = pruneGraphForText(active.graph, textRef.current);
-            if (reconciled.changed) {
-              restoredGraph = reconciled.graph;
-            }
-          }
-          graphRef.current = restoredGraph;
-          setGraph(restoredGraph);
-          const restoredPinned = extractPinnedPositions(restoredGraph);
-          pinnedRef.current = restoredPinned;
-          setPinnedPositions(restoredPinned);
-          const restoredCollapsed = new Set(
-            restoredGraph.nodes.filter((n) => n.collapsed).map((n) => n.id),
-          );
-          collapsedRef.current = restoredCollapsed;
-          setCollapsedNodeIds(restoredCollapsed);
-          lastStreamedBodyRef.current = active.diary_body_snapshot;
-          lastSyncedBodyRef.current = active.diary_body_snapshot;
-          setTelemetry((prev) => ({
-            ...prev,
-            phase: 'ready',
-            gateMs: active.metrics.gate_ms ?? prev.gateMs,
-            effort: active.metrics.effort ?? prev.effort,
-            thinkingMove: active.metrics.thinking_move ?? prev.thinkingMove,
-            entryMode: active.metrics.entry_mode ?? prev.entryMode,
-            tokPerSec: active.metrics.tok_per_sec ?? prev.tokPerSec,
-            cacheHit: Boolean(active.metrics.cache_hit),
-          }));
-          setFitViewNonce((v) => v + 1);
+        if (!active) return;
+        if (readyRef.current) {
+          reconcileInitialCheckpoint(diaryId, active);
+        } else {
+          pendingInitCkptRef.current = { diaryId, active };
         }
       })
       .catch(() => {
@@ -415,13 +534,26 @@ export function useThinkingSession({
       controller.abort();
       clearPendingPrunes();
     };
-  }, [diaryId, clearPendingPrunes]);
+  }, [diaryId, clearPendingPrunes, clearCellOwnerMap, reconcileInitialCheckpoint]);
+
+  // 等草稿读取 ready=true 后再对齐初始 Checkpoint，彻底消除空框先返回后复活旧卡的竞态
+  useEffect(() => {
+    if (!ready) return;
+    const pending = pendingInitCkptRef.current;
+    if (pending && pending.diaryId === diaryId) {
+      reconcileInitialCheckpoint(diaryId, pending.active);
+    }
+  }, [ready, diaryId, reconcileInitialCheckpoint]);
 
   // 续写即让路（Graceful Preemption）：输入新字符或进入 IME 组合时立刻 abort 在飞流，保留已完整上屏卡片
   const preemptInFlight = useCallback(() => {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+    }
+    if (activeRunCellIdRef.current !== null) {
+      activeRunCellIdRef.current = null;
+      setRunningCellId(null);
     }
     latestSeqRef.current += 1;
   }, []);
@@ -465,9 +597,814 @@ export function useThinkingSession({
     [emitGenerationFocus],
   );
 
-  // 停笔 350ms 且 !isComposing 时先本地零延迟剪枝，再触发后端语义同步 SSE
+  /** 清空或整篇重写前，若画布相对当前检查点仍有未落库的已确认变动，静默补存一份归档检查点（带去重防刷屏）。 */
+  const archiveSnapshotSilently = useCallback(
+    (snapshotBody: string, snapshotGraph: ThinkingGraphState, snapshotPinned: PinnedPositionMap) => {
+      if (!isApiAvailable() || !diaryId || snapshotGraph.nodes.length === 0) return;
+      const sig = computeGraphSignature(snapshotGraph);
+      if (sig === lastClearArchiveSigRef.current) return;
+      const activeCkpt = checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current);
+      if (activeCkpt && computeGraphSignature(activeCkpt.graph) === sig) {
+        lastClearArchiveSigRef.current = sig;
+        return;
+      }
+      lastClearArchiveSigRef.current = sig;
+      const targetDiaryId = diaryId;
+      const parentCkptId = activeCkptRef.current;
+      const wire = serializeGraphForWire(snapshotGraph, snapshotPinned);
+      void saveManualCheckpoint({
+        diary_id: targetDiaryId,
+        parent_ckpt_id: parentCkptId,
+        diary_body_snapshot: snapshotBody,
+        graph: wire,
+        metrics: {
+          effort: 'off',
+          thinking_move: 'framing',
+          cache_hit: Boolean(parentCkptId),
+          ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+        },
+      })
+        .then((created) => {
+          if (diaryIdRef.current !== targetDiaryId) return;
+          setCheckpoints((prev) => {
+            const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+            return [...filtered, created];
+          });
+        })
+        .catch(() => {
+          // 后台静默归档失败不阻断前端清空
+        });
+    },
+    [diaryId],
+  );
+
+  /** 按已移除节点集合同步清理固定坐标、折叠态、旁路提示与思考格归属映射。 */
+  const cleanupMetadataForRemovedNodes = useCallback(
+    (
+      removedIds: readonly string[],
+      prevPinned: PinnedPositionMap,
+      prevCollapsed: ReadonlySet<string>,
+    ): { nextPinned: PinnedPositionMap; nextCollapsed: Set<string> } => {
+      const removedSet = new Set(removedIds);
+      const nextPinned: PinnedPositionMap = {};
+      let pinnedChanged = false;
+      for (const [id, pos] of Object.entries(prevPinned)) {
+        if (removedSet.has(id)) pinnedChanged = true;
+        else nextPinned[id] = pos;
+      }
+      if (pinnedChanged) {
+        pinnedRef.current = nextPinned;
+        setPinnedPositions(nextPinned);
+      }
+
+      const nextCollapsed = new Set<string>();
+      let collapsedChanged = false;
+      for (const id of prevCollapsed) {
+        if (removedSet.has(id)) collapsedChanged = true;
+        else nextCollapsed.add(id);
+      }
+      if (collapsedChanged) {
+        collapsedRef.current = nextCollapsed;
+        setCollapsedNodeIds(nextCollapsed);
+      }
+
+      if (removedSet.size > 0) {
+        setSidecarHints((prev) =>
+          prev.filter((h) => !h.target_node_id || !removedSet.has(h.target_node_id)),
+        );
+        if (cellOwnerMapRef.current.size > 0) {
+          const nextOwners = new Map(cellOwnerMapRef.current);
+          let ownerChanged = false;
+          for (const rid of removedSet) {
+            if (nextOwners.delete(rid)) ownerChanged = true;
+          }
+          if (ownerChanged) commitCellOwnerMap(nextOwners);
+        }
+      }
+      return {
+        nextPinned: pinnedChanged ? nextPinned : prevPinned,
+        nextCollapsed: collapsedChanged ? nextCollapsed : new Set(prevCollapsed),
+      };
+    },
+    [commitCellOwnerMap],
+  );
+
+  /** 草稿归零 0ms 当帧同步剪枝：立即移除正文卡、归档未存变动、断开旧检查点链并写入严格 clearAllBatch 墓碑。 */
+  const clearBodyNodesImmediately = useCallback(
+    (preClearBody: string) => {
+      const prePruneGraph = graphRef.current;
+      const prePrunePinned = pinnedRef.current;
+      const prePruneCollapsed = collapsedRef.current;
+      const preClearCkptId = activeCkptRef.current;
+      if (prePruneGraph.nodes.length === 0 && prePruneGraph.edges.length === 0) {
+        if (preClearCkptId !== null) {
+          lastClearedCkptIdRef.current = preClearCkptId;
+          activeCkptRef.current = null;
+          setActiveCkptId(null);
+        }
+        lastStreamedBodyRef.current = '';
+        lastSyncedBodyRef.current = '';
+        setSyncedBody('');
+        clearCellOwnerMap();
+        return;
+      }
+
+      if (preClearBody.trim()) {
+        archiveSnapshotSilently(preClearBody, prePruneGraph, prePrunePinned);
+      }
+      const pruned = pruneGraphForText(prePruneGraph, '');
+      if (pruned.changed) {
+        if (pruned.removedNodeIds.length > 0) {
+          tombstonesRef.current = capturePrunedTombstones({
+            existing: tombstonesRef.current,
+            prevGraph: prePruneGraph,
+            prevPinned: prePrunePinned,
+            prevCollapsed: prePruneCollapsed,
+            removedNodeIds: pruned.removedNodeIds,
+            prevBody: preClearBody,
+            clearAllBatch: true,
+          });
+        }
+        graphRef.current = pruned.graph;
+        setGraph(pruned.graph);
+        if (pruned.graph.nodes.length === 0) {
+          pinnedRef.current = {};
+          setPinnedPositions({});
+          collapsedRef.current = new Set();
+          setCollapsedNodeIds(new Set());
+          setSidecarHints([]);
+          clearCellOwnerMap();
+          // 整张画布清空后立即断开旧检查点祖先链，下次输入新内容从干净根分支出发（历史检查点仍保留可回退）
+          lastClearedCkptIdRef.current = preClearCkptId;
+          activeCkptRef.current = null;
+          setActiveCkptId(null);
+        } else if (pruned.removedNodeIds.length > 0) {
+          cleanupMetadataForRemovedNodes(pruned.removedNodeIds, prePrunePinned, prePruneCollapsed);
+        }
+      } else if (prePruneGraph.nodes.every((n) => n.kind === 'source')) {
+        // 仅剩文献源节点时不做误删
+      }
+      lastStreamedBodyRef.current = '';
+      lastSyncedBodyRef.current = '';
+      setSyncedBody('');
+      setTelemetry((prev) => ({
+        ...prev,
+        phase: graphRef.current.nodes.length > 0 ? 'ready' : 'idle',
+        errorMessage: null,
+      }));
+    },
+    [archiveSnapshotSilently, cleanupMetadataForRemovedNodes, clearCellOwnerMap],
+  );
+
+  /** 核心同步执行器：既供自动伴写防抖调用，也供 Jupyter 手动运行 / Shift+Enter / Cmd+Enter 立即触发。 */
+  const executeStreamSync = useCallback(
+    (options: {
+      bodyText: string;
+      requestSeq: number;
+      targetCellId?: string | null;
+      prunedLocallyHint?: boolean;
+      bypassIncompleteSkip?: boolean;
+    }) => {
+      const syncText = options.bodyText;
+      const trimmed = syncText.trim();
+      const baselineBody = lastSyncedBodyRef.current || lastStreamedBodyRef.current;
+      const deletionDiff =
+        trimmed.length === 0
+          ? detectTextDeletion(baselineBody, '')
+          : baselineBody.length > 0
+            ? detectTextDeletion(baselineBody, syncText)
+            : {
+                hasRemovalOrEdit: false,
+                hasSubstantialRemoval: false,
+                pureDeletion: false,
+                netRemovedChars: 0,
+                removedChars: 0,
+                addedChars: nonWhitespaceLength(syncText),
+              };
+      const bodyHasRemovalOrEdit = trimmed.length === 0 || deletionDiff.hasRemovalOrEdit;
+
+      if (trimmed.length === 0) {
+        clearBodyNodesImmediately(baselineBody || lastStreamedBodyRef.current);
+        return;
+      }
+
+      let workingGraph = graphRef.current;
+      let workingPinned = pinnedRef.current;
+      let workingCollapsed = collapsedRef.current;
+      let prunedLocally = Boolean(options.prunedLocallyHint);
+      let resetCkptChainForRewrite = false;
+
+      // 阶段 A：尝试从 20 秒内存墓碑原位复活（覆盖 Cmd+Z 撤销与单句挪段）
+      if (tombstonesRef.current.length > 0) {
+        const restored = restoreGraphFromTombstones({
+          graph: workingGraph,
+          pinnedPositions: workingPinned,
+          collapsedNodeIds: workingCollapsed,
+          rawText: syncText,
+          tombstones: tombstonesRef.current,
+        });
+        tombstonesRef.current = restored.remainingTombstones;
+        if (restored.changed) {
+          workingGraph = restored.graph;
+          workingPinned = restored.pinnedPositions;
+          workingCollapsed = restored.collapsedNodeIds;
+          graphRef.current = workingGraph;
+          pinnedRef.current = workingPinned;
+          collapsedRef.current = workingCollapsed;
+          setGraph(workingGraph);
+          setPinnedPositions(workingPinned);
+          setCollapsedNodeIds(workingCollapsed);
+          if (restored.fullyCovered) {
+            if (activeCkptRef.current === null && lastClearedCkptIdRef.current) {
+              activeCkptRef.current = lastClearedCkptIdRef.current;
+              setActiveCkptId(lastClearedCkptIdRef.current);
+              lastClearedCkptIdRef.current = null;
+            }
+            lastStreamedBodyRef.current = syncText;
+            lastSyncedBodyRef.current = syncText;
+            setSyncedBody(syncText);
+            setTelemetry((prev) => ({
+              ...prev,
+              phase: workingGraph.nodes.length > 0 ? 'ready' : 'idle',
+              errorMessage: null,
+            }));
+            const activeCkpt = checkpointsRef.current.find(
+              (c) => c.ckpt_id === activeCkptRef.current,
+            );
+            const activeIds = new Set(activeCkpt?.graph.nodes.map((n) => n.id) ?? []);
+            const restoredIdsDiffers =
+              Boolean(activeCkpt) &&
+              (activeIds.size !== workingGraph.nodes.length ||
+                workingGraph.nodes.some((n) => !activeIds.has(n.id)));
+            if (isApiAvailable() && diaryId && restoredIdsDiffers && workingGraph.nodes.length > 0) {
+              const wire = serializeGraphForWire(workingGraph, workingPinned);
+              void saveManualCheckpoint({
+                diary_id: diaryId,
+                parent_ckpt_id: activeCkptRef.current,
+                diary_body_snapshot: syncText,
+                graph: wire,
+                metrics: {
+                  effort: 'off',
+                  thinking_move: 'framing',
+                  cache_hit: Boolean(activeCkptRef.current),
+                  ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+                },
+              })
+                .then((created) => {
+                  if (diaryIdRef.current !== diaryId) return;
+                  setActiveCkptId(created.ckpt_id);
+                  activeCkptRef.current = created.ckpt_id;
+                  setCheckpoints((prev) => {
+                    const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+                    return [...filtered, created];
+                  });
+                })
+                .catch(() => {});
+            }
+            return;
+          }
+        }
+      }
+
+      // 阶段 B：前端零延迟 Diff 剪枝（整篇 100% 覆盖重写时也立即剪净旧正文卡并自动断链开新分支）
+      if (bodyHasRemovalOrEdit && workingGraph.nodes.length > 0) {
+        const prePruneGraph = workingGraph;
+        const prePrunePinned = workingPinned;
+        const prePruneCollapsed = workingCollapsed;
+        const pruned = pruneGraphForText(workingGraph, syncText);
+        if (pruned.changed) {
+          if (pruned.removedNodeIds.length > 0 && pruned.graph.nodes.length === 0) {
+            archiveSnapshotSilently(
+              baselineBody || lastStreamedBodyRef.current,
+              prePruneGraph,
+              prePrunePinned,
+            );
+            resetCkptChainForRewrite = true;
+          }
+          workingGraph = pruned.graph;
+          graphRef.current = workingGraph;
+          setGraph(workingGraph);
+          if (pruned.removedNodeIds.length > 0) {
+            prunedLocally = true;
+            tombstonesRef.current = capturePrunedTombstones({
+              existing: tombstonesRef.current,
+              prevGraph: prePruneGraph,
+              prevPinned: prePrunePinned,
+              prevCollapsed: prePruneCollapsed,
+              removedNodeIds: pruned.removedNodeIds,
+              prevBody: baselineBody || lastStreamedBodyRef.current,
+              clearAllBatch: false,
+            });
+            const cleaned = cleanupMetadataForRemovedNodes(
+              pruned.removedNodeIds,
+              workingPinned,
+              workingCollapsed,
+            );
+            workingPinned = cleaned.nextPinned;
+            workingCollapsed = cleaned.nextCollapsed;
+          }
+        }
+      }
+
+      if (resetCkptChainForRewrite) {
+        lastClearedCkptIdRef.current = activeCkptRef.current;
+        activeCkptRef.current = null;
+        setActiveCkptId(null);
+        clearCellOwnerMap();
+      }
+
+      // 若删到不足 6 字且画布已被本地清空，无需再调用后端模型
+      if (trimmed.length < 6 && workingGraph.nodes.length === 0 && !options.bypassIncompleteSkip) {
+        lastStreamedBodyRef.current = syncText;
+        lastSyncedBodyRef.current = syncText;
+        setSyncedBody(syncText);
+        setTelemetry((prev) => ({
+          ...prev,
+          phase: 'idle',
+          errorMessage: null,
+        }));
+        return;
+      }
+
+      if (!isApiAvailable()) {
+        return;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const runCellId = options.targetCellId ?? activeCellIdRef.current ?? null;
+      activeRunCellIdRef.current = runCellId;
+      setRunningCellId(runCellId);
+
+      setTelemetry((prev) => ({
+        ...prev,
+        phase: 'gating',
+        errorMessage: null,
+      }));
+
+      const wireGraph = serializeGraphForWire(workingGraph, workingPinned);
+      const prevBodyForSync = resetCkptChainForRewrite
+        ? ''
+        : lastSyncedBodyRef.current || lastStreamedBodyRef.current;
+      const streamBatchId = (generationBatchRef.current += 1);
+      const batchNodeIds: string[] = [];
+      const batchParentIds = new Set<string>();
+
+      void streamThinkingGraph(
+        {
+          diary_id: diaryId,
+          diary_date: diaryDate,
+          parent_ckpt_id: resetCkptChainForRewrite ? null : activeCkptRef.current,
+          body: syncText,
+          prev_body: prevBodyForSync,
+          current_graph: wireGraph,
+          seq: options.requestSeq,
+          auto_checkpoint: true,
+          pruned_locally: prunedLocally,
+          mood: moodRef.current,
+          energy: energyRef.current,
+        },
+        {
+          onGate: (gate) => {
+            if (gate.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            lastGatePredictionRef.current = {
+              should_update: gate.should_update,
+              complexity: gate.complexity,
+              thinking_move: gate.thinking_move,
+              need_rag: gate.need_rag,
+              label_mass: gate.label_mass,
+              effort: gate.effort,
+              fallback: gate.fallback,
+            };
+            setTelemetry((prev) => ({
+              ...prev,
+              phase: gate.should_update ? 'streaming' : 'ready',
+              gateMs: gate.gate_ms,
+              effort: gate.effort,
+              thinkingMove: gate.thinking_move,
+              entryMode: gate.entry_mode ?? prev.entryMode,
+              fallback: gate.fallback,
+              gatePulseKey: prev.gatePulseKey + 1,
+              errorMessage: null,
+            }));
+          },
+          onContext: (ctx) => {
+            if (ctx.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            setTelemetry((prev) => ({
+              ...prev,
+              profileActive: ctx.profile_active,
+              activeKb: ctx.active_kb,
+            }));
+          },
+          onGraphOp: (evt) => {
+            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            lastSyncedBodyRef.current = syncText;
+            const existedBefore =
+              evt.op.op === 'upsert_node' &&
+              graphRef.current.nodes.some((n) => n.id === evt.op.id);
+            const nextGraph = applyGraphOpClient(graphRef.current, evt.op);
+            graphRef.current = nextGraph;
+            setGraph(nextGraph);
+            if (evt.op.op === 'upsert_node') {
+              if (!existedBefore) {
+                playUiSound('card_spawn', { passive: true });
+              }
+              const ownerCellId = activeRunCellIdRef.current;
+              if (
+                ownerCellId &&
+                (!evt.op.origin || evt.op.origin === 'body') &&
+                evt.op.kind !== 'source' &&
+                !evt.op.evidence?.quote
+              ) {
+                const nextOwners = new Map(cellOwnerMapRef.current);
+                if (nextOwners.get(evt.op.id) !== ownerCellId) {
+                  nextOwners.set(evt.op.id, ownerCellId);
+                  commitCellOwnerMap(nextOwners);
+                }
+              }
+              if (lastGatePredictionRef.current) {
+                nodeGatePredictionRef.current.set(evt.op.id, lastGatePredictionRef.current);
+              }
+              if (pendingPrunesRef.current.length > 0) {
+                retractMatchingNoisePrunes('regenerate', {
+                  quote: evt.op.evidence?.quote ?? null,
+                  nodeId: evt.op.id,
+                  parentNodeId: evt.op.parent_id,
+                  issueNodeId: evt.op.kind === 'issue' ? evt.op.id : evt.op.parent_id,
+                  notifyServer: false,
+                });
+              }
+              if (!batchNodeIds.includes(evt.op.id)) {
+                batchNodeIds.push(evt.op.id);
+              }
+              if (evt.op.parent_id) {
+                batchParentIds.add(evt.op.parent_id);
+              }
+              emitGenerationFocus({
+                batchId: streamBatchId,
+                anchorNodeId: evt.op.parent_id,
+                latestNodeId: evt.op.id,
+                focusNodeIds: [...Array.from(batchParentIds), ...batchNodeIds],
+                explicitNodeAction: false,
+              });
+            }
+            if (evt.op.op === 'remove_node') {
+              const aliveIds = new Set(nextGraph.nodes.map((n) => n.id));
+              const prevPins = pinnedRef.current;
+              let changed = false;
+              const kept: PinnedPositionMap = {};
+              for (const [id, pos] of Object.entries(prevPins)) {
+                if (aliveIds.has(id)) kept[id] = pos;
+                else changed = true;
+              }
+              if (changed) {
+                pinnedRef.current = kept;
+                setPinnedPositions(kept);
+              }
+              if (cellOwnerMapRef.current.size > 0) {
+                const nextOwners = new Map(cellOwnerMapRef.current);
+                let ownerChanged = false;
+                for (const id of Array.from(nextOwners.keys())) {
+                  if (!aliveIds.has(id)) {
+                    nextOwners.delete(id);
+                    ownerChanged = true;
+                  }
+                }
+                if (ownerChanged) commitCellOwnerMap(nextOwners);
+              }
+              setSidecarHints((prev) =>
+                prev.filter((h) => !h.target_node_id || aliveIds.has(h.target_node_id)),
+              );
+            }
+            setTelemetry((prev) => ({
+              ...prev,
+              phase: 'streaming',
+              tokPerSec: evt.tok_per_sec,
+            }));
+          },
+          onRagHint: (evt) => {
+            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            setSidecarHints((prev) => {
+              if (prev.some((h) => h.ref_id === evt.hint.ref_id)) return prev;
+              return [...prev, evt.hint];
+            });
+          },
+          onCheckpoint: (evt) => {
+            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            const ckpt = evt.checkpoint;
+            activeCkptRef.current = ckpt.ckpt_id;
+            setActiveCkptId(ckpt.ckpt_id);
+            setCheckpoints((prev) => {
+              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+              return [...filtered, ckpt];
+            });
+            setTelemetry((prev) => ({
+              ...prev,
+              cacheHit: Boolean(ckpt.metrics.cache_hit),
+            }));
+          },
+          onError: (evt) => {
+            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            setTelemetry((prev) => ({
+              ...prev,
+              phase: 'error',
+              errorMessage: evt.message,
+            }));
+          },
+          onDone: (evt) => {
+            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            lastStreamedBodyRef.current = syncText;
+            if (!evt.skipped) {
+              lastSyncedBodyRef.current = syncText;
+              setSyncedBody(syncText);
+            }
+            if (evt.ckpt_id) {
+              activeCkptRef.current = evt.ckpt_id;
+              setActiveCkptId(evt.ckpt_id);
+            }
+            if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
+              generatorModelRef.current = evt.generator_model.trim();
+            }
+            if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
+              bumpRoutingCasesVersion();
+            }
+            activeRunCellIdRef.current = null;
+            setRunningCellId(null);
+            setTelemetry((prev) => ({
+              ...prev,
+              phase: prev.phase === 'error' ? 'error' : 'ready',
+              tokPerSec:
+                typeof evt.tok_per_sec === 'number' && evt.tok_per_sec > 0
+                  ? evt.tok_per_sec
+                  : prev.tokPerSec,
+            }));
+            if (abortRef.current === controller) {
+              abortRef.current = null;
+            }
+          },
+        },
+        controller.signal,
+      ).catch((error: unknown) => {
+        if (controller.signal.aborted || options.requestSeq !== latestSeqRef.current) return;
+        activeRunCellIdRef.current = null;
+        setRunningCellId(null);
+        const msg =
+          error instanceof Error ? error.message : '实时思考图谱连接中断';
+        setTelemetry((prev) => ({
+          ...prev,
+          phase: 'error',
+          errorMessage: msg,
+        }));
+      });
+    },
+    [
+      diaryId,
+      diaryDate,
+      clearBodyNodesImmediately,
+      archiveSnapshotSilently,
+      cleanupMetadataForRemovedNodes,
+      clearCellOwnerMap,
+      commitCellOwnerMap,
+      retractMatchingNoisePrunes,
+      emitGenerationFocus,
+      bumpRoutingCasesVersion,
+    ],
+  );
+
+  /** 手动立即运行同步（供 Shift+Enter / Cmd+Enter / 单格 ▶ 按钮调用，无视 manualMode 门禁）。 */
+  const runSyncNow = useCallback(
+    (options?: { targetCellId?: string | null; bodyOverride?: string }) => {
+      if (!enabled || !readyRef.current || composing) return;
+      preemptInFlight();
+      const targetBody = options?.bodyOverride ?? textRef.current;
+      if (targetBody !== textRef.current && targetBody.trim().length > 0 && isApiAvailable()) {
+        skipPreemptForBodyRef.current = targetBody;
+      }
+      const reqSeq = latestSeqRef.current;
+      executeStreamSync({
+        bodyText: targetBody,
+        requestSeq: reqSeq,
+        targetCellId: options?.targetCellId ?? activeCellIdRef.current,
+        bypassIncompleteSkip: targetBody.trim().length > 0,
+      });
+    },
+    [enabled, composing, preemptInFlight, executeStreamSync],
+  );
+
+  /** 按思考格区间 0ms 确定性剪枝（清格 / 删格 / 单格大幅覆盖重写）并写入 20 秒本地墓碑。 */
+  const applyCellPruneLocal = useCallback(
+    (params: {
+      prevSpans: readonly ThinkingCellSpan[];
+      nextSpans: readonly ThinkingCellSpan[];
+      nextBody: string;
+      changedCellId: string;
+      action: 'clear' | 'delete' | 'replace';
+      prevBody: string;
+    }): string[] => {
+      const prePruneGraph = graphRef.current;
+      const prePrunePinned = pinnedRef.current;
+      const prePruneCollapsed = collapsedRef.current;
+      if (prePruneGraph.nodes.length === 0) return [];
+
+      const pruned = pruneGraphForCellChange({
+        graph: prePruneGraph,
+        prevSpans: params.prevSpans,
+        nextSpans: params.nextSpans,
+        nextBody: params.nextBody,
+        changedCellId: params.changedCellId,
+        action: params.action,
+        cellOwnerMap: cellOwnerMapRef.current,
+      });
+      if (!pruned.changed) return [];
+
+      if (pruned.removedNodeIds.length > 0) {
+        tombstonesRef.current = capturePrunedTombstones({
+          existing: tombstonesRef.current,
+          prevGraph: prePruneGraph,
+          prevPinned: prePrunePinned,
+          prevCollapsed: prePruneCollapsed,
+          removedNodeIds: pruned.removedNodeIds,
+          prevBody: params.prevBody,
+          clearAllBatch: !params.nextBody.trim(),
+        });
+      }
+
+      graphRef.current = pruned.graph;
+      setGraph(pruned.graph);
+      commitCellOwnerMap(pruned.nextOwnerMap);
+
+      if (pruned.removedNodeIds.length > 0) {
+        cleanupMetadataForRemovedNodes(
+          pruned.removedNodeIds,
+          prePrunePinned,
+          prePruneCollapsed,
+        );
+      }
+      if (pruned.graph.nodes.length === 0) {
+        lastClearedCkptIdRef.current = activeCkptRef.current;
+        activeCkptRef.current = null;
+        setActiveCkptId(null);
+      }
+      // 在手动模式下，纯删格/清格也即时落库一次轻量剪枝检查点，确保刷新页面不复活旧卡
+      if (
+        manualModeRef.current &&
+        (params.action === 'clear' || params.action === 'delete') &&
+        pruned.removedNodeIds.length > 0 &&
+        isApiAvailable() &&
+        diaryId &&
+        pruned.graph.nodes.length > 0
+      ) {
+        const targetDiaryId = diaryId;
+        const wire = serializeGraphForWire(pruned.graph, pinnedRef.current);
+        void saveManualCheckpoint({
+          diary_id: targetDiaryId,
+          parent_ckpt_id: activeCkptRef.current,
+          diary_body_snapshot: params.nextBody,
+          graph: wire,
+          metrics: {
+            effort: 'off',
+            thinking_move: 'weighing',
+            cache_hit: Boolean(activeCkptRef.current),
+            ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+          },
+        })
+          .then((created) => {
+            if (diaryIdRef.current !== targetDiaryId) return;
+            activeCkptRef.current = created.ckpt_id;
+            setActiveCkptId(created.ckpt_id);
+            setCheckpoints((prev) => {
+              const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+              return [...filtered, created];
+            });
+            lastStreamedBodyRef.current = params.nextBody;
+            lastSyncedBodyRef.current = params.nextBody;
+            setSyncedBody(params.nextBody);
+          })
+          .catch(() => {});
+      }
+      return pruned.removedNodeIds;
+    },
+    [diaryId, commitCellOwnerMap, cleanupMetadataForRemovedNodes],
+  );
+
+  /** 普通格内打字导致前序格字数变化时，实时平移后续思考格的原文证据偏移。 */
+  const shiftEvidenceForCellEditLocal = useCallback(
+    (params: {
+      prevSpans: readonly ThinkingCellSpan[];
+      nextSpans: readonly ThinkingCellSpan[];
+      nextBody: string;
+    }) => {
+      const shifted = shiftGraphEvidenceForCellEdit({
+        graph: graphRef.current,
+        prevSpans: params.prevSpans,
+        nextSpans: params.nextSpans,
+        nextBody: params.nextBody,
+        cellOwnerMap: cellOwnerMapRef.current,
+      });
+      if (shifted.changed) {
+        graphRef.current = shifted.graph;
+        setGraph(shifted.graph);
+      }
+    },
+    [],
+  );
+
+  /** 显式「归档并清空画布」：先保存历史检查点，再清掉正文/手改/发散卡片（默认保留文献源节点，支持全清）并断开旧检查点链。 */
+  const archiveAndResetCanvas = useCallback(
+    async (options?: { keepSources?: boolean }) => {
+      const keepSources = options?.keepSources ?? true;
+      preemptInFlight();
+      const prevGraph = graphRef.current;
+      const prevPinned = pinnedRef.current;
+      if (prevGraph.nodes.length > 0 && isApiAvailable() && diaryId) {
+        const sig = computeGraphSignature(prevGraph);
+        const activeCkpt = checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current);
+        if (!activeCkpt || computeGraphSignature(activeCkpt.graph) !== sig) {
+          try {
+            const created = await saveManualCheckpoint({
+              diary_id: diaryId,
+              parent_ckpt_id: activeCkptRef.current,
+              diary_body_snapshot: textRef.current,
+              graph: serializeGraphForWire(prevGraph, prevPinned),
+              metrics: {
+                gate_ms: telemetry.gateMs ?? undefined,
+                effort: telemetry.effort,
+                thinking_move: telemetry.thinkingMove,
+                entry_mode: telemetry.entryMode,
+                tok_per_sec: telemetry.tokPerSec ?? undefined,
+                cache_hit: Boolean(activeCkptRef.current),
+                ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+              },
+            });
+            lastClearArchiveSigRef.current = sig;
+            setCheckpoints((prev) => {
+              const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+              return [...filtered, created];
+            });
+          } catch {
+            // 归档失败不阻断本地重置
+          }
+        }
+      }
+
+      const keptNodes = keepSources
+        ? prevGraph.nodes
+            .filter((n) => n.kind === 'source')
+            .map((n) => (n.parent_id ? { ...n, parent_id: null } : n))
+        : [];
+      const keptIds = new Set(keptNodes.map((n) => n.id));
+      const keptEdges = prevGraph.edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to));
+      const nextGraph: ThinkingGraphState = { nodes: keptNodes, edges: keptEdges };
+
+      tombstonesRef.current = [];
+      lastDeletionRef.current = null;
+      setDeletionUndo(null);
+      clearCellOwnerMap();
+      graphRef.current = nextGraph;
+      setGraph(nextGraph);
+
+      const nextPinned: PinnedPositionMap = {};
+      for (const [id, pos] of Object.entries(prevPinned)) {
+        if (keptIds.has(id)) nextPinned[id] = pos;
+      }
+      pinnedRef.current = nextPinned;
+      setPinnedPositions(nextPinned);
+      collapsedRef.current = new Set();
+      setCollapsedNodeIds(new Set());
+      setFocusedNodeId(null);
+      setSidecarHints([]);
+      lastClearedCkptIdRef.current = null;
+      activeCkptRef.current = null;
+      setActiveCkptId(null);
+      lastStreamedBodyRef.current = '';
+      lastSyncedBodyRef.current = '';
+      setSyncedBody('');
+      setTelemetry((prev) => ({
+        ...prev,
+        phase: keptNodes.length > 0 ? 'ready' : 'idle',
+        errorMessage: null,
+      }));
+      playUiSound('delete');
+    },
+    [diaryId, preemptInFlight, telemetry, clearCellOwnerMap],
+  );
+
+  // 正文归零 0ms 当帧剪枝断链；非空时在自动伴写模式下按双速自适应防抖触发 executeStreamSync；
+  // 手动运行模式下仅保留清空即时消卡与 Cmd+Z 整篇墓碑复活，绝不自动发起模型请求。
   // 注意：windowActive 仅用于暂停装饰动效，绝不因窗口失焦误杀正在生成的流式卡片
   useEffect(() => {
+    // 刚由思考格运行并同步追加空白格时，跳过该次由分隔符引起的无害抢占，避免中断刚发出的流
+    if (
+      enabled &&
+      ready &&
+      !composing &&
+      skipPreemptForBodyRef.current !== null &&
+      text === skipPreemptForBodyRef.current
+    ) {
+      skipPreemptForBodyRef.current = null;
+      return;
+    }
+    skipPreemptForBodyRef.current = null;
     // 任意新键入/IME 组合立刻抢占取消旧流，但不清空画布上已完整渲染的合法节点
     preemptInFlight();
 
@@ -482,97 +1419,70 @@ export function useThinkingSession({
     const trimmed = text.trim();
     const currentGraph = graphRef.current;
     const baselineBody = lastSyncedBodyRef.current || lastStreamedBodyRef.current;
-    const deletionDiff =
-      trimmed.length === 0
-        ? detectTextDeletion(baselineBody, '')
-        : baselineBody.length > 0
-          ? detectTextDeletion(baselineBody, text)
-          : {
-              hasRemovalOrEdit: false,
-              hasSubstantialRemoval: false,
-              pureDeletion: false,
-              netRemovedChars: 0,
-              removedChars: 0,
-              addedChars: nonWhitespaceLength(text),
-            };
-    const bodyHasRemovalOrEdit = trimmed.length === 0 || deletionDiff.hasRemovalOrEdit;
+
+    // 1) 正文清空：绕过 350ms 防抖，0ms 当帧立即清理全部正文卡片并断开旧检查点祖先链
+    //    （手动模式下同样即时生效；非正文来源的手改/发散/文献节点保持受保护）
+    if (trimmed.length === 0) {
+      clearBodyNodesImmediately(baselineBody || lastStreamedBodyRef.current);
+      return;
+    }
+
     const canRestoreTombstone = hasMatchingPrunedTombstone(
       tombstonesRef.current,
       currentGraph,
       text,
     );
 
-    // 1) 正文清空：仅清理源自正文的卡片，保留从节点发散或文献挂载长出的独立子树（Spec v2 不变量 #1）
-    //    同时写入 20 秒内存墓碑，支持用户 Cmd+Z 撤销时原 ID/坐标无缝复活，时间轴历史 Checkpoint 仍保留可回退。
-    if (trimmed.length === 0) {
-      if (currentGraph.nodes.length === 0 && currentGraph.edges.length === 0) {
-        lastStreamedBodyRef.current = '';
-        lastSyncedBodyRef.current = '';
-        return;
-      }
-      const requestSeq = latestSeqRef.current;
-      const preClearBody = baselineBody || lastStreamedBodyRef.current;
-      const timer = window.setTimeout(() => {
-        if (requestSeq !== latestSeqRef.current) return;
-        const prePruneGraph = graphRef.current;
-        const prePrunePinned = pinnedRef.current;
-        const prePruneCollapsed = collapsedRef.current;
-        const pruned = pruneGraphForText(prePruneGraph, '');
-        if (pruned.changed) {
-          if (pruned.removedNodeIds.length > 0) {
-            tombstonesRef.current = capturePrunedTombstones({
-              existing: tombstonesRef.current,
-              prevGraph: prePruneGraph,
-              prevPinned: prePrunePinned,
-              prevCollapsed: prePruneCollapsed,
-              removedNodeIds: pruned.removedNodeIds,
-              prevBody: preClearBody,
-              clearAllBatch: true,
-            });
+    // 2) 手动运行模式：不自动发起流式推理，仅允许整篇 Cmd+Z 撤销时无模型开销原位复活墓碑
+    if (manualMode) {
+      if (canRestoreTombstone) {
+        const restored = restoreGraphFromTombstones({
+          graph: graphRef.current,
+          pinnedPositions: pinnedRef.current,
+          collapsedNodeIds: collapsedRef.current,
+          rawText: text,
+          tombstones: tombstonesRef.current,
+        });
+        if (restored.changed && restored.fullyCovered) {
+          tombstonesRef.current = restored.remainingTombstones;
+          graphRef.current = restored.graph;
+          pinnedRef.current = restored.pinnedPositions;
+          collapsedRef.current = restored.collapsedNodeIds;
+          setGraph(restored.graph);
+          setPinnedPositions(restored.pinnedPositions);
+          setCollapsedNodeIds(restored.collapsedNodeIds);
+          if (activeCkptRef.current === null && lastClearedCkptIdRef.current) {
+            activeCkptRef.current = lastClearedCkptIdRef.current;
+            setActiveCkptId(lastClearedCkptIdRef.current);
+            lastClearedCkptIdRef.current = null;
           }
-          graphRef.current = pruned.graph;
-          setGraph(pruned.graph);
-          if (pruned.graph.nodes.length === 0) {
-            pinnedRef.current = {};
-            setPinnedPositions({});
-            collapsedRef.current = new Set();
-            setCollapsedNodeIds(new Set());
-            setSidecarHints([]);
-          } else if (pruned.removedNodeIds.length > 0) {
-            const removedSet = new Set(pruned.removedNodeIds);
-            const nextPinned: PinnedPositionMap = {};
-            for (const [id, pos] of Object.entries(prePrunePinned)) {
-              if (!removedSet.has(id)) nextPinned[id] = pos;
-            }
-            pinnedRef.current = nextPinned;
-            setPinnedPositions(nextPinned);
-            if (prePruneCollapsed.size > 0) {
-              const nextCollapsed = new Set<string>();
-              for (const id of prePruneCollapsed) {
-                if (!removedSet.has(id)) nextCollapsed.add(id);
-              }
-              collapsedRef.current = nextCollapsed;
-              setCollapsedNodeIds(nextCollapsed);
-            }
-            setSidecarHints((prev) =>
-              prev.filter((h) => !h.target_node_id || !removedSet.has(h.target_node_id)),
-            );
-          }
+          lastStreamedBodyRef.current = text;
+          lastSyncedBodyRef.current = text;
+          setSyncedBody(text);
+          setTelemetry((prev) => ({
+            ...prev,
+            phase: restored.graph.nodes.length > 0 ? 'ready' : 'idle',
+            errorMessage: null,
+          }));
         }
-        lastStreamedBodyRef.current = '';
-        lastSyncedBodyRef.current = '';
-        setTelemetry((prev) => ({
-          ...prev,
-          phase: graphRef.current.nodes.length > 0 ? 'ready' : 'idle',
-          errorMessage: null,
-        }));
-      }, 350);
-      return () => {
-        window.clearTimeout(timer);
-      };
+      }
+      return;
     }
 
-    // 2) 非空但不足 6 字：仅在已有卡片且存在删改或可复活墓碑时触发同步
+    const deletionDiff =
+      baselineBody.length > 0
+        ? detectTextDeletion(baselineBody, text)
+        : {
+            hasRemovalOrEdit: false,
+            hasSubstantialRemoval: false,
+            pureDeletion: false,
+            netRemovedChars: 0,
+            removedChars: 0,
+            addedChars: nonWhitespaceLength(text),
+          };
+    const bodyHasRemovalOrEdit = deletionDiff.hasRemovalOrEdit;
+
+    // 3) 非空但不足 6 字：仅在已有卡片且存在删改或可复活墓碑时触发同步
     if (
       trimmed.length < 6 &&
       !(bodyHasRemovalOrEdit && currentGraph.nodes.length > 0) &&
@@ -620,343 +1530,10 @@ export function useThinkingSession({
         : computeThinkingDebounceMs(text, runtimeHint);
     const timer = window.setTimeout(() => {
       if (requestSeq !== latestSeqRef.current) return;
-
-      let workingGraph = graphRef.current;
-      let workingPinned = pinnedRef.current;
-      let workingCollapsed = collapsedRef.current;
-      let prunedLocally = false;
-
-      // 阶段 A：尝试从 20 秒内存墓碑原位复活（覆盖 Cmd+Z 撤销与 Cmd+X → Cmd+V 剪切挪段）
-      if (tombstonesRef.current.length > 0) {
-        const restored = restoreGraphFromTombstones({
-          graph: workingGraph,
-          pinnedPositions: workingPinned,
-          collapsedNodeIds: workingCollapsed,
-          rawText: text,
-          tombstones: tombstonesRef.current,
-        });
-        tombstonesRef.current = restored.remainingTombstones;
-        if (restored.changed) {
-          workingGraph = restored.graph;
-          workingPinned = restored.pinnedPositions;
-          workingCollapsed = restored.collapsedNodeIds;
-          graphRef.current = workingGraph;
-          pinnedRef.current = workingPinned;
-          collapsedRef.current = workingCollapsed;
-          setGraph(workingGraph);
-          setPinnedPositions(workingPinned);
-          setCollapsedNodeIds(workingCollapsed);
-          if (restored.fullyCovered) {
-            lastStreamedBodyRef.current = text;
-            lastSyncedBodyRef.current = text;
-            setTelemetry((prev) => ({
-              ...prev,
-              phase: workingGraph.nodes.length > 0 ? 'ready' : 'idle',
-              errorMessage: null,
-            }));
-            // 若数据库最新 Checkpoint 是删减后的子集，后台静默落点以保持刷新一致（零大模型开销）
-            const activeCkpt = checkpointsRef.current.find(
-              (c) => c.ckpt_id === activeCkptRef.current,
-            );
-            const activeIds = new Set(activeCkpt?.graph.nodes.map((n) => n.id) ?? []);
-            const restoredIdsDiffers =
-              Boolean(activeCkpt) &&
-              (activeIds.size !== workingGraph.nodes.length ||
-                workingGraph.nodes.some((n) => !activeIds.has(n.id)));
-            if (isApiAvailable() && diaryId && restoredIdsDiffers && workingGraph.nodes.length > 0) {
-              const wire = serializeGraphForWire(workingGraph, workingPinned);
-              void saveManualCheckpoint({
-                diary_id: diaryId,
-                parent_ckpt_id: activeCkptRef.current,
-                diary_body_snapshot: text,
-                graph: wire,
-                metrics: {
-                  effort: 'off',
-                  thinking_move: 'framing',
-                  cache_hit: Boolean(activeCkptRef.current),
-                  ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
-                },
-              })
-                .then((created) => {
-                  if (diaryIdRef.current !== diaryId) return;
-                  setActiveCkptId(created.ckpt_id);
-                  setCheckpoints((prev) => {
-                    const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
-                    return [...filtered, created];
-                  });
-                })
-                .catch(() => {});
-            }
-            return;
-          }
-        }
-      }
-
-      // 阶段 B：前端零延迟 Diff 剪枝（覆盖纯删减与原地替换「删 A 写 B」，带 1-2 错字容错且写入 20 秒墓碑）
-      if (bodyHasRemovalOrEdit && workingGraph.nodes.length > 0) {
-        const prePruneGraph = workingGraph;
-        const prePrunePinned = workingPinned;
-        const prePruneCollapsed = workingCollapsed;
-        const pruned = pruneGraphForText(workingGraph, text);
-        // 若用户在整篇覆盖改写（非纯删减且即将发起新流）时本地剪枝会令画布瞬间归零，
-        // 交由后端 0.6B 预清理 + 主模型流平滑交接，避免抢占期间画布闪白（Spec §3.3）。
-        const wouldFlashEmptyDuringReplacement =
-          !deletionDiff.pureDeletion &&
-          deletionDiff.addedChars > 0 &&
-          trimmed.length >= 6 &&
-          isApiAvailable() &&
-          pruned.graph.nodes.length === 0 &&
-          workingGraph.nodes.length > 0;
-        if (pruned.changed && !wouldFlashEmptyDuringReplacement) {
-          workingGraph = pruned.graph;
-          graphRef.current = workingGraph;
-          setGraph(workingGraph);
-          if (pruned.removedNodeIds.length > 0) {
-            prunedLocally = true;
-            tombstonesRef.current = capturePrunedTombstones({
-              existing: tombstonesRef.current,
-              prevGraph: prePruneGraph,
-              prevPinned: prePrunePinned,
-              prevCollapsed: prePruneCollapsed,
-              removedNodeIds: pruned.removedNodeIds,
-              prevBody: baselineBody || lastStreamedBodyRef.current,
-              clearAllBatch: false,
-            });
-            const removedSet = new Set(pruned.removedNodeIds);
-            const nextPinned: PinnedPositionMap = {};
-            let pinnedChanged = false;
-            for (const [id, pos] of Object.entries(workingPinned)) {
-              if (removedSet.has(id)) {
-                pinnedChanged = true;
-              } else {
-                nextPinned[id] = pos;
-              }
-            }
-            if (pinnedChanged) {
-              workingPinned = nextPinned;
-              pinnedRef.current = nextPinned;
-              setPinnedPositions(nextPinned);
-            }
-            if (workingCollapsed.size > 0) {
-              let collapsedChanged = false;
-              const nextCollapsed = new Set<string>();
-              for (const id of workingCollapsed) {
-                if (removedSet.has(id)) collapsedChanged = true;
-                else nextCollapsed.add(id);
-              }
-              if (collapsedChanged) {
-                workingCollapsed = nextCollapsed;
-                collapsedRef.current = nextCollapsed;
-                setCollapsedNodeIds(nextCollapsed);
-              }
-            }
-            setSidecarHints((prev) =>
-              prev.filter(
-                (h) => !h.target_node_id || !removedSet.has(h.target_node_id),
-              ),
-            );
-          }
-        }
-      }
-
-      // 若删到不足 6 字且画布已被本地清空，无需再调用后端模型
-      if (trimmed.length < 6 && workingGraph.nodes.length === 0) {
-        lastStreamedBodyRef.current = text;
-        lastSyncedBodyRef.current = text;
-        setTelemetry((prev) => ({
-          ...prev,
-          phase: 'idle',
-          errorMessage: null,
-        }));
-        return;
-      }
-
-      if (!isApiAvailable()) {
-        return;
-      }
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      setTelemetry((prev) => ({
-        ...prev,
-        phase: 'gating',
-        errorMessage: null,
-      }));
-
-      const wireGraph = serializeGraphForWire(workingGraph, workingPinned);
-      const prevBodyForSync = lastSyncedBodyRef.current || lastStreamedBodyRef.current;
-      const streamBatchId = (generationBatchRef.current += 1);
-      const batchNodeIds: string[] = [];
-      const batchParentIds = new Set<string>();
-
-      void streamThinkingGraph(
-        {
-          diary_id: diaryId,
-          diary_date: diaryDate,
-          parent_ckpt_id: activeCkptRef.current,
-          body: text,
-          prev_body: prevBodyForSync,
-          current_graph: wireGraph,
-          seq: requestSeq,
-          auto_checkpoint: true,
-          pruned_locally: prunedLocally,
-          mood: moodRef.current,
-          energy: energyRef.current,
-        },
-        {
-          onGate: (gate) => {
-            if (gate.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            lastGatePredictionRef.current = {
-              should_update: gate.should_update,
-              complexity: gate.complexity,
-              thinking_move: gate.thinking_move,
-              need_rag: gate.need_rag,
-              label_mass: gate.label_mass,
-              effort: gate.effort,
-              fallback: gate.fallback,
-            };
-            setTelemetry((prev) => ({
-              ...prev,
-              phase: gate.should_update ? 'streaming' : 'ready',
-              gateMs: gate.gate_ms,
-              effort: gate.effort,
-              thinkingMove: gate.thinking_move,
-              entryMode: gate.entry_mode ?? prev.entryMode,
-              fallback: gate.fallback,
-              gatePulseKey: prev.gatePulseKey + 1,
-              errorMessage: null,
-            }));
-          },
-          onContext: (ctx) => {
-            if (ctx.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            setTelemetry((prev) => ({
-              ...prev,
-              profileActive: ctx.profile_active,
-              activeKb: ctx.active_kb,
-            }));
-          },
-          onGraphOp: (evt) => {
-            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            lastSyncedBodyRef.current = text;
-            const nextGraph = applyGraphOpClient(graphRef.current, evt.op);
-            graphRef.current = nextGraph;
-            setGraph(nextGraph);
-            if (evt.op.op === 'upsert_node') {
-              if (lastGatePredictionRef.current) {
-                nodeGatePredictionRef.current.set(evt.op.id, lastGatePredictionRef.current);
-              }
-              if (pendingPrunesRef.current.length > 0) {
-                retractMatchingNoisePrunes('regenerate', {
-                  quote: evt.op.evidence?.quote ?? null,
-                  nodeId: evt.op.id,
-                  parentNodeId: evt.op.parent_id,
-                  issueNodeId: evt.op.kind === 'issue' ? evt.op.id : evt.op.parent_id,
-                  notifyServer: false,
-                });
-              }
-              if (!batchNodeIds.includes(evt.op.id)) {
-                batchNodeIds.push(evt.op.id);
-              }
-              if (evt.op.parent_id) {
-                batchParentIds.add(evt.op.parent_id);
-              }
-              emitGenerationFocus({
-                batchId: streamBatchId,
-                anchorNodeId: evt.op.parent_id,
-                latestNodeId: evt.op.id,
-                focusNodeIds: [...Array.from(batchParentIds), ...batchNodeIds],
-                explicitNodeAction: false,
-              });
-            }
-            if (evt.op.op === 'remove_node') {
-              const aliveIds = new Set(nextGraph.nodes.map((n) => n.id));
-              const prevPins = pinnedRef.current;
-              let changed = false;
-              const kept: PinnedPositionMap = {};
-              for (const [id, pos] of Object.entries(prevPins)) {
-                if (aliveIds.has(id)) kept[id] = pos;
-                else changed = true;
-              }
-              if (changed) {
-                pinnedRef.current = kept;
-                setPinnedPositions(kept);
-              }
-              setSidecarHints((prev) =>
-                prev.filter((h) => !h.target_node_id || aliveIds.has(h.target_node_id)),
-              );
-            }
-            setTelemetry((prev) => ({
-              ...prev,
-              phase: 'streaming',
-              tokPerSec: evt.tok_per_sec,
-            }));
-          },
-          onRagHint: (evt) => {
-            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            setSidecarHints((prev) => {
-              if (prev.some((h) => h.ref_id === evt.hint.ref_id)) return prev;
-              return [...prev, evt.hint];
-            });
-          },
-          onCheckpoint: (evt) => {
-            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            const ckpt = evt.checkpoint;
-            setActiveCkptId(ckpt.ckpt_id);
-            setCheckpoints((prev) => {
-              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
-              return [...filtered, ckpt];
-            });
-            setTelemetry((prev) => ({
-              ...prev,
-              cacheHit: Boolean(ckpt.metrics.cache_hit),
-            }));
-          },
-          onError: (evt) => {
-            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            setTelemetry((prev) => ({
-              ...prev,
-              phase: 'error',
-              errorMessage: evt.message,
-            }));
-          },
-          onDone: (evt) => {
-            if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            lastStreamedBodyRef.current = text;
-            if (!evt.skipped) {
-              lastSyncedBodyRef.current = text;
-            }
-            if (evt.ckpt_id) setActiveCkptId(evt.ckpt_id);
-            if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
-              generatorModelRef.current = evt.generator_model.trim();
-            }
-            if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
-              // 后端流式重生成已执行 30s 自抵消，同步刷新整理抽屉状态
-              bumpRoutingCasesVersion();
-            }
-            setTelemetry((prev) => ({
-              ...prev,
-              phase: prev.phase === 'error' ? 'error' : 'ready',
-              tokPerSec:
-                typeof evt.tok_per_sec === 'number' && evt.tok_per_sec > 0
-                  ? evt.tok_per_sec
-                  : prev.tokPerSec,
-            }));
-            if (abortRef.current === controller) {
-              abortRef.current = null;
-            }
-          },
-        },
-        controller.signal,
-      ).catch((error: unknown) => {
-        if (controller.signal.aborted || requestSeq !== latestSeqRef.current) return;
-        const msg =
-          error instanceof Error ? error.message : '实时思考图谱连接中断';
-        setTelemetry((prev) => ({
-          ...prev,
-          phase: 'error',
-          errorMessage: msg,
-        }));
+      executeStreamSync({
+        bodyText: text,
+        requestSeq,
+        targetCellId: activeCellIdRef.current,
       });
     }, debounceMs);
 
@@ -970,10 +1547,10 @@ export function useThinkingSession({
     enabled,
     ready,
     composing,
+    manualMode,
     preemptInFlight,
-    emitGenerationFocus,
-    retractMatchingNoisePrunes,
-    bumpRoutingCasesVersion,
+    clearBodyNodesImmediately,
+    executeStreamSync,
   ]);
 
   useEffect(() => {
@@ -1103,6 +1680,7 @@ export function useThinkingSession({
           item.ckpt_id === res.checkpoint.ckpt_id ? res.checkpoint : item,
         ),
       );
+      playUiSound('pin_adopt');
       bumpRoutingCasesVersion();
     },
     [diaryId, text, telemetry.effort, telemetry.thinkingMove, bumpRoutingCasesVersion],
@@ -1134,6 +1712,7 @@ export function useThinkingSession({
       setCheckpoints((prev) => [...prev, created]);
       lastStreamedBodyRef.current = liveText;
       lastSyncedBodyRef.current = liveText;
+      playUiSound('milestone');
       return created;
     } finally {
       setSavingCheckpoint(false);
@@ -1153,10 +1732,14 @@ export function useThinkingSession({
         });
         const target = res.active_checkpoint;
         tombstonesRef.current = [];
+        lastClearedCkptIdRef.current = null;
+        lastClearArchiveSigRef.current = '';
+        clearCellOwnerMap();
         // 回退整图替换后，旧的删卡差异已失去参照，撤销入口作废
         lastDeletionRef.current = null;
         setDeletionUndo(null);
         setCheckpoints(res.checkpoints);
+        activeCkptRef.current = target.ckpt_id;
         setActiveCkptId(target.ckpt_id);
         graphRef.current = target.graph;
         setGraph(target.graph);
@@ -1170,6 +1753,7 @@ export function useThinkingSession({
         setCollapsedNodeIds(targetCollapsed);
         lastStreamedBodyRef.current = target.diary_body_snapshot;
         lastSyncedBodyRef.current = target.diary_body_snapshot;
+        setSyncedBody(target.diary_body_snapshot);
         skipNextAutoTriggerRef.current = target.diary_body_snapshot !== textRef.current;
         setTelemetry((prev) => ({
           ...prev,
@@ -1181,12 +1765,13 @@ export function useThinkingSession({
         if (archiveNote && archiveNote.trim() && res.archived_ckpt_ids.length > 0) {
           bumpRoutingCasesVersion();
         }
+        playUiSound('milestone');
         return res;
       } finally {
         setRollingBack(false);
       }
     },
-    [diaryId, rollingBack, preemptInFlight, onRestoreBody, bumpRoutingCasesVersion],
+    [diaryId, rollingBack, preemptInFlight, onRestoreBody, bumpRoutingCasesVersion, clearCellOwnerMap],
   );
 
   const visibleHints = useMemo(
@@ -1512,10 +2097,16 @@ export function useThinkingSession({
             },
             onGraphOp: (evt) => {
               if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+              const existedBefore =
+                evt.op.op === 'upsert_node' &&
+                graphRef.current.nodes.some((n) => n.id === evt.op.id);
               const nextGraph = applyGraphOpClient(graphRef.current, evt.op);
               graphRef.current = nextGraph;
               setGraph(nextGraph);
               if (evt.op.op === 'upsert_node') {
+                if (!existedBefore) {
+                  playUiSound('card_spawn');
+                }
                 if (!batchNodeIds.includes(evt.op.id)) {
                   batchNodeIds.push(evt.op.id);
                 }
@@ -1628,8 +2219,11 @@ export function useThinkingSession({
           return [...filtered, ckpt];
         });
       }
-      if (res.adopted_ids.length > 0 && recentCapturedPrunesRef.current.length > 0) {
-        bumpRoutingCasesVersion();
+      if (res.adopted_ids.length > 0) {
+        playUiSound('pin_adopt');
+        if (recentCapturedPrunesRef.current.length > 0) {
+          bumpRoutingCasesVersion();
+        }
       }
       return res;
     },
@@ -1687,6 +2281,7 @@ export function useThinkingSession({
 
       graphRef.current = nextGraph;
       setGraph(nextGraph);
+      playUiSound('delete');
 
       // 用户显式手删卡片时，同步从 20 秒墓碑移除被删节点及其级联子孙（尊重用户手删意愿）
       if (tombstonesRef.current.length > 0) {
@@ -1844,6 +2439,7 @@ export function useThinkingSession({
       const restored = applyGraphDeletionUndo(graphRef.current, entry.patch);
       graphRef.current = restored;
       setGraph(restored);
+      playUiSound('undo');
       if (Object.keys(entry.pins).length > 0) {
         const nextPins = { ...pinnedRef.current, ...entry.pins };
         pinnedRef.current = nextPins;
@@ -1953,6 +2549,7 @@ export function useThinkingSession({
       } else {
         setFitViewNonce((v) => v + 1);
       }
+      playUiSound('pin_adopt');
       return res;
     },
     [diaryId, emitGenerationFocus],
@@ -2016,6 +2613,7 @@ export function useThinkingSession({
 
       graphRef.current = nextGraph;
       setGraph(nextGraph);
+      playUiSound('card_spawn');
       const createdNode = nextGraph.nodes.find((n) => n.id === nodeId) ?? null;
       const issueIdForRetract = createdNode
         ? resolveRootIssueId(nextGraph, createdNode)
@@ -2204,6 +2802,7 @@ export function useThinkingSession({
     textRef.current = nextBody;
     lastStreamedBodyRef.current = nextBody;
     lastSyncedBodyRef.current = nextBody;
+    setSyncedBody(nextBody);
   }, []);
 
   const captureIbisWeighing = useCallback(
@@ -2241,6 +2840,7 @@ export function useThinkingSession({
 
       const saved = res.cases[0] ?? null;
       if (saved) {
+        playUiSound('weigh_capture');
         setWeighedIssueSelections((prev) => ({
           ...prev,
           [ctx.issueNode.id]: {
@@ -2305,6 +2905,7 @@ export function useThinkingSession({
           return { selected: true, captured: false, issueNodeId: ctx.issueNode.id };
         }
       }
+      playUiSound('weigh_capture');
       return { selected: true, captured: false, issueNodeId: issueKey };
     },
     [weighedIssueSelections, captureIbisWeighing],
@@ -2357,5 +2958,12 @@ export function useThinkingSession({
     addManualChildNode,
     updateNode,
     synthesizeToMarkdown,
+    syncedBody,
+    runningCellId,
+    cellOwnerMap,
+    runSyncNow,
+    applyCellPruneLocal,
+    shiftEvidenceForCellEditLocal,
+    archiveAndResetCanvas,
   };
 }

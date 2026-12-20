@@ -2,6 +2,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useEscapeLayer } from './escapeLayer';
+import { playUiSound } from './sound';
 
 export const EASE_OUT_EXPO = [0.22, 1, 0.36, 1] as const;
 
@@ -110,7 +111,10 @@ export function SegmentedPill<T extends string>({
             disabled={isDisabled}
             className={`ps-segmented-btn${active ? ' is-active' : ''}`}
             onClick={() => {
-              if (!active && !isDisabled) onChange(opt.value);
+              if (!active && !isDisabled) {
+                playUiSound('pill');
+                onChange(opt.value);
+              }
             }}
           >
             {active ? (
