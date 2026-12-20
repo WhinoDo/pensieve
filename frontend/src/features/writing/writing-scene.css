@@ -55,10 +55,6 @@ body::before { display: none; }
 .app-layout--writing .theme-toggle { width: 34px; height: 34px; min-height: 34px; min-width: 34px; border: 0; background: var(--accent-soft); }
 .app-layout--writing .shell-main { position: relative; z-index: 1; flex: 1 1 auto; min-height: 0; width: 100%; max-width: none; padding: 0; overflow: hidden; display: flex; }
 .write-page { padding: 0; flex: 1 1 auto; min-height: 0; }
-.writing-heading { display: block; text-align: center; margin: clamp(30px, 5.5vh, 64px) 0 clamp(40px, 7vh, 76px); }
-.writing-heading h1 { margin: 0; font-size: clamp(46px, 5.2vw, 80px); line-height: 1.17; font-weight: 450; letter-spacing: -.065em; text-wrap: balance; }
-.writing-heading p { margin: 25px 0 0; color: var(--ink-secondary); font-size: clamp(14px, 1.45vw, 19px); line-height: 1.7; letter-spacing: -.015em; }
-.writing-workspace { position: relative; display: block; width: min(100%, 820px); }
 .app-layout--writing .write-editor {
   position: relative; width: 100%; padding: 0; overflow: hidden; border-radius: 26px;
   border: 1px solid var(--glass-border);
@@ -74,40 +70,34 @@ body::before { display: none; }
 .diary-input:focus { border: 0; }
 .editor-footer { padding: 16px 22px 20px; min-height: 76px; gap: 10px 16px; flex-wrap: nowrap; }
 .editor-meta { gap: 9px 14px; font-size: 11px; }
-.editor-meta .editor-date { color: var(--ink-tertiary); font-variant-numeric: tabular-nums; }
-.editor-meta .editor-date--other-day { color: var(--ink-secondary); }
 .editor-meta .link-btn { font-size: 11px; color: var(--ink-secondary); padding: 7px 10px; border-radius: 99px; text-decoration: none; background: var(--accent-soft); }
 .editor-footer > button.primary { background: var(--scene-cta); color: var(--scene-cta-text); border: 0; border-radius: 999px; min-height: 42px; padding: 10px 19px; font-size: 13px; font-weight: 550; white-space: nowrap; }
 .write-editor > .link-btn { align-self: start; margin: 4px 26px; }
 .editor-feedback { position: relative; margin: 0 20px 0; font-size: 12px; }
-.writing-shortcuts { display: flex; justify-content: center; gap: 20px; margin: 23px 0 0; font-size: 11px; color: var(--ink-secondary); }
-.writing-shortcuts > span { padding: 7px 12px; border: 1px solid var(--glass-border); border-radius: 99px; background: var(--accent-soft); backdrop-filter: blur(12px); }
-.writing-shortcuts kbd { border: 0; box-shadow: none; background: none; font-size: 11px; padding: 0 5px 0 0; }
 /* Only decorative ribbons drift; the editor, text and dot grid stay anchored. */
 .aurora-ribbon-flow { transform-box: view-box; transform-origin: 50% 65%; }
 @media (prefers-reduced-motion: no-preference) {
   .aurora-ribbons { animation: aurora-reveal 1.2s ease-out both; }
   .aurora-ribbon-flow { animation: aurora-flow 16s ease-in-out -5s infinite alternate; }
   .aurora-ribbon-flow--lower { animation-duration: 23s; animation-delay: -11s; animation-direction: alternate-reverse; }
-  .writing-heading { animation: writing-reveal 600ms ease-out both; }
 }
-/* 正文获得焦点时停住色带内部的模糊动画，输入期间不再逐帧重绘整张 SVG 滤镜；离开正文后继续。 */
-.app-layout--writing:has(.write-editor:focus-within) .aurora-ribbon-flow { animation-play-state: paused; }
+/* 正文/聚焦栏输入、窗口失焦或画布正在平移/缩放/拖拽/弹簧位移/流式长卡期间暂停背景 SVG 高斯模糊色带动画，把 GPU 合成预算 100% 让给 120fps 画布交互。 */
+.app-layout--writing:has(.write-editor:focus-within) .aurora-ribbon-flow,
+.app-layout--writing:has(.tg-focus-panel:focus-within) .aurora-ribbon-flow,
+.app-layout--writing:has(.tg-pane[data-interacting='true']) .aurora-ribbon-flow,
+.app-layout--writing:has(.tg-pane[data-phase='streaming']) .aurora-ribbon-flow,
+.app-layout--writing:has(.tg-pane[data-active='false']) .aurora-ribbon-flow,
+.desktop-workspace[data-active='false'] .aurora-ribbon-flow {
+  animation-play-state: paused;
+}
 @keyframes aurora-flow {
   from { transform: translate(-22px, 20px) rotate(-1.5deg) scale(1.01); }
   to { transform: translate(28px, -26px) rotate(1.5deg) scale(1.05); }
 }
 @keyframes aurora-reveal { from { transform: translateY(28px) scale(1.03); opacity: 0; } to { transform: none; opacity: var(--ribbon-opacity); } }
 @keyframes writing-reveal { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
-@media (max-width: 1400px) and (min-width: 901px) {
-  .writing-workspace { width: min(680px, 100%); }
-}
 @media (max-width: 900px) {
   .app-layout--writing .app-header { width: 100%; padding: 6px 14px; gap: 12px; }
-  .writing-workspace { width: min(100%, 680px); margin-right: 0; }
-  .writing-heading { margin-top: 36px; margin-bottom: 40px; }
-  .writing-heading h1 { font-size: clamp(42px, 7vw, 64px); }
-  .writing-shortcuts { margin-top: 16px; }
 }
 @media (max-width: 600px) {
   .app-layout--writing .app-header { width: 100%; min-height: 46px; margin-top: 0; padding: 4px 12px; gap: 8px; }
@@ -121,20 +111,13 @@ body::before { display: none; }
   .app-layout--writing .header-actions > a { font-size: 11px; padding: 4px 0; }
   .app-layout--writing .theme-toggle { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
   .app-layout--writing .shell-main { padding: 0; }
-  .writing-heading { margin: 32px 0 32px; }
-  .writing-heading h1 { font-size: clamp(36px, 10vw, 48px); line-height: 1.25; letter-spacing: -.05em; }
-  .writing-heading p { font-size: 12px; margin-top: 17px; }
   .app-layout--writing .write-editor { border-radius: 21px; }
   .diary-input { height: 284px; min-height: min(240px, 65dvh); padding: 20px 20px 14px; font-size: 16px; line-height: 1.55; }
   .editor-footer { padding: 12px 15px 15px; gap: 12px; align-items: center; }
   .editor-meta { gap: 7px 10px; font-size: 10px; }
-  /* 今天的日期不占窄屏空间；打开其他日期时保留，避免认错是哪天的日记。 */
-  .editor-meta .editor-date:not(.editor-date--other-day) { display: none; }
   .editor-meta .link-btn { font-size: 10px; padding: 6px 8px; }
   .editor-footer > button.primary { min-height: 40px; font-size: 12px; padding: 9px 14px; }
   .editor-feedback { margin-inline: 12px; padding: 10px; }
-  .writing-shortcuts { gap: 8px; font-size: 10px; }
-  .writing-shortcuts > span { padding: 6px 9px; }
   .aurora-ribbons { width: 200%; left: -70%; height: 100%; }
   .aurora-dots { background-size: 14px 14px; }
 }
@@ -207,7 +190,79 @@ body::before { display: none; }
 .judgment-choice { display: flex; flex-direction: row; text-align: left; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
 .judgment-choice input { flex: 0 0 auto; width: 18px; height: 18px; }
 .judgment-review pre { max-width: 100%; font-size: 12px; }
-.judgment-preview-json { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .judgment-heading > details > summary { cursor: pointer; font-weight: 600; min-height: 44px; align-content: center; }
 .judgment-heading > details[open] > summary { margin-bottom: 16px; }
+
+.editor-revisions-drawer {
+  margin: 6px 12px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+  background: var(--accent-soft);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+.editor-revisions-drawer ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.editor-revisions-drawer li {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.editor-revisions-drawer .editor-revision-row {
+  width: 100%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.editor-revisions-drawer .editor-revision-row:hover {
+  background: color-mix(in srgb, var(--accent, #5d50a5) 10%, transparent);
+}
+.editor-revision-detail {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border);
+  background: var(--editor-bg, #ffffff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.editor-revision-preview {
+  margin: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.editor-revision-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.editor-revisions-drawer strong {
+  color: var(--ink);
+  font-weight: 600;
+}

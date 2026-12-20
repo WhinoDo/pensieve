@@ -16,6 +16,7 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   isHighlighted: boolean;
   isStreamingTarget?: boolean;
   isPreviewDimmed: boolean;
+  isFoldingOut?: boolean;
   targetKind?: CardKind;
   layoutMode?: LayoutMode;
   bornAt?: number;
@@ -24,6 +25,34 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
 }
 
 export type ThinkingFlowEdge = Edge<ThinkingEdgeData, 'thinkingEdge'>;
+
+const REDUNDANT_TREE_RELATIONS = new Set([
+  'leads_to',
+  'option',
+  'pro',
+  'con',
+  'fact',
+  'action',
+  'issue',
+  '选项',
+  '备选方案',
+  '方案',
+  '优势',
+  '支撑论据',
+  '论据',
+  '风险',
+  '潜在顾虑',
+  '顾虑',
+  '行动',
+  '行动计划',
+  '计划',
+  '事实',
+  '事实约束',
+  '子问题',
+  '追问',
+  '拆解',
+  '延伸',
+]);
 
 function resolveRadialPositions(
   sourceX: number,
@@ -49,8 +78,6 @@ function ThinkingEdgeComponent({
   sourceY,
   targetX,
   targetY,
-  sourcePosition,
-  targetPosition,
   data,
 }: EdgeProps<ThinkingFlowEdge>) {
   const pathRef = useRef<SVGPathElement>(null);
@@ -62,6 +89,7 @@ function ThinkingEdgeComponent({
   const isHighlighted = Boolean(data?.isHighlighted);
   const isStreamingTarget = Boolean(data?.isStreamingTarget);
   const isPreviewDimmed = Boolean(data?.isPreviewDimmed);
+  const isFoldingOut = Boolean(data?.isFoldingOut);
   const reducedMotion = Boolean(data?.reducedMotion);
   const active = data?.active !== false;
   const bornAt = data?.bornAt;
@@ -76,7 +104,9 @@ function ThinkingEdgeComponent({
   const effectivePositions =
     layoutMode === 'radial'
       ? resolveRadialPositions(sourceX, sourceY, targetX, targetY)
-      : { sourcePosition, targetPosition };
+      : layoutMode === 'horizontal'
+        ? { sourcePosition: Position.Right, targetPosition: Position.Left }
+        : { sourcePosition: Position.Bottom, targetPosition: Position.Top };
 
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
@@ -85,7 +115,7 @@ function ThinkingEdgeComponent({
     targetX,
     targetY,
     targetPosition: effectivePositions.targetPosition,
-    curvature: layoutMode === 'radial' ? 0.28 : 0.36,
+    curvature: layoutMode === 'radial' ? 0.28 : layoutMode === 'horizontal' ? 0.34 : 0.36,
   });
 
   // 连线先导生长动效（Spec §4.2 Scene #2）：
@@ -146,6 +176,7 @@ function ThinkingEdgeComponent({
   const canAnimatePulse =
     !reducedMotion &&
     active &&
+    !isFoldingOut &&
     !isPreviewDimmed &&
     !isGhost &&
     !isCandidate &&
@@ -161,7 +192,7 @@ function ThinkingEdgeComponent({
         ref={pathRef}
         d={edgePath}
         fill="none"
-        className={`tg-edge-path${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
+        className={`tg-edge-path${isFoldingOut ? ' tg-edge-path--folding' : ''}${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
       />
       {canAnimatePulse ? (
         <g
@@ -180,7 +211,9 @@ function ThinkingEdgeComponent({
           </circle>
         </g>
       ) : null}
-      {relation ? (
+      {relation &&
+      !isFoldingOut &&
+      (isRefLink || isHighlighted || !REDUNDANT_TREE_RELATIONS.has(relation.trim())) ? (
         <EdgeLabelRenderer>
           <div
             className={`tg-edge-label${isHighlighted ? ' tg-edge-label--active' : ''}${isPreviewDimmed ? ' tg-edge-label--dimmed' : ''}${freshGlow && !reducedMotion && active ? ' tg-edge-label--fresh' : ''}`}

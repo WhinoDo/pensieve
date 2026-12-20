@@ -95,14 +95,14 @@ export interface WheelOpenRequest {
 }
 
 export interface ManualNodeDraft {
-  parentNode: ThinkingNode;
+  parentNode: ThinkingNode | null;
   anchorX: number;
   anchorY: number;
   initialKind?: CardKind;
 }
 
 export interface ManualAddNodeInput {
-  parentNodeId: string;
+  parentNodeId: string | null;
   label: string;
   kind: CardKind;
   note?: string;
@@ -1191,11 +1191,21 @@ const MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
   { kind: 'action', label: '行动' },
 ];
 
+const ROOT_MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
+  { kind: 'issue', label: '核心议题' },
+  { kind: 'fact', label: '事实·知识' },
+  { kind: 'option', label: '方案' },
+  { kind: 'action', label: '行动' },
+];
+
 export interface ManualNodePopoverProps {
   containerRef: RefObject<HTMLElement | null>;
   draft: ManualNodeDraft | null;
   onClose: () => void;
-  onSubmit: (input: ManualAddNodeInput) => Promise<unknown> | void;
+  onSubmit: (
+    input: ManualAddNodeInput,
+    options?: { keepOpen?: boolean },
+  ) => Promise<unknown> | void;
 }
 
 export function ManualNodePopover({
@@ -1209,10 +1219,12 @@ export function ManualNodePopover({
   const [note, setNote] = useState('');
   const [composing, setComposing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const submittedCountRef = useRef(0);
 
   useEffect(() => {
     if (!draft) return;
-    setKind(draft.initialKind ?? 'fact');
+    submittedCountRef.current = 0;
+    setKind(draft.initialKind ?? (draft.parentNode ? 'fact' : 'issue'));
     setLabel('');
     setNote('');
     const raf = requestAnimationFrame(() => {
@@ -1230,20 +1242,40 @@ export function ManualNodePopover({
   const boxH = 178;
   const left = Math.max(12, Math.min(maxW - boxW - 12, draft.anchorX - boxW / 2));
   const top = Math.max(14, Math.min(maxH - boxH - 14, draft.anchorY - 36));
-  const parentMeta = CARD_META[draft.parentNode.kind];
+  const parentMeta = draft.parentNode ? CARD_META[draft.parentNode.kind] : null;
+  const kindOptions = draft.parentNode ? MANUAL_KIND_OPTIONS : ROOT_MANUAL_KIND_OPTIONS;
+
+  const submitCurrent = (keepOpen: boolean) => {
+    if (composing) return;
+    const clean = label.trim();
+    if (!clean) {
+      if (!keepOpen && submittedCountRef.current > 0) {
+        onClose();
+      }
+      return;
+    }
+    submittedCountRef.current += 1;
+    void onSubmit(
+      {
+        parentNodeId: draft.parentNode?.id ?? null,
+        kind,
+        label: clean,
+        note: note.trim() || undefined,
+      },
+      { keepOpen },
+    );
+    if (keepOpen) {
+      setLabel('');
+      setNote('');
+      requestAnimationFrame(() => inputRef.current?.focus());
+    } else {
+      onClose();
+    }
+  };
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (composing) return;
-    const clean = label.trim();
-    if (!clean) return;
-    void onSubmit({
-      parentNodeId: draft.parentNode.id,
-      kind,
-      label: clean,
-      note: note.trim() || undefined,
-    });
-    onClose();
+    submitCurrent(false);
   };
 
   return (
@@ -1259,15 +1291,33 @@ export function ManualNodePopover({
           e.preventDefault();
           e.stopPropagation();
           onClose();
+          return;
+        }
+        if (
+          e.key === 'Enter' &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          (e.shiftKey || e.target instanceof HTMLInputElement)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          submitCurrent(e.shiftKey);
         }
       }}
     >
       <div className="tg-manual-node-head">
         <span className="tg-manual-node-title">
-          ✎ 添加子节点
-          <small title={draft.parentNode.label}>
-            {parentMeta.icon} {draft.parentNode.label.slice(0, 12)}
-          </small>
+          {draft.parentNode && parentMeta ? (
+            <>
+              ✎ 添加子节点
+              <small title={draft.parentNode.label}>
+                {parentMeta.icon} {draft.parentNode.label.slice(0, 12)}
+              </small>
+            </>
+          ) : (
+            '🎯 新建核心议题'
+          )}
         </span>
         <button
           type="button"
@@ -1280,7 +1330,7 @@ export function ManualNodePopover({
       </div>
 
       <div className="tg-manual-kind-strip" role="radiogroup" aria-label="知识节点类型">
-        {MANUAL_KIND_OPTIONS.map((opt) => {
+        {kindOptions.map((opt) => {
           const active = kind === opt.kind;
           return (
             <button
@@ -1323,6 +1373,9 @@ export function ManualNodePopover({
       />
 
       <div className="tg-manual-node-actions">
+        <span className="tg-manual-shortcut-hint" aria-hidden="true">
+          ↵ 添加 · ⇧↵ 连加
+        </span>
         <button type="button" className="tg-manual-btn-cancel" onClick={onClose}>
           取消
         </button>

@@ -1079,4 +1079,81 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(actCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
     await expect(editor).toHaveValue(/- \[ \] 补齐各卡片类型单元测试与回归校验/);
   });
+
+  test('空白画布直建核心议题、横向自左向右思维导图流向与空间键盘快捷键游走', async ({ page }) => {
+    await page.goto('/write?date=2026-12-28');
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await expect(pane).toBeVisible();
+
+    // 1) 空画布零节点时底栏与空置遥测行静默隐藏，直接双击全屏空白画布即可创建核心议题根节点（A1）
+    await expect(pane.locator('.tg-footer')).toHaveCount(0);
+    await expect(pane.locator('.tg-telemetry-row')).toHaveCount(0);
+    await pane.locator('.tg-canvas-wrap').dblclick({ position: { x: 640, y: 320 } });
+    const rootDialog = page.getByRole('dialog', { name: '手动添加知识节点' });
+    await expect(rootDialog).toBeVisible();
+    await rootDialog.getByLabel('知识节点内容').fill('思维导图横向空间流直觉改造');
+    await rootDialog.getByRole('button', { name: '添加节点' }).click();
+    await expect(rootDialog).toBeHidden();
+
+    const rootCard = page.locator('.tg-card-shell[data-root="true"]').first();
+    await expect(rootCard).toBeVisible({ timeout: 5000 });
+    await expect(rootCard).toHaveAttribute('data-selected', 'true');
+    await expect(pane.locator('.tg-footer')).toBeVisible();
+
+    // 2) 切换为「横向」自左向右布局
+    await pane.getByRole('button', { name: '横向', exact: true }).click();
+    await expect(pane).toHaveAttribute('data-layout-mode', 'horizontal');
+
+    // 3) 无需重新点击，刚建好的根议题卡已处于选中态，直接按 Tab 从右侧出流端口新建子节点，用 Shift+Enter 连加后在空输入框按 Enter 收起并恢复焦点（A6）
+    await page.keyboard.press('Tab');
+    const childDialog = page.getByRole('dialog', { name: '手动添加知识节点' });
+    await expect(childDialog).toBeVisible();
+    await childDialog.getByLabel('知识节点内容').fill('解析欠阻尼弹簧消除帧率抖动');
+    await page.keyboard.press('Shift+Enter');
+    await expect(childDialog).toBeVisible();
+    await expect(childDialog.getByLabel('知识节点内容')).toHaveValue('');
+    await childDialog.getByLabel('知识节点内容').fill('两段式节点引用缓存隔离重渲染');
+    await page.keyboard.press('Shift+Enter');
+    await expect(childDialog).toBeVisible();
+    await expect(childDialog.getByLabel('知识节点内容')).toHaveValue('');
+    await page.keyboard.press('Enter');
+    await expect(childDialog).toBeHidden();
+
+    const child1 = page.locator('.tg-card-shell', { hasText: '解析欠阻尼弹簧消除帧率抖动' });
+    const child2 = page.locator('.tg-card-shell', { hasText: '两段式节点引用缓存隔离重渲染' });
+    await expect(child1).toBeVisible({ timeout: 5000 });
+    await expect(child2).toBeVisible({ timeout: 5000 });
+    await expect(child2).toHaveAttribute('data-selected', 'true');
+
+    // 横向思维导图：子节点 X 坐标严格位于父节点右侧
+    await page.waitForTimeout(380);
+    const rootPosX = Number(await rootCard.getAttribute('data-pos-x'));
+    const child1PosX = Number(await child1.getAttribute('data-pos-x'));
+    expect(child1PosX).toBeGreaterThan(rootPosX + 200);
+
+    // 4) 方向键空间游走、折叠祖先节点自动将选中态上移归位（A5）与 Space / ArrowRight 出流展开连贯校验
+    await child1.locator('.tg-card').click();
+    await page.keyboard.press('ArrowDown');
+    await expect(child2).toHaveAttribute('data-selected', 'true');
+    // 当选中态位于子节点 child2 时，不点选父节点而直接通过轮盘折叠父节点 rootCard（或按 Alt+ArrowLeft）：选中焦点自动上移归位至 rootCard，按 ArrowRight 即可重新展开
+    await rootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+    await page.getByRole('menuitem', { name: '⚖️ 拍板权衡' }).hover();
+    await page.getByRole('menuitem', { name: /折叠子树/ }).click();
+    await expect(child1).toHaveCount(0);
+    await expect(rootCard).toHaveAttribute('data-selected', 'true');
+    await page.keyboard.press('ArrowRight');
+    await expect(child1).toBeVisible();
+    await page.keyboard.press('ArrowLeft');
+    await expect(rootCard).toHaveAttribute('data-selected', 'true');
+    // 鼠标点选根节点后按 Space 可直接折叠子树，按 ArrowRight 沿出流方向自动展开
+    await rootCard.locator('.tg-card').click();
+    await page.keyboard.press('Space');
+    await expect(child1).toHaveCount(0);
+    await page.keyboard.press('ArrowRight');
+    await expect(child1).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(
+      page.locator('.tg-card-shell[data-selected="true"]'),
+    ).toHaveCount(1);
+  });
 });

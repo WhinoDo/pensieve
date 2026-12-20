@@ -23,10 +23,12 @@ interface ScreenRect {
 
 interface StoredPodLayout {
   dockMode: FloatingDockMode;
+  boardDockMode?: FloatingDockMode;
   leftWidth: number;
   editorHeight: number | null;
   tall: boolean;
   freePos: { x: number; y: number } | null;
+  boardFreePos?: { x: number; y: number } | null;
   orbPos: { x: number; y: number } | null;
 }
 
@@ -82,10 +84,12 @@ function readStoredLayout(): StoredPodLayout {
     if (!raw) {
       return {
         dockMode: 'left',
+        boardDockMode: 'bottom',
         leftWidth: DEFAULT_LEFT_WIDTH,
         editorHeight: null,
         tall: false,
         freePos: null,
+        boardFreePos: null,
         orbPos: null,
       };
     }
@@ -94,6 +98,12 @@ function readStoredLayout(): StoredPodLayout {
       parsed.dockMode === 'bottom' || parsed.dockMode === 'free' || parsed.dockMode === 'left'
         ? parsed.dockMode
         : 'left';
+    const boardDockRaw: FloatingDockMode =
+      parsed.boardDockMode === 'bottom' ||
+      parsed.boardDockMode === 'free' ||
+      parsed.boardDockMode === 'left'
+        ? parsed.boardDockMode
+        : 'bottom';
     const leftWidth =
       typeof parsed.leftWidth === 'number' && Number.isFinite(parsed.leftWidth)
         ? Math.min(MAX_LEFT_WIDTH, Math.max(MIN_LEFT_WIDTH, Math.round(parsed.leftWidth)))
@@ -124,22 +134,27 @@ function readStoredLayout(): StoredPodLayout {
       return null;
     };
     const freePos = readPoint(parsed.freePos);
+    const boardFreePos = readPoint(parsed.boardFreePos);
     const orbPos = readPoint(parsed.orbPos);
     return {
       dockMode: dockMode === 'free' && !freePos ? 'left' : dockMode,
+      boardDockMode: boardDockRaw === 'free' && !boardFreePos ? 'bottom' : boardDockRaw,
       leftWidth,
       editorHeight,
       tall,
       freePos,
+      boardFreePos,
       orbPos,
     };
   } catch {
     return {
       dockMode: 'left',
+      boardDockMode: 'bottom',
       leftWidth: DEFAULT_LEFT_WIDTH,
       editorHeight: null,
       tall: false,
       freePos: null,
+      boardFreePos: null,
       orbPos: null,
     };
   }
@@ -268,9 +283,12 @@ export interface FloatingEditorPodProps {
   expanded: boolean;
   toggleShortcut: string;
   hasTimeline?: boolean;
+  /** 独立思考画板模式：独立记忆专属停靠偏好（默认居底紧凑伴写条），避免打字超字数或切换聚焦时跨屏跳位。 */
+  isBoardMode?: boolean;
   onToggleExpanded: () => void;
   onSafeInsetsChange: (insets: ViewportSafeInsets) => void;
   onDockPresetChange?: () => void;
+  headerExtraSlot?: ReactNode;
   stateBarSlot?: ReactNode;
   conflictSlot?: ReactNode;
   children: ReactNode;
@@ -289,20 +307,46 @@ export function FloatingEditorPod({
   expanded,
   toggleShortcut,
   hasTimeline = false,
+  isBoardMode = false,
   onToggleExpanded,
   onSafeInsetsChange,
   onDockPresetChange,
+  headerExtraSlot,
   stateBarSlot,
   conflictSlot,
   children,
 }: FloatingEditorPodProps) {
   const initialLayout = useMemo(() => readStoredLayout(), []);
-  const [dockMode, setDockMode] = useState<FloatingDockMode>(initialLayout.dockMode);
+  const [diaryDockMode, setDiaryDockMode] = useState<FloatingDockMode>(initialLayout.dockMode);
+  const [boardDockMode, setBoardDockMode] = useState<FloatingDockMode>(
+    initialLayout.boardDockMode ?? 'bottom',
+  );
   const [leftWidth, setLeftWidth] = useState<number>(initialLayout.leftWidth);
   const [editorHeight, setEditorHeight] = useState<number | null>(initialLayout.editorHeight);
   const [tall, setTall] = useState<boolean>(initialLayout.tall);
-  const [freePos, setFreePos] = useState<{ x: number; y: number } | null>(initialLayout.freePos);
+  const [diaryFreePos, setDiaryFreePos] = useState<{ x: number; y: number } | null>(
+    initialLayout.freePos,
+  );
+  const [boardFreePos, setBoardFreePos] = useState<{ x: number; y: number } | null>(
+    initialLayout.boardFreePos ?? null,
+  );
   const [orbPos, setOrbPos] = useState<{ x: number; y: number } | null>(initialLayout.orbPos);
+  const dockMode = isBoardMode ? boardDockMode : diaryDockMode;
+  const freePos = isBoardMode ? boardFreePos : diaryFreePos;
+  const setDockMode = useCallback(
+    (next: FloatingDockMode) => {
+      if (isBoardMode) setBoardDockMode(next);
+      else setDiaryDockMode(next);
+    },
+    [isBoardMode],
+  );
+  const setFreePos = useCallback(
+    (next: { x: number; y: number } | null) => {
+      if (isBoardMode) setBoardFreePos(next);
+      else setDiaryFreePos(next);
+    },
+    [isBoardMode],
+  );
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -350,12 +394,24 @@ export function FloatingEditorPod({
     if (editorHeight !== null) {
       return Math.min(maxEditorHeight, Math.max(MIN_EDITOR_HEIGHT, editorHeight));
     }
+    if (isBoardMode && effectiveDock === 'bottom' && !tall) {
+      return 104;
+    }
     return null;
-  }, [editorHeight, maxEditorHeight]);
+  }, [editorHeight, maxEditorHeight, isBoardMode, effectiveDock, tall]);
 
   useEffect(() => {
-    saveStoredLayout({ dockMode, leftWidth, editorHeight, tall, freePos, orbPos });
-  }, [dockMode, leftWidth, editorHeight, tall, freePos, orbPos]);
+    saveStoredLayout({
+      dockMode: diaryDockMode,
+      boardDockMode,
+      leftWidth,
+      editorHeight,
+      tall,
+      freePos: diaryFreePos,
+      boardFreePos,
+      orbPos,
+    });
+  }, [diaryDockMode, boardDockMode, leftWidth, editorHeight, tall, diaryFreePos, boardFreePos, orbPos]);
 
   useEffect(() => {
     const stageEl = stageRef.current;
@@ -895,7 +951,7 @@ export function FloatingEditorPod({
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [isCompact, expanded, isMorphing, stageRef],
+    [isCompact, expanded, isMorphing, stageRef, setFreePos, setDockMode],
   );
 
   const measureCurrentEditorHeight = useCallback((): number => {
@@ -1078,7 +1134,7 @@ export function FloatingEditorPod({
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [isCompact, expanded, isMorphing, stageRef],
+    [isCompact, expanded, isMorphing, stageRef, setFreePos, setDockMode],
   );
 
   const switchDock = useCallback(
@@ -1089,7 +1145,7 @@ export function FloatingEditorPod({
       if (mode === 'bottom') setTall(false);
       onDockPresetChange?.();
     },
-    [onDockPresetChange],
+    [onDockPresetChange, setDockMode, setFreePos],
   );
 
   const toggleTall = useCallback(() => {
@@ -1194,7 +1250,7 @@ export function FloatingEditorPod({
           onToggleExpanded();
         }}
         title={`展开输入框（${toggleShortcut}）· 可拖拽移动球体`}
-        aria-label={`展开悬浮写作舱（${boardTitle !== undefined ? (boardTitle.trim() || '未命名思维导图') : date}，${wordCount} 字）`}
+        aria-label={`展开悬浮写作舱（${boardTitle !== undefined ? (boardTitle.trim() || '未命名思考画板') : date}，${wordCount} 字）`}
       >
         <span ref={rippleRef} className="floating-pod-orb-ripple" aria-hidden="true" />
         <span className="floating-pod-orb-core" aria-hidden="true">
@@ -1210,7 +1266,7 @@ export function FloatingEditorPod({
           </span>
         ) : null}
         <span className="floating-pod-orb-tooltip">
-          <strong className="floating-pod-pill-date">{boardTitle !== undefined ? (boardTitle.trim() || '未命名思维导图') : date}</strong>
+          <strong className="floating-pod-pill-date">{boardTitle !== undefined ? (boardTitle.trim() || '未命名思考画板') : date}</strong>
           <span className="floating-pod-pill-meta">{wordCount} 字 · {saveStateLabel}</span>
           <span className="floating-pod-pill-cta">
             展开 <kbd>{toggleShortcut}</kbd>
@@ -1255,8 +1311,8 @@ export function FloatingEditorPod({
                 <input
                   type="text"
                   className="floating-pod-board-title"
-                  aria-label="思维导图标题"
-                  placeholder="未命名思维导图"
+                  aria-label="思考画板标题"
+                  placeholder="未命名思考画板"
                   maxLength={120}
                   value={boardTitle}
                   onChange={(event) => onBoardTitleChange(event.target.value)}
@@ -1275,6 +1331,7 @@ export function FloatingEditorPod({
                 </strong>
               )}
               <span className="floating-pod-count">{wordCount} 字</span>
+              {headerExtraSlot}
             </div>
 
             <div className="floating-pod-controls">

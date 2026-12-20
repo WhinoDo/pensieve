@@ -30,6 +30,7 @@ export function AttachReferenceDialog({
   const [sourceKind, setSourceKind] = useState<'file' | 'paste'>('paste');
   const [createSourceNode, setCreateSourceNode] = useState(true);
   const [selectedDocId, setSelectedDocId] = useState<string>('');
+  const [inboxQuery, setInboxQuery] = useState('');
   const [inboxDocs, setInboxDocs] = useState<KnowledgeDocumentItem[]>([]);
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [extracting, setExtracting] = useState(false);
@@ -42,6 +43,7 @@ export function AttachReferenceDialog({
     if (!open) return;
     setError(null);
     setCreateSourceNode(true);
+    setInboxQuery('');
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -297,31 +299,51 @@ export function AttachReferenceDialog({
               ) : inboxDocs.length === 0 ? (
                 <p className="tg-ref-hint">资料收件箱暂无已导入文档，可切换到「上传本地文件」或「粘贴摘录」。</p>
               ) : (
-                <div className="tg-ref-inbox-list" role="radiogroup" aria-label="选择收件箱文献">
-                  {inboxDocs.map((doc) => {
-                    const checked = selectedDocId === doc.id;
-                    return (
-                      <label
-                        key={doc.id}
-                        className={`tg-ref-inbox-item${checked ? ' is-selected' : ''}`}
-                      >
-                        <input
-                          type="radio"
-                          name="inbox-ref-doc"
-                          checked={checked}
-                          onChange={() => setSelectedDocId(doc.id)}
-                        />
-                        <div className="tg-ref-inbox-meta">
-                          <strong>{doc.title}</strong>
-                          <span>
-                            {doc.chars.toLocaleString()} 字 · {doc.chunk_count} 段
-                          </span>
-                          <p>{doc.preview}</p>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
+                <>
+                  {inboxDocs.length > 3 ? (
+                    <label className="tg-ref-field" style={{ marginBottom: 8 }}>
+                      <span className="sr-only">搜索收件箱资料</span>
+                      <input
+                        type="search"
+                        aria-label="搜索收件箱资料"
+                        placeholder="按标题或摘要快速筛选已导入资料…"
+                        value={inboxQuery}
+                        onChange={(e) => setInboxQuery(e.target.value)}
+                      />
+                    </label>
+                  ) : null}
+                  <div className="tg-ref-inbox-list" role="radiogroup" aria-label="选择收件箱文献">
+                    {inboxDocs
+                      .filter((doc) => {
+                        const q = inboxQuery.trim().toLocaleLowerCase();
+                        if (!q) return true;
+                        return `${doc.title}\n${doc.preview}`.toLocaleLowerCase().includes(q);
+                      })
+                      .map((doc) => {
+                        const checked = selectedDocId === doc.id;
+                        return (
+                          <label
+                            key={doc.id}
+                            className={`tg-ref-inbox-item${checked ? ' is-selected' : ''}`}
+                          >
+                            <input
+                              type="radio"
+                              name="inbox-ref-doc"
+                              checked={checked}
+                              onChange={() => setSelectedDocId(doc.id)}
+                            />
+                            <div className="tg-ref-inbox-meta">
+                              <strong>{doc.title}</strong>
+                              <span>
+                                {doc.chars.toLocaleString()} 字 · {doc.chunk_count} 段
+                              </span>
+                              <p>{doc.preview}</p>
+                            </div>
+                          </label>
+                        );
+                      })}
+                  </div>
+                </>
               )}
             </div>
           ) : null}

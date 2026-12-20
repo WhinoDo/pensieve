@@ -14,9 +14,12 @@ export const CARD_WIDTH = 248;
 export const CARD_HEIGHT = 96;
 export const FOREST_TREE_GAP = 104;
 export const FOREST_RADIAL_GAP = 128;
+export const FOREST_HORIZONTAL_V_GAP = 88;
 const MAX_MEASURED_HEIGHT = 760;
 const VERTICAL_H_GAP = 24;
 const VERTICAL_V_GAP = 52;
+const HORIZONTAL_H_GAP = 68;
+const HORIZONTAL_V_GAP = 22;
 const RADIAL_RING_STEP = 225;
 
 export interface SafeViewportPadding {
@@ -44,6 +47,13 @@ interface LocalTreeProjection {
   coords: Map<string, Point2D>;
   minX: number;
   maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface AutoForestLayout {
+  autoCoords: Map<string, Point2D>;
+  parentById: Map<string, string | null>;
 }
 
 const KIND_ORDER: Record<CardKind, number> = {
@@ -232,19 +242,69 @@ function projectVerticalTree(
   const coords = new Map<string, Point2D>();
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
 
   positioned.each((d: HierarchyPointNode<TreeDatum>) => {
     const leftX = d.x - CARD_WIDTH / 2;
     const topY = levelTopY.get(d.depth) ?? d.y;
+    const nodeH = clampMeasuredHeight(measuredSizes?.[d.data.id]);
     coords.set(d.data.id, { x: leftX, y: topY });
     if (leftX < minX) minX = leftX;
     if (leftX + CARD_WIDTH > maxX) maxX = leftX + CARD_WIDTH;
+    if (topY < minY) minY = topY;
+    if (topY + nodeH > maxY) maxY = topY + nodeH;
   });
 
   return {
     coords,
     minX: Number.isFinite(minX) ? minX : -CARD_WIDTH / 2,
     maxX: Number.isFinite(maxX) ? maxX : CARD_WIDTH / 2,
+    minY: Number.isFinite(minY) ? minY : 0,
+    maxY: Number.isFinite(maxY) ? maxY : CARD_HEIGHT,
+  };
+}
+
+function projectHorizontalTree(
+  treeDatum: TreeDatum,
+  measuredSizes?: Record<string, NodeSize>,
+): LocalTreeProjection {
+  const h = hierarchy<TreeDatum>(treeDatum, (d) => d.children);
+  const unitY = CARD_HEIGHT + HORIZONTAL_V_GAP;
+  const layout = tree<TreeDatum>()
+    .nodeSize([unitY, CARD_WIDTH + HORIZONTAL_H_GAP])
+    .separation((a, b) => {
+      const hA = clampMeasuredHeight(measuredSizes?.[a.data.id]);
+      const hB = clampMeasuredHeight(measuredSizes?.[b.data.id]);
+      const minCenterDist = (hA + hB) / 2 + HORIZONTAL_V_GAP;
+      const ratio = Math.max(1, minCenterDist / unitY);
+      return ratio * (a.parent === b.parent ? 1.02 : 1.16);
+    });
+  const positioned = layout(h);
+
+  const coords = new Map<string, Point2D>();
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  positioned.each((d: HierarchyPointNode<TreeDatum>) => {
+    const nodeH = clampMeasuredHeight(measuredSizes?.[d.data.id]);
+    const leftX = d.depth * (CARD_WIDTH + HORIZONTAL_H_GAP);
+    const topY = d.x - nodeH / 2;
+    coords.set(d.data.id, { x: leftX, y: topY });
+    if (leftX < minX) minX = leftX;
+    if (leftX + CARD_WIDTH > maxX) maxX = leftX + CARD_WIDTH;
+    if (topY < minY) minY = topY;
+    if (topY + nodeH > maxY) maxY = topY + nodeH;
+  });
+
+  return {
+    coords,
+    minX: Number.isFinite(minX) ? minX : 0,
+    maxX: Number.isFinite(maxX) ? maxX : CARD_WIDTH,
+    minY: Number.isFinite(minY) ? minY : -CARD_HEIGHT / 2,
+    maxY: Number.isFinite(maxY) ? maxY : CARD_HEIGHT / 2,
   };
 }
 
@@ -269,6 +329,8 @@ function projectRadialTree(
   const coords = new Map<string, Point2D>();
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
 
   positioned.each((d: HierarchyPointNode<TreeDatum>) => {
     const r = d.depth === 0 ? 0 : d.depth * ringStep;
@@ -279,12 +341,16 @@ function projectRadialTree(
     coords.set(d.data.id, { x: leftX, y: topY });
     if (leftX < minX) minX = leftX;
     if (leftX + CARD_WIDTH > maxX) maxX = leftX + CARD_WIDTH;
+    if (topY < minY) minY = topY;
+    if (topY + nodeH > maxY) maxY = topY + nodeH;
   });
 
   return {
     coords,
     minX: Number.isFinite(minX) ? minX : -CARD_WIDTH / 2,
     maxX: Number.isFinite(maxX) ? maxX : CARD_WIDTH / 2,
+    minY: Number.isFinite(minY) ? minY : -CARD_HEIGHT / 2,
+    maxY: Number.isFinite(maxY) ? maxY : CARD_HEIGHT / 2,
   };
 }
 
@@ -316,34 +382,93 @@ function packForestProjections(
   return merged;
 }
 
+function packHorizontalForestProjections(
+  projections: readonly LocalTreeProjection[],
+  treeGapY: number,
+): Map<string, Point2D> {
+  const merged = new Map<string, Point2D>();
+  let cursorBottomY = 0;
+
+  for (let i = 0; i < projections.length; i += 1) {
+    const proj = projections[i];
+    if (!proj) continue;
+    const shiftY = i === 0 ? 0 : cursorBottomY + treeGapY - proj.minY;
+    for (const [id, pt] of proj.coords.entries()) {
+      merged.set(id, {
+        x: roundCoord(pt.x),
+        y: roundCoord(pt.y + shiftY),
+      });
+    }
+    cursorBottomY = proj.maxY + shiftY;
+  }
+
+  return merged;
+}
+
 /**
- * 可插拔布局计算入口（Spec §4.1 + 多主题森林扩展）：
- * - 首版默认 vertical（自上而下纵向推演流），同步预置 radial（点状放射状极坐标布局）；
- * - 支持同一画布并存多个独立根节点（多主题森林）：每棵树独立算层高与包围盒，第 1 棵树原点锚定不漂移，
- *   后续主题树以明显岛屿间距向右展开，放射视图自动排列为互不重叠的多星系；
- * - 严格锁定用户手动微调过的 pinnedPositions（增量重排绝对坐标纹丝不动）；
- * - 挂载在已锁定父卡片下的新未锁定子节点，自动继承父卡片位移偏移量从父卡下方顺滑萌发。
+ * 计算父卡片发散出口相对卡片左上角的折合锚点坐标（供新卡萌发与折叠收拢共用，确保视觉端口严丝合缝）。
  */
-export function computeTargetPositions(
+export function computeOutgoingPortCollapseTarget(
+  parentPos: Point2D,
+  mode: LayoutMode,
+  parentSize?: NodeSize,
+): Point2D {
+  const parentH = clampMeasuredHeight(parentSize);
+  if (mode === 'horizontal') {
+    return {
+      x: roundCoord(parentPos.x + CARD_WIDTH * 0.42),
+      y: roundCoord(parentPos.y + (parentH - CARD_HEIGHT) * 0.5),
+    };
+  }
+  if (mode === 'radial') {
+    return {
+      x: roundCoord(parentPos.x),
+      y: roundCoord(parentPos.y),
+    };
+  }
+  return {
+    x: roundCoord(parentPos.x),
+    y: roundCoord(parentPos.y + Math.max(12, parentH * 0.36)),
+  };
+}
+
+/**
+ * 纯自动森林拓扑坐标计算（不依赖 pinnedPositions，使得单卡高频拖拽期间完全跳过 d3-hierarchy 重排）。
+ */
+export function computeAutoForestLayout(
   graph: ThinkingGraphState,
   mode: LayoutMode,
-  pinnedPositions: PinnedPositionMap,
   measuredSizes?: Record<string, NodeSize>,
-): Record<string, Point2D> {
-  if (!graph.nodes.length) return {};
-
+): AutoForestLayout {
+  if (!graph.nodes.length) {
+    return { autoCoords: new Map(), parentById: new Map() };
+  }
   const { trees, parentById } = buildForestTrees(graph);
-  const projections = trees.map((treeDatum) =>
-    mode === 'radial'
-      ? projectRadialTree(treeDatum, measuredSizes)
-      : projectVerticalTree(treeDatum, measuredSizes),
-  );
-  const autoCoords = packForestProjections(
-    projections,
-    mode === 'radial' ? FOREST_RADIAL_GAP : FOREST_TREE_GAP,
-  );
+  const projections = trees.map((treeDatum) => {
+    if (mode === 'horizontal') return projectHorizontalTree(treeDatum, measuredSizes);
+    if (mode === 'radial') return projectRadialTree(treeDatum, measuredSizes);
+    return projectVerticalTree(treeDatum, measuredSizes);
+  });
+  const autoCoords =
+    mode === 'horizontal'
+      ? packHorizontalForestProjections(projections, FOREST_HORIZONTAL_V_GAP)
+      : packForestProjections(
+          projections,
+          mode === 'radial' ? FOREST_RADIAL_GAP : FOREST_TREE_GAP,
+        );
+  return { autoCoords, parentById };
+}
 
-  // 计算每个节点是否具备已锁定的最近祖先，用以保持相对父节点微调位置的局部连贯性
+/**
+ * 将用户手动锚定的 pinnedPositions 与其未锁定子节点的跟随偏移以 O(N) 叠加到自动森林布局之上。
+ */
+export function applyPinnedPositions(
+  nodes: readonly ThinkingNode[],
+  forest: AutoForestLayout,
+  pinnedPositions: PinnedPositionMap,
+): Record<string, Point2D> {
+  if (!nodes.length) return {};
+  const { autoCoords, parentById } = forest;
   const resolved: Record<string, Point2D> = {};
 
   const findNearestPinnedOffset = (nodeId: string): Point2D => {
@@ -364,7 +489,7 @@ export function computeTargetPositions(
     return { x: 0, y: 0 };
   };
 
-  for (const node of graph.nodes) {
+  for (const node of nodes) {
     const pinned = pinnedPositions[node.id];
     if (pinned) {
       resolved[node.id] = { x: pinned.x, y: pinned.y };
@@ -379,6 +504,24 @@ export function computeTargetPositions(
   }
 
   return resolved;
+}
+
+/**
+ * 可插拔布局计算入口（Spec §4.1 + 多主题森林扩展）：
+ * - 支持 vertical（自上而下纵向推演流）、horizontal（自左向右思维导图流）与 radial（放射星图布局）；
+ * - 支持同一画布并存多个独立根节点（多主题森林）；
+ * - 严格锁定用户手动微调过的 pinnedPositions（增量重排绝对坐标纹丝不动）；
+ * - 挂载在已锁定父卡片下的新未锁定子节点，自动继承父卡片位移偏移量从父卡出口顺滑萌发。
+ */
+export function computeTargetPositions(
+  graph: ThinkingGraphState,
+  mode: LayoutMode,
+  pinnedPositions: PinnedPositionMap,
+  measuredSizes?: Record<string, NodeSize>,
+): Record<string, Point2D> {
+  if (!graph.nodes.length) return {};
+  const forest = computeAutoForestLayout(graph, mode, measuredSizes);
+  return applyPinnedPositions(graph.nodes, forest, pinnedPositions);
 }
 
 interface BoundsBox {

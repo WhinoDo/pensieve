@@ -40,6 +40,9 @@ export interface CheckpointTimelineProps {
     targetCkptId: string,
     options?: ScrubCommitOptions,
   ) => Promise<unknown>;
+  onSaveCheckpoint?: () => void;
+  savingCheckpoint?: boolean;
+  canSaveCheckpoint?: boolean;
   rollingBack?: boolean;
   reducedMotion?: boolean;
 }
@@ -174,6 +177,9 @@ export function CheckpointTimeline({
   onScrubChange,
   onRollback,
   onScrubCommit,
+  onSaveCheckpoint,
+  savingCheckpoint = false,
+  canSaveCheckpoint = true,
   rollingBack = false,
   reducedMotion = false,
 }: CheckpointTimelineProps) {
@@ -1021,6 +1027,18 @@ export function CheckpointTimeline({
             </motion.button>
           ) : null}
         </AnimatePresence>
+        {onSaveCheckpoint ? (
+          <button
+            type="button"
+            className="tg-icon-btn tg-timeline-save-btn"
+            disabled={savingCheckpoint || rollingBack || !canSaveCheckpoint}
+            title="保存当前思考检查点（⌘/Ctrl+Shift+S）"
+            aria-label="保存思考检查点"
+            onClick={onSaveCheckpoint}
+          >
+            {savingCheckpoint ? '打点…' : '+ 打点'}
+          </button>
+        ) : null}
       </div>
 
       {/* 1) 按住拖动刻度箭头时：实时显示游标位置、将归档/恢复步数与松手弹性吸附提示 */}

@@ -155,9 +155,6 @@ export function NodeFocusBar({
     Boolean(onPreferOption) &&
     isPersonalEligibleNode(focusedNode) &&
     !weighableContext;
-  const isCloudPrimary =
-    capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false;
-  const hasSglangGate = capabilities.gate_mode === 'sglang_decisions';
   const hasUtilityAction = Boolean(
     (focusedNode.kind === 'action' && onInsertNodeToBody) ||
       (showSingleOptionPreferBtn && onPreferOption) ||
@@ -192,43 +189,14 @@ export function NodeFocusBar({
           })}
         </div>
         <div className="tg-focus-header-right">
-          <div className="tg-focus-presence-stack" aria-label="当前思考引擎状态">
+          {useDeepApi && capabilities.deep_api_configured ? (
             <span
-              className={`tg-presence-dot tg-presence-dot--gate${hasSglangGate ? ' is-online' : ''}`}
-              title={
-                hasSglangGate
-                  ? '本地 0.6B 决策网关在线（:30001）'
-                  : isCloudPrimary
-                    ? '云端防抖门控模式'
-                    : '本地启发式门控模式'
-              }
+              className="ps-badge ps-badge--issue"
+              title={`已启用广域深推模型：${capabilities.deep_model ?? '外部 API'}`}
             >
-              {hasSglangGate ? 'G' : 'H'}
+              广域深推
             </span>
-            <span
-              className={`tg-presence-dot tg-presence-dot--primary${!useDeepApi ? ' is-active' : ''}`}
-              title={isCloudPrimary ? '云端主思考模型' : '本地 SGLang 主思考模型（:30000）'}
-            >
-              {isCloudPrimary ? 'C' : 'M'}
-            </span>
-            {capabilities.deep_api_configured ? (
-              <span
-                className={`tg-presence-dot tg-presence-dot--deep${useDeepApi ? ' is-active' : ''}`}
-                title={`广域大模型 API：${capabilities.deep_model ?? '已配置'}${useDeepApi ? '（已启用）' : '（待命）'}`}
-              >
-                D
-              </span>
-            ) : null}
-            {inheritedRefs.length > 0 ? (
-              <span
-                className="tg-presence-dot tg-presence-dot--ref"
-                title={`当前路径已继承 ${inheritedRefs.length} 篇参考文献`}
-              >
-                {inheritedRefs.length > 9 ? '9+' : inheritedRefs.length}
-              </span>
-            ) : null}
-          </div>
-          <span className="tg-focus-toolbar-divider" aria-hidden="true" />
+          ) : null}
           <button
             type="button"
             className="tg-focus-exit-btn"
@@ -256,7 +224,7 @@ export function NodeFocusBar({
             ))}
           </div>
         ) : (
-          <span className="tg-focus-ref-empty">未挂文献（可基于当前语境发散，或挂载资料开卷深挖）</span>
+          <span />
         )}
         <div className="tg-focus-ref-actions tg-focus-action-group">
           {focusedNode.kind === 'action' && onInsertNodeToBody ? (

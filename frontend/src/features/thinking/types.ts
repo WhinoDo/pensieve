@@ -8,7 +8,7 @@ export type EntryMode = 'daily_plan' | 'decision' | 'reflection';
 export type ThinkingMove = 'framing' | 'branching' | 'weighing' | 'concluding';
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
 export type RagRelation = 'similar_case' | 'view_shift' | 'archived_attempt';
-export type LayoutMode = 'vertical' | 'radial';
+export type LayoutMode = 'vertical' | 'horizontal' | 'radial';
 export type KbMode = 'context' | 'sidecar' | 'off';
 export type CheckpointTriggerKind = 'text_milestone' | 'node_diverge' | 'ref_attach' | 'manual';
 
@@ -718,7 +718,36 @@ export const ROUTING_SIGNAL_LABELS: Record<RoutingSignalKind, string> = {
 export const EMPTY_GRAPH: ThinkingGraphState = { nodes: [], edges: [] };
 
 /**
- * 与 JudgmentAnimation.tsx 同源的 Unicode Code Point 精确切片校验，
+ * 基于预切分 Unicode Code Point 数组做 O(quote_len) 切片校验（单帧对多张卡片批量校验零重复 Array.from(rawText)）。
+ */
+export function verifyCodePointEvidenceFromPoints(
+  chars: readonly string[],
+  evidence: EvidenceSpan | undefined,
+): boolean {
+  if (!evidence || chars.length === 0) return false;
+  if (evidence.source_type === 'inbox_doc') return false;
+  const { start, end, quote } = evidence;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || !quote) return false;
+  if (start < 0 || end <= start || end > chars.length) return false;
+  return chars.slice(start, end).join('') === quote;
+}
+
+/** 将 Unicode Code Point 偏移精确换算为 UTF-16 字符串索引（越界时收敛至 rawText.length）。 */
+export function codePointToUtf16Offset(rawText: string, cpOffset: number): number {
+  if (cpOffset <= 0 || !rawText) return 0;
+  let cp = 0;
+  let idx = 0;
+  const len = rawText.length;
+  while (idx < len && cp < cpOffset) {
+    const code = rawText.codePointAt(idx);
+    idx += code !== undefined && code > 0xffff ? 2 : 1;
+    cp += 1;
+  }
+  return idx;
+}
+
+/**
+ * 与 JudgmentAnimation.tsx 同源的 Unicode Code Point 精确切片校验（零整篇 Array.from 分配），
  * 同时映射回 UTF-16 偏移以便与 <textarea> 光标和镜像高亮对齐；失配时返回 null 优雅降级。
  */
 export function verifyCodePointEvidence(
@@ -729,17 +758,28 @@ export function verifyCodePointEvidence(
   if (evidence.source_type === 'inbox_doc') return null;
   const { start, end, quote } = evidence;
   if (!Number.isInteger(start) || !Number.isInteger(end) || !quote) return null;
-  const chars = Array.from(rawText);
-  if (start < 0 || end <= start || end > chars.length) return null;
-  if (chars.slice(start, end).join('') !== quote) return null;
-  let utf16Start = 0;
-  for (let i = 0; i < start; i += 1) {
-    utf16Start += chars[i]?.length ?? 0;
+  if (start < 0 || end <= start) return null;
+
+  let cp = 0;
+  let idx = 0;
+  const len = rawText.length;
+  while (idx < len && cp < start) {
+    const code = rawText.codePointAt(idx);
+    idx += code !== undefined && code > 0xffff ? 2 : 1;
+    cp += 1;
   }
-  let utf16End = utf16Start;
-  for (let i = start; i < end; i += 1) {
-    utf16End += chars[i]?.length ?? 0;
+  if (cp < start) return null;
+  const utf16Start = idx;
+
+  while (idx < len && cp < end) {
+    const code = rawText.codePointAt(idx);
+    idx += code !== undefined && code > 0xffff ? 2 : 1;
+    cp += 1;
   }
+  if (cp < end) return null;
+  const utf16End = idx;
+
+  if (rawText.slice(utf16Start, utf16End) !== quote) return null;
   return { utf16Start, utf16End, cpStart: start, cpEnd: end, quote };
 }
 
@@ -761,61 +801,66 @@ export interface DeleteNodeImpact {
   promotedIds: Set<string>;
 }
 
-/** 统计某节点下所有实线子孙节点数量（排除未采纳候选与待思考盲点，不受折叠状态影响）。 */
+/** 统计某节点下所有实线子孙节点数量（排除未采纳候选与待思考盲点，不受折叠状态影响，单遍 O(N) 邻接遍历）。 */
 export function countSolidDescendants(graph: ThinkingGraphState, nodeId: string): number {
-  const descendants = new Set<string>();
-  let expanded = true;
-  while (expanded) {
-    expanded = false;
-    for (const node of graph.nodes) {
-      if (descendants.has(node.id)) continue;
-      if (
-        node.parent_id === nodeId ||
-        (node.parent_id !== null && descendants.has(node.parent_id))
-      ) {
-        descendants.add(node.id);
-        expanded = true;
-      }
-    }
-  }
-  let count = 0;
+  const childrenByParent = new Map<string, ThinkingNode[]>();
   for (const node of graph.nodes) {
-    if (
-      descendants.has(node.id) &&
-      node.stage !== 'candidate' &&
-      node.kind !== 'ghost_question'
-    ) {
+    if (!node.parent_id) continue;
+    const bucket = childrenByParent.get(node.parent_id);
+    if (bucket) bucket.push(node);
+    else childrenByParent.set(node.parent_id, [node]);
+  }
+  const visited = new Set<string>([nodeId]);
+  const queue: ThinkingNode[] = [...(childrenByParent.get(nodeId) ?? [])];
+  let count = 0;
+  for (let i = 0; i < queue.length; i += 1) {
+    const cur = queue[i]!;
+    if (visited.has(cur.id)) continue;
+    visited.add(cur.id);
+    if (cur.stage !== 'candidate' && cur.kind !== 'ghost_question') {
       count += 1;
+    }
+    const kids = childrenByParent.get(cur.id);
+    if (kids) {
+      for (const kid of kids) {
+        if (!visited.has(kid.id)) queue.push(kid);
+      }
     }
   }
   return count;
 }
 
-/** 计算删除指定节点后的受影响集合：待删节点与将被上提保留的实线子节点。 */
+/** 计算删除指定节点后的受影响集合：待删节点与将被上提保留的实线子节点（单遍 O(N) 邻接遍历）。 */
 export function computeDeleteNodeImpact(
   graph: ThinkingGraphState,
   nodeId: string,
   cascade = false,
 ): DeleteNodeImpact {
-  const removedIds = new Set<string>([nodeId]);
-  let expanded = true;
-  while (expanded) {
-    expanded = false;
-    for (const node of graph.nodes) {
-      if (removedIds.has(node.id)) continue;
-      const shouldCascadeChild =
-        cascade || node.kind === 'ghost_question' || node.stage === 'candidate';
-      if (shouldCascadeChild && node.parent_id && removedIds.has(node.parent_id)) {
-        removedIds.add(node.id);
-        expanded = true;
-      }
-    }
+  const childrenByParent = new Map<string, ThinkingNode[]>();
+  for (const node of graph.nodes) {
+    if (!node.parent_id) continue;
+    const bucket = childrenByParent.get(node.parent_id);
+    if (bucket) bucket.push(node);
+    else childrenByParent.set(node.parent_id, [node]);
   }
 
+  const removedIds = new Set<string>([nodeId]);
   const promotedIds = new Set<string>();
-  for (const node of graph.nodes) {
-    if (!removedIds.has(node.id) && node.parent_id && removedIds.has(node.parent_id)) {
-      promotedIds.add(node.id);
+  const queue: string[] = [nodeId];
+  for (let i = 0; i < queue.length; i += 1) {
+    const pid = queue[i]!;
+    const kids = childrenByParent.get(pid);
+    if (!kids) continue;
+    for (const child of kids) {
+      if (removedIds.has(child.id)) continue;
+      const shouldCascadeChild =
+        cascade || child.kind === 'ghost_question' || child.stage === 'candidate';
+      if (shouldCascadeChild) {
+        removedIds.add(child.id);
+        queue.push(child.id);
+      } else {
+        promotedIds.add(child.id);
+      }
     }
   }
   return { removedIds, promotedIds };

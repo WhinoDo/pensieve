@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchReferenceDetail } from './api';
-import type { ReferenceDetailRecord } from './types';
+import {
+  codePointToUtf16Offset,
+  utf16OffsetToCodePoint,
+  type ReferenceDetailRecord,
+} from './types';
 
 export interface ReferenceHighlightSpan {
   start: number;
@@ -71,13 +75,16 @@ export function ReferenceReaderDrawer({
   useEffect(() => {
     if (!docId) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.defaultPrevented) return;
+      if (document.querySelector('dialog[open], [role="dialog"]')) return;
+      if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [docId, onClose]);
 
   useEffect(() => {
@@ -97,14 +104,17 @@ export function ReferenceReaderDrawer({
     if (!preEl) return;
 
     const walker = document.createTreeWalker(preEl, NodeFilter.SHOW_TEXT);
-    let remaining = Math.max(0, charOffset);
+    let remaining = codePointToUtf16Offset(detail?.content ?? '', Math.max(0, charOffset));
     let current = walker.nextNode();
     while (current) {
       const len = current.textContent?.length ?? 0;
       if (remaining <= len) {
         const range = document.createRange();
-        range.setStart(current, Math.min(remaining, len));
-        range.setEnd(current, Math.min(remaining + 1, len));
+        const startOff = Math.min(remaining, len);
+        const code = current.textContent?.codePointAt(startOff);
+        const step = code !== undefined && code > 0xffff ? 2 : 1;
+        range.setStart(current, startOff);
+        range.setEnd(current, Math.min(startOff + step, len));
         const targetRect = range.getBoundingClientRect();
         const containerRect = container.getBoundingClientRect();
         if (targetRect.height > 0 || targetRect.top !== 0) {
@@ -126,7 +136,8 @@ export function ReferenceReaderDrawer({
       return;
     }
     const selectedText = sel.toString().trim();
-    if (selectedText.length < 6) {
+    const selectedPoints = Array.from(selectedText);
+    if (selectedPoints.length < 6) {
       setSelectionQuote(null);
       return;
     }
@@ -137,15 +148,18 @@ export function ReferenceReaderDrawer({
     ) {
       return;
     }
-    const exactIdx = detail.content.indexOf(selectedText);
-    if (exactIdx < 0) {
+    const clippedPoints = selectedPoints.slice(0, 400);
+    const clippedQuote = clippedPoints.join('');
+    const exactUtf16Idx = detail.content.indexOf(clippedQuote);
+    if (exactUtf16Idx < 0) {
       setSelectionQuote(null);
       return;
     }
+    const cpStart = utf16OffsetToCodePoint(detail.content, exactUtf16Idx);
     setSelectionQuote({
-      quote: selectedText.slice(0, 400),
-      start: exactIdx,
-      end: exactIdx + Math.min(selectedText.length, 400),
+      quote: clippedQuote,
+      start: cpStart,
+      end: cpStart + clippedPoints.length,
     });
   };
 
@@ -171,21 +185,20 @@ export function ReferenceReaderDrawer({
   const renderDocumentBody = () => {
     if (!detail) return null;
     const text = detail.content;
-    if (
-      highlight &&
-      highlight.start >= 0 &&
-      highlight.end > highlight.start &&
-      highlight.end <= text.length
-    ) {
-      return (
-        <>
-          {text.slice(0, highlight.start)}
-          <mark ref={markRef} className="tg-ref-reader-mark">
-            {text.slice(highlight.start, highlight.end)}
-          </mark>
-          {text.slice(highlight.end)}
-        </>
-      );
+    if (highlight && highlight.start >= 0 && highlight.end > highlight.start) {
+      const utf16Start = codePointToUtf16Offset(text, highlight.start);
+      const utf16End = codePointToUtf16Offset(text, highlight.end);
+      if (utf16End > utf16Start && utf16End <= text.length) {
+        return (
+          <>
+            {text.slice(0, utf16Start)}
+            <mark ref={markRef} className="tg-ref-reader-mark">
+              {text.slice(utf16Start, utf16End)}
+            </mark>
+            {text.slice(utf16End)}
+          </>
+        );
+      }
     }
     return text;
   };
@@ -208,7 +221,7 @@ export function ReferenceReaderDrawer({
                   markRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }}
               >
-                slice[{highlight.start}..{highlight.end}] · 定位高亮
+                定位引用段落（第 {highlight.start + 1}–{highlight.end} 字）
               </button>
             ) : null}
           </div>

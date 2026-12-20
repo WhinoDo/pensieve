@@ -3,7 +3,7 @@ import { errorMessage } from '../../ui/errors';
 import { JudgmentAnimation } from './JudgmentAnimation';
 import { apiURL, isApiAvailable } from '../../api/base';
 import { judgmentDraftKey } from './storageKeys';
-import { isObject } from '../../types/label';
+import { isObject } from '../../types/guards';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { capture, insights, JudgmentBatchReadError, type Capture, type Captured, type Insights, type Judgment } from './api';
 import { collectJudgmentCases, isReconcileConflict, type BatchCollection, type BatchIdentity } from './judgmentBatch';
@@ -89,15 +89,16 @@ function consumeConflictBudget(budget: { current: ConflictBudget }, generation: 
 type PanelProps = {
   date: string;
   ready: boolean;
-  prepare: () => Promise<{ diary: string; request: Capture }>;
+  prepare?: () => Promise<{ diary: string; request: Capture }>;
   routingDiaryId?: string;
   routingRefreshNonce?: number;
+  routingOnly?: boolean;
   reducedMotion?: boolean;
 };
 
-/** The panel owns its date boundary even when its parent reuses the same component. */
+/** The panel owns its date/board boundary even when its parent reuses the same component. */
 export function JudgmentPanel(props: PanelProps) {
-  return <DateJudgmentPanel key={props.date} {...props} />;
+  return <DateJudgmentPanel key={props.routingDiaryId ?? props.date} {...props} />;
 }
 
 function DateJudgmentPanel({
@@ -106,6 +107,7 @@ function DateJudgmentPanel({
   prepare,
   routingDiaryId,
   routingRefreshNonce = 0,
+  routingOnly = false,
   reducedMotion = false,
 }: PanelProps) {
   const key = judgmentDraftKey(date);
@@ -158,6 +160,7 @@ function DateJudgmentPanel({
     setSaved(value);
   };
   async function submit(retry = false) {
+    if (routingOnly || !prepare) return;
     if (activeCommand.current !== null || !mounted.current) return;
     // This component's key freezes the date; the ticket also isolates same-date submissions.
     const ticket = invalidateRead();
@@ -393,25 +396,28 @@ function DateJudgmentPanel({
   const pendingRoutingCount = routingCases.filter(
     (c) => c.status === 'draft' || c.status === 'needs_review',
   ).length;
-  const hasJudgmentContent = Boolean(error || needsRefresh || (saved && !saved.receipt) || saved?.receipt);
+  const hasJudgmentContent = !routingOnly && Boolean(error || needsRefresh || (saved && !saved.receipt) || saved?.receipt);
   const hasRoutingContent = Boolean(routingDiaryId && (routingCases.length > 0 || routingError));
   const hasDrawerContent = hasJudgmentContent || hasRoutingContent;
+  if (routingOnly && !hasRoutingContent) {
+    return null;
+  }
   const showDrawerBody = hasDrawerContent && !drawerCollapsed;
   const isRunning = Boolean(
     busy ||
     collecting ||
-    (saved?.receipt && !error && !(TERMINAL_STATES as readonly string[]).includes(result?.processing.state ?? '')),
+    (!routingOnly && saved?.receipt && !error && !(TERMINAL_STATES as readonly string[]).includes(result?.processing.state ?? '')),
   );
   const pillLabel =
     pendingRoutingCount > 0
       ? `认知校准 · ${pendingRoutingCount} 待核`
       : routingCases.length > 0
-        ? `判断与校准 · ${routingCases.length}`
+        ? `${routingOnly ? '认知校准' : '判断与校准'} · ${routingCases.length}`
         : '判断草稿';
-  return <section className={`judgment-panel${showDrawerBody ? ' judgment-panel--expanded' : ' judgment-panel--pill'}`} aria-label="判断草稿" data-has-body={showDrawerBody ? 'true' : 'false'}>
+  return <section className={`judgment-panel${showDrawerBody ? ' judgment-panel--expanded' : ' judgment-panel--pill'}`} aria-label={routingOnly ? '认知校准' : '判断草稿'} data-has-body={showDrawerBody ? 'true' : 'false'}>
     <div className="judgment-heading">
       {showDrawerBody ? (
-        <details><summary>整理判断与认知校准</summary><p>可以自由写。原文方案判断与画布伴随采集的路由样本均先保留为待核对草稿，仅经本人确认且单独开启训练授权后才进入微调。</p></details>
+        <details><summary>{routingOnly ? '思考画板认知校准' : '整理判断与认知校准'}</summary><p>{routingOnly ? '画板伴随采集的方案权衡、门控纠偏与旁路参考样本先保留为待核对草稿，仅经本人确认且单独开启训练授权后才进入微调。' : '可以自由写。原文方案判断与画布伴随采集的路由样本均先保留为待核对草稿，仅经本人确认且单独开启训练授权后才进入微调。'}</p></details>
       ) : (
         <span className="judgment-pill-status" title="包含原文判断整理与思考图谱认知网关校准草稿">
           <i className={`judgment-pill-dot${isRunning ? ' is-running' : (result?.processing.state === 'preview_ready' || pendingRoutingCount > 0) ? ' is-ready' : error ? ' is-error' : ''}`} aria-hidden="true" />
@@ -419,15 +425,17 @@ function DateJudgmentPanel({
         </span>
       )}
       <div className="judgment-heading-actions">
-        <button type="button" className="ps-btn ps-btn--sm" disabled={!ready || busy} onClick={() => void submit()}>
-          {busy ? '正在提交…' : '整理判断'}
-        </button>
+        {!routingOnly ? (
+          <button type="button" className="ps-btn ps-btn--sm" disabled={!ready || busy} onClick={() => void submit()}>
+            {busy ? '正在提交…' : '整理判断'}
+          </button>
+        ) : null}
         {hasDrawerContent && (
           <button
             type="button"
             className="ps-btn ps-btn--ghost ps-btn--sm judgment-drawer-toggle"
             aria-expanded={!drawerCollapsed}
-            aria-label={drawerCollapsed ? '展开判断草稿' : '收起判断草稿'}
+            aria-label={drawerCollapsed ? (routingOnly ? '展开认知校准' : '展开判断草稿') : (routingOnly ? '收起认知校准' : '收起判断草稿')}
             onClick={() => setDrawerCollapsed((prev) => !prev)}
           >
             {drawerCollapsed ? '展开' : '收起'}

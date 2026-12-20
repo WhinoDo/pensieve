@@ -26,13 +26,20 @@ import {
   type ThinkingNode,
 } from './types';
 
+export type OutgoingPortSide = 'bottom' | 'right' | 'top' | 'left';
+
 export interface ThinkingCardNodeData extends Record<string, unknown> {
   node: ThinkingNode;
   layoutMode: LayoutMode;
   isPinned: boolean;
   isHovered: boolean;
+  isSelected?: boolean;
   isFocused?: boolean;
+  showToolbar?: boolean;
+  toolbarPosition?: Position;
+  portSide?: OutgoingPortSide;
   isExpanded?: boolean;
+  isFoldingOut?: boolean;
   isGeneratingTarget?: boolean;
   isWheelTarget?: boolean;
   isCursorLinked: boolean;
@@ -59,6 +66,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onAttachReference?: (node: ThinkingNode) => void;
   onOpenReference?: (docId: string, highlight?: { start: number; end: number; quote: string }) => void;
   onToggleCollapse?: (nodeId: string) => void;
+  onQuickAddChild?: (node: ThinkingNode, anchorPt: Point2D) => void;
   onOpenActionWheel?: (node: ThinkingNode, clientPt: Point2D, mode: 'drag' | 'sticky') => void;
   onStartWheelHold?: (node: ThinkingNode, clientPt: Point2D) => void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
@@ -70,6 +78,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onDismissCandidate?: (nodeId: string) => void;
   onDeleteNode?: (nodeId: string, options?: { cascade?: boolean; fromWheel?: boolean }) => void;
   onToggleExpand?: (nodeId: string) => void;
+  onRegisterCardDom?: (nodeId: string, el: HTMLDivElement | null) => void;
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
 }
 
@@ -82,6 +91,10 @@ const RADIAL_HANDLE_STYLE = {
   bottom: 'auto',
   transform: 'translate(-50%, -50%)',
 } as const;
+
+function normalizeForQuoteDedup(raw: string): string {
+  return raw.replace(/[\s，。！？、；：“”‘’"'`·\-—（）()【】[\]]+/g, '').toLocaleLowerCase();
+}
 
 function PinLockIcon() {
   return (
@@ -103,8 +116,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     layoutMode,
     isPinned,
     isHovered,
+    isSelected = false,
     isFocused = false,
+    showToolbar,
+    toolbarPosition,
+    portSide,
     isExpanded = false,
+    isFoldingOut = false,
     isGeneratingTarget = false,
     isWheelTarget = false,
     isCursorLinked,
@@ -126,10 +144,12 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onSelectNode,
     onUnlockPin,
     onAcceptGhost,
+    onFocusDiverge,
     onQuickDiverge,
     onAttachReference,
     onOpenReference,
     onToggleCollapse,
+    onQuickAddChild,
     onOpenActionWheel,
     onStartWheelHold,
     onAdoptCandidate,
@@ -141,6 +161,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onDismissCandidate,
     onDeleteNode,
     onToggleExpand,
+    onRegisterCardDom,
     renderSidecarBadge,
   } = data;
 
@@ -193,10 +214,22 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isRefEvidence,
   ]);
 
+  const rawVerifiedQuote =
+    hasVerifiedEvidence && node.evidence?.quote ? node.evidence.quote : '';
+  const isDuplicateCompactQuote =
+    !isExpanded &&
+    Boolean(rawVerifiedQuote) &&
+    (() => {
+      const normLabel = normalizeForQuoteDedup(node.label);
+      const normQuote = normalizeForQuoteDedup(rawVerifiedQuote);
+      return Boolean(normQuote && normLabel.includes(normQuote));
+    })();
   const shownQuote =
-    (hasVerifiedEvidence || isRefEvidence) && node.evidence?.quote
+    isRefEvidence && node.evidence?.quote
       ? node.evidence.quote
-      : '';
+      : isDuplicateCompactQuote
+        ? ''
+        : rawVerifiedQuote;
   const hasExtraRefs =
     !isSource &&
     (attachedRefs.length > 2 ||
@@ -229,24 +262,31 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onSelectNode(node);
   };
 
+  const handleCardDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.nodrag')) return;
+    if (isGhost || isCandidate) return;
+    event.stopPropagation();
+    onFocusDiverge?.(node);
+  };
+
   const canSummonWheel = !isGhost && !isCandidate && Boolean(onOpenActionWheel);
 
+  useLayoutEffect(() => {
+    onRegisterCardDom?.(node.id, cardRef.current);
+    return () => {
+      onRegisterCardDom?.(node.id, null);
+    };
+  }, [node.id, onRegisterCardDom]);
+
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      handleCardActivate();
-      return;
-    }
-    if (
-      (event.key === 'Delete' || event.key === 'Backspace') &&
-      event.target === cardRef.current &&
-      (isCandidate ? Boolean(onDismissCandidate) : Boolean(onDeleteNode))
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (isCandidate) onDismissCandidate?.(node.id);
-      else onDeleteNode?.(node.id);
-      return;
+    if ((event.key === 'Enter' || event.key === ' ') && event.target === cardRef.current) {
+      if (isGhost || (!isSelected && !isCandidate)) {
+        event.preventDefault();
+        event.stopPropagation();
+        handleCardActivate();
+        return;
+      }
     }
     if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && canSummonWheel) {
       event.preventDefault();
@@ -288,8 +328,23 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   };
 
   const isRadial = layoutMode === 'radial';
+  const isHorizontal = layoutMode === 'horizontal';
+  const isRootNode = node.parent_id === null;
+  const targetHandlePos = isHorizontal ? Position.Left : Position.Top;
+  const sourceHandlePos = isHorizontal ? Position.Right : Position.Bottom;
+  const effectivePortSide: OutgoingPortSide =
+    portSide ?? (isHorizontal ? 'right' : 'bottom');
+  const effectiveToolbarPosition: Position =
+    toolbarPosition ?? (isHorizontal || isRootNode ? Position.Top : Position.Bottom);
+  const toolbarSharesPortEdge =
+    (effectiveToolbarPosition === Position.Bottom && effectivePortSide === 'bottom') ||
+    (effectiveToolbarPosition === Position.Top && effectivePortSide === 'top') ||
+    (effectiveToolbarPosition === Position.Right && effectivePortSide === 'right') ||
+    (effectiveToolbarPosition === Position.Left && effectivePortSide === 'left');
+  const shouldDisplayToolbar = showToolbar ?? (isSelected || isFocused);
   const showNodeToolbar = Boolean(
-    isFocused &&
+    shouldDisplayToolbar &&
+      !isFoldingOut &&
       !isGhost &&
       !isCandidate &&
       !isWheelTarget &&
@@ -302,12 +357,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     /* 严禁在外框开启 Motion layout：坐标位移由 rAF 阻尼插值器统一驱动，杜绝缩放矩阵冲突 */
     <div
       className="tg-card-shell"
+      style={isFoldingOut ? { pointerEvents: 'none' } : undefined}
       data-node-id={node.id}
       data-node-kind={node.kind}
       data-node-stage={node.stage ?? 'committed'}
       data-node-origin={node.origin ?? 'body'}
+      data-root={isRootNode ? 'true' : 'false'}
+      data-selected={isSelected ? 'true' : 'false'}
       data-focused={isFocused ? 'true' : 'false'}
       data-expanded={isExpanded ? 'true' : 'false'}
+      data-folding={isFoldingOut ? 'true' : undefined}
       data-generating-focus={isGeneratingTarget ? 'true' : 'false'}
       data-pinned={isPinned ? 'true' : 'false'}
       data-pos-x={Math.round(positionAbsoluteX)}
@@ -319,7 +378,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     >
       <Handle
         type="target"
-        position={Position.Top}
+        position={targetHandlePos}
         style={isRadial ? RADIAL_HANDLE_STYLE : undefined}
         className="tg-handle"
         isConnectable={false}
@@ -328,8 +387,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       <motion.div
         ref={cardRef}
         role={isGhost ? 'button' : undefined}
-        tabIndex={0}
-        className={`tg-card tg-card--${node.kind}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        tabIndex={isFoldingOut ? -1 : 0}
+        className={`tg-card tg-card--${node.kind}${isRootNode ? ' tg-card--root' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
         data-wheel-target={isWheelTarget ? 'true' : 'false'}
         data-delete-preview={isDeletePreview ? 'true' : 'false'}
@@ -339,23 +398,30 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         initial={
           reducedMotion
             ? { opacity: 0 }
-            : { opacity: 0, scale: 0.92, y: -8 }
+            : isHorizontal
+              ? { opacity: 0, scale: 0.92, x: -10 }
+              : { opacity: 0, scale: 0.92, y: -8 }
         }
         animate={{
-          opacity: isPreviewDimmed ? 0.3 : 1,
-          scale: 1,
+          opacity: isFoldingOut ? 0 : isPreviewDimmed ? 0.3 : 1,
+          scale: isFoldingOut ? 0.78 : 1,
+          x: 0,
           y: 0,
         }}
         transition={
           reducedMotion
-            ? { duration: 0.12 }
-            : {
-                opacity: { duration: isPreviewDimmed ? 0.14 : 0.18, ease: 'easeOut' },
-                scale: { type: 'spring', stiffness: 380, damping: 28, delay: 0.05 },
-                y: { type: 'spring', stiffness: 380, damping: 28, delay: 0.05 },
-              }
+            ? { duration: 0.1 }
+            : isFoldingOut
+              ? { duration: 0.16, ease: [0.32, 0, 0.67, 0] }
+              : {
+                  opacity: { duration: isPreviewDimmed ? 0.14 : 0.18, ease: 'easeOut' },
+                  scale: { type: 'spring', stiffness: 410, damping: 30 },
+                  x: { type: 'spring', stiffness: 410, damping: 30 },
+                  y: { type: 'spring', stiffness: 410, damping: 30 },
+                }
         }
         onClick={handleCardActivate}
+        onDoubleClick={handleCardDoubleClick}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
         onPointerDown={handlePointerDown}
@@ -455,7 +521,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </p>
         ) : null}
 
-        {hasVerifiedEvidence && node.evidence ? (
+        {hasVerifiedEvidence && node.evidence && !isDuplicateCompactQuote ? (
           <div ref={quoteRef} className="tg-card-quote" title={isExpanded ? undefined : node.evidence.quote}>
             “{node.evidence.quote}”
           </div>
@@ -596,16 +662,47 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
       <Handle
         type="source"
-        position={Position.Bottom}
+        position={sourceHandlePos}
         style={isRadial ? RADIAL_HANDLE_STYLE : undefined}
         className="tg-handle"
         isConnectable={false}
       />
 
+      {!isFoldingOut && !isGhost && !isCandidate && onQuickAddChild ? (
+        <button
+          type="button"
+          className={`tg-port-add-btn tg-port-add-btn--${effectivePortSide} nodrag nopan`}
+          title={
+            hasChildren && isCollapsed && hiddenChildCount > 0
+              ? `展开 ${hiddenChildCount} 个已折叠子节点`
+              : '在此连接口快速添加子节点（Tab）'
+          }
+          aria-label={
+            hasChildren && isCollapsed && hiddenChildCount > 0
+              ? `端口展开 ${hiddenChildCount} 个子节点`
+              : `为 ${node.label.slice(0, 18)} 添加子节点`
+          }
+          onClick={(event) => {
+            event.stopPropagation();
+            if (hasChildren && isCollapsed && onToggleCollapse) {
+              onToggleCollapse(node.id);
+              return;
+            }
+            const rect = event.currentTarget.getBoundingClientRect();
+            onQuickAddChild(node, {
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+            });
+          }}
+        >
+          {hasChildren && isCollapsed && hiddenChildCount > 0 ? `+${hiddenChildCount}` : '+'}
+        </button>
+      ) : null}
+
       <NodeToolbar
         isVisible={showNodeToolbar}
-        position={Position.Bottom}
-        offset={8}
+        position={effectiveToolbarPosition}
+        offset={toolbarSharesPortEdge ? 28 : 8}
         align="center"
         className="tg-node-toolbar nodrag nopan"
       >
