@@ -7,6 +7,9 @@
 **思考图谱**（thinking graph）：伴随写作或自由探索实时生长的语义推演图，由统一 IBIS 语义卡片与连线构成。
 _Avoid_：思维导图、脑图
 
+**思考画板**（thinking board）：不绑定具体日期、可随时新建与归档的独立自由推演画布，保存标题、正文草稿、思考图谱与检查点。
+_Avoid_：思维导图、脑图
+
 **语义卡片**（thinking card / node）：思考图谱中的单个节点，包含 `issue` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source` 类型。
 _Avoid_：条目（“数据条目”专指个人数据集条目）
 

@@ -875,7 +875,7 @@ export async function fetchThinkingBoards(
     signal,
   });
   if (!response.ok) {
-    throw new Error(`读取思维导图列表失败（HTTP ${response.status}）`);
+    throw new Error(`读取思考画板列表失败（HTTP ${response.status}）`);
   }
   const data = (await response.json()) as { boards?: ThinkingBoardSummary[] };
   return Array.isArray(data.boards) ? data.boards : [];
@@ -891,7 +891,7 @@ export async function createThinkingBoard(
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
-    throw new Error(`创建思维导图失败（HTTP ${response.status}）`);
+    throw new Error(`创建思考画板失败（HTTP ${response.status}）`);
   }
   return (await response.json()) as ThinkingBoardDetail;
 }
@@ -906,7 +906,7 @@ export async function fetchThinkingBoard(
     signal,
   });
   if (!response.ok) {
-    const err = new Error(`读取思维导图失败（HTTP ${response.status}）`) as Error & { status?: number };
+    const err = new Error(`读取思考画板失败（HTTP ${response.status}）`) as Error & { status?: number };
     err.status = response.status;
     throw err;
   }
@@ -930,7 +930,7 @@ export async function updateThinkingBoard(
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
-    throw new Error(`保存思维导图失败（HTTP ${response.status}）`);
+    throw new Error(`保存思考画板失败（HTTP ${response.status}）`);
   }
   const detail = (await response.json()) as ThinkingBoardDetail;
   if (payload.archived !== undefined && Boolean(detail.archived_at) !== payload.archived) {
@@ -945,6 +945,6 @@ export async function deleteThinkingBoard(boardId: string): Promise<void> {
     credentials: 'include',
   });
   if (!response.ok) {
-    throw new Error(`删除思维导图失败（HTTP ${response.status}）`);
+    throw new Error(`删除思考画板失败（HTTP ${response.status}）`);
   }
 }

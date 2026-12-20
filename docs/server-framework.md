@@ -1,91 +1,43 @@
-# Pensieve 服务框架
+# Pensieve 服务端微框架与插件体系
 
-`server/pensieve/` 是服务端微框架，与前端 `js/pensieve/` 对称：**模块注册制 + 服务容器
-+ 生命周期**。目标同样是拓展性——新增功能 = 一个模块文件 + 模块清单加一行，
-路由/服务/生命周期随之接入，零核心改动。
+`server/pensieve/` 是零业务耦合的服务端微框架：**模块注册制 + 惰性服务容器 + 链式生命周期**。核心框架不包含任何应用领域知识，全部业务能力通过 `server/plugins/` 增量挂载。
 
 ## 模块地图
 
-```
+```text
 server/pensieve/
-  container.py   ServiceContainer：惰性单例服务容器（register/resolve/override）
-  deps.py        service_dep(name)：请求期从 app.state.container 解析服务的依赖
-  modules.py     PensieveModule + build_app（纯模块组装）+ attach_modules（增量挂载）
-  __init__.py    公共出口
-server/plugins/  生产插件（meta：/api/meta 诊断信息）
-server/modules/  （预留）按功能拆分的内建模块目录
+  container.py               ServiceContainer：惰性单例服务容器（register / resolve / override）
+  deps.py                    service_dep(name)：请求期从 app.state.container 解析依赖
+  modules.py                 PensieveModule + build_app（纯模块组装）+ attach_modules（增量挂载）
+  __init__.py                框架公共出口
+
+server/plugins/
+  __init__.py                DEFAULT_PLUGINS 默认业务插件注册清单
+  meta.py                    /api/meta 服务版本、已加载插件与运行时长诊断
+  diary.py                   /api/diaries* 日记生命周期（列表、归档、撤回来源、永久清除与历史兼容提取）
+  writing.py                 /api/today、草稿自动保存、提交修订、判断整理 capture、任务状态与 /api/events SSE
+  thinking.py                /api/thinking/* 实时双轨思考图谱 SSE、检查点回滚、节点局部发散、文献挂载、思考画板与个人画像
+  routing_dataset.py         /api/thinking/routing-cases* & gateway-tuning* 伴随软标签采集、双通道防泄漏合流导出与 0.6B 微调热重载
+  review.py                  /api/candidates/*、/api/questions/*、/api/items/* 候选核对、追问作答与个人数据条目更正/撤回
+  judgments.py               /api/judgment-cases* 判断案例读取、作答、独立审核授权与导出预览
+  inbox.py                   /api/inbox* 资料收件箱预览去重、成批入库、全文读取与整批撤销
+  imports.py                 /api/imports/* 个人数据集 JSONL 结构化校验导入
+  export.py                  /api/datasets/exports*、/api/backup* 数据集导出文件生成下载与完整冷备/空库恢复
+  mobile_sync.py             /api/mobile-sync/* 冻结移动端增量同步协议（ADR 0001 守护）
 ```
 
 ## 核心概念
 
-**服务容器**（`ServiceContainer`）：`register(name, factory)` 登记工厂（工厂收到
-容器，可依赖其他服务），`resolve(name)` 惰性创建并缓存单例；`override` 供测试
-替换；重复注册、未注册解析、跨模块服务重名都会抛错（配置错误尽早暴露）。
+- **服务容器（`ServiceContainer`）**：`register(name, factory)` 登记工厂函数，`resolve(name)` 首次请求时惰性实例化并缓存单例，`override` 支持单测无侵入替换；重复注册、未注册解析或跨模块服务重名均在启动期立即抛错。
+- **插件模块（`PensieveModule`）**：封装 `name`、`routers`、`services`、`on_startup` / `on_shutdown` 与 `app_callbacks`。`attach_modules(app, container, modules)` 按注册顺序执行 `startup`、严格逆序执行 `shutdown`，并将已挂载名称记录至 `app.state.plugin_names`。
 
-**模块**（`PensieveModule`）：`name` + `routers`（APIRouter）+ `services`（name→
-工厂）+ `on_startup`/`on_shutdown`（f(container)）+ `app_callbacks`（f(app,
-container)：中间件、异常处理器、静态挂载等应用级装配）。
+## 新增业务插件步骤
 
-**两种组装方式**：
+1. 在 `server/plugins/<feature>.py` 定义 `router = APIRouter()` 与 `module = PensieveModule(name="<feature>", routers=[router])`。
+2. 将模块加入 `server/plugins/__init__.py` 的 `DEFAULT_PLUGINS`。
+3. 运行 `npm run api --prefix frontend` 同步 OpenAPI 快照与前端 TypeScript 类型定义，并在 `tests/` 补充接口与权限契约测试。
 
-| 方式 | 适用 | API |
-|---|---|---|
-| 纯模块组装 | greenfield：整个应用由模块构成 | `build_app(modules, title=, version=, container_config=, service_overrides=)` → `(app, container)` |
-| 增量挂载 | 既有应用上接插件（**本项目主用法**） | `attach_modules(app, container, modules)` → 插件名列表 |
+## 架构纪律
 
-`attach_modules` 链式包装 `app.router.lifespan_context`：startup 按注册序、
-shutdown 逆序，与既有 lifespan 串联；服务重名、插件重名抛错；插件名写入
-`app.state.plugin_names`。
-
-**请求期依赖**（`service_dep`）：
-
-```python
-from ..pensieve import service_dep
-db = service_dep("db")          # 由 records 模块提供，跨模块共享单例
-
-@router.get("/api/records")
-def list_records(filter: str = "all", database: Database = Depends(db)): ...
-```
-
-## 新增一个功能模块（三步）
-
-1. `server/plugins/feature.py`：
-
-   ```python
-   from fastapi import APIRouter
-   from ..pensieve import PensieveModule
-
-   router = APIRouter()
-
-   @router.get("/api/feature")
-   def feature() -> dict:
-       return {"ok": True}
-
-   module = PensieveModule(name="feature", routers=[router])
-   ```
-
-2. `server/plugins/__init__.py`：`DEFAULT_PLUGINS` 加一项。
-3. 完成。路由、生命周期、诊断（/api/meta 的 plugins 列表）自动接入；
-   基础路由零改动（`tests/test_pensieve.py` 有行为级证明）。
-
-需要数据库等既有服务时：`service_dep("db")` 直接依赖（容器跨模块共享）。
-
-## 测试可拓展性（tests/test_pensieve.py）
-
-- 容器语义：惰性（resolve 前工厂不执行）、单例缓存、override 换实现、
-  重复注册/未注册解析抛错
-- `build_app`：路由装配、服务注入（service_dep）、`service_overrides` 覆盖
-  模块默认、模块重名抛错、生命周期顺序（start → 用例 → stop 逆序）
-- **拓展性验收**：测试内联定义插件模块（notes CRUD + 生命周期计数）→
-  `create_app(plugins=(plugin,))` → 基础路由 `/api/health` 不受影响、
-  `plugins=(plugin,)` 替换默认插件集（/api/meta 404）、插件路由写读可用、
-  生命周期 `plugin-start → 用例 → plugin-stop` 按序
-- 生产默认：`create_app()` 默认挂 meta 插件 → `/api/meta` 返回
-  name/version/plugins/uptime（实启动冒烟已验证）
-
-## 纪律
-
-- `server/pensieve/` 框架代码**零应用知识**（不知道 pensieve 的任何业务）；
-  应用知识全部在 `server/modules/`、`server/plugins/`、`server/main.py`。
-- 服务名跨模块冲突在组装期抛错，不允许静默覆盖（测试替换走 override）。
-- 生命周期顺序：startup 按注册序、shutdown 严格逆序（依赖倒挂安全）。
+- `server/pensieve/` 保持**零应用知识**，业务模型与 SQL 查询落在 `server/` 领域模块与 `server/plugins/`。
+- 涉及线上冻结契约（见 [ADR 0001](adr/0001-frozen-contracts-are-not-refactor-targets.md)）的路由路径、状态枚举与响应字段形状不得擅自删改。

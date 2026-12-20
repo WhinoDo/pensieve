@@ -49,6 +49,7 @@ export function RoutingDatasetPanel() {
   const [exportPreview, setExportPreview] = useState<ExportRoutingCasesResponse | null>(null);
   const [exportError, setExportError] = useState('');
   const [tuningRefreshToken, setTuningRefreshToken] = useState(0);
+  const [listExpanded, setListExpanded] = useState(false);
   const latestSeq = useRef(0);
 
   const loadCases = useCallback(async () => {
@@ -70,6 +71,11 @@ export function RoutingDatasetPanel() {
   useEffect(() => {
     void loadCases();
   }, [loadCases]);
+
+  const pendingCaseCount = useMemo(
+    () => cases.filter((c) => c.status === 'draft' || c.status === 'needs_review').length,
+    [cases],
+  );
 
   const filteredCases = useMemo(() => {
     if (filter === 'pending') {
@@ -201,39 +207,55 @@ export function RoutingDatasetPanel() {
       ) : null}
 
       <div className="ps-toolbar">
-        <SegmentedPill
-          options={FILTER_OPTIONS}
-          value={filter}
-          onChange={setFilter}
-          ariaLabel="筛选认知路由样本"
-          layoutId="routing-dataset-filter"
-          size="sm"
-        />
-        <span className="ps-progress-label">
-          当前显示 {filteredCases.length} / {cases.length} 条
-        </span>
+        <button
+          type="button"
+          className="ps-btn ps-btn--ghost ps-btn--sm"
+          aria-expanded={listExpanded}
+          onClick={() => setListExpanded((open) => !open)}
+        >
+          {listExpanded
+            ? `收起样本明细（共 ${cases.length} 条）▴`
+            : `展开逐条核对与批量授权（共 ${cases.length} 条 · 待核 ${pendingCaseCount} 条）▾`}
+        </button>
+        {listExpanded ? (
+          <div className="ps-focus-secondary-actions">
+            <SegmentedPill
+              options={FILTER_OPTIONS}
+              value={filter}
+              onChange={setFilter}
+              ariaLabel="筛选认知路由样本"
+              layoutId="routing-dataset-filter"
+              size="sm"
+            />
+            <span className="ps-progress-label">
+              {filteredCases.length} / {cases.length}
+            </span>
+          </div>
+        ) : null}
       </div>
 
-      <RoutingCalibrationSection
-        cases={filteredCases}
-        summary={summary}
-        loading={loading}
-        error={error}
-        onRefresh={() => void loadCases()}
-        onCaseUpdated={(updated) => {
-          setExportPreview(null);
-          setTuningRefreshToken((n) => n + 1);
-          setCases((prev) => prev.map((c) => (c.case_id === updated.case_id ? updated : c)));
-          void loadCases();
-        }}
-        onBatchUpdated={(updatedList) => {
-          setExportPreview(null);
-          setTuningRefreshToken((n) => n + 1);
-          const byId = new Map(updatedList.map((u) => [u.case_id, u]));
-          setCases((prev) => prev.map((c) => byId.get(c.case_id) ?? c));
-          void loadCases();
-        }}
-      />
+      {listExpanded ? (
+        <RoutingCalibrationSection
+          cases={filteredCases}
+          summary={summary}
+          loading={loading}
+          error={error}
+          onRefresh={() => void loadCases()}
+          onCaseUpdated={(updated) => {
+            setExportPreview(null);
+            setTuningRefreshToken((n) => n + 1);
+            setCases((prev) => prev.map((c) => (c.case_id === updated.case_id ? updated : c)));
+            void loadCases();
+          }}
+          onBatchUpdated={(updatedList) => {
+            setExportPreview(null);
+            setTuningRefreshToken((n) => n + 1);
+            const byId = new Map(updatedList.map((u) => [u.case_id, u]));
+            setCases((prev) => prev.map((c) => byId.get(c.case_id) ?? c));
+            void loadCases();
+          }}
+        />
+      ) : null}
     </section>
   );
 }

@@ -296,6 +296,9 @@ def test_diary_state_crud_and_freeform_submit(client: TestClient):
     assert len(revs) == 1
     assert revs[0]["template_version"] == "freeform/1"
     assert revs[0]["template_date"] == "2026-12-15"
+    rev_detail = client.get(f"/api/diaries/{diary_id}/revisions/{revs[0]['id']}").json()["revision"]
+    assert rev_detail["raw_text"] == free_body
+    assert client.get(f"/api/diaries/{diary_id}/revisions/rev-missing").status_code == 404
 
     # 4) 重新写入状态后撤回清理应一并清除 diary_states
     client.put(f"/api/diaries/{diary_id}/state", json={"mood": "专注", "energy": "中"})

@@ -7,9 +7,11 @@ import {
   createThinkingBoard,
   deleteThinkingBoard,
   fetchThinkingBoards,
+  fetchThinkingCapabilities,
   updateThinkingBoard,
   type ThinkingBoardSummary,
 } from '../features/thinking/api';
+import type { ThinkingCapabilities } from '../features/thinking/types';
 import {
   LAST_EDITED_THINKING_EVENT,
   LAST_EDITED_THINKING_ROUTE_KEY,
@@ -194,6 +196,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
+  const [runtimeCaps, setRuntimeCaps] = useState<ThinkingCapabilities | null>(null);
   const sidebar = useRef<HTMLElement>(null);
   const main = useRef<HTMLElement>(null);
   const searchDialog = useRef<HTMLDialogElement>(null);
@@ -219,9 +222,10 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const rawBoardParam = searchParams.get('board') ?? '';
   const activeBoardId = writing && /^board-[a-zA-Z0-9_-]{4,64}$/.test(rawBoardParam) ? rawBoardParam : null;
   const activeBoard = activeBoardId ? boards.find(item => item.board_id === activeBoardId) ?? null : null;
-  const date = searchParams.get('date') ?? new Date().toLocaleDateString('sv-SE');
+  const todayDate = new Date().toLocaleDateString('sv-SE');
+  const date = searchParams.get('date') ?? todayDate;
   const pageTitle = writing
-    ? (activeBoardId ? (activeBoard?.title || '思维导图') : date)
+    ? (activeBoardId ? (activeBoard?.title || '思考画板') : date)
     : location.pathname === '/answer'
       ? '核对'
       : location.pathname === '/inbox'
@@ -233,8 +237,53 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
   const openModelSettings = window.pensieveWorkspace?.openModelSettings;
   const hasUpdateBridge = Boolean(window.pensieveWorkspace?.checkForUpdates && window.pensieveWorkspace?.applyUpdate);
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const matches = diaries.filter(diary => `${diary.diary_date} ${diary.content_preview}`.toLocaleLowerCase().includes(normalizedQuery));
-  const activeIndex = Math.min(selected, Math.max(0, matches.length - 1));
+  const boardMatches = useMemo(
+    () =>
+      boards.filter((board) =>
+        `${board.title} ${board.preview}`.toLocaleLowerCase().includes(normalizedQuery),
+      ),
+    [boards, normalizedQuery],
+  );
+  const diaryMatches = useMemo(
+    () =>
+      diaries.filter((diary) =>
+        `${diary.diary_date} ${diary.content_preview}`.toLocaleLowerCase().includes(normalizedQuery),
+      ),
+    [diaries, normalizedQuery],
+  );
+  const searchMatches = useMemo(
+    () => {
+      const items: Array<
+        | { kind: 'board'; board: ThinkingBoardSummary }
+        | { kind: 'diary'; diary: DiarySummary }
+        | { kind: 'direct-date'; diaryDate: string }
+      > = [
+        ...boardMatches.map((board) => ({ kind: 'board' as const, board })),
+        ...diaryMatches.map((diary) => ({ kind: 'diary' as const, diary })),
+      ];
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalizedQuery);
+      if (m) {
+        const y = Number(m[1]);
+        const mo = Number(m[2]);
+        const d = Number(m[3]);
+        const dt = new Date(Date.UTC(y, mo - 1, d));
+        const validCal =
+          mo >= 1 &&
+          mo <= 12 &&
+          d >= 1 &&
+          d <= 31 &&
+          dt.getUTCFullYear() === y &&
+          dt.getUTCMonth() === mo - 1 &&
+          dt.getUTCDate() === d;
+        if (validCal && !diaries.some((item) => item.diary_date === normalizedQuery)) {
+          items.push({ kind: 'direct-date', diaryDate: normalizedQuery });
+        }
+      }
+      return items;
+    },
+    [boardMatches, diaryMatches, normalizedQuery, diaries],
+  );
+  const activeIndex = Math.min(selected, Math.max(0, searchMatches.length - 1));
 
   const recentRecords = useMemo<RecentRecordItem[]>(() => {
     const items: RecentRecordItem[] = [
@@ -375,6 +424,24 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
     closeCompactSidebar();
     navigate(`/write?date=${encodeURIComponent(diary.diary_date)}`);
   }
+  function openBoard(board: ThinkingBoardSummary) {
+    searchDialog.current?.close();
+    closeCompactSidebar();
+    navigate(`/write?board=${encodeURIComponent(board.board_id)}`);
+  }
+  function openSearchItem(
+    entry:
+      | { kind: 'board'; board: ThinkingBoardSummary }
+      | { kind: 'diary'; diary: DiarySummary }
+      | { kind: 'direct-date'; diaryDate: string },
+  ) {
+    if (entry.kind === 'board') openBoard(entry.board);
+    else if (entry.kind === 'direct-date') {
+      searchDialog.current?.close();
+      closeCompactSidebar();
+      navigate(`/write?date=${encodeURIComponent(entry.diaryDate)}`);
+    } else openDiary(entry.diary);
+  }
 
   const closeCompactSidebar = useCallback(() => {
     if (innerWidth > 760) return;
@@ -406,7 +473,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
       closeCompactSidebar();
       navigate(boardRoute);
     } catch (err: unknown) {
-      setBoardError(err instanceof Error ? err.message : '新建思维导图失败');
+      setBoardError(err instanceof Error ? err.message : '新建思考画板失败');
     } finally {
       setCreatingBoard(false);
     }
@@ -427,7 +494,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         navigate(nextTarget);
       }
     } catch (err: unknown) {
-      setBoardError(err instanceof Error ? err.message : '删除思维导图失败');
+      setBoardError(err instanceof Error ? err.message : '删除思考画板失败');
     } finally {
       setDeletingBoardId(null);
       setBusyRecordKey(null);
@@ -452,7 +519,7 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         }
       }
     } catch (err: unknown) {
-      setBoardError(err instanceof Error ? err.message : nextArchived ? '归档思维导图失败' : '取消归档失败');
+      setBoardError(err instanceof Error ? err.message : nextArchived ? '归档思考画板失败' : '取消归档失败');
     } finally {
       setBusyRecordKey(null);
     }
@@ -566,8 +633,11 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || !(event.metaKey || event.ctrlKey) || !authenticated) return;
+      const openModalEl = document.querySelector('dialog[open], [role="dialog"]');
+      if (openModalEl && openModalEl !== searchDialog.current) return;
       const key = event.key.toLowerCase();
-      if (key === 'k' && !event.shiftKey) { event.preventDefault(); command('search'); }
+      if (key === 'k' && !event.shiftKey) { event.preventDefault(); command('search'); return; }
+      if (searchDialog.current?.open) return;
       if (key === 'b' && !event.shiftKey) { event.preventDefault(); toggleSidebar(); }
       if (key === 'n' && event.shiftKey) { event.preventDefault(); void handleCreateMindMap(); }
       if (key === 'f' && event.shiftKey && writing) { event.preventDefault(); command('focus'); }
@@ -661,6 +731,27 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
     return () => controller.abort();
   }, [authenticated, location.pathname, diaryRevision]);
 
+  useEffect(() => {
+    if (!authenticated || !isApiAvailable()) return;
+    const controller = new AbortController();
+    void fetchThinkingCapabilities(controller.signal)
+      .then((caps) => {
+        if (!controller.signal.aborted) setRuntimeCaps(caps);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [authenticated]);
+
+  const runtimeStatusLabel = useMemo(() => {
+    if (!runtimeCaps?.runtime_mode) return '本机离线可写';
+    if (runtimeCaps.runtime_mode === 'local_sglang') return '本地 SGLang · 离线可写';
+    if (runtimeCaps.runtime_mode === 'hybrid') return '本地实时 + 云端深推';
+    if (runtimeCaps.runtime_mode === 'cloud_api') {
+      return runtimeCaps.primary_is_local ? '本机兼容引擎 · 离线可写' : '本机离线可写 · 云端推理';
+    }
+    return '本机离线可写';
+  }, [runtimeCaps]);
+
   const clearFloatingTip = useCallback(() => {
     if (tipTimerRef.current !== null) {
       window.clearTimeout(tipTimerRef.current);
@@ -735,11 +826,11 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
           badgeAriaLabel={board.node_count > 0 ? `${board.node_count} 个节点` : undefined}
           confirmingDelete={confirming}
           busy={busy}
-          archiveAriaLabel={archivedSection ? `取消归档思维导图 ${board.title}` : `归档思维导图 ${board.title}`}
-          archiveTitle={archivedSection ? '取消归档，恢复到最近记录' : '归档此思维导图（保留全部内容与节点）'}
-          deleteAriaLabel={`删除思维导图 ${board.title}`}
-          deleteTitle="删除此思维导图"
-          confirmDeleteAriaLabel={`确认删除思维导图 ${board.title}`}
+          archiveAriaLabel={archivedSection ? `取消归档思考画板 ${board.title}` : `归档思考画板 ${board.title}`}
+          archiveTitle={archivedSection ? '取消归档，恢复到最近记录' : '归档此思考画板（保留全部内容与节点）'}
+          deleteAriaLabel={`删除思考画板 ${board.title}`}
+          deleteTitle="删除此思考画板"
+          confirmDeleteAriaLabel={`确认删除思考画板 ${board.title}`}
           onNavigate={closeCompactSidebar}
           onToggleArchive={() => void handleToggleArchiveBoard(board)}
           onRequestDelete={() => setConfirmDeleteBoardId(board.board_id)}
@@ -942,9 +1033,9 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
                   type="button"
                   className="desktop-nav-add-btn"
                   disabled={creatingBoard}
-                  aria-label={creatingBoard ? '正在新建思维导图' : '新建思维导图'}
+                  aria-label={creatingBoard ? '正在新建思考画板' : '新建思考画板'}
                   aria-keyshortcuts={platform === 'mac' ? 'Meta+Shift+N' : 'Control+Shift+N'}
-                  data-tip={`新建思维导图（${shortcut}⇧N）`}
+                  data-tip={`新建思考画板（${shortcut}⇧N）`}
                   onClick={event => {
                     event.stopPropagation();
                     void handleCreateMindMap();
@@ -959,17 +1050,31 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         </nav>
         <div className="desktop-sidebar-lists">
           <section className="desktop-recents" aria-label="最近记录">
-            <h2 className="desktop-section-label">
-              <span>最近记录</span>
-              {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
-            </h2>
+            <div className="desktop-section-head">
+              <h2 className="desktop-section-label">
+                <span>最近记录</span>
+                {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
+              </h2>
+              <button
+                type="button"
+                className={`desktop-today-shortcut${writing && !activeBoardId && date === todayDate ? ' is-active' : ''}`}
+                aria-label="打开今日日记"
+                data-tip={`打开今日日记（${todayDate}）`}
+                onClick={() => {
+                  closeCompactSidebar();
+                  navigate(`/write?date=${encodeURIComponent(todayDate)}`);
+                }}
+              >
+                今日日记
+              </button>
+            </div>
             {listState === 'loading' && recentRecords.length === 0 && <p role="status">正在读取记录…</p>}
             {listState === 'error' && recentRecords.length === 0 && <p role="alert">记录列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
             {listState === 'ready' && activeRecords.length === 0 && (
               <p>
                 {archivedRecords.length > 0
                   ? '最近记录均已收纳至下方「已归档」，也可点击上方 + 新建。'
-                  : '写下第一篇记录或点击上方 + 新建思维导图后，会显示在这里。'}
+                  : '写下第一篇记录或点击上方 + 新建思考画板后，会显示在这里。'}
               </p>
             )}
             <ul>
@@ -1007,19 +1112,27 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
           {openModelSettings ? (
             <button
               type="button"
-              className="desktop-sidebar-action"
+              className="desktop-sidebar-action desktop-sidebar-action--engine"
               onClick={() => openModelSettings()}
               title={`打开模型设置窗口，配置本地 SGLang 或云端 API Key（${shortcut},）`}
             >
               <Icon kind="settings" />
-              <span>模型与 API Key</span>
+              <span className="desktop-sidebar-engine-copy">
+                <strong>模型与 API Key</strong>
+                <small>
+                  <i className="desktop-status-dot" aria-hidden="true" />
+                  {runtimeStatusLabel}
+                </small>
+              </span>
               <kbd>{shortcut},</kbd>
             </button>
-          ) : null}
+          ) : (
+            <span className="desktop-status-pill"><i aria-hidden="true" />{runtimeStatusLabel}</span>
+          )}
           {hasUpdateBridge ? (
             <button
               type="button"
-              className={`desktop-sidebar-action${
+              className={`desktop-sidebar-action desktop-sidebar-action--compact${
                 updateState?.phase === 'available'
                   ? ' desktop-sidebar-action--accent'
                   : updateState?.phase === 'error'
@@ -1061,8 +1174,6 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
               </kbd>
             </button>
           ) : null}
-          <span className="desktop-status-pill"><i aria-hidden="true" />本机离线可写</span>
-          <p>切换连接：文件 → 选择本机或服务器</p>
         </div>
         </motion.div>
         <div
@@ -1082,12 +1193,12 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         if (event.key === 'Escape') { event.preventDefault(); searchDialog.current?.close(); }
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault();
-          if (matches.length) setSelected((activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length);
+          if (searchMatches.length) setSelected((activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + searchMatches.length) % searchMatches.length);
         }
         if (event.key === 'Enter' && (event.target === searchInput.current || event.target instanceof HTMLElement && event.target.getAttribute('role') === 'option')) {
           event.preventDefault();
-          const diary = matches[activeIndex];
-          if (diary && listState === 'ready') openDiary(diary);
+          const entry = searchMatches[activeIndex];
+          if (entry && listState === 'ready') openSearchItem(entry);
         }
         if (event.key === 'Tab') {
           const controls = searchDialog.current?.querySelectorAll<HTMLElement>('input, button:not([tabindex="-1"])');
@@ -1105,19 +1216,61 @@ export function DesktopWorkspace({ children, themeButton, focused, onFocusChange
         <label htmlFor="desktop-search-input" className="sr-only">按日期或摘要搜索</label>
         <input ref={searchInput} id="desktop-search-input" type="search" role="combobox" autoComplete="off"
           aria-expanded="true" aria-autocomplete="list" aria-controls="desktop-search-results"
-          aria-activedescendant={listState === 'ready' && matches.length ? `desktop-search-result-${activeIndex}` : undefined}
-          placeholder="输入日期或关键词…" value={query} onChange={event => { setQuery(event.target.value); setSelected(0); }} />
+          aria-activedescendant={listState === 'ready' && searchMatches.length ? `desktop-search-result-${activeIndex}` : undefined}
+          placeholder="输入日期、画板标题或关键词…" value={query} onChange={event => { setQuery(event.target.value); setSelected(0); }} />
       </div>
       {listState === 'loading' && <p className="desktop-search-count" role="status">正在读取日记…</p>}
       {listState === 'error' && <p className="desktop-search-count" role="alert">日记列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
-      {listState === 'ready' && <p className="desktop-search-count" role="status">{matches.length ? `${matches.length} 篇日记 · ↑ ↓ 选择，Enter 打开` : '没有找到匹配的日记'}</p>}
+      {listState === 'ready' && (
+        <p className="desktop-search-count" role="status">
+          {searchMatches.length
+            ? boardMatches.length > 0
+              ? `${boardMatches.length} 张画板 · ${diaryMatches.length} 篇日记 · ↑ ↓ 选择，Enter 打开`
+              : diaryMatches.length > 0
+                ? `${diaryMatches.length} 篇日记 · ↑ ↓ 选择，Enter 打开`
+                : `按 Enter 直接打开 ${normalizedQuery} 日记`
+            : '没有找到匹配的日记'}
+        </p>
+      )}
       <ul id="desktop-search-results" role="listbox" aria-label="日记搜索结果">
-        {listState === 'ready' && matches.map((diary, index) => <li key={diary.id}>
-          <button type="button" role="option" id={`desktop-search-result-${index}`} aria-selected={index === activeIndex} tabIndex={-1}
-            onMouseEnter={() => setSelected(index)} onClick={() => openDiary(diary)}>
-            <strong>{diary.diary_date}</strong><span>{diary.content_preview || '暂无摘要'}</span>
-          </button>
-        </li>)}
+        {listState === 'ready' && searchMatches.map((entry, index) => (
+          <li
+            key={
+              entry.kind === 'board'
+                ? `board:${entry.board.board_id}`
+                : entry.kind === 'direct-date'
+                  ? `direct:${entry.diaryDate}`
+                  : entry.diary.id
+            }
+          >
+            <button
+              type="button"
+              role="option"
+              id={`desktop-search-result-${index}`}
+              aria-selected={index === activeIndex}
+              tabIndex={-1}
+              onMouseEnter={() => setSelected(index)}
+              onClick={() => openSearchItem(entry)}
+            >
+              {entry.kind === 'board' ? (
+                <>
+                  <strong>画板 · {entry.board.title}</strong>
+                  <span>{entry.board.preview || `${entry.board.node_count} 个节点`}</span>
+                </>
+              ) : entry.kind === 'direct-date' ? (
+                <>
+                  <strong>打开 {entry.diaryDate} 日记</strong>
+                  <span>直达该日期空白日记页并开始记录</span>
+                </>
+              ) : (
+                <>
+                  <strong>{entry.diary.diary_date}</strong>
+                  <span>{entry.diary.content_preview || '暂无摘要'}</span>
+                </>
+              )}
+            </button>
+          </li>
+        ))}
       </ul>
     </dialog>
     <ConfirmDialog

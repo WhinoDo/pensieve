@@ -3,8 +3,7 @@
 /**
  * 把 catch 到的任意值转成展示用文案。
  *
- * 之前这个模式在 App/LabelPage/useLabelStore/JudgmentPanel 等 10 余处内联
- * 重复，改一处漏一处。集中到这里后，各处只需 import。
+ * 集中收敛各页面与异步操作的异常错误展示文案。
  *
  * @param friendly 可选的友好兜底文案；给出时不再回传原始 message
  *   （用于不希望把后端/内部错误详情透给用户的场景）。

@@ -87,8 +87,8 @@ export function SidebarRecordRow({
 }: SidebarRecordRowProps) {
   return (
     <motion.li
-      initial={{ opacity: 0, height: 0 }}
-      animate={{ opacity: 1, height: 'auto' }}
+      initial={{ opacity: 0, y: -4 }}
+      animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, height: 0 }}
       transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
       className="desktop-record-item"

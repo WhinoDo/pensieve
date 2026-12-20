@@ -4,7 +4,7 @@
  */
 
 import { apiURL } from '../../api/base';
-import { isObject } from '../../types/label';
+import { isObject } from '../../types/guards';
 import type { components } from '../../api/schema';
 
 export type Draft = {
@@ -201,17 +201,47 @@ export function retryJob(jobId: string): Promise<unknown> {
   return request(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' });
 }
 
+export type DiaryRevision = {
+  id: string;
+  diary_id: string;
+  revision_no: number;
+  body_hash: string;
+  template_version: string | null;
+  template_date: string | null;
+  submitted_at: string;
+  chars: number;
+};
+
+export type DiaryRevisionDetail = DiaryRevision & {
+  raw_text: string;
+};
+
+export async function listDiaryRevisions(
+  diaryId: string,
+  signal?: AbortSignal,
+): Promise<DiaryRevision[]> {
+  const res = await request<{ revisions?: DiaryRevision[] }>(
+    `/api/diaries/${encodeURIComponent(diaryId)}/revisions`,
+    { signal },
+  );
+  return Array.isArray(res.revisions) ? res.revisions : [];
+}
+
+export async function getDiaryRevisionDetail(
+  diaryId: string,
+  revisionId: string,
+  signal?: AbortSignal,
+): Promise<DiaryRevisionDetail> {
+  const res = await request<{ revision: DiaryRevisionDetail }>(
+    `/api/diaries/${encodeURIComponent(diaryId)}/revisions/${encodeURIComponent(revisionId)}`,
+    { signal },
+  );
+  return res.revision;
+}
+
 /** 订阅任务事件流（SSE）。 */
 export function openEventStream(): EventSource {
   return new EventSource(apiURL('/api/events'), { withCredentials: true });
-}
-
-export function getTemplate(): Promise<{
-  template_version: string;
-  sample: string;
-  blocks: string[];
-}> {
-  return request('/api/templates/diary');
 }
 
 export type Capture = components['schemas']['CaptureRequest'];
@@ -235,7 +265,24 @@ export const judgment = (id: string) => request<Judgment>(`/api/judgment-cases/$
 export type CasePreview = components['schemas']['CasePreviewResponse'];
 export type ExportPreview = components['schemas']['ExportPreviewResponse'];
 export type ExportResult = components['schemas']['ExportResponse'];
-export const answerJudgment = (item: Judgment, action: 'select' | 'skip' | 'uncertain', option?: string) => request<Judgment>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/answers`, { method: 'POST', body: JSON.stringify({ answer: { expected_case_version: item.case_version, question_id: item.question.question_id, question_version: item.question.question_version, options_version: item.question.options_version, action, ...(action === 'select' ? { option_id: option } : {}) } }) });
+export const answerJudgment = (
+  item: Judgment,
+  action: 'select' | 'skip' | 'uncertain' | 'need_more_information',
+  option?: string,
+) =>
+  request<Judgment>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/answers`, {
+    method: 'POST',
+    body: JSON.stringify({
+      answer: {
+        expected_case_version: item.case_version,
+        question_id: item.question.question_id,
+        question_version: item.question.question_version,
+        options_version: item.question.options_version,
+        action,
+        ...(action === 'select' ? { option_id: option } : {}),
+      },
+    }),
+  });
 export const reviewJudgment = (item: Judgment, action: 'approve' | 'reject' | 'revoke', training = false) => request<Judgment>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/review`, { method: 'POST', body: JSON.stringify({ expected_version: item.case_version, action, usage: { assistance: false, training } }) });
 export const previewJudgment = (item: Judgment) => request<CasePreview>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/preview?case_version=${encodeURIComponent(String(item.case_version))}&target_format=agentjev`);
 /** 判断案例分页大小：请求参数与 JudgmentDataset 的分页展示共用，避免两处漂移。 */
@@ -253,7 +300,7 @@ export const createJudgmentExport = (preview: ExportPreview) => request<ExportRe
  */
 
 /** 批量读取单页超时（与既有 15 秒请求超时一致）。 */
-export const JUDGMENT_BATCH_TIMEOUT_MS = 15_000;
+const JUDGMENT_BATCH_TIMEOUT_MS = 15_000;
 
 /** 批量读取的失败分类。 */
 export type JudgmentBatchFailure = 'cancelled' | 'timeout' | 'network' | 'http' | 'protocol';

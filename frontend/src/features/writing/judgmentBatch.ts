@@ -9,7 +9,7 @@
  * 清单重复传输的代价是 O(N × ceil(N/20))，这是本轮不做持久快照游标的取舍。
  */
 
-import { isObject } from '../../types/label';
+import { isObject } from '../../types/guards';
 import {
   JudgmentBatchReadError,
   postJudgmentBatchPage,

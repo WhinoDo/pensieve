@@ -1,88 +1,61 @@
-# 前端架构（Vite + TypeScript + React）
+# 前端架构（Vite + TypeScript + React 19）
 
-前端是独立工程 `frontend/`：**Vite 构建 + TypeScript 严格模式 + React 19 +
-react-router**。API 类型由 OpenAPI 契约生成，零手写请求类型、零显式 `any`。
-FastAPI 直接服务构建产物 `frontend/dist`（根路径与 nginx `/pensieve/` 子路径均成立）。
+前端是独立工程 `frontend/`：**Vite 构建 + TypeScript 严格模式（零显式 `any`）+ React 19 + react-router + `@xyflow/react` + `d3-hierarchy` + `Motion v12`**。FastAPI 直接服务构建产物 `frontend/dist`（根路径与反向代理单级子路径部署均成立），Electron 桌面端通过 `pensieve://app/` 协议内置加载同一产物。
 
 ## 模块地图
 
-```
+```text
 frontend/
-  vite.config.ts      # dev 代理 /api → 后端；base './'（子路径部署兼容）
-  openapi.json        # /openapi.json 快照（npm run api 拉取刷新）
+  vite.config.ts                # dev 代理 /api → 后端；base './'（子路径部署兼容）
+  openapi.json                  # /openapi.json 快照（npm run api 拉取刷新，逐字节校验）
   src/
+    App.tsx                     # 顶层会话门、主题循环、路由与桌面/网页双壳切换
     api/
-      schema.d.ts     # openapi-typescript 生成（勿手改）
-      client.ts       # openapi-fetch 类型化客户端 + FastAPI detail 错误透传
+      base.ts                   # 子路径感知 apiURL 与 isLocalDesktop 探测
+      schema.d.ts               # openapi-typescript 自动生成（勿手改）
+      client.ts                 # 认证会话、服务诊断与日记列表/生命周期操作
+      extractJob.ts             # 幂等拆解任务键与有界 202 轮询契约
+    desktop/
+      DesktopWorkspace.tsx      # 桌面端原生标题栏、可收起侧栏、统一最近记录、⌘K 搜索与热更新入口
+      SidebarRecordRow.tsx      # 思考画板与日期日记侧栏条目（归档 / 撤回 / 清除）
+    features/
+      thinking/                 # 实时思考图谱画布（横向/纵向/放射布局、解析阻尼弹簧、轮盘、检查点时间轴、文献深挖）
+      writing/                  # 自由写作舞台、悬浮写作舱（FloatingEditorPod）、原文微光镜像与判断整理抽屉
+      answering/                # 「核对」中心（待确认追问与候选、判断案例审核、已沉淀数据条目更正/撤回）
+      imports/                  # 「资料库」收件箱（多格式离线解析、精确去重预览、知识库模式与 JSONL 导入）
+      dataset/                  # 判断数据集导出、0.6B 认知网关微调舱（DitherMetricChart）与路由软标签校准
+      data/                     # 「数据」中心（导出文件与历史记录、完整备份与空库恢复、日记与画板归档管理）
     types/
-      label.ts        # 领域类型 + 响应窄化函数（unknown → LabelRow 等）
-      data.ts         # js/core.js PensieveData 标注子集的 TS 移植（gold/fromEditor/校验）
-      diary.ts        # 日记类型 + 响应窄化（DiarySummary / DiaryDetail / ExtractResult）
-    hooks/
-      useLabelStore.tsx  # App 级 Provider：records/stats/filter/activeId（跨路由保活）
-    pages/
-      LabelPage.tsx      # 「标注」：侧栏列表+筛选 / 答题面板 / 编辑器 / 空状态
-      AnswerPanel.tsx    # 答题面板（场景上下文 + 选项 + 理由 + 确认/跳过；已有 gold 时预选）
-      SceneEditor.tsx    # 场景编辑器（2–8 候选行动，A–H 重排）
-      GeneratePage.tsx   # 「智能出题」：表单 / 预览卡片 / 覆盖缺口条件面板
-      DiaryPage.tsx      # 「日记」：每天一篇 / AI 拆解结果卡片 / 去标注页入口
-      CoveragePanel.tsx、PreviewCard.tsx
-    ui/                 # toast / 确认弹窗（对应旧 ui.js）
-  e2e/                # Playwright E2E（登录 / 标注全流程 / 出题 / 日记）
-  public/             # favicon.svg + sw.js（旧 PWA 退役开关）
+      guards.ts                 # 运行时窄化基础守卫（isObject）
+      diary.ts                  # 日记列表与响应结构校验
+      judgment-*.ts             # Judgment v1 冻结契约编译期对齐守卫
+    ui/
+      motion.tsx                # BrandMark、StageTransition、SegmentedPill、SideDrawer、ConfirmDialog
+      errors.ts                 # 统一异常消息提取
+  e2e/                          # Playwright 端到端测试（登录门、写作与思考图谱、桌面工作区、收件箱、路由数据集）
+  public/                       # favicon.svg + sw.js（历史 PWA 自动注销清理开关）
 ```
 
-## 契约与类型纪律
+## 契约、类型与动效纪律
 
-- **生成客户端**：`npm run api` = 拉 `/openapi.json` 快照 → openapi-typescript
-  生成 `schema.d.ts`；`client.ts` 用 `openapi-fetch` 以 paths 类型驱动请求。
-  后端契约变更后跑一次即可同步。
-- **窄化边界**：FastAPI 响应是 `dict[str, Any]`，OpenAPI 里只有
-  `{ [key: string]: unknown }`；`types/label.ts` 的守卫函数在边界收成领域类型。
-- **零 any**：`npm run check` = `tsc --noEmit`（strict + noUncheckedIndexedAccess）
-  + `scripts/check-no-any.mjs`（禁 `: any` / `as any` / `any[]`）。
+- **OpenAPI 逐字节同步**：修改后端路由或 Pydantic Schema 后，执行 `npm run api --prefix frontend` 刷新 `openapi.json` 与 `src/api/schema.d.ts`（由 `tests/test_mobile_sync_write_coverage.py` 守护）。
+- **严格零显式 `any`**：`npm run check` 依次运行 `tsc --noEmit`（`strict` + `noUncheckedIndexedAccess` + `noUnusedLocals`）与 `scripts/check-no-any.mjs`；所有外部响应一律按 `unknown` 在边界窄化。
+- **60/120fps 画布职责分离**：
+  - `@xyflow/react` 负责画布视口缩放平移与贝塞尔连线，严禁在自定义节点外框直接开启 `<motion.div layout>`（规避画布缩放矩阵冲突）；
+  - `useSpringPositions.ts` 通过 `requestAnimationFrame` 解析解阻尼谐振器推进节点坐标，静止节点对象引用恒等复用以保证 `ThinkingCardNode` `React.memo` 100% 命中；
+  - `Motion v12` 负责卡片内部进退场、`SegmentedPill` 共享 `layoutId` 滑块与抽屉过渡；卡片保持实底零嵌套 `backdrop-filter`，严格遵守 `prefers-reduced-motion: reduce`、IME `isComposing` 保护与窗口失焦暂停。
 
-## 如何新增一个页面
-
-1. `src/pages/Feature.tsx` 写组件（复用 `useToast` / `useLabelStore` / 客户端）。
-2. `src/App.tsx` 的 `<Routes>` 加一行路由 + 导航 `<NavLink>`。
-3. 若有新端点：后端实现后 `npm run api` 重新生成类型，在 `client.ts` 加具名函数。
-
-完成。类型、代理、构建、E2E 全部自动覆盖；无需碰任何注册表。
-
-## 本地开发与构建
+## 本地开发与验证
 
 ```bash
-cd frontend
-npm install
-npm run dev        # :5173，/api 代理到 127.0.0.1:8095
-npm run build      # tsc --noEmit + vite build → dist/
+npm ci --prefix frontend
+npm run dev --prefix frontend      # :5173，/api 代理到 127.0.0.1:8095
+npm run check --prefix frontend    # TypeScript 严格检查 + 零显式 any 守门
+npm run build --prefix frontend    # 生产构建 → frontend/dist
+npm run e2e --prefix frontend      # Playwright E2E（独立临时后端 + 模拟双模型）
 ```
 
-FastAPI 服务 `frontend/dist`：`server/main.py` 静态注册表默认指向
-`PENSIEVE_FRONTEND_DIST`（默认 `frontend/dist`）。产物走相对路径（vite base './'），
-根路径部署与 nginx `/pensieve/` 子路径（剥前缀转发）都成立；`/label`、`/generate`
-等 SPA 深链由 catch-all 回退到 `index.html`，未知 `/api/*` 不会被回退吞掉。
-兜底路由在插件挂载之后注册，不遮蔽任何插件路由。
+## 共享内核与退役说明
 
-## 测试
-
-```bash
-npm run check      # 类型 + 零 any
-npm run e2e        # Playwright：一次性后端(:8096, 临时库) + vite(:5175)
-```
-
-E2E 覆盖：登录门（错误/正确密码、刷新免登录、根路径重定向）、标注全流程
-（空状态两种 → 种子 → 答题确认（校验 gold/理由落库）→ 跳过/找回 → 编辑器
-预填修改保存 → 新建场景 → 待答清空空状态）、智能出题（提示词 → 模板出题 →
-预览卡片 → 覆盖缺口 chip 应用）。会话经 setup 项目建立一次（storageState），
-避免触发登录限流。
-
-## 内核保留说明
-
-`js/core.js`（schema v2 契约）与 `js/pensieve/`（信号内核）保留在仓库根目录：
-`js/core.js` 仍是导入/导出与训练链路的契约实现（Node 测试直接复用），
-`js/pensieve` 信号内核留作未来轻量场景的备选（`tests/test-framework.mjs` 守护）。
-旧页面层（views/shell/store/router/index.html/sw.js 等）已退役，
-归档于发版记录；退役 `sw.js` 作为接管开关保留在 `frontend/public/`——
-老客户端浏览器会在更新检查后自动注销旧 Service Worker 并清空历史缓存。
+- 根目录 `js/core.js`（schema v2 数据契约）与 `js/pensieve/`（零 DOM 轻量信号内核）继续由 `tests/test-core.mjs` 与 `tests/test-framework.mjs` 守护。
+- 旧版标注台前端页面层已全部退役，历史深链（`/diary`、`/label`、`/label-legacy`、`/generate`）自动平滑重定向至 `/write` 或 `/answer`；`frontend/public/sw.js` 保留用于为老浏览器客户端自动注销历史 Service Worker 并清理旧缓存。

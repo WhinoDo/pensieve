@@ -1,5 +1,5 @@
 import { apiURL } from '../../api/base';
-import { isObject } from '../../types/label';
+import { isObject } from '../../types/guards';
 
 export type InboxInput = {
   title: string; content: string; source_kind: 'file' | 'paste';

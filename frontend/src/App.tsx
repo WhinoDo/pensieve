@@ -2,19 +2,21 @@ import { errorMessage } from './ui/errors';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { motion, MotionConfig } from 'motion/react';
-import { login, me } from './api/client';
-import { LabelStoreProvider } from './hooks/useLabelStore';
+import { login, logout, me } from './api/client';
 import { AuroraBackdrop } from './features/writing/AuroraBackdrop';
-import { readLastEditedThinkingRoute } from './features/writing/storageKeys';
+import {
+  LAST_EDITED_THINKING_EVENT,
+  LAST_EDITED_THINKING_ROUTE_KEY,
+  readLastEditedThinkingRoute,
+} from './features/writing/storageKeys';
 import { WritePage } from './features/writing/WritePage';
+import { WebRecordSwitcher } from './features/writing/WebRecordSwitcher';
 import { isLocalDesktop } from './api/base';
 import { DesktopWorkspace } from './desktop/DesktopWorkspace';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
 const AnswerPage = lazy(() => import('./features/answering/AnswerPage').then(m => ({ default: m.AnswerPage })));
 const MorePage = lazy(() => import('./features/data/MorePage').then(m => ({ default: m.MorePage })));
 const InboxPage = lazy(() => import('./features/imports/InboxPage').then(m => ({ default: m.InboxPage })));
-const GeneratePage = lazy(() => import('./pages/GeneratePage').then(m => ({ default: m.GeneratePage })));
-const LabelPage = lazy(() => import('./pages/LabelPage').then(m => ({ default: m.LabelPage })));
 
 type Theme = 'light' | 'dark' | 'system';
 
@@ -164,7 +166,39 @@ export function App() {
   const writing = location.pathname === '/write' || location.pathname === '/';
   const inInbox = location.pathname === '/inbox';
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [lastThinkingRoute, setLastThinkingRoute] = useState<string | null>(() =>
+    readLastEditedThinkingRoute(),
+  );
+
+  useEffect(() => {
+    const syncRoute = () => setLastThinkingRoute(readLastEditedThinkingRoute());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === LAST_EDITED_THINKING_ROUTE_KEY) {
+        syncRoute();
+      }
+    };
+    window.addEventListener(LAST_EDITED_THINKING_EVENT, syncRoute);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(LAST_EDITED_THINKING_EVENT, syncRoute);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
   const { theme, cycle } = useTheme();
+  const handleLogout = useCallback(async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+    } catch {
+      // 网络异常时同样退回本地会话门，保证可立即重新认证。
+    } finally {
+      writeStorage(sessionStorage, 'pensieve-session-known', 'false');
+      setAuthed(false);
+      setLoggingOut(false);
+    }
+  }, [loggingOut]);
   const [focusMode, setFocusMode] = useState(false);
   const [editorExpanded, setEditorExpanded] = useState(true);
   const toggleEditor = useCallback(() => {
@@ -264,7 +298,7 @@ export function App() {
                     editorExpanded={editorExpanded}
                     onToggleEditor={toggleEditor}
                     onSetEditorExpanded={setEditorExpanded}
-                    onDiaryReady={isLocalDesktop ? diaryReady : undefined}
+                    onDiaryReady={diaryReady}
                   />
                 }
               />
@@ -272,9 +306,9 @@ export function App() {
               <Route path="/inbox" element={null} />
               <Route path="/diary" element={<Navigate to="/write" replace />} />
               <Route path="/label" element={<Navigate to="/answer" replace />} />
-              <Route path="/label-legacy" element={<LabelStoreProvider><LabelPage /></LabelStoreProvider>} />
-              <Route path="/generate" element={<LabelStoreProvider><GeneratePage /></LabelStoreProvider>} />
-              <Route path="/more" element={<MorePage diaryRevision={diaryRevision} onDiariesChanged={isLocalDesktop ? diaryReady : undefined} />} />
+              <Route path="/label-legacy" element={<Navigate to="/answer" replace />} />
+              <Route path="/generate" element={<Navigate to="/write" replace />} />
+              <Route path="/more" element={<MorePage diaryRevision={diaryRevision} onDiariesChanged={diaryReady} />} />
               <Route path="*" element={<Navigate to="/write" replace />} />
             </Routes>
           </Suspense>
@@ -314,7 +348,7 @@ export function App() {
           <nav className="top-tabs" aria-label="主导航">
             {WEB_NAV_ITEMS.map((item) => {
               const active = item.to === '/write' ? writing : location.pathname === item.to;
-              const targetTo = item.to === '/write' ? (readLastEditedThinkingRoute() ?? '/write') : item.to;
+              const targetTo = item.to === '/write' ? (lastThinkingRoute ?? '/write') : item.to;
               return (
                 <NavLink key={item.to} to={targetTo} className={active ? 'active' : undefined}>
                   {active ? (
@@ -331,7 +365,17 @@ export function App() {
             })}
           </nav>
           <div className="header-actions">
+            <WebRecordSwitcher diaryRevision={diaryRevision} />
             <ThemeButton theme={theme} onCycle={cycle} />
+            <button
+              type="button"
+              className="ps-btn ps-btn--ghost ps-btn--sm"
+              disabled={loggingOut}
+              title="退出当前会话并返回登录门"
+              onClick={() => void handleLogout()}
+            >
+              {loggingOut ? '退出中…' : '退出'}
+            </button>
           </div>
         </header>
         <main className="shell-main">

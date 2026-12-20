@@ -33,7 +33,7 @@ def test_thinking_boards_crud_checkpoints_and_cascade_delete(tmp_path: Path):
         assert b1.status_code == 201
         d1 = b1.json()
         assert d1["board_id"].startswith("board-")
-        assert d1["title"] == "未命名思维导图"
+        assert d1["title"] == "未命名思考画板"
         assert d1["body"] == ""
         assert d1["node_count"] == 0
 
@@ -93,15 +93,31 @@ def test_thinking_boards_crud_checkpoints_and_cascade_delete(tmp_path: Path):
         assert detail.status_code == 200
         assert detail.json()["node_count"] == 2
 
-        # 删除画布时级联清理检查点，但不影响其他画布与日记
+        # 删除画布时级联清理检查点与伴随路由样本，但不影响其他画布与日记
         diary = client.post("/api/diaries/ensure", json={"diary_date": "2026-12-18"}).json()
         assert diary["id"].startswith("diary-")
+        cap_board = client.post(
+            "/api/thinking/routing-cases/capture",
+            json={
+                "signal_kind": "ibis_option_weighing",
+                "diary_id": d1["board_id"],
+                "issue_node_id": "n1",
+                "selected_option_id": "opt_a",
+                "options": [
+                    {"option_id": "opt_a", "text": "方案 A"},
+                    {"option_id": "opt_b", "text": "方案 B"},
+                ],
+                "confidence_tier": "clear",
+            },
+        )
+        assert cap_board.status_code == 200
 
         deleted = client.delete(f"/api/thinking/boards/{d1['board_id']}")
         assert deleted.status_code == 200
         assert deleted.json() == {"board_id": d1["board_id"], "deleted": True}
         assert client.get(f"/api/thinking/boards/{d1['board_id']}").status_code == 404
         assert client.get("/api/thinking/checkpoints", params={"diary_id": d1["board_id"]}).json()["checkpoints"] == []
+        assert client.get("/api/thinking/routing-cases", params={"diary_id": d1["board_id"]}).json()["cases"] == []
         assert len(client.get("/api/thinking/boards").json()["boards"]) == 1
         assert len(client.get("/api/diaries").json()["diaries"]) == 1
 

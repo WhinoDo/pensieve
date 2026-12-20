@@ -6,5 +6,5 @@ export const E2E_PASSWORD = 'e2e-pass';
 /** setup 项目写出的会话文件；main 项目以 storageState 读入，两处必须同源。 */
 export const AUTH_STATE = 'e2e/.auth/user.json';
 
-/** 旧标注页路由（登录门所在页）。 */
-export const LEGACY_LABEL_ROUTE = '/label-legacy';
+/** 默认主工作台入口路由（思考图谱与写作页）。 */
+export const WRITE_ROUTE = '/write';

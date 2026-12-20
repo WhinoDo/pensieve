@@ -637,15 +637,15 @@ def validate_references(db):
     for row in conn.execute('SELECT * FROM thinking_boards'):
         board_id = row['board_id']
         if not isinstance(board_id, str) or not board_id.strip() or len(board_id) > 128 or '\0' in board_id:
-            raise SchemaError('备份思维导图画布缺少有效标识')
+            raise SchemaError('备份思考画板缺少有效标识')
         if not isinstance(row['title'], str) or len(row['title']) > 120 or '\0' in row['title']:
-            raise SchemaError('备份思维导图标题不合法')
+            raise SchemaError('备份思考画板标题不合法')
         if not isinstance(row['body'], str) or len(row['body']) > 50_000 or '\0' in row['body']:
-            raise SchemaError('备份思维导图正文不合法')
+            raise SchemaError('备份思考画板正文不合法')
         if row['mood'] is not None and (not isinstance(row['mood'], str) or len(row['mood']) > 40 or '\0' in row['mood']):
-            raise SchemaError('备份思维导图心情字段不合法')
+            raise SchemaError('备份思考画板心情字段不合法')
         if row['energy'] is not None and (not isinstance(row['energy'], str) or len(row['energy']) > 40 or '\0' in row['energy']):
-            raise SchemaError('备份思维导图精力字段不合法')
+            raise SchemaError('备份思考画板精力字段不合法')
         if row['archived_at'] is not None:
             validate_timestamp(row['archived_at'])
         validate_timestamp(row['created_at'])

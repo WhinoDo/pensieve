@@ -31,6 +31,8 @@ export function GatewayTuningCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [numSteps, setNumSteps] = useState(60);
+  const [anchorMixRatio, setAnchorMixRatio] = useState(3.0);
 
   const loadStatus = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -57,11 +59,13 @@ export function GatewayTuningCard({
     setError('');
     setNotice('');
     try {
+      const safeSteps = Math.max(10, Math.min(300, Math.round(numSteps) || 60));
+      const safeRatio = Math.max(0.5, Math.min(6.0, Number(anchorMixRatio) || 3.0));
       const res = await runGatewayTuning({
         backend: 'auto',
-        num_steps: 60,
-        anchor_mix_ratio: 3.0,
-        hot_reload: true,
+        num_steps: safeSteps,
+        anchor_mix_ratio: safeRatio,
+        hot_reload: Boolean(status?.decision_endpoint_configured),
       });
       setStatus(res.status);
       if (res.ok && res.run?.reloaded) {
@@ -123,6 +127,11 @@ export function GatewayTuningCard({
           ) : (
             <span className="ps-badge ps-badge--con">缺少通用锚定集</span>
           )}
+          {status ? (
+            <span className={`ps-badge${status.decision_endpoint_configured ? ' ps-badge--pro' : ''}`}>
+              {status.decision_endpoint_configured ? ':30001 热重载就绪' : '离线导出模式（未连接 :30001）'}
+            </span>
+          ) : null}
         </div>
         <div className="ps-focus-secondary-actions">
           <button
@@ -147,10 +156,50 @@ export function GatewayTuningCard({
             disabled={busy || !status?.can_train}
             onClick={() => void handleRun()}
           >
-            {busy ? '微调校验中…' : '一键微调并热重载 :30001'}
+            {busy
+              ? '微调校验中…'
+              : status?.decision_endpoint_configured === false
+                ? '一键微调并校验网关权重'
+                : '一键微调并热重载 :30001'}
           </button>
         </div>
       </div>
+
+      <details style={{ fontSize: '12px' }}>
+        <summary style={{ cursor: 'pointer', color: 'var(--ink-secondary)', userSelect: 'none' }}>
+          高级微调参数（步数 {numSteps} · 锚定混比 {anchorMixRatio.toFixed(1)}:1）
+        </summary>
+        <div className="ps-toolbar" style={{ marginTop: 8, justifyContent: 'flex-start', gap: 16 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>训练步数</span>
+            <input
+              type="number"
+              className="ps-input"
+              style={{ width: 76, padding: '3px 8px' }}
+              min={10}
+              max={300}
+              step={10}
+              value={numSteps}
+              disabled={busy}
+              onChange={(e) => setNumSteps(Number(e.target.value))}
+            />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>通用锚定混比</span>
+            <input
+              type="number"
+              className="ps-input"
+              style={{ width: 76, padding: '3px 8px' }}
+              min={0.5}
+              max={6.0}
+              step={0.5}
+              value={anchorMixRatio}
+              disabled={busy}
+              onChange={(e) => setAnchorMixRatio(Number(e.target.value))}
+            />
+          </label>
+        </div>
+      </details>
 
       {status ? (
         <div className="ps-stack" style={{ gap: '8px' }}>
@@ -170,11 +219,6 @@ export function GatewayTuningCard({
               至少需要来自 {status.min_groups_required} 篇不同日记的已确认且开启「训练授权」样本后方可启动防泄漏微调。
             </p>
           ) : null}
-          <DitherMetricChart
-            cases={cases}
-            recentRuns={status.recent_runs}
-            authorizedCount={authSummary?.total_cases ?? 0}
-          />
         </div>
       ) : null}
 
@@ -190,75 +234,91 @@ export function GatewayTuningCard({
         </p>
       ) : null}
 
-      {latest ? (
-        <div className="ps-stack" style={{ gap: '8px', borderTop: '1px solid var(--border)', paddingTop: '10px' }}>
-          <div className="ps-focus-tags">
-            <span className={latest.overall_passed ? 'ps-badge ps-badge--pro' : 'ps-badge ps-badge--con'}>
-              最近运行 {latest.run_id} · {latest.status}
-            </span>
-            <span className="ps-badge">
-              个人 Dev CE：{formatNumber(latest.personal_dev_ce_before)} → {formatNumber(latest.personal_dev_ce_after)}
-            </span>
-            <span className="ps-badge">
-              锚定漂移：{latest.anchor_dev_drift !== null && latest.anchor_dev_drift >= 0 ? '+' : ''}
-              {formatNumber(latest.anchor_dev_drift)}
-            </span>
-            <span className="ps-badge">
-              校准温度 T={formatNumber(latest.temperature_after, 2)}
-            </span>
-            {latest.probe_passed !== null ? (
-              <span className={latest.probe_passed ? 'ps-badge ps-badge--pro' : 'ps-badge ps-badge--con'}>
-                探针 {latest.probe_passed ? '通过' : '失败'}
-                {latest.probe_latency_ms !== null ? ` (${latest.probe_latency_ms.toFixed(1)} ms)` : ''}
-              </span>
+      {status ? (
+        <details style={{ fontSize: '12px' }} open={Boolean(latest && !latest.overall_passed)}>
+          <summary style={{ cursor: 'pointer', color: 'var(--ink-secondary)', userSelect: 'none' }}>
+            查看分布趋势与微调轮次明细
+            {latest ? `（最近 ${latest.run_id} · ${latest.status}）` : ''}
+          </summary>
+          <div className="ps-stack" style={{ gap: '10px', marginTop: 8 }}>
+            <DitherMetricChart
+              cases={cases}
+              recentRuns={status.recent_runs}
+              authorizedCount={authSummary?.total_cases ?? 0}
+            />
+
+            {latest ? (
+              <div className="ps-stack" style={{ gap: '8px', borderTop: '1px solid var(--ps-border)', paddingTop: '10px' }}>
+                <div className="ps-focus-tags">
+                  <span className={latest.overall_passed ? 'ps-badge ps-badge--pro' : 'ps-badge ps-badge--con'}>
+                    最近运行 {latest.run_id} · {latest.status}
+                  </span>
+                  <span className="ps-badge">
+                    个人 Dev CE：{formatNumber(latest.personal_dev_ce_before)} → {formatNumber(latest.personal_dev_ce_after)}
+                  </span>
+                  <span className="ps-badge">
+                    锚定漂移：{latest.anchor_dev_drift !== null && latest.anchor_dev_drift >= 0 ? '+' : ''}
+                    {formatNumber(latest.anchor_dev_drift)}
+                  </span>
+                  <span className="ps-badge">
+                    校准温度 T={formatNumber(latest.temperature_after, 2)}
+                  </span>
+                  {latest.probe_passed !== null ? (
+                    <span className={latest.probe_passed ? 'ps-badge ps-badge--pro' : 'ps-badge ps-badge--con'}>
+                      探针 {latest.probe_passed ? '通过' : '失败'}
+                      {latest.probe_latency_ms !== null ? ` (${latest.probe_latency_ms.toFixed(1)} ms)` : ''}
+                    </span>
+                  ) : null}
+                </div>
+
+                {latest.quality_reasons.length > 0 ? (
+                  <p className="muted" style={{ margin: 0, fontSize: '12px' }}>
+                    门禁说明：{latest.quality_reasons.join('；')}
+                  </p>
+                ) : null}
+
+                {latest.probe_reason && latest.probe_reason !== 'ok' ? (
+                  <p className="muted" style={{ margin: 0, fontSize: '12px' }}>
+                    探针/热重载诊断：{latest.probe_reason}
+                  </p>
+                ) : null}
+
+                {latest.before_after_replay.length > 0 ? (
+                  <div className="ps-stack" style={{ gap: '6px' }}>
+                    <span className="ps-progress-label">微调前 vs 微调后 :30001 路由决策实测对比</span>
+                    {latest.before_after_replay.map((diff) => (
+                      <div
+                        key={diff.item_id}
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                          alignItems: 'center',
+                          fontSize: '12px',
+                          padding: '6px 8px',
+                          borderRadius: '8px',
+                          background: 'var(--ps-surface)',
+                        }}
+                      >
+                        <code>{diff.question_id ?? diff.item_id}</code>
+                        <span>
+                          原判 <strong>{diff.before_predicted ?? '—'}</strong>
+                          {diff.before_prob !== null ? ` (${Math.round(diff.before_prob * 100)}%)` : ''} → 现判{' '}
+                          <strong>{diff.after_predicted ?? '—'}</strong>
+                          {diff.after_prob !== null ? ` (${Math.round(diff.after_prob * 100)}%)` : ''}
+                        </span>
+                        <span className={diff.aligned_after ? 'ps-badge ps-badge--pro' : 'ps-badge'}>
+                          目标 {diff.gold_answer ?? '—'}
+                          {diff.flipped ? ' · 已翻转' : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             ) : null}
           </div>
-
-          {latest.quality_reasons.length > 0 ? (
-            <p className="muted" style={{ margin: 0, fontSize: '12px' }}>
-              门禁说明：{latest.quality_reasons.join('；')}
-            </p>
-          ) : null}
-
-          {latest.probe_reason && latest.probe_reason !== 'ok' ? (
-            <p className="muted" style={{ margin: 0, fontSize: '12px' }}>
-              探针/热重载诊断：{latest.probe_reason}
-            </p>
-          ) : null}
-
-          {latest.before_after_replay.length > 0 ? (
-            <div className="ps-stack" style={{ gap: '6px' }}>
-              <span className="ps-progress-label">微调前 vs 微调后 :30001 路由决策实测对比</span>
-              {latest.before_after_replay.map((diff) => (
-                <div
-                  key={diff.item_id}
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '8px',
-                    alignItems: 'center',
-                    fontSize: '12px',
-                    padding: '6px 8px',
-                    borderRadius: '8px',
-                    background: 'var(--surface)',
-                  }}
-                >
-                  <code>{diff.question_id ?? diff.item_id}</code>
-                  <span>
-                    原判 <strong>{diff.before_predicted ?? '—'}</strong>
-                    {diff.before_prob !== null ? ` (${Math.round(diff.before_prob * 100)}%)` : ''} → 现判{' '}
-                    <strong>{diff.after_predicted ?? '—'}</strong>
-                    {diff.after_prob !== null ? ` (${Math.round(diff.after_prob * 100)}%)` : ''}
-                  </span>
-                  <span className={diff.aligned_after ? 'ps-badge ps-badge--pro' : 'ps-badge'}>
-                    目标 {diff.gold_answer ?? '—'}
-                    {diff.flipped ? ' · 已翻转' : ''}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
+        </details>
       ) : null}
     </div>
   );

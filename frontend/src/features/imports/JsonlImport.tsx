@@ -119,6 +119,7 @@ export function JsonlImport({ onImported }: { onImported?: () => void } = {}) {
     }
   }
 
+  const [textareaFocused, setTextareaFocused] = useState(false);
   const conflicting = new Set(preview?.items.filter((item) => item.status === 'conflict').map((item) => item.id));
 
   return (
@@ -162,9 +163,11 @@ export function JsonlImport({ onImported }: { onImported?: () => void } = {}) {
           className="ps-textarea"
           value={content}
           disabled={Boolean(busy)}
-          rows={5}
+          rows={content || textareaFocused ? 5 : 2}
           spellCheck={false}
           placeholder="每行一条 personal-dataset/1 数据，也可以在此粘贴。"
+          onFocus={() => setTextareaFocused(true)}
+          onBlur={() => setTextareaFocused(false)}
           onChange={(event) => changeContent(event.target.value)}
         />
       </label>

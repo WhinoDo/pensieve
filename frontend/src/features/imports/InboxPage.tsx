@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { isLocalDesktop } from '../../api/base';
 import { useTouchInput } from '../../hooks/useTouchInput';
@@ -26,6 +27,7 @@ import {
   type FileWarnings,
 } from './files';
 import { formatTime, messageOf, usePendingGuard } from './shared';
+import { buildAttachDocThinkingRoute } from '../writing/storageKeys';
 import './inbox.css';
 
 const STATUS_LABELS = { new: '新增', duplicate: '重复', invalid: '无效' } as const;
@@ -43,10 +45,32 @@ const KB_RAIL_COLORS: Record<KbMode, string> = {
   off: 'var(--ps-border-strong)',
 };
 
+const KB_MODE_SHORT_META: Record<KbMode, { short: string; tone: string; next: KbMode; tip: string }> = {
+  context: {
+    short: '注入',
+    tone: 'ps-badge--issue',
+    next: 'sidecar',
+    tip: '当前：作为知识库背景注入（点击切换为「仅旁路」）',
+  },
+  sidecar: {
+    short: '仅旁路',
+    tone: 'ps-badge--option',
+    next: 'off',
+    tip: '当前：仅作为旁路参考召回（点击切换为「停用」）',
+  },
+  off: {
+    short: '已停用',
+    tone: '',
+    next: 'context',
+    tip: '当前：不参与思考检索（点击切换为「知识库注入」）',
+  },
+};
+
 type KbFilter = 'all' | KbMode;
-type Original = { title: string; content: string; source: string; modified: string | null };
+type Original = { id?: string; title: string; content: string; source: string; modified: string | null };
 
 export function InboxPage() {
+  const navigate = useNavigate();
   const reduced = useReducedMotion();
   const [documents, setDocuments] = useState<InboxInput[]>([]);
   const [pasteTitle, setPasteTitle] = useState('');
@@ -269,6 +293,7 @@ export function InboxPage() {
   async function showOriginal(item: InboxItem) {
     const generation = ++detailGeneration.current;
     setOriginal({
+      id: item.id,
       title: item.title,
       content: '',
       source: item.source_path || '粘贴文本',
@@ -280,6 +305,7 @@ export function InboxPage() {
       const detail = await loadDocument(item.id);
       if (generation === detailGeneration.current) {
         setOriginal({
+          id: item.id,
           title: detail.title,
           content: detail.content,
           source: detail.source_path || '粘贴文本',
@@ -494,15 +520,26 @@ export function InboxPage() {
                         <span className="inbox-doc-modified">
                           修改：{formatTime(item.source_modified_at)}
                         </span>
-                        <SegmentedPill
-                          size="sm"
-                          layoutId={`inbox-doc-kb-${item.id}`}
-                          ariaLabel={`${item.title} 的知识库参与方式`}
-                          value={kbInfo.mode}
-                          disabled={updatingKbId === item.id}
-                          options={KB_MODES}
-                          onChange={(nextMode) => void changeDocKbMode(item.id, nextMode)}
-                        />
+                        <div className="ps-focus-secondary-actions">
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn--ghost ps-btn--sm inbox-doc-think-btn"
+                            title={`将「${item.title}」挂载至最近活跃的思考画板或今日图谱开启拆解`}
+                            onClick={() => navigate(buildAttachDocThinkingRoute(item.id).route)}
+                          >
+                            ↗ 开启思考
+                          </button>
+                          <button
+                            type="button"
+                            className={`ps-badge inbox-kb-cycle-pill ${KB_MODE_SHORT_META[kbInfo.mode].tone}`}
+                            disabled={updatingKbId === item.id}
+                            aria-label={`${item.title} 的知识库参与方式：${KB_MODE_SHORT_META[kbInfo.mode].short}（点击切换）`}
+                            title={KB_MODE_SHORT_META[kbInfo.mode].tip}
+                            onClick={() => void changeDocKbMode(item.id, KB_MODE_SHORT_META[kbInfo.mode].next)}
+                          >
+                            {KB_MODE_SHORT_META[kbInfo.mode].short}
+                          </button>
+                        </div>
                       </div>
                     </article>
                   </li>
@@ -607,6 +644,11 @@ export function InboxPage() {
               </div>
               <p className="inbox-drop-hint">
                 {touch ? '点击上方按钮导入文档或粘贴文本。' : '拖入文件到此处，或使用上方按钮导入。'}
+              </p>
+              <p className="inbox-drop-privacy">
+                {isLocalDesktop
+                  ? 'CSV、TSV、XLSX、DOCX、PDF 在本机提取文本，无需上传服务器。Markdown 和 TXT 直接读取。'
+                  : 'CSV、TSV、XLSX、DOCX、PDF 会上传到已连接的服务器提取文本。Markdown 和 TXT 直接读取。'}
               </p>
               <div className="inbox-format-chips" aria-hidden="true">
                 {FORMAT_CHIPS.map((fmt) => (
@@ -951,6 +993,30 @@ export function InboxPage() {
         width={560}
         onClose={closeOriginal}
       >
+        {original?.id ? (
+          <div className="ps-toolbar" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+            <SegmentedPill
+              size="sm"
+              layoutId="inbox-drawer-kb-mode"
+              ariaLabel="当前资料的知识库参与方式"
+              value={kbModes[original.id]?.mode ?? 'context'}
+              disabled={updatingKbId === original.id}
+              options={KB_MODES}
+              onChange={(nextMode) => void changeDocKbMode(original.id!, nextMode)}
+            />
+            <button
+              type="button"
+              className="ps-btn ps-btn--soft ps-btn--sm"
+              onClick={() => {
+                const targetId = original.id!;
+                closeOriginal();
+                navigate(buildAttachDocThinkingRoute(targetId).route);
+              }}
+            >
+              ↗ 以此资料开启思考
+            </button>
+          </div>
+        ) : null}
         {detailBusy ? (
           <p className="muted" role="status">
             正在读取原文…

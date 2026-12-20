@@ -404,7 +404,7 @@ export function PersonalProfileDrawer({
                     <span>
                       <strong>自动融合已确认的个人事实与偏好</strong>
                       <small>
-                        当前可融合 {profileMeta?.confirmed_memories.length ?? 0} 条通过答题确认的长期记忆
+                        当前可融合 {profileMeta?.confirmed_memories.length ?? 0} 条经核对确认的长期记忆
                       </small>
                     </span>
                   </label>

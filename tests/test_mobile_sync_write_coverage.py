@@ -2754,6 +2754,7 @@ READ_ONLY_ROUTE_CASES = {
     ("GET", "/api/inbox/{document_id}"): "只读收件箱单篇文档（本地导入状态）",
     ("GET", "/api/diaries/{diary_id}/insights"): "只读日记洞察",
     ("GET", "/api/diaries/{diary_id}/revisions"): "只读不可变修订列表",
+    ("GET", "/api/diaries/{diary_id}/revisions/{revision_id}"): "只读单条不可变修订原文详情",
     ("GET", "/api/events"): "只读审核事件",
     ("GET", "/api/export"): "只读旧标注导出",
     ("GET", "/api/health"): "只读存活探针",

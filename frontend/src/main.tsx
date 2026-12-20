@@ -4,7 +4,6 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import { appBase } from './api/base';
 import { App } from './App';
-import { ToastProvider } from './ui/toast';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -17,9 +16,7 @@ if (!rootElement) {
   createRoot(rootElement).render(
     <StrictMode>
       <BrowserRouter basename={appBase || undefined}>
-        <ToastProvider>
-          <App />
-        </ToastProvider>
+        <App />
       </BrowserRouter>
     </StrictMode>,
   );

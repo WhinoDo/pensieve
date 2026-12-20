@@ -1864,12 +1864,12 @@ class ThinkingBoardError(ValueError):
 
 
 class ThinkingBoardNotFound(LookupError):
-    """目标思维导图画布不存在。"""
+    """目标思考画板不存在。"""
 
 
 BOARD_TITLE_MAX = 120
 BOARD_BODY_MAX = 50_000
-DEFAULT_BOARD_TITLE = "未命名思维导图"
+DEFAULT_BOARD_TITLE = "未命名思考画板"
 
 
 def _normalize_board_title(raw: str | None) -> str:
@@ -1877,14 +1877,14 @@ def _normalize_board_title(raw: str | None) -> str:
     if not clean:
         return DEFAULT_BOARD_TITLE
     if len(clean) > BOARD_TITLE_MAX:
-        raise ThinkingBoardError(f"思维导图标题不能超过 {BOARD_TITLE_MAX} 字")
+        raise ThinkingBoardError(f"思考画板标题不能超过 {BOARD_TITLE_MAX} 字")
     return clean
 
 
 def _normalize_board_body(raw: str | None) -> str:
     body = (raw or "").replace("\0", "")
     if len(body) > BOARD_BODY_MAX:
-        raise ThinkingBoardError(f"思维导图正文不能超过 {BOARD_BODY_MAX} 字")
+        raise ThinkingBoardError(f"思考画板正文不能超过 {BOARD_BODY_MAX} 字")
     return body
 
 
@@ -1991,7 +1991,7 @@ def create_thinking_board(
 def get_thinking_board(db: Any, board_id: str) -> dict[str, Any]:
     clean_id = (board_id or "").strip()
     if not clean_id:
-        raise ThinkingBoardNotFound("思维导图不存在")
+        raise ThinkingBoardNotFound("思考画板不存在")
     with db._lock:
         row = db._conn.execute(
             """
@@ -2003,7 +2003,7 @@ def get_thinking_board(db: Any, board_id: str) -> dict[str, Any]:
             (clean_id,),
         ).fetchone()
         if row is None:
-            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
+            raise ThinkingBoardNotFound(f"思考画板 {clean_id} 不存在")
         node_count = _count_board_active_nodes(db._conn, clean_id)
     return _row_to_board_detail(row, node_count=node_count)
 
@@ -2023,7 +2023,7 @@ def update_thinking_board(
 ) -> dict[str, Any]:
     clean_id = (board_id or "").strip()
     if not clean_id:
-        raise ThinkingBoardNotFound("思维导图不存在")
+        raise ThinkingBoardNotFound("思考画板不存在")
     with db.transaction():
         row = db._conn.execute(
             """
@@ -2035,7 +2035,7 @@ def update_thinking_board(
             (clean_id,),
         ).fetchone()
         if row is None:
-            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
+            raise ThinkingBoardNotFound(f"思考画板 {clean_id} 不存在")
         next_title = _normalize_board_title(title) if title is not None else (row["title"] or DEFAULT_BOARD_TITLE)
         next_body = _normalize_board_body(body) if body is not None else (row["body"] or "")
         next_mood = _normalize_optional_tag(mood, "心情") if update_mood else row["mood"]
@@ -2063,21 +2063,22 @@ def update_thinking_board(
 def delete_thinking_board(db: Any, board_id: str) -> bool:
     clean_id = (board_id or "").strip()
     if not clean_id:
-        raise ThinkingBoardNotFound("思维导图不存在")
+        raise ThinkingBoardNotFound("思考画板不存在")
     with db.transaction():
         exists = db._conn.execute(
             "SELECT 1 FROM thinking_boards WHERE board_id = ? LIMIT 1",
             (clean_id,),
         ).fetchone()
         if exists is None:
-            raise ThinkingBoardNotFound(f"思维导图 {clean_id} 不存在")
-        # 先断开 parent_ckpt_id 自引用再删除检查点，避免外键顺序冲突
+            raise ThinkingBoardNotFound(f"思考画板 {clean_id} 不存在")
+        # 先断开 parent_ckpt_id 自引用再删除检查点、文献挂载与伴随路由样本，避免遗留孤儿数据
         db._conn.execute(
             "UPDATE thought_checkpoints SET parent_ckpt_id = NULL WHERE diary_id = ?",
             (clean_id,),
         )
         db._conn.execute("DELETE FROM thought_checkpoints WHERE diary_id = ?", (clean_id,))
         db._conn.execute("DELETE FROM thinking_node_references WHERE diary_id = ?", (clean_id,))
+        db._conn.execute("DELETE FROM thinking_routing_cases WHERE diary_id = ?", (clean_id,))
         db._conn.execute("DELETE FROM thinking_boards WHERE board_id = ?", (clean_id,))
     return True
 

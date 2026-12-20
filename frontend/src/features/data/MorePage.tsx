@@ -2,13 +2,19 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
-import { archiveDiary, withdrawDiary } from '../../api/client';
-import { isObject } from '../../types/label';
+import { archiveDiary, fetchServiceMeta, withdrawDiary, type ServiceMetaInfo } from '../../api/client';
+import { isObject } from '../../types/guards';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
 import { RoutingDatasetPanel } from '../dataset/RoutingDatasetPanel';
 import { JsonlImport } from '../imports/JsonlImport';
-import { purgeDiaryClientCache } from '../writing/storageKeys';
+import {
+  deleteThinkingBoard,
+  fetchThinkingBoards,
+  updateThinkingBoard,
+  type ThinkingBoardSummary,
+} from '../thinking/api';
+import { clearLastEditedThinkingRouteIfMatches, purgeBoardClientCache, purgeDiaryClientCache } from '../writing/storageKeys';
 
 type Diary = {
   id: string;
@@ -26,27 +32,53 @@ type ExportResult = {
   files: Record<string, number>;
 };
 
+export type ExportHistoryItem = {
+  id: string;
+  format: string;
+  status: string;
+  created_at: string;
+  manifest: {
+    recipe_version?: string;
+    output_rows?: number;
+    item_count?: number;
+    file_hashes?: Record<string, string>;
+    members?: string[];
+  };
+};
+
+function isJudgmentExportHistoryItem(item: ExportHistoryItem): boolean {
+  return (
+    item.manifest?.recipe_version === 'judgment-export/1' ||
+    item.id.startsWith('judgment-export-')
+  );
+}
+
 type DataTab = 'transfer' | 'backup' | 'diaries';
 type DiaryArchiveFilter = 'active' | 'archived' | 'all';
+
+const ALLOWED_EXPORT_FORMATS = new Set<string>(['personal-jsonl', 'fact-qa-jsonl', 'decision-v2']);
 
 const EXPORT_RECIPES = [
   {
     format: 'personal-jsonl',
     title: '个人数据集',
-    badge: 'personal-dataset/1',
-    desc: '包含全部已确认且来源有效的事实、偏好、事件与状态条目。',
+    badge: '推荐 · personal-dataset/1',
+    desc: '包含全部已确认且来源有效的事实、偏好、事件与状态条目（含 train / val / test 分区）。',
+    primary: true,
   },
   {
     format: 'fact-qa-jsonl',
     title: '事实问答',
     badge: 'QA JSONL',
     desc: '仅提取可构成自洽问答对的事实与偏好，适合问答评测与检索。',
+    primary: false,
   },
   {
     format: 'decision-v2',
     title: '决策兼容格式',
-    badge: 'decision-v2',
-    desc: '输出决策与偏好兼容结构，适配历史训练脚本。',
+    badge: '研究兼容 · decision-v2',
+    desc: '输出旧版决策与偏好兼容结构（decision_v2.jsonl），仅用于兼容历史训练脚本。',
+    primary: false,
   },
 ] as const;
 
@@ -106,6 +138,11 @@ export function MorePage({
   const reduced = useReducedMotion();
   const [activeTab, setActiveTab] = useState<DataTab>('transfer');
   const [diaries, setDiaries] = useState<Diary[]>([]);
+  const [boards, setBoards] = useState<ThinkingBoardSummary[]>([]);
+  const [pastExports, setPastExports] = useState<ExportHistoryItem[]>([]);
+  const [pastJudgmentExports, setPastJudgmentExports] = useState<ExportHistoryItem[]>([]);
+  const [serviceMeta, setServiceMeta] = useState<ServiceMetaInfo | null>(null);
+  const [deletingBoard, setDeletingBoard] = useState<ThinkingBoardSummary | null>(null);
   const [diaryQuery, setDiaryQuery] = useState('');
   const [diaryArchiveFilter, setDiaryArchiveFilter] = useState<DiaryArchiveFilter>('active');
   const [itemCount, setItemCount] = useState(0);
@@ -119,13 +156,27 @@ export function MorePage({
   const [deleting, setDeleting] = useState<Diary | null>(null);
 
   const refresh = useCallback(async () => {
-    const [d, i] = await Promise.all([
+    const [d, i, ex, b, meta] = await Promise.all([
       request<{ diaries: Diary[] }>('/api/diaries'),
       request<{ items: unknown[]; dataset_version: number }>('/api/items?status='),
+      request<{ exports: ExportHistoryItem[] }>('/api/datasets/exports').catch(() => ({ exports: [] })),
+      fetchThinkingBoards().catch(() => [] as ThinkingBoardSummary[]),
+      fetchServiceMeta().catch(() => null),
     ]);
     setDiaries([...d.diaries].sort((a, b) => b.diary_date.localeCompare(a.diary_date)));
     setItemCount(Array.isArray(i.items) ? i.items.length : 0);
     setDatasetVersion(i.dataset_version);
+    const succeededExports = Array.isArray(ex.exports)
+      ? ex.exports.filter((item) => item.status === 'succeeded')
+      : [];
+    setPastExports(
+      succeededExports.filter(
+        (item) => !isJudgmentExportHistoryItem(item) && ALLOWED_EXPORT_FORMATS.has(item.format),
+      ),
+    );
+    setPastJudgmentExports(succeededExports.filter(isJudgmentExportHistoryItem));
+    setBoards(b);
+    if (meta) setServiceMeta(meta);
   }, []);
 
   useEffect(() => {
@@ -169,20 +220,35 @@ export function MorePage({
     );
   }, [diaries, diaryArchiveFilter, diaryQuery]);
 
+  const visibleBoards = useMemo(() => {
+    const scoped = boards.filter((b) => {
+      if (diaryArchiveFilter === 'active') return !b.archived_at;
+      if (diaryArchiveFilter === 'archived') return Boolean(b.archived_at);
+      return true;
+    });
+    const q = diaryQuery.trim().toLocaleLowerCase();
+    if (!q) return scoped;
+    return scoped.filter((b) =>
+      `${b.title} ${b.preview ?? ''}`.toLocaleLowerCase().includes(q),
+    );
+  }, [boards, diaryArchiveFilter, diaryQuery]);
+
   const tabOptions: readonly SegmentedOption<DataTab>[] = [
     { value: 'transfer', label: '导出与导入' },
     { value: 'backup', label: '备份与恢复' },
-    { value: 'diaries', label: '日记归档', count: diaries.length },
+    { value: 'diaries', label: '日记归档', count: diaries.length + boards.length },
   ];
 
   const subtitle = (() => {
     if (activeTab === 'transfer') {
-      return `当前数据集版本 v${datasetVersion}（共 ${itemCount} 条条目）；快照导出与结构化导入集中在此。`;
+      return `当前数据集版本 v${datasetVersion}（共 ${itemCount} 条条目）；导出文件与结构化导入集中在此。`;
     }
     if (activeTab === 'backup') {
       return '完整冷备涵盖日记、资料库与核对数据；恢复仅允许写入空数据库。';
     }
-    return `已保存 ${diaries.length} 篇历史日记，支持快速定位或永久清除单篇记录。`;
+    return boards.length > 0
+      ? `已保存 ${diaries.length} 篇历史日记 · ${boards.length} 张思考画板，支持归档收纳或永久清除。`
+      : `已保存 ${diaries.length} 篇历史日记，支持快速定位或永久清除单篇记录。`;
   })();
 
   return (
@@ -250,7 +316,7 @@ export function MorePage({
             <section className="ps-card ps-stack" aria-labelledby="export-snapshots-heading">
               <div className="ps-section-head" style={{ marginBottom: 0 }}>
                 <div className="ps-focus-tags">
-                  <h2 id="export-snapshots-heading">制作与下载快照</h2>
+                  <h2 id="export-snapshots-heading">生成与下载导出文件</h2>
                   <span className="ps-badge">v{datasetVersion}</span>
                 </div>
                 <Link to="/answer" className="ps-btn ps-btn--ghost ps-btn--sm">
@@ -258,22 +324,34 @@ export function MorePage({
                 </Link>
               </div>
               <p className="ps-section-desc" style={{ marginBottom: 0 }}>
-                只导出已确认且来源有效的内容。每次生成会锁定当前数据快照，避免下载中途漂移。
+                只导出已确认且来源有效的内容。每次生成会锁定当前数据版本，避免下载中途漂移。
               </p>
 
               <div className="ps-data-grid">
                 {EXPORT_RECIPES.map((recipe) => (
-                  <div key={recipe.format} className="ps-card-muted ps-export-card">
+                  <div
+                    key={recipe.format}
+                    className="ps-card-muted ps-export-card"
+                    style={
+                      recipe.primary
+                        ? { borderColor: 'color-mix(in srgb, var(--accent, #5d50a5) 38%, var(--ps-border))' }
+                        : recipe.format === 'decision-v2'
+                          ? { opacity: 0.9 }
+                          : undefined
+                    }
+                  >
                     <div>
                       <div className="ps-toolbar" style={{ marginBottom: 4 }}>
                         <h3>{recipe.title}</h3>
-                        <span className="ps-badge">{recipe.badge}</span>
+                        <span className={`ps-badge${recipe.primary ? ' ps-badge--issue' : ''}`}>
+                          {recipe.badge}
+                        </span>
                       </div>
                       <p>{recipe.desc}</p>
                     </div>
                     <button
                       type="button"
-                      className="ps-btn ps-btn--sm"
+                      className={`ps-btn ps-btn--sm${recipe.primary ? ' ps-btn--primary' : recipe.format === 'decision-v2' ? ' ps-btn--ghost' : ''}`}
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
@@ -282,6 +360,7 @@ export function MorePage({
                             expected_version: datasetVersion,
                           });
                           setExported(data);
+                          void refresh();
                           setFeedback({
                             text: `生成 ${data.manifest.output_rows} 条数据；${data.manifest.recipe_skipped} 条未满足该格式的要求。`,
                             tone: 'success',
@@ -306,7 +385,7 @@ export function MorePage({
                     exit={reduced ? { opacity: 0 } : { opacity: 0 }}
                     transition={{ duration: 0.15 }}
                   >
-                    <span>快照已就绪（{exported.manifest.output_rows} 条）：</span>
+                    <span>导出文件已就绪（{exported.manifest.output_rows} 条）：</span>
                     <div className="ps-focus-secondary-actions">
                       {Object.keys(exported.files).map((file) => (
                         <a
@@ -329,9 +408,65 @@ export function MorePage({
                   </motion.div>
                 ) : null}
               </AnimatePresence>
+
+              {pastExports.length > 0 ? (
+                <details className="ps-card-muted">
+                  <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 550 }}>
+                    历史有效导出记录（{pastExports.length}）
+                  </summary>
+                  <ul className="ps-diary-table" style={{ marginTop: 10 }}>
+                    {pastExports.slice(0, 12).map((ex) => {
+                      const hashedFiles = Object.keys(ex.manifest.file_hashes ?? {});
+                      const downloadFiles =
+                        hashedFiles.length > 0
+                          ? hashedFiles
+                          : ex.format === 'decision-v2'
+                            ? ['decision_v2.jsonl']
+                            : ['train.jsonl'];
+                      return (
+                        <li key={ex.id} className="ps-diary-row">
+                          <div className="ps-diary-row-main">
+                            <strong>{ex.format}</strong>
+                            <span className="ps-diary-preview">
+                              {ex.created_at.replace('T', ' ').slice(0, 16)} ·{' '}
+                              {typeof ex.manifest.output_rows === 'number'
+                                ? `${ex.manifest.output_rows} 条`
+                                : ex.id}
+                            </span>
+                          </div>
+                          <div className="ps-focus-secondary-actions">
+                            {downloadFiles.map((fileName) => (
+                              <a
+                                key={fileName}
+                                className="ps-btn ps-btn--sm"
+                                download
+                                href={apiURL(
+                                  `/api/datasets/exports/${encodeURIComponent(ex.id)}?file=${encodeURIComponent(fileName)}`,
+                                )}
+                              >
+                                {fileName}
+                              </a>
+                            ))}
+                            <a
+                              className="ps-btn ps-btn--ghost ps-btn--sm"
+                              download
+                              href={apiURL(`/api/datasets/exports/${encodeURIComponent(ex.id)}`)}
+                            >
+                              清单
+                            </a>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </details>
+              ) : null}
             </section>
 
-            <JudgmentDataset />
+            <JudgmentDataset
+              pastExports={pastJudgmentExports}
+              onExportCreated={() => void refresh()}
+            />
 
             <RoutingDatasetPanel />
 
@@ -457,30 +592,36 @@ export function MorePage({
             </div>
 
             {visibleDiaries.length === 0 ? (
-              <div className="ps-empty">
-                <span className="ps-empty-orb" aria-hidden="true" />
-                <h3>
-                  {diaries.length === 0
-                    ? '还没有历史日记'
-                    : diaryArchiveFilter === 'archived' && !diaryQuery.trim()
-                      ? '暂无已归档日记'
-                      : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
-                        ? '活跃日记均已收纳至「已归档」'
-                        : '没有匹配的日记'}
-                </h3>
-                <p>
-                  {diaries.length === 0
-                    ? '写下第一篇日记后，会在这里按日期归档展示。'
-                    : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
-                      ? '可切换上方「已归档」查看与恢复，或前往思考图谱记录新篇。'
-                      : '尝试切换归档筛选或清空搜索关键词。'}
+              diaries.length === 0 && boards.length > 0 ? (
+                <p className="muted" style={{ margin: 0, fontSize: '12.5px' }}>
+                  暂无按日期记录的日记。
                 </p>
-                {diaries.length === 0 ? (
-                  <Link to="/write" className="ps-btn ps-btn--primary">
-                    前往思考图谱
-                  </Link>
-                ) : null}
-              </div>
+              ) : (
+                <div className="ps-empty">
+                  <span className="ps-empty-orb" aria-hidden="true" />
+                  <h3>
+                    {diaries.length === 0
+                      ? '还没有历史日记'
+                      : diaryArchiveFilter === 'archived' && !diaryQuery.trim()
+                        ? '暂无已归档日记'
+                        : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
+                          ? '活跃日记均已收纳至「已归档」'
+                          : '没有匹配的日记'}
+                  </h3>
+                  <p>
+                    {diaries.length === 0
+                      ? '写下第一篇日记后，会在这里按日期归档展示。'
+                      : diaryArchiveFilter === 'active' && !diaryQuery.trim() && archivedDiaryCount > 0
+                        ? '可切换上方「已归档」查看与恢复，或前往思考图谱记录新篇。'
+                        : '尝试切换归档筛选或清空搜索关键词。'}
+                  </p>
+                  {diaries.length === 0 ? (
+                    <Link to="/write" className="ps-btn ps-btn--primary">
+                      前往思考图谱
+                    </Link>
+                  ) : null}
+                </div>
+              )
             ) : (
               <ul className="ps-diary-table">
                 {visibleDiaries.map((d) => (
@@ -507,6 +648,9 @@ export function MorePage({
                           const nextArchived = !d.archived_at;
                           void run(async () => {
                             await archiveDiary(d.id, nextArchived);
+                            if (nextArchived) {
+                              clearLastEditedThinkingRouteIfMatches(`/write?date=${d.diary_date}`);
+                            }
                             onDiariesChanged?.();
                             await refresh();
                             setFeedback({
@@ -531,9 +675,130 @@ export function MorePage({
                 ))}
               </ul>
             )}
+
+            {boards.length > 0 ? (
+              <section className="ps-card ps-stack" aria-label="思考画板归档">
+                <div className="ps-section-head" style={{ marginBottom: 0 }}>
+                  <div className="ps-focus-tags">
+                    <h2 style={{ margin: 0, fontSize: '15px' }}>思考画板归档</h2>
+                    <span className="ps-badge">{visibleBoards.length} / {boards.length} 张</span>
+                  </div>
+                </div>
+                {visibleBoards.length === 0 ? (
+                  <p className="muted" style={{ margin: 0, fontSize: '12.5px' }}>
+                    当前筛选条件下暂无匹配的思考画板。
+                  </p>
+                ) : (
+                  <ul className="ps-diary-table">
+                    {visibleBoards.map((b) => (
+                      <li key={b.board_id} className="ps-diary-row">
+                        <div className="ps-diary-row-main">
+                          <Link
+                            to={`/write?board=${encodeURIComponent(b.board_id)}`}
+                            className="ps-diary-date-link"
+                          >
+                            {b.title}
+                          </Link>
+                          {b.preview ? <span className="ps-diary-preview">{b.preview}</span> : null}
+                        </div>
+                        <div className="ps-focus-secondary-actions" style={{ flexShrink: 0 }}>
+                          {b.archived_at ? <span className="ps-badge">已归档</span> : null}
+                          <span className="ps-badge">{b.node_count} 节点</span>
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn--ghost ps-btn--sm"
+                            disabled={busy}
+                            onClick={() => {
+                              const nextArchived = !b.archived_at;
+                              void run(async () => {
+                                await updateThinkingBoard(b.board_id, { archived: nextArchived });
+                                if (nextArchived) {
+                                  clearLastEditedThinkingRouteIfMatches(`/write?board=${b.board_id}`);
+                                }
+                                onDiariesChanged?.();
+                                await refresh();
+                                setFeedback({
+                                  text: nextArchived
+                                    ? `已归档思考画板「${b.title}」`
+                                    : `已恢复思考画板「${b.title}」`,
+                                  tone: 'success',
+                                });
+                              });
+                            }}
+                          >
+                            {b.archived_at ? '取消归档' : '归档'}
+                          </button>
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn--ghost ps-btn--sm"
+                            disabled={busy}
+                            onClick={() => setDeletingBoard(b)}
+                          >
+                            删除画板
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            ) : null}
           </motion.section>
         )}
       </AnimatePresence>
+
+      {serviceMeta ? (
+        <footer className="ps-service-meta-footer" aria-label="本机服务运行信息">
+          <span>
+            Pensieve v{serviceMeta.version} · 已启用 {serviceMeta.plugins.length} 个服务插件 · 本次连续运行{' '}
+            {serviceMeta.uptime_seconds < 60
+              ? `${Math.max(1, Math.round(serviceMeta.uptime_seconds))} 秒`
+              : `${Math.round(serviceMeta.uptime_seconds / 60)} 分钟`}
+          </span>
+        </footer>
+      ) : null}
+
+      <ConfirmDialog
+        open={deletingBoard !== null}
+        title={deletingBoard ? `删除思考画板「${deletingBoard.title}」？` : ''}
+        onClose={() => {
+          if (!busy) setDeletingBoard(null);
+        }}
+      >
+        <p>
+          将删除该思考画板的正文、检查点与伴随路由校准样本。若只需收纳不常用画板，可取消后点击「归档」。
+        </p>
+        <div className="ps-modal-actions">
+          <button
+            type="button"
+            className="ps-btn ps-btn--sm"
+            autoFocus
+            disabled={busy}
+            onClick={() => setDeletingBoard(null)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="ps-btn ps-btn--danger ps-btn--sm"
+            disabled={busy}
+            onClick={() => {
+              if (!deletingBoard) return;
+              const target = deletingBoard;
+              void run(async () => {
+                await deleteThinkingBoard(target.board_id);
+                purgeBoardClientCache(target.board_id);
+                onDiariesChanged?.();
+                setDeletingBoard(null);
+                await refresh();
+                setFeedback({ text: `已删除思考画板「${target.title}」`, tone: 'success' });
+              });
+            }}
+          >
+            确认删除画板
+          </button>
+        </div>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={deleting !== null}

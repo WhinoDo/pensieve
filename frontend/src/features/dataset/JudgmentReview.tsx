@@ -96,7 +96,10 @@ export function JudgmentReview({
           {item.options.map((o) => {
             const selected = option === o.option_id;
             return (
-              <label key={o.option_id} className={`ps-choice-row${selected ? ' is-selected' : ''}`}>
+              <label
+                key={o.option_id}
+                className={`judgment-choice ps-choice-row${selected ? ' is-selected' : ''}`}
+              >
                 <input
                   type="radio"
                   name={`choice-${item.case_id}`}
@@ -123,6 +126,15 @@ export function JudgmentReview({
             onClick={() => void run(async () => onChange(await answerJudgment(item, 'uncertain')))}
           >
             不确定
+          </button>
+          <button
+            type="button"
+            className="ps-btn ps-btn--ghost ps-btn--sm"
+            onClick={() =>
+              void run(async () => onChange(await answerJudgment(item, 'need_more_information')))
+            }
+          >
+            信息不足
           </button>
           <button
             type="button"

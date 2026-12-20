@@ -193,8 +193,8 @@ test('侧栏一体化记录行支持画布与日期日记归档恢复、仅撤�
   let boardRows: MockBoard[] = [
     {
       board_id: 'board-demo0001',
-      title: '未命名思维导图',
-      preview: '导图草稿',
+      title: '未命名思考画板',
+      preview: '画板草稿',
       node_count: 5,
       archived_at: null,
       created_at: '2026-12-18T11:00:00+08:00',
@@ -248,25 +248,25 @@ test('侧栏一体化记录行支持画布与日期日记归档恢复、仅撤�
 
   await page.goto('/write?date=2026-12-18');
   const recents = page.getByRole('region', { name: '最近记录' });
-  await expect(recents.getByRole('link', { name: '未命名思维导图', exact: true })).toBeVisible();
+  await expect(recents.getByRole('link', { name: '未命名思考画板', exact: true })).toBeVisible();
   await expect(recents.getByRole('link', { name: '2026-12-18', exact: true })).toBeVisible();
   await expect(recents.getByRole('link', { name: '2026-12-17', exact: true })).toBeVisible();
 
   // 0. 鼠标悬浮记录行与按钮时，即时呈现按钮功能提示气泡与内联功能文字
-  await recents.getByRole('link', { name: '未命名思维导图', exact: true }).hover();
-  const archiveBoardBtn = recents.getByRole('button', { name: '归档思维导图 未命名思维导图' });
+  await recents.getByRole('link', { name: '未命名思考画板', exact: true }).hover();
+  const archiveBoardBtn = recents.getByRole('button', { name: '归档思考画板 未命名思考画板' });
   await archiveBoardBtn.hover();
-  await expect(page.getByRole('tooltip')).toContainText('归档此思维导图');
+  await expect(page.getByRole('tooltip')).toContainText('归档此思考画板');
   await expect(archiveBoardBtn.locator('.desktop-record-action-label')).toHaveText('归档');
 
-  // 1. 一键归档思维导图并从「已归档」展开恢复
+  // 1. 一键归档思考画板并从「已归档」展开恢复
   await archiveBoardBtn.click();
-  await expect(recents.getByRole('link', { name: '未命名思维导图', exact: true })).toHaveCount(0);
+  await expect(recents.getByRole('link', { name: '未命名思考画板', exact: true })).toHaveCount(0);
   const archivedRegion = page.getByRole('region', { name: '已归档记录' });
   await archivedRegion.getByRole('button', { name: /^已归档/ }).click();
-  await expect(archivedRegion.getByRole('link', { name: '未命名思维导图', exact: true })).toBeVisible();
-  await archivedRegion.getByRole('button', { name: '取消归档思维导图 未命名思维导图' }).click({ force: true });
-  await expect(recents.getByRole('link', { name: '未命名思维导图', exact: true })).toBeVisible();
+  await expect(archivedRegion.getByRole('link', { name: '未命名思考画板', exact: true })).toBeVisible();
+  await archivedRegion.getByRole('button', { name: '取消归档思考画板 未命名思考画板' }).click({ force: true });
+  await expect(recents.getByRole('link', { name: '未命名思考画板', exact: true })).toBeVisible();
 
   // 2. 日期日记弹窗支持次级选项「仅撤回来源」
   await recents.getByRole('button', { name: '清除日记 2026-12-17' }).click({ force: true });

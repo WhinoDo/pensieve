@@ -317,6 +317,22 @@ def list_revisions(diary_id: str, request: Request, _: str = Depends(require_ses
     return {"revisions": database.list_revisions(diary_id)}
 
 
+@router.get("/api/diaries/{diary_id}/revisions/{revision_id}")
+def get_revision_detail(
+    diary_id: str,
+    revision_id: str,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    database = request.app.state.db
+    if not database.get_diary(diary_id):
+        raise HTTPException(status_code=404, detail="日记不存在")
+    rev = database.get_revision(revision_id)
+    if not rev or rev.get("diary_id") != diary_id:
+        raise HTTPException(status_code=404, detail="修订版本不存在")
+    return {"revision": rev}
+
+
 @router.post("/api/diaries/{diary_id}/submit")
 def submit_diary(
     diary_id: str,

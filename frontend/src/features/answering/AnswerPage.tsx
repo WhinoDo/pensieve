@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
-import { isObject } from '../../types/label';
+import { isObject } from '../../types/guards';
 import { errorMessage } from '../../ui/errors';
 import { EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { PayloadEditor } from '../data/PayloadEditor';
@@ -147,8 +147,9 @@ export function AnswerPage() {
   const [queueOpen, setQueueOpen] = useState(false);
   const [exitDir, setExitDir] = useState<ExitDirection>('confirm');
 
-  // 判断选择（原藏于更多页）
+  // 判断选择（支持跨分页全量待核对统计与筛选，保持单页 10 条分页浏览）
   const [judgmentRows, setJudgmentRows] = useState<JudgmentRow[]>([]);
+  const [allJudgmentRows, setAllJudgmentRows] = useState<JudgmentRow[] | null>(null);
   const [judgmentTotal, setJudgmentTotal] = useState(0);
   const [judgmentOffset, setJudgmentOffset] = useState(0);
   const [judgmentFilter, setJudgmentFilter] = useState<JudgmentFilter>('all');
@@ -200,6 +201,21 @@ export function AnswerPage() {
       if (seq !== latestJudgmentSeq.current) return;
       setJudgmentRows(data.cases);
       setJudgmentTotal(data.total);
+      if (data.total <= JUDGMENT_PAGE_SIZE) {
+        setAllJudgmentRows(nextOffset === 0 ? data.cases : null);
+      } else {
+        // 后台有界拉取全部分页摘要（上限 20 页 = 200 条），避免第 2 页以后的待核对案例被隐藏
+        const maxTotal = Math.min(data.total, JUDGMENT_PAGE_SIZE * 20);
+        const offsets: number[] = [];
+        for (let off = 0; off < maxTotal; off += JUDGMENT_PAGE_SIZE) {
+          offsets.push(off);
+        }
+        const pages = await Promise.all(
+          offsets.map((off) => (off === nextOffset ? Promise.resolve(data) : listJudgments(off))),
+        );
+        if (seq !== latestJudgmentSeq.current) return;
+        setAllJudgmentRows(pages.flatMap((p) => p.cases));
+      }
     } catch (cause) {
       if (seq === latestJudgmentSeq.current) setJudgmentError(errorMessage(cause));
     } finally {
@@ -382,20 +398,25 @@ export function AnswerPage() {
   }, [activeTab, state, busy, editingCandidateId, question, activeCandidate, answerQuestion, reviewCandidate]);
 
   const pendingTotal = remainingQuestions + candidates.length;
+  const judgmentSourceRows = allJudgmentRows ?? judgmentRows;
   const todoJudgmentsCount = useMemo(
-    () => judgmentRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected').length,
-    [judgmentRows],
+    () => judgmentSourceRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected').length,
+    [judgmentSourceRows],
+  );
+  const approvedJudgmentsCount = useMemo(
+    () => judgmentSourceRows.filter((r) => r.case.status === 'approved').length,
+    [judgmentSourceRows],
   );
 
   const visibleJudgments = useMemo(() => {
     if (judgmentFilter === 'todo') {
-      return judgmentRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected');
+      return judgmentSourceRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected');
     }
     if (judgmentFilter === 'approved') {
-      return judgmentRows.filter((r) => r.case.status === 'approved');
+      return judgmentSourceRows.filter((r) => r.case.status === 'approved');
     }
     return judgmentRows;
-  }, [judgmentRows, judgmentFilter]);
+  }, [judgmentRows, judgmentSourceRows, judgmentFilter]);
 
   const visibleSettled = useMemo(() => {
     const q = settledQuery.trim().toLocaleLowerCase();
@@ -419,7 +440,7 @@ export function AnswerPage() {
     if (activeTab === 'pending') {
       if (question) return `${remainingQuestions} 个追问待回答，完成后核对 ${candidates.length} 条提取信息`;
       if (candidates.length > 0) return `${candidates.length} 条整理结果等待核对，确认后沉淀为个人数据`;
-      return '当前待确认队列已清空';
+      return '所有待核对题目与提取条目均已处理完毕';
     }
     if (activeTab === 'judgments') {
       return `共 ${judgmentTotal} 条从日记整理的判断案例，分别确认实际行为与认可选择`;
@@ -610,7 +631,7 @@ export function AnswerPage() {
                                 disabled={busy !== null}
                                 onClick={() => void answerQuestion('answer', opt)}
                               >
-                                {idx < 9 ? <span className="ps-kbd">{idx + 1}</span> : null}
+                                {idx < 9 ? <span className="ps-kbd" aria-hidden="true">{idx + 1}</span> : null}
                                 <span>{opt}</span>
                               </button>
                             ))}
@@ -624,7 +645,7 @@ export function AnswerPage() {
                               onClick={() => void answerQuestion('answer', '是')}
                             >
                               <span>确认</span>
-                              <span className="ps-kbd">↵</span>
+                              <span className="ps-kbd" aria-hidden="true">↵</span>
                             </button>
                             <button
                               type="button"
@@ -649,7 +670,7 @@ export function AnswerPage() {
                               onClick={() => void answerQuestion('skip')}
                             >
                               <span>暂时跳过</span>
-                              <span className="ps-kbd">S</span>
+                              <span className="ps-kbd" aria-hidden="true">S</span>
                             </button>
                             <button
                               type="button"
@@ -735,7 +756,7 @@ export function AnswerPage() {
                               onClick={() => void reviewCandidate(activeCandidate.id, 'approve')}
                             >
                               <span>确认</span>
-                              <span className="ps-kbd">↵</span>
+                              <span className="ps-kbd" aria-hidden="true">↵</span>
                             </button>
                             <button
                               type="button"
@@ -748,7 +769,7 @@ export function AnswerPage() {
                               }
                             >
                               <span>{editingCandidateId === activeCandidate.id ? '收起更正' : '更正后确认'}</span>
-                              <span className="ps-kbd">E</span>
+                              <span className="ps-kbd" aria-hidden="true">E</span>
                             </button>
                           </div>
                           <div className="ps-focus-secondary-actions">
@@ -759,7 +780,7 @@ export function AnswerPage() {
                               onClick={() => void reviewCandidate(activeCandidate.id, 'reject')}
                             >
                               <span>不准确</span>
-                              <span className="ps-kbd">X</span>
+                              <span className="ps-kbd" aria-hidden="true">X</span>
                             </button>
                             <button
                               type="button"
@@ -768,7 +789,7 @@ export function AnswerPage() {
                               onClick={() => void reviewCandidate(activeCandidate.id, 'skip')}
                             >
                               <span>跳过</span>
-                              <span className="ps-kbd">S</span>
+                              <span className="ps-kbd" aria-hidden="true">S</span>
                             </button>
                           </div>
                         </div>
@@ -849,12 +870,12 @@ export function AnswerPage() {
                 value={judgmentFilter}
                 onChange={setJudgmentFilter}
                 options={[
-                  { value: 'all', label: '本页全部', count: judgmentRows.length },
+                  { value: 'all', label: '全部', count: judgmentTotal || judgmentRows.length },
                   { value: 'todo', label: '待核对', count: todoJudgmentsCount },
                   {
                     value: 'approved',
                     label: '已确认',
-                    count: judgmentRows.filter((r) => r.case.status === 'approved').length,
+                    count: approvedJudgmentsCount,
                   },
                 ]}
               />
@@ -934,6 +955,11 @@ export function AnswerPage() {
                           setJudgmentRows((all) =>
                             all.map((r) => (r.case.case_id === updated.case_id ? { ...r, case: updated } : r)),
                           );
+                          setAllJudgmentRows((all) =>
+                            all
+                              ? all.map((r) => (r.case.case_id === updated.case_id ? { ...r, case: updated } : r))
+                              : null,
+                          );
                         }}
                       />
                     ) : (
@@ -946,7 +972,7 @@ export function AnswerPage() {
               </div>
             )}
 
-            {judgmentTotal > JUDGMENT_PAGE_SIZE ? (
+            {judgmentFilter === 'all' && judgmentTotal > JUDGMENT_PAGE_SIZE ? (
               <div className="ps-pagination">
                 <button
                   type="button"
@@ -1070,7 +1096,14 @@ export function AnswerPage() {
                         <div className="ps-focus-tags" style={{ flexShrink: 0 }}>
                           <span className={`ps-badge ${statusMeta.tone}`}>{statusMeta.label}</span>
                           {item.source.diary_date ? (
-                            <span className="ps-badge">{item.source.diary_date}</span>
+                            <Link
+                              to={`/write?date=${encodeURIComponent(item.source.diary_date)}`}
+                              className="ps-badge"
+                              style={{ textDecoration: 'none' }}
+                              title="打开对应日记"
+                            >
+                              {item.source.diary_date}
+                            </Link>
                           ) : null}
                           <span className="ps-badge">v{item.item_version}</span>
                         </div>

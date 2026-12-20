@@ -1178,12 +1178,6 @@
   line-height: 1.55;
 }
 
-.ps-file-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .ps-pagination {
   display: flex;
   align-items: center;

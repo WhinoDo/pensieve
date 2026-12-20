@@ -314,24 +314,24 @@ async function main() {
     // Verify single unified '最近记录' list, '+' creates mind-map board, and clicking '思考图谱' returns to last edited mind-map without creating a new one.
     const recentRegion = page.getByRole('region', { name: '最近记录' });
     assert.equal(await page.getByRole('region', { name: '最近日记' }).count(), 0);
-    assert.equal(await page.getByRole('region', { name: '思维导图' }).count(), 0);
-    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '新建思维导图', exact: true }).click();
+    assert.equal(await page.getByRole('region', { name: '思考画板' }).count(), 0);
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '新建思考画板', exact: true }).click();
     await page.waitForURL(/^pensieve:\/\/app\/write\?board=board-/);
     const createdBoardUrl = page.url();
-    const boardTitleInput = page.getByRole('textbox', { name: '思维导图标题' });
+    const boardTitleInput = page.getByRole('textbox', { name: '思考画板标题' });
     await boardTitleInput.waitFor();
-    await boardTitleInput.fill('系统架构思维导图');
+    await boardTitleInput.fill('系统架构思考画板');
     await boardTitleInput.press('Enter');
-    await page.getByRole('textbox', { name: '思维导图正文' }).fill('测试独立思维导图持久化。');
+    await page.getByRole('textbox', { name: '思考画板正文' }).fill('测试独立思考画板持久化。');
     await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
-    const boardLink = recentRegion.getByRole('link', { name: /系统架构思维导图/ });
+    const boardLink = recentRegion.getByRole('link', { name: /系统架构思考画板/ });
     await boardLink.waitFor();
     // Navigate away to another tab and click 思考图谱: must restore last edited board without creating a second board.
     await page.getByRole('link', { name: '核对', exact: true }).click();
     await page.waitForURL('pensieve://app/answer');
     await page.getByRole('link', { name: '思考图谱', exact: true }).click();
     await page.waitForURL(createdBoardUrl);
-    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思维导图持久化。');
+    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思考画板持久化。');
     const boardsAfterReturn = await page.evaluate(() => fetch('/api/thinking/boards').then(r => r.json()));
     assert.equal(boardsAfterReturn.boards.length, 1, 'Clicking 思考图谱 must not create a new board');
     // Viewing an older diary without editing must keep the last edited board as the 思考图谱 target.
@@ -340,9 +340,9 @@ async function main() {
     await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, body);
     await page.getByRole('link', { name: '思考图谱', exact: true }).click();
     await page.waitForURL(createdBoardUrl);
-    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思维导图持久化。');
-    await page.getByRole('button', { name: '删除思维导图 系统架构思维导图' }).click({ force: true });
-    await page.getByRole('button', { name: '确认删除思维导图 系统架构思维导图' }).click();
+    await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思考画板持久化。');
+    await page.getByRole('button', { name: '删除思考画板 系统架构思考画板' }).click({ force: true });
+    await page.getByRole('button', { name: '确认删除思考画板 系统架构思考画板' }).click();
     await page.waitForURL(route);
     await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, body);
     console.log('PASS unified recent records, return to last edited mind-map, and independent board lifecycle');

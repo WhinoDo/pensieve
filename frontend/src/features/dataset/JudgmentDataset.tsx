@@ -24,7 +24,21 @@ const EXCLUSION_LABELS: Record<string, string> = {
   training_input_too_long: '情境或选项过长，请缩短后重新整理',
 };
 
-export function JudgmentDataset() {
+export type JudgmentExportHistoryEntry = {
+  id: string;
+  created_at: string;
+  manifest: {
+    members?: string[];
+  };
+};
+
+export function JudgmentDataset({
+  pastExports = [],
+  onExportCreated,
+}: {
+  pastExports?: readonly JudgmentExportHistoryEntry[];
+  onExportCreated?: () => void;
+} = {}) {
   const [total, setTotal] = useState(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -121,7 +135,13 @@ export function JudgmentDataset() {
               type="button"
               className="ps-btn ps-btn--primary ps-btn--sm"
               disabled={busy || exportableTotal === 0}
-              onClick={() => void run(async () => setResult(await createJudgmentExport(preview)))}
+              onClick={() =>
+                void run(async () => {
+                  const created = await createJudgmentExport(preview);
+                  setResult(created);
+                  onExportCreated?.();
+                })
+              }
             >
               生成固定训练包
             </button>
@@ -169,6 +189,38 @@ export function JudgmentDataset() {
             下载判断训练包（ZIP）
           </a>
         </div>
+      ) : null}
+
+      {pastExports.length > 0 ? (
+        <details className="ps-card-muted">
+          <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 550 }}>
+            历史判断训练包（{pastExports.length}）
+          </summary>
+          <ul className="ps-diary-table" style={{ marginTop: 10 }}>
+            {pastExports.slice(0, 10).map((ex) => (
+              <li key={ex.id} className="ps-diary-row">
+                <div className="ps-diary-row-main">
+                  <strong>{ex.id}</strong>
+                  <span className="ps-diary-preview">
+                    {ex.created_at.replace('T', ' ').slice(0, 16)}
+                    {Array.isArray(ex.manifest?.members)
+                      ? ` · ${ex.manifest.members.length} 个归档成员`
+                      : ''}
+                  </span>
+                </div>
+                <div className="ps-focus-secondary-actions">
+                  <a
+                    className="ps-btn ps-btn--sm"
+                    download
+                    href={apiURL(`/api/dataset-exports/${encodeURIComponent(ex.id)}/download`)}
+                  >
+                    下载 ZIP
+                  </a>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </details>
       ) : null}
     </section>
   );
