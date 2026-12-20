@@ -19,10 +19,15 @@ export function BrandMark({ size = 26 }: { size?: number }) {
       aria-hidden="true"
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="12" cy="12" r="8.5" opacity="0.34" />
-        <path d="M7.5 13.2c1.4-2.1 3.2-3.2 4.5-3.2s3.1 1.1 4.5 3.2" />
-        <path d="M9.4 15.6c.8-.9 1.7-1.4 2.6-1.4s1.8.5 2.6 1.4" />
-        <circle cx="12" cy="8.2" r="1.25" fill="currentColor" stroke="none" />
+        <path d="M5 17.2C7.7 20.4 16.3 20.4 19 17.2" />
+        <path d="M7.6 16.4C9.7 18.2 14.3 18.2 16.4 16.4" opacity="0.52" strokeWidth="1.35" />
+        <path d="M12 14.6C11.6 12.1 8.4 11.1 6.7 9.2" />
+        <path d="M12 14.6C12.4 12.1 15.6 11.1 17.3 9.2" />
+        <path d="M12 14.6V6.2" />
+        <circle cx="12" cy="14.6" r="1.45" fill="currentColor" stroke="none" />
+        <circle cx="12" cy="6.2" r="1.65" fill="currentColor" stroke="none" />
+        <circle cx="6.7" cy="9.2" r="1.35" fill="currentColor" stroke="none" />
+        <circle cx="17.3" cy="9.2" r="1.35" fill="currentColor" stroke="none" />
       </svg>
     </span>
   );

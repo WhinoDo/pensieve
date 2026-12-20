@@ -106,7 +106,7 @@ done
 case "$MODEL_SOURCE" in
   auto|modelscope|huggingface) ;;
   *)
-    echo "未知下载源：$MODEL_SOURCE（可选：auto | modelscope | huggingface）" >&2
+    echo "未知下载源：${MODEL_SOURCE}（可选：auto | modelscope | huggingface）" >&2
     exit 2
     ;;
 esac
@@ -507,7 +507,7 @@ launch_stack() {
     "$HACKATHON_SCRIPT" --profile local-12g >"$LOG_DIR/wsl-4070s-launcher.log" 2>&1 &
   STACK_PID="$!"
 
-  echo "  启动器 PID : $STACK_PID（日志：$LOG_DIR/wsl-4070s-launcher.log）"
+  echo "  启动器 PID : ${STACK_PID}（日志：${LOG_DIR}/wsl-4070s-launcher.log）"
   echo "  等待双模型与 Pensieve 服务依次就绪…"
 
   local elapsed=0 timeout=420

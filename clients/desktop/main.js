@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, shell, session, ipcMain, protocol, dialog, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, shell, session, ipcMain, protocol, dialog, screen, safeStorage, nativeTheme } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -25,6 +25,16 @@ const SETUP_FILE = path.join(__dirname, 'first-run.html');
 const SETUP_URL = pathToFileURL(SETUP_FILE).href;
 const MODEL_FILE = path.join(__dirname, 'model-settings.html');
 const MODEL_URL = pathToFileURL(MODEL_FILE).href;
+function resolveDesktopIconFile(filename) {
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    const packagedCandidate = path.join(process.resourcesPath, 'icons', filename);
+    if (fs.existsSync(packagedCandidate)) return packagedCandidate;
+  }
+  return path.join(__dirname, 'build', filename);
+}
+
+const DOCK_ICON_FILE = resolveDesktopIconFile('icon.png');
+const WINDOW_ICON_FILE = resolveDesktopIconFile(process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 if (process.env.PENSIEVE_USER_DATA) app.setPath('userData', path.resolve(process.env.PENSIEVE_USER_DATA));
 protocol.registerSchemesAsPrivileged([{ scheme: 'pensieve', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 
@@ -127,6 +137,7 @@ function createModelWindow() {
     minHeight: Math.min(560, height),
     ...position,
     title: 'Pensieve · 模型设置',
+    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
     frame: false,
     roundedCorners: false,
     hasShadow: true,
@@ -190,9 +201,13 @@ function restrictNavigation(win, base) {
 
 function createSetupWindow(error = '') {
   if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.focus(); return; }
+  const dark =
+    workspaceState.theme === 'dark' ||
+    (workspaceState.theme !== 'light' && Boolean(nativeTheme && nativeTheme.shouldUseDarkColors));
   setupWindow = new BrowserWindow({
     width: 520, height: 610, minWidth: 440, minHeight: 540,
-    title: 'Pensieve · 数据位置', backgroundColor: '#f5f7fa',
+    title: 'Pensieve · 数据位置', backgroundColor: dark ? '#1d201f' : '#f7f8f6',
+    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   setupWindow.setMenuBarVisibility(false);
@@ -294,6 +309,7 @@ async function createMainWindow(url, commit = () => {}) {
   const win = new BrowserWindow({
     ...bounds, minWidth: Math.min(620, bounds.width), minHeight: Math.min(480, bounds.height), show: false,
     title: local ? 'Pensieve · 本机数据' : 'Pensieve · 服务器数据', backgroundColor: local ? (dark ? '#282b29' : '#f4f4f3') : '#f5f7fa',
+    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
     // Only the bundled workspace reserves space for native window controls.
     ...(local && process.platform === 'darwin' ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 14, y: 15 } } : {}),
     ...(local && process.platform === 'win32' ? { titleBarStyle: 'hidden', titleBarOverlay: { height: 44, color: dark ? '#282b29' : '#f4f4f3', symbolColor: dark ? '#e4e6e3' : '#303432' } } : {}),
@@ -670,7 +686,7 @@ function buildMenu() {
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
     { label: '文件', submenu: [
       { label: '思考图谱', accelerator: 'CmdOrCtrl+1', click: () => navigate('write') },
-      { label: '答题', accelerator: 'CmdOrCtrl+2', click: () => navigate('answer') },
+      { label: '核对', accelerator: 'CmdOrCtrl+2', click: () => navigate('answer') },
       { label: '备份与数据管理', accelerator: 'CmdOrCtrl+3', click: () => navigate('more') },
       { label: '资料收件箱与导入', accelerator: 'CmdOrCtrl+4', click: () => navigate('inbox') },
       { label: '搜索日记…', accelerator: 'CmdOrCtrl+K', click: () => command('search') },
@@ -814,6 +830,9 @@ else {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(() => {
+    if (process.platform === 'darwin' && !app.isPackaged && app.dock && typeof app.dock.setIcon === 'function') {
+      try { app.dock.setIcon(DOCK_ICON_FILE); } catch { /* Development Dock icon must not prevent startup. */ }
+    }
     try {
       const saved = JSON.parse(fs.readFileSync(workspaceStatePath(), 'utf8'));
       if (saved && typeof saved === 'object' && !Array.isArray(saved)) workspaceState = saved;

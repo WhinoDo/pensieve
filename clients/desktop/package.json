@@ -16,7 +16,8 @@
     "dist:mac": "python ../../tools/build_desktop.py --platform darwin --dist",
     "dist": "python ../../tools/build_desktop.py --dist",
     "hot-update:keygen": "python ../../tools/hot_update.py keygen",
-    "hot-update:publish": "python ../../tools/hot_update.py publish-local"
+    "hot-update:publish": "python ../../tools/hot_update.py publish-local",
+    "build:icons": "python ../../tools/build_icons.py"
   },
   "hotUpdate": {
     "shellAbi": 1,
@@ -70,13 +71,21 @@
       {
         "from": "resources/agent-runtime/node_modules",
         "to": "agent-runtime/node_modules"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icons/icon.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icons/icon.ico"
       }
     ],
     "win": {
       "target": [
         "nsis"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,
@@ -90,7 +99,7 @@
         "dmg",
         "zip"
       ],
-      "icon": "build/icon.png",
+      "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "artifactName": "${productName}-${version}-${arch}.${ext}"
     }

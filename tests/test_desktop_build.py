@@ -522,4 +522,65 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     assert "--admin-api-key <REDACTED>" in secret_dry.stdout
 
 
+def test_desktop_and_web_icon_suite_formats_and_package_wiring():
+    """回归验证：桌面端（macOS .icns / Windows .ico / 1024 PNG / SVG）与网页 Favicon 均为统一 Pensieve 图标格式，无旧项目 L 图标残留。"""
+    import struct
 
+    root = Path(__file__).resolve().parents[1]
+    desktop_dir = root / "clients" / "desktop"
+    build_dir = desktop_dir / "build"
+    pkg = json.loads((desktop_dir / "package.json").read_text(encoding="utf-8"))
+    assert pkg["build"]["mac"]["icon"] == "build/icon.icns"
+    assert pkg["build"]["win"]["icon"] == "build/icon.ico"
+    extra_targets = {item["to"]: item["from"] for item in pkg["build"]["extraResources"]}
+    assert extra_targets.get("icons/icon.png") == "build/icon.png"
+    assert extra_targets.get("icons/icon.ico") == "build/icon.ico"
+
+    # 1) 1024x1024 32-bit RGBA PNG master
+    png_bytes = (build_dir / "icon.png").read_bytes()
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    assert png_bytes[12:16] == b"IHDR"
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", png_bytes[16:26])
+    assert (width, height, bit_depth, color_type) == (1024, 1024, 8, 6)
+
+    # 2) Apple .icns multi-resolution container (16x16 through 512x512@2x)
+    icns_bytes = (build_dir / "icon.icns").read_bytes()
+    assert icns_bytes[:4] == b"icns"
+    total_len = struct.unpack(">I", icns_bytes[4:8])[0]
+    assert total_len == len(icns_bytes)
+    offset = 8
+    chunk_tags: set[bytes] = set()
+    while offset < total_len:
+        tag = icns_bytes[offset : offset + 4]
+        clen = struct.unpack(">I", icns_bytes[offset + 4 : offset + 8])[0]
+        payload = icns_bytes[offset + 8 : offset + clen]
+        assert payload[:8] == b"\x89PNG\r\n\x1a\n"
+        chunk_tags.add(tag)
+        offset += clen
+    assert {"icp4", "ic11", "icp5", "ic12", "ic07", "ic13", "ic08", "ic14", "ic09", "ic10"} <= {
+        t.decode("ascii") for t in chunk_tags
+    }
+
+    # 3) Windows .ico multi-resolution container (16, 24, 32, 48, 64, 128, 256)
+    ico_bytes = (build_dir / "icon.ico").read_bytes()
+    reserved, ico_type, count = struct.unpack("<HHH", ico_bytes[:6])
+    assert (reserved, ico_type, count) == (0, 1, 7)
+    seen_dims: list[int] = []
+    for idx in range(count):
+        entry = ico_bytes[6 + idx * 16 : 6 + (idx + 1) * 16]
+        w_byte, h_byte, _pal, _res, _planes, bpp, size_bytes, data_offset = struct.unpack("<BBBBHHII", entry)
+        dim = 256 if w_byte == 0 else w_byte
+        assert (256 if h_byte == 0 else h_byte) == dim
+        assert bpp == 32
+        frame = ico_bytes[data_offset : data_offset + size_bytes]
+        assert frame[:8] == b"\x89PNG\r\n\x1a\n"
+        seen_dims.append(dim)
+    assert seen_dims == [16, 24, 32, 48, 64, 128, 256]
+
+    # 4) Master SVG, Favicon SVG, and index.html free of legacy Laya '#2c55df' / 'L' glyph
+    master_svg = (build_dir / "icon.svg").read_text(encoding="utf-8")
+    favicon_svg = (root / "frontend" / "public" / "favicon.svg").read_text(encoding="utf-8")
+    index_html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+    for doc in (master_svg, favicon_svg, index_html):
+        assert "#2c55df" not in doc.lower()
+    assert "M9 8v16h14v-5h-9V8z" not in favicon_svg

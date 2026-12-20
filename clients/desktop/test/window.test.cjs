@@ -463,7 +463,7 @@ test('native local navigation preserves the renderer while remote navigation kee
   const local = app.currentWindow();
   app.buildMenu();
   const file = app.menu.find(item => item.label === '文件');
-  for (const label of ['思考图谱', '答题', '备份与数据管理', '资料收件箱与导入']) file.submenu.find(item => item.label === label).click();
+  for (const label of ['思考图谱', '核对', '备份与数据管理', '资料收件箱与导入']) file.submenu.find(item => item.label === label).click();
   assert.deepEqual(local.webContents.sent, ['write', 'answer', 'more', 'inbox'].map(route => ['pensieve:command', `navigate:${route}`]));
   assert.equal(local.webContents.getURL(), 'pensieve://app/', 'Menu commands must not reload the local page');
   await app.createMainWindow('https://example.com/pensieve/');
@@ -597,4 +597,25 @@ test('cancelling a model-settings restart does not schedule a later relaunch', a
   assert.equal(accepted.calls.stops, 1);
   assert.equal(accepted.calls.relaunch, 1);
   assert.equal(accepted.calls.exited, 1);
+});
+
+test('desktop windows attach platform icons and macOS dev mode sets Dock icon safely', async () => {
+  const winApp = harness('win32');
+  await winApp.createMainWindow('pensieve://app/');
+  winApp.createSetupWindow();
+  winApp.createModelWindow();
+  for (const win of winApp.windows) {
+    assert.equal(path.basename(win.options.icon), 'icon.ico');
+  }
+
+  const linuxApp = harness('linux');
+  await linuxApp.createMainWindow('pensieve://app/');
+  assert.equal(path.basename(linuxApp.windows[0].options.icon), 'icon.png');
+
+  const macApp = harness('darwin', { lifecycle: true });
+  let dockIcon = null;
+  macApp.nativeApp.dock = { setIcon(file) { dockIcon = file; } };
+  await macApp.ready();
+  assert.equal(macApp.windows[0].options.icon, undefined);
+  assert.equal(path.basename(dockIcon), 'icon.png');
 });

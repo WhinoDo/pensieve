@@ -153,6 +153,11 @@ function message(text, error = false, ok = false, pill = '', busy = false) {
 
 function updateModeBadge(preset) {
   if (!modeBadgeText) return;
+  const isLocalHost = isLocalOrPrivateEndpoint(fields.baseUrl.value);
+  if (preset === 'cloud' && isLocalHost) {
+    modeBadgeText.textContent = '本机兼容 API';
+    return;
+  }
   const labels = {
     local: '本地双模型',
     hybrid: '混合模式',
@@ -439,7 +444,9 @@ async function refresh() {
   const matched = presetsApi.matchProviderPresetByUrl(result.baseUrl);
   const providerTag = matched ? ` · ${matched.label}` : '';
   const modeHint = preset === 'cloud'
-    ? `（纯云端 API 模式${providerTag} · 自动 1.2s 防抖）`
+    ? (isLocalOrPrivateEndpoint(result.baseUrl)
+        ? `（本机兼容服务模式${providerTag} · 离线可用）`
+        : `（纯云端 API 模式${providerTag} · 自动 1.2s 防抖）`)
     : result.deepBaseUrl
       ? '（本地 SGLang + 可选外部广域 API）'
       : result.decisionBaseUrl

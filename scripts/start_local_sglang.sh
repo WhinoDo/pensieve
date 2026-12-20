@@ -57,8 +57,12 @@ done
 
 case "$PROFILE" in
   auto|local-12g|competition) ;;
+  rocm-w7900d)
+    PROFILE="competition"
+    export PENSIEVE_GPU_BACKEND="${PENSIEVE_GPU_BACKEND:-rocm}"
+    ;;
   *)
-    echo "未知档位：$PROFILE（可选：auto | local-12g | competition）" >&2
+    echo "未知档位：${PROFILE}（可选：auto | local-12g | competition | rocm-w7900d）" >&2
     exit 2
     ;;
 esac

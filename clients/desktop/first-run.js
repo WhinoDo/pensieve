@@ -1,18 +1,23 @@
 'use strict';
 const error = document.getElementById('error');
 const buttons = [...document.querySelectorAll('button')];
-error.textContent = new URLSearchParams(location.search).get('error') || '';
+function setStatus(msg, isError = false) {
+  error.textContent = msg;
+  error.classList.toggle('is-error', Boolean(msg && isError));
+}
+const initialError = new URLSearchParams(location.search).get('error') || '';
+setStatus(initialError, Boolean(initialError));
 window.pensieveDesktop.getConfig().then(config => {
   document.getElementById('server').value = config.serverUrl || '';
-}).catch(() => { error.textContent = '无法读取设置，请重新启动应用。'; });
+}).catch(() => { setStatus('无法读取设置，请重新启动应用。', true); });
 async function connect(selection) {
   buttons.forEach(button => { button.disabled = true; });
-  error.textContent = '正在打开…';
+  setStatus('正在打开…', false);
   try {
     const result = await window.pensieveDesktop.connect(selection);
     if (result && result.ok) return;
-    error.textContent = result?.error || '打开失败，请重试';
-  } catch { error.textContent = '打开失败，请重试'; }
+    setStatus(result?.error || '打开失败，请重试', true);
+  } catch { setStatus('打开失败，请重试', true); }
   buttons.forEach(button => { button.disabled = false; });
 }
 document.getElementById('local').addEventListener('click', () => connect({ mode: 'local' }));
