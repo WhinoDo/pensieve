@@ -78,8 +78,8 @@ def adapt_extract_payload(payload: dict[str, Any]) -> dict[str, Any]:
     lowered = model.strip().lower()
     if lowered.startswith('glm-5.3'):
         adapted.setdefault('reasoning_effort', 'low')
-    elif 'qwen3' in lowered and 'qwen4' not in lowered:
-        # Qwen3 结构化提取默认关闭 <think> 避免长思考拖慢与 temperature=0 复读截断，
+    elif ('qwen3' in lowered or 'daisyrose' in lowered) and 'qwen4' not in lowered:
+        # Qwen3 / Qwen3.8 (DaisyRose) 结构化提取默认关闭 <think> 避免长思考拖慢与 temperature=0 复读截断，
         # 同时移除 Qwen4 专属 reasoning_effort 防止模板报 400/422。
         adapted.pop('reasoning_effort', None)
         kwargs = dict(adapted.get('chat_template_kwargs') or {})

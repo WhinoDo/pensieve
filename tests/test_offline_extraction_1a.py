@@ -23,6 +23,10 @@ def test_adapt_extract_payload_handles_qwen3_qwen4_and_glm():
     assert q3["chat_template_kwargs"] == {"enable_thinking": False}
     assert "reasoning_effort" not in q3
 
+    daisy = adapt_extract_payload({"model": "RadixArk/DaisyRose-27B", "reasoning_effort": "high", "messages": []})
+    assert daisy["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in daisy
+
     q4 = adapt_extract_payload({"model": "Qwen4-35B-A3B", "reasoning_effort": "medium", "messages": []})
     assert q4["reasoning_effort"] == "low"
     assert "chat_template_kwargs" not in q4
