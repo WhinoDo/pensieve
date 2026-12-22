@@ -1,0 +1,432 @@
+"""Pensieve 后端权威 MCP 工具清单、资源描述与版本哈希（供极薄安装端动态发现与热通知）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+
+MCP_SERVER_VERSION = "0.3.0"
+APP_RESOURCE_URI = "ui://pensieve/board.html"
+APP_RESOURCE_MIME = "text/html;profile=mcp-app"
+
+_UI_BOARD_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_RESOURCE_URI},
+}
+_UI_PANE_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_RESOURCE_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Pensieve 思考画板", "hideFloatingComposer": True},
+            {"type": "global", "title": "Pensieve"},
+        ]
+    },
+}
+_UI_APP_ONLY_META: dict[str, Any] = {
+    "ui": {"visibility": ["app"]},
+}
+
+MCP_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": APP_RESOURCE_URI,
+        "name": "Pensieve 思考画板",
+        "description": "IBIS 实时思考图谱交互画布（支持导入导出与对话上下文联动）",
+        "mimeType": APP_RESOURCE_MIME,
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "pensieve_open_board",
+        "title": "Pensieve 思考画板",
+        "description": "在右侧副栏打开 Pensieve 实时思考画板。所有参数可选（空参打开最近活跃画板）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "可选；指定要打开的画板 ID"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _UI_PANE_META,
+    },
+    {
+        "name": "pensieve_push_cards",
+        "title": "推送思考图谱卡片",
+        "description": "由当前 Agent 直接提交结构化 IBIS 语义卡片 ops（upsert_node / upsert_edge / remove_node）新建或增量刷新思考画板并在右侧栏实时呈现。无需本地 SGLang 服务。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "可选；传则增量更新已有画板，不传则新建"},
+                "title": {"type": "string", "description": "画板标题（最多 120 字）"},
+                "body": {"type": "string", "description": "可选正文说明"},
+                "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
+                "ops": {
+                    "type": "array",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、label、parent_id、note、ai_review、latex",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["ops"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_get_context",
+        "description": "获取 Pensieve 当前运行状态、模型能力、今日日记摘要、近期思考画板列表与资料收件箱最近文档。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pensieve_read_board",
+        "description": "读取指定思考画板的正文、最新检查点思考图谱（语义卡片与连线）以及挂载参考文献。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "思考画板 ID（如 board-xxxxxxxxxxxx）"},
+            },
+            "required": ["board_id"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_upsert_board",
+        "description": "新建思考画板，或向已有思考画板追加/替换正文。最适合沉淀调研笔记、方案草稿与结构化思考内容。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "可选；传则更新已有画板，不传则新建"},
+                "title": {"type": "string", "description": "画板标题（最多 120 字）"},
+                "body": {"type": "string", "description": "画板正文内容（最多 50000 字）"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["append", "replace"],
+                    "description": "更新已有画板时的写入模式，默认 append（末尾追加）",
+                },
+                "mood": {"type": "string", "description": "可选心情标签"},
+                "energy": {"type": "string", "description": "可选精力标签"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_add_inbox",
+        "description": "将外部资料或参考文本一步去重入库到 Pensieve 资料收件箱，并设置知识库模式（context/sidecar/off）。返回支持撤销的 batch_id。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "资料标题（最多 300 字）"},
+                "content": {"type": "string", "description": "资料正文（最多 200000 字）"},
+                "kb_mode": {
+                    "type": "string",
+                    "enum": ["context", "sidecar", "off"],
+                    "description": "知识库模式：context（默认，常驻检索上下文）、sidecar（旁路参考）、off（仅归档）",
+                },
+                "source_path": {"type": "string", "description": "可选原始文件路径或来源标记"},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pensieve_append_diary",
+        "description": "向今日或指定日期的日记草稿末尾安全追加内容（保留已有采纳片段偏移）。可选触发提交整理，产出待本人确认的候选（不会直接污染个人数据集）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "要追加的段落文本（最多 20000 字）"},
+                "diary_date": {"type": "string", "description": "可选 YYYY-MM-DD 日期，默认今日"},
+                "trigger_capture": {
+                    "type": "boolean",
+                    "description": "是否同时冻结修订并排队整理候选，默认 false",
+                },
+                "idempotency_key": {"type": "string", "description": "可选幂等键（trigger_capture=true 时使用）"},
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pensieve_generate_cards",
+        "description": "调用 Pensieve 思考图谱管线将文本或思考画板拆解为结构化 IBIS 语义卡片与连线（带原文证据切片与旁路参考提示）。传 persist_board_id 可同时保存为画板检查点。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "待拆解分析的文本"},
+                "board_id": {"type": "string", "description": "可选；从指定画板读取正文与已有图谱"},
+                "persist_board_id": {"type": "string", "description": "可选；将生成的卡片图谱作为新检查点落库到此画板（需要 write 权限）"},
+                "topology_override": {
+                    "type": "string",
+                    "description": "可选图谱拓扑覆盖（如 decision_matrix、action_plan、problem_diagnosis、free_reflection）",
+                },
+                "mood": {"type": "string"},
+                "energy": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_diverge_card",
+        "description": "围绕思考图谱中的指定语义卡片进行定向发散推演，产出子卡片与连线。可选 persist=true 保存为新检查点。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "思考画板 ID（与 current_graph 二选一）"},
+                "target_node_id": {"type": "string", "description": "目标语义卡片 ID"},
+                "prompt": {"type": "string", "description": "追问或发散方向说明"},
+                "body": {"type": "string", "description": "可选正文上下文"},
+                "current_graph": {"type": "object", "description": "可选内联图谱（未传 board_id 时必填）"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"],
+                    "description": "发散模式，默认 drill_down",
+                },
+                "engine_tier": {
+                    "type": "string",
+                    "enum": ["local", "deep_api", "auto"],
+                    "description": "推理档位，默认 local",
+                },
+                "persist": {"type": "boolean", "description": "是否落库为画板检查点（需要 write 权限），默认 false"},
+                "extra_doc_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选额外挂载的收件箱文档 ID",
+                },
+            },
+            "required": ["target_node_id"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_summarize",
+        "description": "对思考画板（先执行确定性图谱合流并隔离未确认候选与外部文献）或自由文本执行结构化 AI 总结，产出执行摘要、核心要点与行动项。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "要总结的自由文本"},
+                "board_id": {"type": "string", "description": "要合流并总结的思考画板 ID"},
+                "style": {
+                    "type": "string",
+                    "enum": ["concise", "detailed", "action_oriented"],
+                    "description": "总结粒度，默认 concise",
+                },
+                "include_reference_footnotes": {
+                    "type": "boolean",
+                    "description": "画板合流时是否保留文献脚注，默认 true",
+                },
+                "save_to_board_title": {
+                    "type": "string",
+                    "description": "可选；传标题则把总结结果另存为一张新思考画板（需要 write 权限）",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pensieve_capture_screenshot",
+        "title": "Pensieve 截图与画板矢量快照",
+        "description": "获取 Pensieve 桌面端主窗口实时截图（target='window'，需 screen 权限，返回 png/jpeg 图像块），或将指定思考画板渲染为矢量图（target='board', format='svg'，需 read 权限且离线可用）或高清位图（target='board', format='png'|'jpeg'）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["window", "board"],
+                    "description": "抓取目标：window（当前桌面主窗口，默认）或 board（指定思考画板离屏渲染）",
+                },
+                "board_id": {
+                    "type": "string",
+                    "description": "target='board' 时必填的思考画板 ID",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "jpeg", "svg"],
+                    "description": "输出格式：png（默认）、jpeg 或 svg（仅 target='board' 支持矢量图）",
+                },
+                "quality": {
+                    "type": "integer",
+                    "minimum": 50,
+                    "maximum": 95,
+                    "description": "JPEG 压缩质量（50–95，默认 85）",
+                },
+                "max_width": {
+                    "type": "integer",
+                    "minimum": 400,
+                    "maximum": 2560,
+                    "description": "位图最大宽度（像素，默认 1600）",
+                },
+                "scale": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2,
+                    "description": "画板位图光栅化倍率（1 或 2，默认 2）",
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["light", "dark"],
+                    "description": "target='board' 渲染主题，默认 light",
+                },
+                "layout_mode": {
+                    "type": "string",
+                    "enum": ["vertical", "horizontal"],
+                    "description": "target='board' 图谱布局方向，默认 vertical",
+                },
+                "include_candidates": {
+                    "type": "boolean",
+                    "description": "target='board' 时是否包含未采纳候选与盲点卡片，默认 false",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    # —— App-Only 工具（仅右侧栏 UI 调用，对大模型隐藏） ——————————
+    {
+        "name": "pensieve_app_list_boards",
+        "description": "App-only: 列出当前思考画板与运行模式。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_read_board",
+        "description": "App-only: 读取指定思考画板详情与图谱。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"board_id": {"type": "string"}},
+            "required": ["board_id"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_save_graph",
+        "description": "App-only: 即时保存画板图谱与坐标锁定。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "graph": {"type": "object"},
+            },
+            "required": ["graph"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_import_board",
+        "description": "App-only: 导入外部文件生成思考画板。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string"},
+                "format": {"type": "string"},
+                "content_text": {"type": "string"},
+                "content_base64": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_export_board",
+        "description": "App-only: 将思考画板导出为指定格式。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string"},
+                "format": {"type": "string"},
+                "include_candidates": {"type": "boolean"},
+            },
+            "required": ["board_id", "format"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+]
+
+
+def locate_mcp_app_html() -> Path | None:
+    """按优先级查找后端可分发的单文件 MCP App HTML。"""
+    override = os.environ.get("PENSIEVE_APP_HTML", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if path.is_file():
+            return path
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "agent_bridge" / "mcp-app" / "pensieve-app.html")
+            candidates.append(Path(meipass) / "agent_bridge" / "pensieve-app.html")
+    candidates.extend([
+        ROOT / "tools" / "mcp-app" / "pensieve-app.html",
+        ROOT / "plugins" / "antigravity" / "bin" / "pensieve-app.html",
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def read_mcp_app_html() -> tuple[str, str] | None:
+    path = locate_mcp_app_html()
+    if path is None:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+
+
+def compute_manifest_version(
+    tools: list[dict[str, Any]],
+    resources: list[dict[str, Any]],
+    app_html_sha256: str | None,
+) -> str:
+    payload = {
+        "server_version": MCP_SERVER_VERSION,
+        "tools": tools,
+        "resources": resources,
+        "app_html_sha256": app_html_sha256 or "",
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def build_mcp_manifest(
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    resources: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    active_tools = list(MCP_TOOLS if tools is None else tools)
+    active_resources = list(MCP_RESOURCES if resources is None else resources)
+    app_html = read_mcp_app_html()
+    app_sha = app_html[1] if app_html is not None else None
+    version = compute_manifest_version(active_tools, active_resources, app_sha)
+    return {
+        "ok": True,
+        "manifest_version": version,
+        "server_version": MCP_SERVER_VERSION,
+        "tools": active_tools,
+        "resources": active_resources,
+        "app_html_available": app_html is not None,
+    }
+
+
+def get_mcp_manifest_version() -> str:
+    return str(build_mcp_manifest()["manifest_version"])

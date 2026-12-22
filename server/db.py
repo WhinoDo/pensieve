@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -539,6 +541,172 @@ class Database:
         with self._lock:
             self._conn.execute("DELETE FROM sessions WHERE token=?", (token,))
             self._commit()
+
+    # —— 本地外部 AI Agent 访问令牌（不进入业务备份） ——————————
+
+    AGENT_TOKEN_SCOPES: tuple[str, ...] = ("read", "write", "ai", "screen")
+
+    @classmethod
+    def _normalize_agent_scopes(cls, scopes: list[str] | tuple[str, ...]) -> list[str]:
+        cleaned = {str(scope).strip() for scope in scopes if isinstance(scope, str) and str(scope).strip()}
+        if not cleaned:
+            raise SchemaError("至少需要选择一个令牌权限范围")
+        invalid = sorted(cleaned - set(cls.AGENT_TOKEN_SCOPES))
+        if invalid:
+            raise SchemaError(f"不支持的令牌权限：{', '.join(invalid)}")
+        return [scope for scope in cls.AGENT_TOKEN_SCOPES if scope in cleaned]
+
+    @staticmethod
+    def _hash_agent_token(raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _serialize_agent_token(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            scopes_raw = json.loads(row["scopes_json"])
+            scopes = [str(s) for s in scopes_raw] if isinstance(scopes_raw, list) else []
+        except (TypeError, ValueError):
+            scopes = []
+        return {
+            "id": str(row["id"]),
+            "label": str(row["label"]),
+            "token_prefix": str(row["token_prefix"]),
+            "scopes": scopes,
+            "created_at": str(row["created_at"]),
+            "last_used_at": row["last_used_at"],
+            "revoked_at": row["revoked_at"],
+        }
+
+    def create_agent_token(
+        self,
+        label: str,
+        scopes: list[str] | tuple[str, ...],
+    ) -> dict[str, Any]:
+        clean_label = str(label or "").strip()
+        if not clean_label or len(clean_label) > 80:
+            raise SchemaError("令牌备注名长度需在 1–80 个字符之间")
+        normalized_scopes = self._normalize_agent_scopes(scopes)
+        token_id = f"tok-{uuid.uuid4().hex[:12]}"
+        raw_token = f"psv_{secrets.token_urlsafe(32)}"
+        token_prefix = raw_token[:12]
+        token_hash = self._hash_agent_token(raw_token)
+        created_at = _now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_tokens(
+                    id, label, token_prefix, token_hash, scopes_json, created_at, last_used_at, revoked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+                """,
+                (
+                    token_id,
+                    clean_label,
+                    token_prefix,
+                    token_hash,
+                    json.dumps(normalized_scopes, ensure_ascii=False),
+                    created_at,
+                ),
+            )
+            self._commit()
+        return {
+            "id": token_id,
+            "label": clean_label,
+            "token_prefix": token_prefix,
+            "scopes": normalized_scopes,
+            "created_at": created_at,
+            "last_used_at": None,
+            "revoked_at": None,
+            "raw_token": raw_token,
+        }
+
+    def list_agent_tokens(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, label, token_prefix, scopes_json, created_at, last_used_at, revoked_at
+                FROM agent_tokens
+                ORDER BY created_at DESC, rowid DESC
+                """
+            ).fetchall()
+        return [self._serialize_agent_token(row) for row in rows]
+
+    def verify_agent_token(
+        self,
+        raw_token: str,
+        *,
+        touch_interval_seconds: int = 30,
+    ) -> dict[str, Any] | None:
+        if not isinstance(raw_token, str):
+            return None
+        candidate = raw_token.strip()
+        if not candidate.startswith("psv_") or len(candidate) < 20 or len(candidate) > 200:
+            return None
+        candidate_hash = self._hash_agent_token(candidate)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, label, token_prefix, token_hash, scopes_json, created_at, last_used_at, revoked_at
+                FROM agent_tokens
+                WHERE token_hash = ?
+                """,
+                (candidate_hash,),
+            ).fetchone()
+            if not row or not hmac.compare_digest(str(row["token_hash"]), candidate_hash):
+                return None
+            if row["revoked_at"] is not None:
+                return None
+            now_dt = datetime.now(timezone.utc)
+            now_str = now_dt.isoformat()
+            should_touch = True
+            last_used = row["last_used_at"]
+            if isinstance(last_used, str) and last_used:
+                try:
+                    prev_dt = datetime.fromisoformat(last_used)
+                    if (now_dt - prev_dt).total_seconds() < touch_interval_seconds:
+                        should_touch = False
+                except ValueError:
+                    should_touch = True
+            result = self._serialize_agent_token(row)
+            if should_touch:
+                self._conn.execute(
+                    "UPDATE agent_tokens SET last_used_at = ? WHERE id = ?",
+                    (now_str, result["id"]),
+                )
+                self._commit()
+                result["last_used_at"] = now_str
+        return result
+
+    def revoke_agent_token(self, token_id: str) -> dict[str, Any] | None:
+        clean_id = str(token_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, label, token_prefix, scopes_json, created_at, last_used_at, revoked_at
+                FROM agent_tokens
+                WHERE id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+            if not row:
+                return None
+            if row["revoked_at"] is None:
+                revoked_at = _now()
+                self._conn.execute(
+                    "UPDATE agent_tokens SET revoked_at = ? WHERE id = ?",
+                    (revoked_at, clean_id),
+                )
+                self._commit()
+                row = self._conn.execute(
+                    """
+                    SELECT id, label, token_prefix, scopes_json, created_at, last_used_at, revoked_at
+                    FROM agent_tokens
+                    WHERE id = ?
+                    """,
+                    (clean_id,),
+                ).fetchone()
+        return self._serialize_agent_token(row)
 
     def list_records(self, filter_name: str = "all") -> list[dict[str, Any]]:
         sql = "SELECT row_json, skipped, reviewed, updated_at FROM records"

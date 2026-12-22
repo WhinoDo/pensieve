@@ -1,0 +1,646 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { apiURL } from '../../api/base';
+import { isObject } from '../../types/guards';
+import { errorMessage } from '../../ui/errors';
+import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
+import {
+  AGENT_CLIENT_LIST,
+  AGENT_CLIENT_MAP,
+  buildAgentSetupGuide,
+  type AgentClientId,
+  type AgentEndpointInfo,
+  type AgentScope,
+  type SetupGuideMode,
+} from './agentSetupGuides';
+
+type AgentTokenItem = {
+  id: string;
+  label: string;
+  token_prefix: string;
+  scopes: AgentScope[];
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+};
+
+type AgentTokensListResponse = {
+  endpoint: AgentEndpointInfo;
+  tokens: AgentTokenItem[];
+};
+
+type CreateAgentTokenResponse = {
+  token: AgentTokenItem;
+  raw_token: string;
+  claude_mcp_command: string;
+  endpoint: AgentEndpointInfo;
+};
+
+const SCOPE_OPTIONS: readonly { value: AgentScope; label: string; desc: string }[] = [
+  { value: 'read', label: '读取', desc: '上下文、思考画板、图谱与近期收件箱' },
+  { value: 'write', label: '写入', desc: '思考画板、资料收件箱与日记草稿追加' },
+  { value: 'ai', label: 'AI 推演', desc: '语义卡片生成、节点发散与内容总结' },
+  { value: 'screen', label: '窗口截屏', desc: '仅限当前桌面主窗口画面（默认不勾选，不含模型密钥窗）' },
+];
+
+const SCOPE_LABEL_MAP: Record<AgentScope, string> = {
+  read: '读取',
+  write: '写入',
+  ai: 'AI 推演',
+  screen: '窗口截屏',
+};
+
+const CLIENT_SEGMENT_OPTIONS: readonly SegmentedOption<AgentClientId>[] = AGENT_CLIENT_LIST.map((item) => ({
+  value: item.id,
+  label: item.label,
+}));
+
+const GUIDE_MODE_OPTIONS: readonly SegmentedOption<SetupGuideMode>[] = [
+  { value: 'command', label: '接入命令 / 配置' },
+  { value: 'prompt', label: '给 Agent 的提示词' },
+];
+
+const DEFAULT_TOKEN_LABELS = new Set(AGENT_CLIENT_LIST.map((item) => item.defaultTokenLabel));
+
+function formatTime(raw: string | null): string {
+  if (!raw) return '尚未使用';
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleString('zh-CN', { hour12: false });
+}
+
+function extractErrorDetail(body: unknown, fallback: string): string {
+  if (isObject(body) && 'detail' in body) {
+    const detail = body.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (isObject(detail) && typeof detail.message === 'string' && detail.message.trim()) {
+      return detail.message;
+    }
+  }
+  return fallback;
+}
+
+async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(apiURL(url), {
+    ...init,
+    credentials: 'same-origin',
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok) {
+    throw new Error(extractErrorDetail(parsed, `请求失败（HTTP ${res.status}）`));
+  }
+  return parsed as T;
+}
+
+async function copyToClipboard(value: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function AgentAccessPanel({
+  onFeedback,
+}: {
+  onFeedback?: (msg: { text: string; tone: 'info' | 'success' | 'error' }) => void;
+}) {
+  const reduced = useReducedMotion();
+  const [endpoint, setEndpoint] = useState<AgentEndpointInfo | null>(null);
+  const [tokens, setTokens] = useState<AgentTokenItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [selectedClient, setSelectedClient] = useState<AgentClientId>('claude_code');
+  const [guideMode, setGuideMode] = useState<SetupGuideMode>('command');
+  const [label, setLabel] = useState<string>(AGENT_CLIENT_MAP.claude_code.defaultTokenLabel);
+  const [selectedScopes, setSelectedScopes] = useState<AgentScope[]>(['read', 'write', 'ai']);
+  const [newlyCreated, setNewlyCreated] = useState<CreateAgentTokenResponse | null>(null);
+  const [revoking, setRevoking] = useState<AgentTokenItem | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const loadTokens = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const data = await apiRequest<AgentTokensListResponse>('/api/agent-tokens');
+      setEndpoint(data.endpoint);
+      setTokens(data.tokens);
+    } catch (cause) {
+      setLoadError(errorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTokens();
+  }, [loadTokens]);
+
+  const handleCopy = useCallback(
+    async (key: string, value: string, successText: string) => {
+      const ok = await copyToClipboard(value);
+      if (ok) {
+        setCopiedKey(key);
+        window.setTimeout(() => {
+          setCopiedKey((prev) => (prev === key ? null : prev));
+        }, 1800);
+        onFeedback?.({ text: successText, tone: 'success' });
+      } else {
+        onFeedback?.({ text: '剪贴板不可用，请手动选中复制', tone: 'error' });
+      }
+    },
+    [onFeedback],
+  );
+
+  const handleSelectClient = useCallback((nextClient: AgentClientId) => {
+    setSelectedClient(nextClient);
+    setLabel((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed || DEFAULT_TOKEN_LABELS.has(trimmed)) {
+        return AGENT_CLIENT_MAP[nextClient].defaultTokenLabel;
+      }
+      return prev;
+    });
+  }, []);
+
+  const toggleScope = (scope: AgentScope) => {
+    setSelectedScopes((prev) => {
+      if (prev.includes(scope)) {
+        return prev.length === 1 ? prev : prev.filter((item) => item !== scope);
+      }
+      return [...prev, scope];
+    });
+  };
+
+  const handleCreate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = label.trim();
+    if (!trimmed) {
+      onFeedback?.({ text: '请填写令牌备注名（如 Claude Code、Codex、ZCode）', tone: 'error' });
+      return;
+    }
+    setBusy(true);
+    try {
+      const created = await apiRequest<CreateAgentTokenResponse>('/api/agent-tokens', {
+        method: 'POST',
+        body: JSON.stringify({ label: trimmed, scopes: selectedScopes }),
+      });
+      setNewlyCreated(created);
+      setEndpoint(created.endpoint);
+      await loadTokens();
+      onFeedback?.({
+        text: `已生成令牌「${created.token.label}」，下方所有客户端命令与提示词已自动填入`,
+        tone: 'success',
+      });
+    } catch (cause) {
+      onFeedback?.({ text: errorMessage(cause), tone: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevoke = async () => {
+    if (!revoking) return;
+    setBusy(true);
+    try {
+      await apiRequest(`/api/agent-tokens/${encodeURIComponent(revoking.id)}`, {
+        method: 'DELETE',
+      });
+      if (newlyCreated?.token.id === revoking.id) {
+        setNewlyCreated(null);
+      }
+      onFeedback?.({ text: `已吊销令牌「${revoking.label}」`, tone: 'success' });
+      setRevoking(null);
+      await loadTokens();
+    } catch (cause) {
+      onFeedback?.({ text: errorMessage(cause), tone: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeClientMeta = AGENT_CLIENT_MAP[selectedClient];
+  const effectiveScopes = newlyCreated ? newlyCreated.token.scopes : selectedScopes;
+
+  const setupGuide = useMemo(() => {
+    if (!endpoint) return null;
+    return buildAgentSetupGuide({
+      clientId: selectedClient,
+      endpoint,
+      rawToken: newlyCreated?.raw_token ?? null,
+      scopes: effectiveScopes,
+    });
+  }, [endpoint, selectedClient, newlyCreated, effectiveScopes]);
+
+  const activeCount = tokens.filter((t) => !t.revoked_at).length;
+
+  return (
+    <motion.div
+      key="data-agent"
+      className="ps-stack"
+      initial={reduced ? false : { opacity: 0, y: 5 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+      transition={{ duration: 0.15, ease: EASE_OUT_EXPO }}
+    >
+      <section className="ps-card ps-stack" aria-labelledby="agent-access-heading">
+        <div className="ps-section-head" style={{ marginBottom: 0 }}>
+          <div className="ps-focus-tags">
+            <h2 id="agent-access-heading">本地 AI Agent 接入（MCP / CLI）</h2>
+            <span className="ps-badge">{activeCount} 个有效令牌</span>
+          </div>
+          {endpoint ? (
+            <span className="ps-badge ps-badge--issue">
+              {endpoint.mode === 'desktop' ? '桌面端口自动发现' : '本地服务'} · {endpoint.host}:{endpoint.port}
+            </span>
+          ) : null}
+        </div>
+        <p className="ps-section-desc" style={{ marginBottom: 0 }}>
+          支持 Claude Code、Codex、ZCode、Antigravity 及任意标准 stdio MCP 客户端，仅限本机环回地址（<code>127.0.0.1</code>）通信并支持动态清单热更新。外部 Agent 不会跳过人工核对直接修改个人数据集，模型 API 密钥全程留在本机应用内存。
+        </p>
+
+        {loadError ? (
+          <div className="ps-banner ps-banner--error" role="alert">
+            <span>加载 Agent 接入状态失败：{loadError}</span>
+            <button type="button" className="ps-btn ps-btn--sm" onClick={() => void loadTokens()}>
+              重试
+            </button>
+          </div>
+        ) : null}
+
+        <form className="ps-card-muted ps-stack" onSubmit={(e) => void handleCreate(e)} style={{ gap: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end' }}>
+            <label className="ps-stack" style={{ gap: 4, flex: '1 1 220px' }}>
+              <span style={{ fontSize: 12, fontWeight: 550 }}>令牌备注名</span>
+              <input
+                type="text"
+                className="ps-input"
+                maxLength={80}
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="例如：Claude Code、Codex、ZCode"
+              />
+            </label>
+            <button type="submit" className="ps-btn ps-btn--primary ps-btn--sm" disabled={busy}>
+              生成新令牌
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {SCOPE_OPTIONS.map((option) => {
+              const checked = selectedScopes.includes(option.value);
+              return (
+                <label
+                  key={option.value}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 12.5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleScope(option.value)}
+                  />
+                  <strong>{option.label}</strong>
+                  <span style={{ color: 'var(--ps-text-muted)' }}>（{option.desc}）</span>
+                </label>
+              );
+            })}
+          </div>
+        </form>
+
+        <AnimatePresence initial={false}>
+          {newlyCreated ? (
+            <motion.div
+              key={newlyCreated.token.id}
+              className="ps-banner ps-banner--success"
+              style={{ flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}
+              initial={reduced ? false : { opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={reduced ? { opacity: 0 } : { opacity: 0 }}
+              transition={{ duration: 0.15 }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <strong>
+                  令牌「{newlyCreated.token.label}」已创建（<code>{newlyCreated.token.token_prefix}…</code>，明文仅本次展示）
+                </strong>
+                <span style={{ fontSize: 12 }}>
+                  下方所有客户端的命令、配置文件与 Agent 参考提示词已自动填入真实令牌，切换滑块即可直接复制。
+                </span>
+              </div>
+              <div className="ps-focus-secondary-actions">
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--primary ps-btn--sm"
+                  onClick={() => void handleCopy('raw-tok', newlyCreated.raw_token, '已复制令牌明文')}
+                >
+                  {copiedKey === 'raw-tok' ? '已复制令牌' : '仅复制令牌'}
+                </button>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--ghost ps-btn--sm"
+                  onClick={() => setNewlyCreated(null)}
+                >
+                  已保存，隐藏明文
+                </button>
+              </div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+
+        {endpoint && setupGuide ? (
+          <div className="ps-card-muted ps-stack" style={{ gap: 14 }}>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <SegmentedPill
+                options={CLIENT_SEGMENT_OPTIONS}
+                value={selectedClient}
+                onChange={handleSelectClient}
+                ariaLabel="选择要接入的 Agent 客户端"
+                layoutId="agent-client-selector"
+                size="sm"
+                asTabs
+              />
+              <SegmentedPill
+                options={GUIDE_MODE_OPTIONS}
+                value={guideMode}
+                onChange={setGuideMode}
+                ariaLabel="切换接入命令或 Agent 参考提示词"
+                layoutId="agent-guide-mode-selector"
+                size="sm"
+                asTabs
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--ps-text-muted)' }}>
+                {activeClientMeta.tagline}
+              </span>
+              {setupGuide.hasLiveToken ? (
+                <span className="ps-badge ps-badge--issue">已自动填入新令牌明文</span>
+              ) : (
+                <span className="ps-badge">预览模板 · 上方生成令牌后自动填入</span>
+              )}
+            </div>
+
+            <AnimatePresence mode="wait" initial={false}>
+              {guideMode === 'command' ? (
+                <motion.div
+                  key={`${selectedClient}-command`}
+                  className="ps-stack"
+                  style={{ gap: 12 }}
+                  initial={reduced ? false : { opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  transition={{ duration: 0.14, ease: EASE_OUT_EXPO }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>{activeClientMeta.primaryTitle}</strong>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--primary ps-btn--sm"
+                        onClick={() =>
+                          void handleCopy(
+                            `primary-${selectedClient}`,
+                            setupGuide.primarySnippet,
+                            `已复制 ${activeClientMeta.label} 接入配置`,
+                          )
+                        }
+                      >
+                        {copiedKey === `primary-${selectedClient}` ? '已复制' : activeClientMeta.primaryCopyLabel}
+                      </button>
+                    </div>
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'rgba(15, 23, 42, 0.08)',
+                        overflowX: 'auto',
+                        fontSize: 12,
+                        lineHeight: 1.55,
+                      }}
+                    >
+                      <code>{setupGuide.primarySnippet}</code>
+                    </pre>
+                    <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
+                      {activeClientMeta.configHint}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12.5 }}>{activeClientMeta.secondaryTitle}</strong>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--ghost ps-btn--sm"
+                        onClick={() =>
+                          void handleCopy(
+                            `secondary-${selectedClient}`,
+                            setupGuide.secondarySnippet,
+                            `已复制 ${activeClientMeta.secondaryTitle}`,
+                          )
+                        }
+                      >
+                        {copiedKey === `secondary-${selectedClient}` ? '已复制' : activeClientMeta.secondaryCopyLabel}
+                      </button>
+                    </div>
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: '9px 12px',
+                        borderRadius: 8,
+                        background: 'rgba(15, 23, 42, 0.06)',
+                        overflowX: 'auto',
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <code>{setupGuide.secondarySnippet}</code>
+                    </pre>
+                  </div>
+                </motion.div>
+              ) : (
+                <motion.div
+                  key={`${selectedClient}-prompt`}
+                  className="ps-stack"
+                  style={{ gap: 8 }}
+                  initial={reduced ? false : { opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  transition={{ duration: 0.14, ease: EASE_OUT_EXPO }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <strong style={{ fontSize: 13 }}>供 {activeClientMeta.label} 参考的接入与使用提示词</strong>
+                      <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
+                        直接发给 Agent 让它完成挂载自检，或写入项目规则 / Skill 指导它正确分流写入与按权限调用截图。
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn--primary ps-btn--sm"
+                      onClick={() =>
+                        void handleCopy(
+                          `prompt-${selectedClient}`,
+                          setupGuide.agentPrompt,
+                          `已复制 ${activeClientMeta.label} 参考提示词`,
+                        )
+                      }
+                    >
+                      {copiedKey === `prompt-${selectedClient}` ? '已复制提示词' : '复制 Agent 提示词'}
+                    </button>
+                  </div>
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: '12px 14px',
+                      borderRadius: 8,
+                      background: 'rgba(15, 23, 42, 0.07)',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      fontSize: 12,
+                      lineHeight: 1.6,
+                      maxHeight: 360,
+                      overflowY: 'auto',
+                    }}
+                  >
+                    <code>{setupGuide.agentPrompt}</code>
+                  </pre>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <p style={{ margin: 0, fontSize: 12, color: 'var(--ps-text-muted)' }}>
+              端口发现文件：<code>{endpoint.endpoint_file}</code>（不含令牌明文）
+            </p>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="ps-card ps-stack" aria-labelledby="agent-tokens-list-heading">
+        <div className="ps-section-head" style={{ marginBottom: 0 }}>
+          <h2 id="agent-tokens-list-heading">已签发令牌</h2>
+          <button
+            type="button"
+            className="ps-btn ps-btn--ghost ps-btn--sm"
+            disabled={loading}
+            onClick={() => void loadTokens()}
+          >
+            刷新
+          </button>
+        </div>
+
+        {loading && tokens.length === 0 ? (
+          <p className="ps-section-desc" style={{ marginBottom: 0 }}>正在加载…</p>
+        ) : tokens.length === 0 ? (
+          <p className="ps-section-desc" style={{ marginBottom: 0 }}>
+            尚未签发任何外部 Agent 令牌；未签发时所有 <code>/api/agent/v1/*</code> 接口默认拒绝访问。
+          </p>
+        ) : (
+          <ul className="ps-diary-table">
+            {tokens.map((item) => {
+              const isRevoked = Boolean(item.revoked_at);
+              return (
+                <li
+                  key={item.id}
+                  className="ps-diary-row"
+                  style={{ opacity: isRevoked ? 0.6 : 1 }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong>{item.label}</strong>
+                      <code>{item.token_prefix}…</code>
+                      {isRevoked ? (
+                        <span className="ps-badge">已吊销</span>
+                      ) : (
+                        <span className="ps-badge ps-badge--issue">有效</span>
+                      )}
+                      {item.scopes.map((scope) => (
+                        <span key={scope} className="ps-badge">
+                          {SCOPE_LABEL_MAP[scope] ?? scope}
+                        </span>
+                      ))}
+                    </div>
+                    <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
+                      创建：{formatTime(item.created_at)} · 最近使用：{formatTime(item.last_used_at)}
+                      {isRevoked ? ` · 吊销：${formatTime(item.revoked_at)}` : ''}
+                    </span>
+                  </div>
+                  {!isRevoked ? (
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn--danger ps-btn--sm"
+                      disabled={busy}
+                      onClick={() => setRevoking(item)}
+                    >
+                      吊销
+                    </button>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <ConfirmDialog
+        open={Boolean(revoking)}
+        title="吊销外部 Agent 令牌？"
+        onClose={() => setRevoking(null)}
+      >
+        {revoking ? (
+          <div className="ps-stack" style={{ gap: 14 }}>
+            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>
+              吊销后，使用「<strong>{revoking.label}</strong>」（<code>{revoking.token_prefix}…</code>）的客户端将立即收到 HTTP 401，无法再调用 Pensieve MCP 或 API。已写入的思考画板和资料会保留。
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                disabled={busy}
+                onClick={() => setRevoking(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="ps-btn ps-btn--danger ps-btn--sm"
+                disabled={busy}
+                onClick={() => void handleRevoke()}
+              >
+                确认吊销
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </ConfirmDialog>
+    </motion.div>
+  );
+}

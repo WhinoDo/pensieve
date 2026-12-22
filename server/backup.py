@@ -141,7 +141,7 @@ def full_backup(db):
         if missing:
             # 缺表若放行，_rows 会抛裸 sqlite3.OperationalError 而不是 SchemaError
             raise SchemaError('数据库缺少备份所需的表：' + ','.join(sorted(missing)))
-        if tables - set(TABLES) - set(RUNTIME_TABLES) - set(DERIVED_CACHE_TABLES) - {'sessions', 'schema_migrations'}:
+        if tables - set(TABLES) - set(RUNTIME_TABLES) - set(DERIVED_CACHE_TABLES) - {'sessions', 'agent_tokens', 'schema_migrations'}:
             raise SchemaError('数据库包含未纳入完整备份的表，拒绝生成不完整备份')
         data = {'format': 'pensieve-personal-backup', 'version': VERSION, 'schema_version': VERSION,
                 'created_at': now_iso(), 'editorDraft': None}

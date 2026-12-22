@@ -6,6 +6,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { normalizeServerUrl, sameAppURL } = require('./policy');
 const { startLocalService, proxyLocalRequest } = require('./local-service');
+const { startCaptureBridge } = require('./capture-bridge');
 const { validateModelConfig, loadModelConfig, saveModelConfig, testModelConnection } = require('./model-settings');
 const { restoreWindowBounds, normalizeLastDiaryPath } = require('./workspace-state');
 const { DEFAULT_RELEASE_PAGE, isOfflineEnv, compareVersions, checkForUpdates } = require('./update-checker');
@@ -43,6 +44,7 @@ let setupWindow;
 let modelWindow;
 let localService;
 let localStarting;
+let captureBridge;
 let activeURL;
 let quitting = false;
 let relaunchRequested = false;
@@ -264,17 +266,28 @@ async function getLocalService() {
           dialog.showErrorBox('本地服务已停止', '本地草稿仍保存在此设备。请退出并重新打开应用。');
         }
       };
+      if (!captureBridge) {
+        captureBridge = await startCaptureBridge({
+          getMainWindow: () => mainWindow,
+          getTheme: () => (workspaceState.theme === 'dark' ? 'dark' : 'light'),
+          BrowserWindowCtor: BrowserWindow,
+        });
+      }
+      const captureEnv = {
+        PENSIEVE_DESKTOP_CAPTURE_URL: captureBridge.url,
+        PENSIEVE_DESKTOP_CAPTURE_TOKEN: captureBridge.token,
+      };
       const resolved = currentResourceResolution();
       if (!resolved.hotUpdated) {
-        return startLocalService({ app, modelEnv, onExit: onServiceExit });
+        return startLocalService({ app, modelEnv, captureEnv, onExit: onServiceExit });
       }
       try {
-        return await startLocalService({ app, modelEnv, resourcePaths: resolved.paths, onExit: onServiceExit });
+        return await startLocalService({ app, modelEnv, captureEnv, resourcePaths: resolved.paths, onExit: onServiceExit });
       } catch (hotError) {
         if (serviceSwitching) throw hotError;
         // 启动自愈：热更新资源若启动失败，自动回滚至内置资源，保证本地日记可正常打开
         rollbackActiveHotUpdate(app.getPath('userData'), null);
-        return startLocalService({ app, modelEnv, onExit: onServiceExit });
+        return startLocalService({ app, modelEnv, captureEnv, onExit: onServiceExit });
       }
     })().then(service => { localService = service; return service; }).finally(() => { localStarting = null; });
   }
@@ -854,7 +867,7 @@ else {
   app.on('activate', () => { if (!quitting && BrowserWindow.getAllWindows().length === 0) void start(); });
   app.on('before-quit', () => { clearTimeout(updateTimer); saveWorkspaceState(true); });
   app.on('will-quit', event => {
-    if (!localService && !localStarting) {
+    if (!localService && !localStarting && !captureBridge) {
       if (relaunchRequested) { relaunchRequested = false; app.relaunch(); }
       return;
     }
@@ -862,8 +875,16 @@ else {
     if (quitting) return;
     quitting = true;
     void (async () => {
-      try { const service = localService || await localStarting; if (service) await service.stop(); }
-      finally { localService = null; localStarting = null; app.quit(); }
+      try {
+        const service = localService || (localStarting ? await localStarting.catch(() => null) : null);
+        if (service) await service.stop();
+        if (captureBridge) await captureBridge.stop();
+      } finally {
+        localService = null;
+        localStarting = null;
+        captureBridge = null;
+        app.quit();
+      }
     })();
   });
 }

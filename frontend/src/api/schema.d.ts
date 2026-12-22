@@ -1694,6 +1694,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/tour": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stream Thinking Tour
+         * @description AI 全局镜头导读流（纯只读 SSE）：分析整棵树结构，逐站推送镜头焦点与实时讲解文本，不修改任何数据。
+         */
+        post: operations["stream_thinking_tour_api_thinking_tour_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/card-chat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stream Thinking Card Chat
+         * @description 选卡提问流（纯对话只读 SSE）：围绕选中卡片总结全文并作答，绝不修改卡片、图谱或正文。
+         */
+        post: operations["stream_thinking_card_chat_api_thinking_card_chat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/boards": {
         parameters: {
             query?: never;
@@ -1706,6 +1746,40 @@ export interface paths {
         put?: never;
         /** Post Thinking Board */
         post: operations["post_thinking_board_api_thinking_boards_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/boards/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import Thinking Board Route */
+        post: operations["import_thinking_board_route_api_thinking_boards_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/boards/{board_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Thinking Board Route */
+        get: operations["export_thinking_board_route_api_thinking_boards__board_id__export_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1911,10 +1985,350 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Agent Tokens Route */
+        get: operations["list_agent_tokens_route_api_agent_tokens_get"];
+        put?: never;
+        /** Create Agent Token Route */
+        post: operations["create_agent_token_route_api_agent_tokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent-tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke Agent Token Route */
+        delete: operations["revoke_agent_token_route_api_agent_tokens__token_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent Get Context */
+        get: operations["agent_get_context_api_agent_v1_context_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/boards/{board_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent Read Board */
+        get: operations["agent_read_board_api_agent_v1_boards__board_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/boards/upsert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Upsert Board */
+        post: operations["agent_upsert_board_api_agent_v1_boards_upsert_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/inbox/add": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Add Inbox */
+        post: operations["agent_add_inbox_api_agent_v1_inbox_add_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/diaries/append": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Append Diary */
+        post: operations["agent_append_diary_api_agent_v1_diaries_append_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/thinking/generate-cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Generate Cards */
+        post: operations["agent_generate_cards_api_agent_v1_thinking_generate_cards_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/thinking/diverge-card": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Diverge Card */
+        post: operations["agent_diverge_card_api_agent_v1_thinking_diverge_card_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/thinking/summarize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Summarize */
+        post: operations["agent_summarize_api_agent_v1_thinking_summarize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/boards/push-cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agent Push Cards
+         * @description 允许外部 Agent 直接提交结构化 IBIS ops 新建或增量更新思考画板（无需本地 SGLang）。
+         */
+        post: operations["agent_push_cards_api_agent_v1_boards_push_cards_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/boards/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Agent Import Board */
+        post: operations["agent_import_board_api_agent_v1_boards_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/boards/{board_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agent Export Board */
+        get: operations["agent_export_board_api_agent_v1_boards__board_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/screenshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agent Capture Screenshot
+         * @description 获取 Pensieve 桌面端实时窗口截屏（需 screen 权限）或指定思考画板矢量/位图快照（需 read 权限）。
+         */
+        post: operations["agent_capture_screenshot_api_agent_v1_screenshot_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/mcp/manifest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Mcp Manifest
+         * @description 下发后端权威 MCP 工具清单、资源描述与内容哈希，供安装端动态发现与热通知。
+         */
+        get: operations["agent_mcp_manifest_api_agent_v1_mcp_manifest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/mcp/resources/board-html": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Mcp Board Html
+         * @description 下发最新版 MCP App 单文件思考画板 HTML，供安装端无感刷新右侧栏 UI。
+         */
+        get: operations["agent_mcp_board_html_api_agent_v1_mcp_resources_board_html_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/mcp/call": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agent Mcp Call
+         * @description 统一 MCP 工具执行入口：由后端权威路由并复用既有权限域与参数校验，新增工具无需升级安装端脚本。
+         */
+        post: operations["agent_mcp_call_api_agent_v1_mcp_call_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AddInboxRequest */
+        AddInboxRequest: {
+            /** Title */
+            title: string;
+            /** Content */
+            content: string;
+            /**
+             * Kb Mode
+             * @default context
+             * @enum {string}
+             */
+            kb_mode: "context" | "sidecar" | "off";
+            /** Source Path */
+            source_path?: string | null;
+        };
+        /** AddInboxResponse */
+        AddInboxResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Added */
+            added: number;
+            /** Skipped */
+            skipped: number;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Batch Id */
+            batch_id?: string | null;
+            /** Document */
+            document?: {
+                [key: string]: unknown;
+            } | null;
+        };
         /** AdoptNodesRequest */
         AdoptNodesRequest: {
             /** Diary Id */
@@ -1956,6 +2370,339 @@ export interface components {
             removed_ids: string[];
             checkpoint?: components["schemas"]["CheckpointItem"] | null;
         };
+        /** AgentBoardDetailResponse */
+        AgentBoardDetailResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Board */
+            board: {
+                [key: string]: unknown;
+            };
+            /** Active Ckpt Id */
+            active_ckpt_id?: string | null;
+            /** Checkpoint Count */
+            checkpoint_count: number;
+            /** Graph */
+            graph: {
+                [key: string]: unknown;
+            };
+            /** References */
+            references: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** AgentContextResponse */
+        AgentContextResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Token Label */
+            token_label: string;
+            /** Scopes */
+            scopes: ("read" | "write" | "ai" | "screen")[];
+            /** Capabilities */
+            capabilities: {
+                [key: string]: unknown;
+            };
+            /** Today */
+            today: {
+                [key: string]: unknown;
+            };
+            /** Boards */
+            boards: {
+                [key: string]: unknown;
+            }[];
+            /** Inbox Recent */
+            inbox_recent: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** AgentEndpointInfo */
+        AgentEndpointInfo: {
+            /** Host */
+            host: string;
+            /** Port */
+            port: number;
+            /** Base Url */
+            base_url: string;
+            /** Mode */
+            mode: string;
+            /** Endpoint File */
+            endpoint_file: string;
+            /** Bridge Script Path */
+            bridge_script_path: string;
+            /** Skill Path */
+            skill_path: string;
+            /** Python Command */
+            python_command: string;
+            /** Mcp Command Template */
+            mcp_command_template: string;
+        };
+        /** AgentExportBoardResponse */
+        AgentExportBoardResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Board Id */
+            board_id: string;
+            /** Format */
+            format: string;
+            /** Filename */
+            filename: string;
+            /** Mime Type */
+            mime_type: string;
+            /** Content Base64 */
+            content_base64: string;
+            /** Content Text */
+            content_text?: string | null;
+        };
+        /** AgentImportBoardRequest */
+        AgentImportBoardRequest: {
+            /** Filename */
+            filename?: string | null;
+            /**
+             * Format
+             * @default auto
+             * @enum {string}
+             */
+            format: "auto" | "json" | "md" | "xmind" | "canvas" | "opml";
+            /** Content Text */
+            content_text?: string | null;
+            /** Content Base64 */
+            content_base64?: string | null;
+            /** Title Override */
+            title_override?: string | null;
+        };
+        /** AgentMcpBoardHtmlResponse */
+        AgentMcpBoardHtmlResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Uri */
+            uri: string;
+            /** Mime Type */
+            mime_type: string;
+            /** Html */
+            html: string;
+            /** Sha256 */
+            sha256: string;
+        };
+        /** AgentMcpCallRequest */
+        AgentMcpCallRequest: {
+            /** Name */
+            name: string;
+            /** Arguments */
+            arguments?: {
+                [key: string]: unknown;
+            };
+        };
+        /** AgentMcpCallResponse */
+        AgentMcpCallResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Content */
+            content: {
+                [key: string]: unknown;
+            }[];
+            /** Structured Content */
+            structured_content?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Is Error
+             * @default false
+             */
+            is_error: boolean;
+        };
+        /** AgentMcpManifestResponse */
+        AgentMcpManifestResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Manifest Version */
+            manifest_version: string;
+            /** Server Version */
+            server_version: string;
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /** Resources */
+            resources: {
+                [key: string]: unknown;
+            }[];
+            /** App Html Available */
+            app_html_available: boolean;
+        };
+        /** AgentPushCardsRequest */
+        AgentPushCardsRequest: {
+            /** Board Id */
+            board_id?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Body */
+            body?: string | null;
+            /** Ops */
+            ops?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Replace Graph
+             * @default false
+             */
+            replace_graph: boolean;
+        };
+        /** AgentPushCardsResponse */
+        AgentPushCardsResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Created
+             * @default false
+             */
+            created: boolean;
+            /** Board */
+            board: {
+                [key: string]: unknown;
+            };
+            /** Checkpoint Id */
+            checkpoint_id: string;
+            /** Graph */
+            graph: {
+                [key: string]: unknown;
+            };
+            /** Applied Ops */
+            applied_ops: number;
+        };
+        /** AgentScreenshotRequest */
+        AgentScreenshotRequest: {
+            /**
+             * Target
+             * @default window
+             * @enum {string}
+             */
+            target: "window" | "board";
+            /** Board Id */
+            board_id?: string | null;
+            /**
+             * Format
+             * @default png
+             * @enum {string}
+             */
+            format: "png" | "jpeg" | "svg";
+            /**
+             * Quality
+             * @default 85
+             */
+            quality: number;
+            /**
+             * Max Width
+             * @default 1600
+             */
+            max_width: number;
+            /**
+             * Scale
+             * @default 2
+             */
+            scale: number;
+            /**
+             * Theme
+             * @default light
+             * @enum {string}
+             */
+            theme: "light" | "dark";
+            /**
+             * Layout Mode
+             * @default vertical
+             * @enum {string}
+             */
+            layout_mode: "vertical" | "horizontal";
+            /**
+             * Include Candidates
+             * @default false
+             */
+            include_candidates: boolean;
+        };
+        /** AgentScreenshotResponse */
+        AgentScreenshotResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Target
+             * @enum {string}
+             */
+            target: "window" | "board";
+            /** Board Id */
+            board_id?: string | null;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "png" | "jpeg" | "svg";
+            /** Mime Type */
+            mime_type: string;
+            /** Width */
+            width: number;
+            /** Height */
+            height: number;
+            /** Bytes */
+            bytes: number;
+            /** Route */
+            route?: string | null;
+            /** Theme */
+            theme?: string | null;
+            /** Window State */
+            window_state?: string | null;
+            /** Captured At */
+            captured_at: string;
+            /** Image Base64 */
+            image_base64?: string | null;
+            /** Svg */
+            svg?: string | null;
+        };
+        /** AgentTokenItem */
+        AgentTokenItem: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Token Prefix */
+            token_prefix: string;
+            /** Scopes */
+            scopes: ("read" | "write" | "ai" | "screen")[];
+            /** Created At */
+            created_at: string;
+            /** Last Used At */
+            last_used_at?: string | null;
+            /** Revoked At */
+            revoked_at?: string | null;
+        };
+        /** AgentTokensListResponse */
+        AgentTokensListResponse: {
+            endpoint: components["schemas"]["AgentEndpointInfo"];
+            /** Tokens */
+            tokens: components["schemas"]["AgentTokenItem"][];
+        };
         /** AnswerBody */
         AnswerBody: {
             /** Response */
@@ -1989,6 +2736,42 @@ export interface components {
         AnswerRequest: {
             /** Answer */
             answer: components["schemas"]["SelectAnswer"] | components["schemas"]["DeferAnswer"] | components["schemas"]["ClarifyAnswer"];
+        };
+        /** AppendDiaryRequest */
+        AppendDiaryRequest: {
+            /** Content */
+            content: string;
+            /** Diary Date */
+            diary_date?: string | null;
+            /**
+             * Trigger Capture
+             * @default false
+             */
+            trigger_capture: boolean;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+        };
+        /** AppendDiaryResponse */
+        AppendDiaryResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Diary Id */
+            diary_id: string;
+            /** Diary Date */
+            diary_date: string;
+            /** Created */
+            created: boolean;
+            /** Draft Version */
+            draft_version: number;
+            /** Body Chars */
+            body_chars: number;
+            /** Capture */
+            capture?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** ApplyBody */
         ApplyBody: {
@@ -2180,6 +2963,44 @@ export interface components {
             /** Cases */
             cases: components["schemas"]["RoutingCaseItem"][];
         };
+        /** CardChatRequest */
+        CardChatRequest: {
+            /** Diary Id */
+            diary_id: string;
+            /** Target Node Id */
+            target_node_id: string;
+            /** Question */
+            question: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            graph: components["schemas"]["GraphStateModel"];
+            /** History */
+            history?: components["schemas"]["CardChatTurn"][];
+            /**
+             * Engine Tier
+             * @default local
+             * @enum {string}
+             */
+            engine_tier: "local" | "deep_api" | "auto";
+            /**
+             * Seq
+             * @default 1
+             */
+            seq: number;
+        };
+        /** CardChatTurn */
+        CardChatTurn: {
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "user" | "assistant";
+            /** Content */
+            content: string;
+        };
         /** CasePreviewResponse */
         CasePreviewResponse: {
             case: components["schemas"]["JudgmentCase"];
@@ -2304,6 +3125,22 @@ export interface components {
             /** Retryable */
             retryable: boolean;
         };
+        /** CreateAgentTokenRequest */
+        CreateAgentTokenRequest: {
+            /** Label */
+            label: string;
+            /** Scopes */
+            scopes?: ("read" | "write" | "ai" | "screen")[];
+        };
+        /** CreateAgentTokenResponse */
+        CreateAgentTokenResponse: {
+            token: components["schemas"]["AgentTokenItem"];
+            /** Raw Token */
+            raw_token: string;
+            /** Claude Mcp Command */
+            claude_mcp_command: string;
+            endpoint: components["schemas"]["AgentEndpointInfo"];
+        };
         /** CreateCheckpointRequest */
         CreateCheckpointRequest: {
             /** Diary Id */
@@ -2406,6 +3243,87 @@ export interface components {
             content: string;
             /** Expected Version */
             expected_version?: number | null;
+        };
+        /** DivergeCardRequest */
+        DivergeCardRequest: {
+            /** Board Id */
+            board_id?: string | null;
+            /** Target Node Id */
+            target_node_id: string;
+            /**
+             * Prompt
+             * @default
+             */
+            prompt: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            current_graph?: components["schemas"]["GraphStateModel"] | null;
+            /**
+             * Mode
+             * @default drill_down
+             * @enum {string}
+             */
+            mode: "free_prompt" | "drill_down" | "challenge" | "actionize" | "broad_explore";
+            /**
+             * Engine Tier
+             * @default local
+             * @enum {string}
+             */
+            engine_tier: "local" | "deep_api" | "auto";
+            /**
+             * Persist
+             * @default false
+             */
+            persist: boolean;
+            /** Extra Doc Ids */
+            extra_doc_ids?: string[];
+        };
+        /** DivergeCardResponse */
+        DivergeCardResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Board Id */
+            board_id?: string | null;
+            /** Target Node Id */
+            target_node_id: string;
+            /** Persisted */
+            persisted: boolean;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Added Nodes */
+            added_nodes: {
+                [key: string]: unknown;
+            }[];
+            /** Added Edges */
+            added_edges: {
+                [key: string]: unknown;
+            }[];
+            /** Nodes */
+            nodes: {
+                [key: string]: unknown;
+            }[];
+            /** Edges */
+            edges: {
+                [key: string]: unknown;
+            }[];
+            /** Ops Count */
+            ops_count: number;
+            /** Diverge Meta */
+            diverge_meta?: {
+                [key: string]: unknown;
+            } | null;
+            /** Warnings */
+            warnings?: string[];
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
         };
         /** DivergeNodeRequest */
         DivergeNodeRequest: {
@@ -2808,6 +3726,60 @@ export interface components {
              */
             prompt: string;
         };
+        /** GenerateCardsRequest */
+        GenerateCardsRequest: {
+            /** Text */
+            text?: string | null;
+            /** Board Id */
+            board_id?: string | null;
+            /** Persist Board Id */
+            persist_board_id?: string | null;
+            current_graph?: components["schemas"]["GraphStateModel"] | null;
+            /** Topology Override */
+            topology_override?: ("concept_hierarchy" | "causal_derivation" | "tradeoff_decision" | "action_breakdown" | "free_reflection") | null;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+        };
+        /** GenerateCardsResponse */
+        GenerateCardsResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Board Id */
+            board_id?: string | null;
+            /** Persisted */
+            persisted: boolean;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Nodes */
+            nodes: {
+                [key: string]: unknown;
+            }[];
+            /** Edges */
+            edges: {
+                [key: string]: unknown;
+            }[];
+            /** Ops Count */
+            ops_count: number;
+            /** Gate */
+            gate?: {
+                [key: string]: unknown;
+            } | null;
+            /** Rag Hints */
+            rag_hints?: {
+                [key: string]: unknown;
+            }[];
+            /** Warnings */
+            warnings?: string[];
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** GlossaryItemModel */
         GlossaryItemModel: {
             /** Term */
@@ -2842,7 +3814,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "issue" | "conclusion" | "fact" | "action" | "option" | "pro" | "con" | "ghost_question" | "source";
+            kind: "issue" | "conclusion" | "formula" | "fact" | "action" | "option" | "pro" | "con" | "ghost_question" | "source";
             /** Label */
             label: string;
             /** Parent Id */
@@ -2866,6 +3838,8 @@ export interface components {
             note?: string | null;
             /** Ai Review */
             ai_review?: string | null;
+            /** Latex */
+            latex?: string | null;
             /** Ref Doc Ids */
             ref_doc_ids?: string[] | null;
             /** Personal Eligible */
@@ -2986,6 +3960,48 @@ export interface components {
              * @default personal-jsonl
              */
             format: string;
+        };
+        /** ImportThinkingBoardRequest */
+        ImportThinkingBoardRequest: {
+            /** Filename */
+            filename?: string | null;
+            /**
+             * Format
+             * @default auto
+             * @enum {string}
+             */
+            format: "auto" | "json" | "md" | "xmind" | "canvas" | "opml";
+            /** Content Text */
+            content_text?: string | null;
+            /** Content Base64 */
+            content_base64?: string | null;
+            /** Title Override */
+            title_override?: string | null;
+            /**
+             * Import Mode
+             * @default deterministic
+             * @enum {string}
+             */
+            import_mode: "deterministic" | "ai_extract";
+        };
+        /** ImportThinkingBoardResponse */
+        ImportThinkingBoardResponse: {
+            board: components["schemas"]["ThinkingBoardDetail"];
+            /** Checkpoint Id */
+            checkpoint_id: string;
+            /** Source Format */
+            source_format: string;
+            /** Node Count */
+            node_count: number;
+            /** Edge Count */
+            edge_count: number;
+            /**
+             * Suggest Ai Extract
+             * @default false
+             */
+            suggest_ai_extract: boolean;
+            /** Warnings */
+            warnings?: string[];
         };
         /** InsightEvent */
         InsightEvent: {
@@ -3553,6 +4569,15 @@ export interface components {
             action: "approve" | "reject" | "revoke";
             usage: components["schemas"]["Usage"];
         };
+        /** RevokeAgentTokenResponse */
+        RevokeAgentTokenResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            token: components["schemas"]["AgentTokenItem"];
+        };
         /** RevokeBody */
         RevokeBody: {
             /** Reason */
@@ -3930,6 +4955,71 @@ export interface components {
             /** Accepted Spans */
             accepted_spans?: components["schemas"]["server__plugins__writing__AcceptedSpan"][];
         };
+        /** SummarizeRequest */
+        SummarizeRequest: {
+            /** Text */
+            text?: string | null;
+            /** Board Id */
+            board_id?: string | null;
+            /**
+             * Style
+             * @default concise
+             * @enum {string}
+             */
+            style: "concise" | "detailed" | "action_oriented";
+            /**
+             * Include Reference Footnotes
+             * @default true
+             */
+            include_reference_footnotes: boolean;
+            /** Save To Board Title */
+            save_to_board_title?: string | null;
+        };
+        /** SummarizeResponse */
+        SummarizeResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Board Id */
+            board_id?: string | null;
+            /**
+             * Style
+             * @enum {string}
+             */
+            style: "concise" | "detailed" | "action_oriented";
+            /** Title */
+            title: string;
+            /** Executive Summary */
+            executive_summary: string;
+            /** Key Points */
+            key_points: string[];
+            /** Action Items */
+            action_items: string[];
+            /** Markdown */
+            markdown: string;
+            /** Synthesized Markdown */
+            synthesized_markdown?: string | null;
+            /**
+             * Excluded Reference Count
+             * @default 0
+             */
+            excluded_reference_count: number;
+            /**
+             * Excluded Candidate Count
+             * @default 0
+             */
+            excluded_candidate_count: number;
+            /** Saved Board */
+            saved_board?: {
+                [key: string]: unknown;
+            } | null;
+            /** Meta */
+            meta?: {
+                [key: string]: unknown;
+            };
+        };
         /** SupersedeBody */
         SupersedeBody: {
             /** Payload */
@@ -4099,6 +5189,32 @@ export interface components {
             mood?: string | null;
             /** Energy */
             energy?: string | null;
+            /** Topology Override */
+            topology_override?: ("concept_hierarchy" | "causal_derivation" | "tradeoff_decision" | "action_breakdown" | "free_reflection") | null;
+        };
+        /** ThinkingTourRequest */
+        ThinkingTourRequest: {
+            /** Diary Id */
+            diary_id: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            graph: components["schemas"]["GraphStateModel"];
+            /** Root Node Id */
+            root_node_id?: string | null;
+            /**
+             * Engine Tier
+             * @default local
+             * @enum {string}
+             */
+            engine_tier: "local" | "deep_api" | "auto";
+            /**
+             * Seq
+             * @default 1
+             */
+            seq: number;
         };
         /** UndoBody */
         UndoBody: {
@@ -4150,6 +5266,47 @@ export interface components {
             energy?: string | null;
             /** Archived */
             archived?: boolean | null;
+        };
+        /** UpsertBoardRequest */
+        UpsertBoardRequest: {
+            /** Board Id */
+            board_id?: string | null;
+            /** Title */
+            title?: string | null;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /**
+             * Mode
+             * @default append
+             * @enum {string}
+             */
+            mode: "append" | "replace";
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+        };
+        /** UpsertBoardResponse */
+        UpsertBoardResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Created */
+            created: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "append" | "replace";
+            /** Board */
+            board: {
+                [key: string]: unknown;
+            };
         };
         /** Usage */
         Usage: {
@@ -8621,6 +9778,76 @@ export interface operations {
             };
         };
     };
+    stream_thinking_tour_api_thinking_tour_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThinkingTourRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stream_thinking_card_chat_api_thinking_card_chat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardChatRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_thinking_boards_api_thinking_boards_get: {
         parameters: {
             query?: never;
@@ -8674,6 +9901,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ThinkingBoardDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_thinking_board_route_api_thinking_boards_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportThinkingBoardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportThinkingBoardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_thinking_board_route_api_thinking_boards__board_id__export_get: {
+        parameters: {
+            query?: {
+                format?: "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
+                include_candidates?: boolean;
+                direction?: "TD" | "LR";
+            };
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -9087,6 +10386,563 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RollbackGatewayTuningResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_tokens_route_api_agent_tokens_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentTokensListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_agent_token_route_api_agent_tokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAgentTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateAgentTokenResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_agent_token_route_api_agent_tokens__token_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokeAgentTokenResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_get_context_api_agent_v1_context_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentContextResponse"];
+                };
+            };
+        };
+    };
+    agent_read_board_api_agent_v1_boards__board_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBoardDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_upsert_board_api_agent_v1_boards_upsert_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertBoardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpsertBoardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_add_inbox_api_agent_v1_inbox_add_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddInboxRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddInboxResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_append_diary_api_agent_v1_diaries_append_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppendDiaryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppendDiaryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_generate_cards_api_agent_v1_thinking_generate_cards_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GenerateCardsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenerateCardsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_diverge_card_api_agent_v1_thinking_diverge_card_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DivergeCardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DivergeCardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_summarize_api_agent_v1_thinking_summarize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SummarizeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SummarizeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_push_cards_api_agent_v1_boards_push_cards_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPushCardsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPushCardsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_import_board_api_agent_v1_boards_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentImportBoardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_export_board_api_agent_v1_boards__board_id__export_get: {
+        parameters: {
+            query?: {
+                format?: "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
+                include_candidates?: boolean;
+                direction?: "TD" | "LR";
+            };
+            header?: never;
+            path: {
+                board_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentExportBoardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_capture_screenshot_api_agent_v1_screenshot_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentScreenshotRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentScreenshotResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_mcp_manifest_api_agent_v1_mcp_manifest_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentMcpManifestResponse"];
+                };
+            };
+        };
+    };
+    agent_mcp_board_html_api_agent_v1_mcp_resources_board_html_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentMcpBoardHtmlResponse"];
+                };
+            };
+        };
+    };
+    agent_mcp_call_api_agent_v1_mcp_call_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMcpCallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentMcpCallResponse"];
                 };
             };
             /** @description Validation Error */

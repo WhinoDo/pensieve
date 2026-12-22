@@ -118,7 +118,7 @@ def test_migration_21_backup_v13_roundtrip_and_v12_compat(tmp_path, monkeypatch)
 
     upgraded = Database(v12_path)
     try:
-        assert upgraded.migrations_applied == [21, 22, 23, 24]
+        assert upgraded.migrations_applied == [21, 22, 23, 24, 25]
         assert "knowledge_chunk_embeddings" in DERIVED_CACHE_TABLES
         indexed = index_reference_document(upgraded, doc_id_legacy)
         assert indexed["chunk_count"] >= 1

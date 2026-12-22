@@ -549,6 +549,20 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
         "ALTER TABLE thinking_boards ADD COLUMN archived_at TEXT",
         "ALTER TABLE diary_states ADD COLUMN archived_at TEXT",
     ]),
+    # 迁移 25：本地外部 AI Agent 访问令牌表（仅存 SHA-256 哈希与权限范围，不进入业务完整备份）。
+    (25, "create local agent tokens table", [
+        """CREATE TABLE IF NOT EXISTS agent_tokens (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            token_prefix TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            scopes_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_used_at TEXT,
+            revoked_at TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_agent_tokens_active ON agent_tokens(revoked_at, created_at DESC)",
+    ]),
 ]
 
 

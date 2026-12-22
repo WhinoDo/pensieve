@@ -233,7 +233,7 @@ def test_insert_candidates_deterministic_replay_not_reported_as_inserted(tmp_pat
 def test_run_migrations_on_bare_connection_is_self_contained(tmp_path):
     conn = sqlite3.connect(tmp_path / "bare.db")
     try:
-        assert run_migrations(conn) == list(range(1, 25))
+        assert run_migrations(conn) == list(range(1, 26))
         assert run_migrations(conn) == []
     finally:
         conn.close()
@@ -267,7 +267,7 @@ def test_migration_duplicate_columns_skip_via_pragma_not_error_text(tmp_path):
     conn.close()
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(1, 25))
+        assert db.migrations_applied == list(range(1, 26))
         columns = {row[1] for row in db._conn.execute("PRAGMA table_info(diaries)")}
         assert {"owner_id", "latest_revision_id", "legacy_flag", "withdrawn"} <= columns
     finally:

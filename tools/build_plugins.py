@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""一键打包 Pensieve 的 Antigravity 与 Codex 双宿主 MCP App 插件。
+
+用法：
+    python3 tools/build_plugins.py
+    python3 tools/build_plugins.py --install-antigravity
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+
+ROOT = Path(__file__).resolve().parents[1]
+
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#4F46E5"/>
+  <circle cx="32" cy="18" r="6" fill="#FFFFFF"/>
+  <circle cx="18" cy="44" r="6" fill="#A5B4FC"/>
+  <circle cx="46" cy="44" r="6" fill="#6EE7B7"/>
+  <path d="M29 23L21 39M35 23L43 39M24 44H40" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+</svg>
+"""
+
+PLUGIN_SKILL_MD = """---
+name: pensieve
+description: 在右侧副栏打开 Pensieve IBIS 思考画板，把复杂排查因果链、架构权衡与行动计划可视化推送为语义卡片，并支持导入导出 .md/.xmind/.canvas/.opml/.mmd。
+---
+
+# Pensieve 思考画板联动指南
+
+## 何时主动调用
+
+- 用户要求把问题排查因果链、多方案对比、需求拆解或会议纪要沉淀成「思考画板 / 思维导图 / 语义图谱」时；
+- 复杂任务需要让用户先在右侧栏审视结构化方案（`issue` → `option` → `pro` / `con` → `conclusion` → `action`），再拍板改代码时；
+- 用户要求导出 `.md` / `.xmind` / `.canvas` / `.opml` / `.mmd` 或打开已有思考画板时。
+
+## 核心工具路由
+
+1. **打开右侧栏画板**：`pensieve_open_board`（空参打开最近活跃画板，传入 `board_id` 切换指定画板）。
+2. **无需本地 SGLang 直接推演建图（首选）**：`pensieve_push_cards`。将你分析出的结构化节点与边以 `ops` 数组提交：
+   - 根节点用 `kind: "issue"`（`parent_id: null`）；
+   - 客观事实/证据/源码位置用 `kind: "fact"`，把 `文件:行号` 写进 `note` 字段以便右侧栏一键打开源码；
+   - 竞争备选方案用 `kind: "option"`，利弊分别用 `pro` / `con`；
+   - 最终判断用 `kind: "conclusion"`（可附 `ai_review` 点明隐含前提与风险）；
+   - 具体执行步骤用 `kind: "action"`。
+3. **复用本地 Pensieve 桌面端主库**：若用户已启动桌面端并配置 `PENSIEVE_AGENT_TOKEN`，也可调用 `pensieve_generate_cards`、`pensieve_diverge_card`、`pensieve_add_inbox`、`pensieve_append_diary` 与 `pensieve_capture_screenshot`（`target: "window"` 截取当前主窗口需 `screen` 权限；`target: "board"` + `format: "svg"` 仅需 `read` 权限，离线轻量模式下同样支持导出画板矢量图）。
+"""
+
+
+def _copy_shared_bin(target_bin: Path) -> None:
+    target_bin.mkdir(parents=True, exist_ok=True)
+    copies = [
+        (ROOT / "tools" / "pensieve_agent.py", target_bin / "pensieve_agent.py"),
+        (ROOT / "tools" / "pensieve_lite_store.py", target_bin / "pensieve_lite_store.py"),
+        (ROOT / "server" / "thinking_io.py", target_bin / "thinking_io.py"),
+        (ROOT / "tools" / "mcp-app" / "pensieve-app.html", target_bin / "pensieve-app.html"),
+    ]
+    missing = [str(src) for src, _ in copies if not src.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "缺少打包产物：\n- "
+            + "\n- ".join(missing)
+            + "\n请先执行 npm run build:mcp-app --prefix frontend。"
+        )
+    for src, dst in copies:
+        shutil.copy2(src, dst)
+        if dst.name == "pensieve_agent.py":
+            dst.chmod(0o755)
+
+
+def _write_common_assets(plugin_dir: Path) -> None:
+    assets_dir = plugin_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / "logo.svg").write_text(LOGO_SVG, encoding="utf-8")
+
+    skill_dir = plugin_dir / "skills" / "pensieve"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(PLUGIN_SKILL_MD, encoding="utf-8")
+
+
+def build_antigravity_plugin(out_root: Path) -> Path:
+    plugin_dir = out_root / "antigravity"
+    if plugin_dir.exists():
+        shutil.rmtree(plugin_dir)
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+
+    _copy_shared_bin(plugin_dir / "bin")
+    _write_common_assets(plugin_dir)
+
+    manifest = {
+        "name": "pensieve",
+        "version": "0.3.0",
+        "description": "在右侧副栏实时渲染 IBIS 思考画板，支持对话推演出图、选卡挂载上下文、窗口截屏/矢量导出与桌面端无感热更新。",
+        "logo": "assets/logo.svg",
+    }
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    mcp_cfg = {
+        "mcpServers": {
+            "pensieve": {
+                "command": "python3",
+                "args": [
+                    "${PLUGIN_ROOT}/bin/pensieve_agent.py",
+                    "mcp",
+                    "--data-dir",
+                    "${PLUGIN_DATA}",
+                ],
+            }
+        }
+    }
+    (plugin_dir / "mcp_config.json").write_text(
+        json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return plugin_dir
+
+
+def build_codex_plugin(out_root: Path) -> Path:
+    plugin_dir = out_root / "codex"
+    if plugin_dir.exists():
+        shutil.rmtree(plugin_dir)
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+
+    _copy_shared_bin(plugin_dir / "bin")
+    _write_common_assets(plugin_dir)
+
+    manifest = {
+        "name": "pensieve",
+        "version": "0.3.0",
+        "description": "Pensieve IBIS thinking board, screenshot/SVG snapshot, and dynamic MCP manifest bridge for Codex Desktop.",
+        "mcpServers": {
+            "pensieve": {
+                "command": "python3",
+                "args": ["bin/pensieve_agent.py", "mcp"],
+            }
+        },
+        "ui": {
+            "resourceUri": "ui://pensieve/board.html",
+            "surfaces": ["conversation_panel", "sidebar"],
+        },
+        "skills": ["skills/pensieve"],
+    }
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return plugin_dir
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="构建 Pensieve 双宿主 MCP App 插件包")
+    parser.add_argument(
+        "--out",
+        default=str(ROOT / "plugins"),
+        help="输出根目录（默认仓库根目录 plugins/）",
+    )
+    parser.add_argument(
+        "--install-antigravity",
+        action="store_true",
+        help="同时将 Antigravity 插件同步安装到 ~/.gemini/config/plugins/pensieve/",
+    )
+    args = parser.parse_args()
+
+    out_root = Path(args.out).resolve()
+    agy_dir = build_antigravity_plugin(out_root)
+    codex_dir = build_codex_plugin(out_root)
+    print(f"已生成 Antigravity 插件包：{agy_dir}")
+    print(f"已生成 Codex 插件包：{codex_dir}")
+
+    if args.install_antigravity:
+        dst = Path.home() / ".gemini" / "config" / "plugins" / "pensieve"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(agy_dir, dst)
+        print(f"已安装到 Antigravity 插件目录：{dst}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

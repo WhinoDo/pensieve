@@ -1,0 +1,24 @@
+{
+  "name": "pensieve",
+  "version": "0.3.0",
+  "description": "Pensieve IBIS thinking board, screenshot/SVG snapshot, and dynamic MCP manifest bridge for Codex Desktop.",
+  "mcpServers": {
+    "pensieve": {
+      "command": "python3",
+      "args": [
+        "bin/pensieve_agent.py",
+        "mcp"
+      ]
+    }
+  },
+  "ui": {
+    "resourceUri": "ui://pensieve/board.html",
+    "surfaces": [
+      "conversation_panel",
+      "sidebar"
+    ]
+  },
+  "skills": [
+    "skills/pensieve"
+  ]
+}

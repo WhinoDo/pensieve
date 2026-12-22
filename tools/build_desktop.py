@@ -89,7 +89,11 @@ def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch
                      + [path for path in sorted(frontend.iterdir())
                         if path.is_file() and (path.suffix in {".json", ".ts"} or path.name.startswith(".env") or path.name == ".npmrc")], tools),
         "backend": ([ROOT / "server", ROOT / "requirements.txt", ROOT / "tools" / "desktop_entry.py",
-                     ROOT / "tools" / "finetune_decision_gateway.py", DESKTOP / "requirements-build.txt"], python),
+                     ROOT / "tools" / "finetune_decision_gateway.py",
+                     ROOT / "tools" / "pensieve_agent.py",
+                     ROOT / "tools" / "claude-skill" / "SKILL.md",
+                     *( [ROOT / "tools" / "mcp-app" / "pensieve-app.html"] if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file() else [] ),
+                     DESKTOP / "requirements-build.txt"], python),
         "agent-runtime": ([ROOT / "agent-runtime" / name for name in ("runtime.mjs", "package.json", "package-lock.json")]
                           + [DESKTOP / "package-lock.json"], tools),
         "seed": ([ROOT / "seed" / name for name in ("demo_cases.json", "life_cases.json")]
@@ -111,10 +115,18 @@ def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
         subprocess.run([npm, "run", "build"], cwd=ROOT / "frontend", check=True)
         shutil.copytree(ROOT / "frontend" / "dist", target, symlinks=True)
     elif name == "backend":
+        extra_mcp_app = (
+            ["--add-data", f"{ROOT / 'tools' / 'mcp-app' / 'pensieve-app.html'}{os.pathsep}agent_bridge/mcp-app"]
+            if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file()
+            else []
+        )
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
             "--name", "pensieve-backend", "--paths", str(ROOT),
             "--add-data", f"{ROOT / 'server' / 'contracts'}{os.pathsep}server/contracts",
+            "--add-data", f"{ROOT / 'tools' / 'pensieve_agent.py'}{os.pathsep}agent_bridge",
+            "--add-data", f"{ROOT / 'tools' / 'claude-skill' / 'SKILL.md'}{os.pathsep}agent_bridge/claude-skill",
+            *extra_mcp_app,
             "--collect-submodules", "uvicorn",
             "--hidden-import", "tools.finetune_decision_gateway",
             "--exclude-module", "pytest",

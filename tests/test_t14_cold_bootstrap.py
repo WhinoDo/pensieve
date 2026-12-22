@@ -289,7 +289,7 @@ def _stage_count(db: Database, suffix: str) -> int:
 def test_migration_16_adds_runtime_stage_tables_with_matching_shapes(tmp_path):
     db = Database(tmp_path / "migration16.db")
     try:
-        assert db.migrations_applied[-9:] == [16, 17, 18, 19, 20, 21, 22, 23, 24]
+        assert db.migrations_applied[-10:] == [16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
         assert set(bootstrap.STAGE_TABLES) <= set(RUNTIME_SYNC_TABLES)
         assert not set(bootstrap.STAGE_TABLES) & set(TABLES)
         for suffix in bootstrap.STAGE_SUFFIXES:

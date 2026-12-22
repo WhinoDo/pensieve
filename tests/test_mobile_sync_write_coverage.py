@@ -2686,6 +2686,8 @@ WRITE_ROUTE_CASES = {
     ("POST", "/api/generate"): "test:test_api::test_generate_accepts_scene_prompt",
     ("POST", "/api/seed/life"): "test:test_api::test_seed_life_and_demo",
     ("POST", "/api/seed/demo"): "test:test_api::test_seed_life_and_demo",
+    # 外部 AI Agent 接入（安全追加日记草稿复用 save_draft / save_capture，同事务落同步日志）
+    ("POST", "/api/agent/v1/diaries/append"): "test:test_agent_api::test_agent_append_diary_journals_sync_changes",
 }
 
 # 只写认证/内存/纯计算/只读的入口：显式排除并给出理由，不静默当已覆盖。
@@ -2708,6 +2710,8 @@ WRITE_ROUTE_EXCLUSIONS = {
     ("POST", "/api/thinking/diverge"): "基于选中节点执行局部发散推演 SSE（非移动同步实体）",
     ("POST", "/api/thinking/nodes/adopt"): "采纳思考图谱候选节点并落库检查点（thought_checkpoints 表，非移动同步实体）",
     ("POST", "/api/thinking/synthesize"): "纯拓扑汇编思考图谱节点为草稿建议文本（不直接改写同步实体）",
+    ("POST", "/api/thinking/tour"): "纯只读 AI 全局镜头导读流式 SSE（不写入任何数据库表、检查点或同步实体）",
+    ("POST", "/api/thinking/card-chat"): "纯只读选卡锚定全文问答 SSE（不修改卡片、图谱、正文或任何持久表）",
     ("POST", "/api/thinking/references/attach"): "为思考节点挂载本地文献并分块（knowledge_document_chunks / thinking_node_references 本地思考表）",
     ("POST", "/api/thinking/knowledge/quick-add"): "快速添加思考知识库参考资料（inbox_documents / knowledge_document_meta 本地表）",
     ("PUT", "/api/thinking/knowledge/{doc_id}"): "更新思考知识库文档元数据（knowledge_document_meta 本地表）",
@@ -2720,8 +2724,20 @@ WRITE_ROUTE_EXCLUSIONS = {
     ("POST", "/api/thinking/gateway-tuning/run"): "0.6B 认知网关本地微调、门禁校验与 :30001 热重载（仅写 Git 忽略的 runs.json，不写 SQLite 同步实体）",
     ("POST", "/api/thinking/gateway-tuning/rollback"): "0.6B 认知网关原子回退至通用基线权重（仅更新 runs.json，不写 SQLite 同步实体）",
     ("POST", "/api/thinking/boards"): "新建独立思维导图画布（thinking_boards 本地思考表，非移动同步实体）",
+    ("POST", "/api/thinking/boards/import"): "导入外部文件为独立思考画板（thinking_boards 本地表，非移动同步实体）",
     ("PUT", "/api/thinking/boards/{board_id}"): "更新独立思维导图画布标题、正文与状态（thinking_boards 本地思考表，非移动同步实体）",
     ("DELETE", "/api/thinking/boards/{board_id}"): "删除独立思维导图画布及其检查点与文献挂载（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent-tokens"): "认证控制入口：仅写非备份 agent_tokens 令牌哈希表，不是业务同步数据",
+    ("DELETE", "/api/agent-tokens/{token_id}"): "认证控制入口：仅更新 agent_tokens.revoked_at 吊销状态，不是业务同步数据",
+    ("POST", "/api/agent/v1/boards/upsert"): "外部 Agent 新建或追加本地思考画板（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/boards/import"): "外部 Agent 导入文件新建本地思考画板（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/boards/push-cards"): "外部 Agent 直接推送 IBIS 语义卡片至本地思考画板（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/inbox/add"): "外部 Agent 投递资料收件箱（import_batches/inbox_documents/knowledge_document_meta 本地表）",
+    ("POST", "/api/agent/v1/thinking/generate-cards"): "外部 Agent 同步聚合思考图谱卡片生成（可选写 thought_checkpoints 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/thinking/diverge-card"): "外部 Agent 同步聚合节点发散（可选写 thought_checkpoints 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/thinking/summarize"): "外部 Agent 图谱合流与模型总结（可选新建 thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/screenshot"): "外部 Agent 只读截屏与画板矢量/位图快照（不写业务同步表，仅在校验令牌时更新 agent_tokens.last_used_at）",
+    ("POST", "/api/agent/v1/mcp/call"): "外部 Agent 动态 MCP 统一分发入口（全部写操作委托给既有受测路由函数，保留原有权限与同步日志不变量）",
 }
 
 # 读接口里的业务写（T01 §2 第 9 条）：GET today 会补建草稿。
@@ -2738,6 +2754,21 @@ READ_AUXILIARY_WRITE_CASES = {
     ("GET", "/api/mobile-sync/capabilities"):
         "T12 控制元数据：首访惰性创建 sync_metadata，不新增同步实体；"
         "test_mobile_sync_migration 已有 HTTP 与并发证据",
+    ("GET", "/api/agent/v1/context"):
+        "认证控制写：校验 Agent 令牌时节流更新 agent_tokens.last_used_at，不新增同步实体；"
+        "test_agent_api 覆盖读取与吊销",
+    ("GET", "/api/agent/v1/boards/{board_id}"):
+        "认证控制写：校验 Agent 令牌时节流更新 agent_tokens.last_used_at，不新增同步实体；"
+        "test_agent_api 覆盖画板读取",
+    ("GET", "/api/agent/v1/boards/{board_id}/export"):
+        "认证控制写：校验 Agent 令牌时节流更新 agent_tokens.last_used_at，不新增同步实体；"
+        "test_thinking_io 覆盖画板导出",
+    ("GET", "/api/agent/v1/mcp/manifest"):
+        "认证控制写：校验 Agent 令牌时节流更新 agent_tokens.last_used_at，只读返回动态 MCP 清单；"
+        "test_agent_api 与 test_pensieve_mcp_cli 覆盖动态发现",
+    ("GET", "/api/agent/v1/mcp/resources/board-html"):
+        "认证控制写：校验 Agent 令牌时节流更新 agent_tokens.last_used_at，只读返回最新 MCP App HTML；"
+        "test_agent_api 与 test_pensieve_mcp_cli 覆盖动态资源拉取",
 }
 
 # 其余 GET 按当前读取链具名归类为只读（业务读 / 纯计算 / 会话 / 控制表读取）。
@@ -2791,6 +2822,8 @@ READ_ONLY_ROUTE_CASES = {
     ("GET", "/api/thinking/gateway-tuning/status"): "只读 0.6B 认知网关进化舱状态、三题型样本覆盖度与最近微调指标",
     ("GET", "/api/thinking/boards"): "只读独立思维导图画布列表与活跃节点计数",
     ("GET", "/api/thinking/boards/{board_id}"): "只读单张独立思维导图画布详情",
+    ("GET", "/api/thinking/boards/{board_id}/export"): "只读导出思考画板为多格式文件流",
+    ("GET", "/api/agent-tokens"): "只读外部 Agent 接入地址与令牌元数据（不含明文与哈希）",
 }
 
 # 有真实执行用例、但本身不是 HTTP 路由的写入口（后台任务落点 / CLI 运维）。

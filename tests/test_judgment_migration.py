@@ -35,7 +35,7 @@ def test_real_v2_upgrade_preserves_all_existing_fields(tmp_path, monkeypatch):
     path, old, _ = make_v2(tmp_path, monkeypatch)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(3, 25))
+        assert db.migrations_applied == list(range(3, 26))
         for table, rows in old.items():
             after = db._conn.execute(f'SELECT * FROM {table}').fetchall()
             assert len(after) == len(rows)
@@ -83,7 +83,7 @@ def test_new_migration_rolls_back_all_ddl_on_failure(tmp_path, monkeypatch):
         assert 'run_id' not in {row[1] for row in conn.execute('PRAGMA table_info(jobs)')}
         assert conn.execute('SELECT raw_text FROM diary_revisions').fetchone()[0] == old['diary_revisions'][0]['raw_text']
     db = Database(path)
-    assert db.migrations_applied == list(range(3, 25))
+    assert db.migrations_applied == list(range(3, 26))
     db.close()
 
 
@@ -121,7 +121,7 @@ def test_dryrun_migrates_restores_and_preserves_source(tmp_path, monkeypatch):
     before = path.read_bytes()
     report = dry_run(path)
     assert path.read_bytes() == before
-    assert report['applied'] == list(range(3, 25))
+    assert report['applied'] == list(range(3, 26))
     assert report['before'] == report['after']
     assert report['restore']['content_verified']
     source = tmp_path / 'backup-v2.json'

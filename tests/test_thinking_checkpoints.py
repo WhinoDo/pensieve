@@ -117,7 +117,7 @@ def test_migration_18_creates_thought_checkpoints_and_rolls_back_on_error(tmp_pa
     # 正常升级应用迁移 18、19、20，再次打开幂等跳过
     upgraded = Database(path)
     try:
-        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24]
+        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24, 25]
         idx = upgraded._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_thought_ckpts_diary'"
         ).fetchone()
@@ -477,7 +477,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
 
     upgraded = Database(v10_path)
     try:
-        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24]
+        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24, 25]
         # 2) 写入个人画像、知识库文档模式与检查点 profile_snapshot，校验 v11 完整备份往返
         save_personal_profile(
             upgraded,
@@ -600,7 +600,7 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
 
     upgraded = Database(v11_path)
     try:
-        assert upgraded.migrations_applied == [20, 21, 22, 23, 24]
+        assert upgraded.migrations_applied == [20, 21, 22, 23, 24, 25]
         saved = upgraded.save_diary_state(d11["id"], mood="不错", energy="高")
         assert saved["diary_id"] == d11["id"]
         assert saved["mood"] == "不错"

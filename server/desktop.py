@@ -2,18 +2,75 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hmac
 import json
 import os
+from pathlib import Path
+import posixpath
 import secrets
 import socket
 import sys
 import threading
+from urllib.parse import unquote
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import COOKIE_NAME
+
+AGENT_API_PREFIX = "/api/agent/v1/"
+
+
+def _is_agent_api_path(raw_path: str) -> bool:
+    decoded = unquote(raw_path)
+    if not decoded.startswith(AGENT_API_PREFIX):
+        return False
+    normalized = posixpath.normpath(decoded)
+    return normalized == AGENT_API_PREFIX.rstrip("/") or normalized.startswith(AGENT_API_PREFIX)
+
+
+def _agent_endpoint_file(database: object) -> Path | None:
+    data_dir = os.environ.get("PENSIEVE_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "agent-endpoint.json"
+    db_path = getattr(database, "path", None)
+    if db_path is None:
+        return None
+    return Path(db_path).resolve().parent / "agent-endpoint.json"
+
+
+def _write_agent_endpoint(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+        except Exception:
+            raise
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_agent_endpoint(path: Path, expected_pid: int) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if int(data.get("pid", -1)) != expected_pid:
+            return
+    except (OSError, ValueError, TypeError):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class DesktopApp:
@@ -29,11 +86,22 @@ class DesktopApp:
         if scope["type"] != "http":
             await send({"type": "websocket.close", "code": 1008})
             return
+        path = str(scope.get("path") or "")
+        # 外部 Agent 接口仅允许走独立的 Bearer Token 鉴权：严禁注入桌面内部会话 Cookie，
+        # 也物理阻断其访问内部管理接口（例如 /api/backup、/api/agent-tokens 等）。
+        if _is_agent_api_path(path):
+            sanitized_headers = [
+                (key, value)
+                for key, value in scope["headers"]
+                if key not in {b"cookie", b"x-pensieve-desktop-token"}
+            ]
+            await self.app({**scope, "headers": sanitized_headers}, receive, send)
+            return
         tokens = [value for key, value in scope["headers"] if key == b"x-pensieve-desktop-token"]
         if len(tokens) != 1 or not hmac.compare_digest(tokens[0], self.token):
             await JSONResponse({"detail": "桌面请求未授权"}, status_code=403)(scope, receive, send)
             return
-        if scope["path"].rstrip("/") in {"/api/login", "/api/logout"}:
+        if path.rstrip("/") in {"/api/login", "/api/logout"}:
             await JSONResponse({"detail": "本地工作区无需登录或退出"}, status_code=403)(scope, receive, send)
             return
         headers = [(key, value) for key, value in scope["headers"]
@@ -60,10 +128,13 @@ def _watch_parent(server) -> None:
 def main() -> None:
     database = None
     session_token = None
+    endpoint_file: Path | None = None
+    pid = os.getpid()
     try:
         # Set credentials before importing the existing singleton application.
         os.environ["PENSIEVE_AUTH_PASSWORD"] = secrets.token_urlsafe(32)
         from .main import app
+        from .mcp_registry import get_mcp_manifest_version
         import uvicorn
 
         database = app.state.db
@@ -72,19 +143,39 @@ def main() -> None:
         session_token = database.create_session(ttl_days=36500)["token"]
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", 0))
+            port = int(listener.getsockname()[1])
+            endpoint_file = _agent_endpoint_file(database)
+            if endpoint_file is not None:
+                endpoint_payload = {
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "pid": pid,
+                    "mode": "desktop",
+                    "manifest_version": get_mcp_manifest_version(),
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _write_agent_endpoint(endpoint_file, endpoint_payload)
+                app.state.agent_endpoint = {
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "mode": "desktop",
+                    "endpoint_file": str(endpoint_file),
+                }
             server = uvicorn.Server(uvicorn.Config(
                 DesktopApp(app, token, session_token),
                 host="127.0.0.1", port=0, loop="asyncio", http="h11", ws="none",
                 lifespan="on", proxy_headers=False, access_log=False,
                 log_level="warning", timeout_graceful_shutdown=5,
             ))
-            print(json.dumps({"port": listener.getsockname()[1], "token": token}), flush=True)
+            print(json.dumps({"port": port, "token": token}), flush=True)
             threading.Thread(target=_watch_parent, args=(server,), daemon=True).start()
             server.run(sockets=[listener])
     except Exception as error:
         print(f"Desktop service failed ({type(error).__name__})", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
     finally:
+        if endpoint_file is not None:
+            _remove_agent_endpoint(endpoint_file, pid)
         if database is not None:
             try:
                 # Keep the parent alive until Pi exits, or Electron kills the whole process tree.

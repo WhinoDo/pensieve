@@ -37,6 +37,7 @@
     "files": [
       "main.js",
       "local-service.js",
+      "capture-bridge.js",
       "policy.js",
       "preload.js",
       "first-run.js",

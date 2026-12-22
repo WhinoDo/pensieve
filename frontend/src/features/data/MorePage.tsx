@@ -8,6 +8,7 @@ import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } fro
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
 import { RoutingDatasetPanel } from '../dataset/RoutingDatasetPanel';
 import { JsonlImport } from '../imports/JsonlImport';
+import { AgentAccessPanel } from './AgentAccessPanel';
 import {
   deleteThinkingBoard,
   fetchThinkingBoards,
@@ -53,7 +54,7 @@ function isJudgmentExportHistoryItem(item: ExportHistoryItem): boolean {
   );
 }
 
-type DataTab = 'transfer' | 'backup' | 'diaries';
+type DataTab = 'transfer' | 'backup' | 'diaries' | 'agent';
 type DiaryArchiveFilter = 'active' | 'archived' | 'all';
 
 const ALLOWED_EXPORT_FORMATS = new Set<string>(['personal-jsonl', 'fact-qa-jsonl', 'decision-v2']);
@@ -237,6 +238,7 @@ export function MorePage({
     { value: 'transfer', label: '导出与导入' },
     { value: 'backup', label: '备份与恢复' },
     { value: 'diaries', label: '日记归档', count: diaries.length + boards.length },
+    { value: 'agent', label: 'Agent 接入' },
   ];
 
   const subtitle = (() => {
@@ -245,6 +247,9 @@ export function MorePage({
     }
     if (activeTab === 'backup') {
       return '完整冷备涵盖日记、资料库与核对数据；恢复仅允许写入空数据库。';
+    }
+    if (activeTab === 'agent') {
+      return '签发本机受控令牌，让 Claude Code、Codex、ZCode、Antigravity 等 Agent 通过 MCP / CLI 写入画板、截屏或调用思考图谱 AI。';
     }
     return boards.length > 0
       ? `已保存 ${diaries.length} 篇历史日记 · ${boards.length} 张思考画板，支持归档收纳或永久清除。`
@@ -560,6 +565,8 @@ export function MorePage({
               ) : null}
             </section>
           </motion.div>
+        ) : activeTab === 'agent' ? (
+          <AgentAccessPanel key="data-agent" onFeedback={setFeedback} />
         ) : (
           <motion.section
             key="data-diaries"

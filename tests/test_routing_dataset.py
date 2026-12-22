@@ -46,9 +46,9 @@ from server.routing_dataset import (
 from server.schema import SchemaError
 from server.thinking_graph import (
     GATE_COMPLEXITY_LEVELS,
-    GATE_ENTRY_MODE_OPTIONS,
     GATE_QUESTION_ORDER,
     GATE_THINKING_MOVE_OPTIONS,
+    GATE_TOPOLOGY_OPTIONS,
     SIDECAR_TAG_OPTIONS,
     DecisionGateClient,
     build_agentjev_gate_question,
@@ -262,7 +262,7 @@ def test_shared_gate_and_sidecar_constants_are_identical_between_online_and_offl
 
     assert tuple(by_id["complexity"]["levels"]) == GATE_COMPLEXITY_LEVELS
     assert tuple((o["name"], o["description"]) for o in by_id["thinking_move"]["options"]) == GATE_THINKING_MOVE_OPTIONS
-    assert tuple((o["name"], o["description"]) for o in by_id["entry_mode"]["options"]) == GATE_ENTRY_MODE_OPTIONS
+    assert tuple((o["name"], o["description"]) for o in by_id["topology"]["options"]) == GATE_TOPOLOGY_OPTIONS
 
     cand = SidecarCandidate(
         ref_id="item:1",
@@ -294,7 +294,7 @@ def test_shared_gate_and_sidecar_constants_are_identical_between_online_and_offl
                     "thinking_move": {"choice": "weighing"},
                     "complexity": {"score": 3.0, "label_mass": 0.86, "type": "score"},
                     "need_rag": {"value": "yes", "confidence": 0.85},
-                    "entry_mode": {"choice": "decision"},
+                    "topology": {"choice": "tradeoff_decision"},
                     "rel_0": {"value": "yes", "confidence": 0.90},
                     "tag_0": {"choice": "view_shift"},
                 }
@@ -352,7 +352,7 @@ def test_migration_22_backup_v14_roundtrip_v13_compat_and_tamper_rejection(tmp_p
 
     upgraded = Database(v13_path)
     try:
-        assert upgraded.migrations_applied == [22, 23, 24]
+        assert upgraded.migrations_applied == [22, 23, 24, 25]
         rec = build_ibis_option_weighing_record(
             diary_id=d13["id"],
             issue_node_id="n_issue_1",

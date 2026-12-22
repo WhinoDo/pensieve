@@ -24,6 +24,7 @@ server/plugins/
   imports.py                 /api/imports/* 个人数据集 JSONL 结构化校验导入
   export.py                  /api/datasets/exports*、/api/backup* 数据集导出文件生成下载与完整冷备/空库恢复
   mobile_sync.py             /api/mobile-sync/* 冻结移动端增量同步协议（ADR 0001 守护）
+  agent_api.py               /api/agent-tokens* & /api/agent/v1/* 面向 Claude Code 等外部 Agent 的受控 HTTP 插件（见 docs/agent-integration.md）
 ```
 
 ## 核心概念

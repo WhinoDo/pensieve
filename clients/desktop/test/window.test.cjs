@@ -18,7 +18,7 @@ function harness(platform = 'win32', options = {}) {
   const handlers = new Map();
   const listeners = new Map();
   const calls = { load: 0, save: [], test: [], removed: [], writes: [], relaunch: 0, quit: 0,
-    dialogs: [], timeline: [], stops: 0, exited: 0, reloads: 0, serviceAlive: false };
+    dialogs: [], timeline: [], stops: 0, captureStops: 0, captureEnv: null, exited: 0, reloads: 0, serviceAlive: false };
   const config = { baseUrl: 'https://models.example/v1', model: 'test-model', apiKey: 'private-test-key', source: 'saved' };
   let menu;
   let choice = options.choice ?? 0;
@@ -141,9 +141,17 @@ function harness(platform = 'win32', options = {}) {
   const api = vm.runInNewContext(`${fs.readFileSync(mainFile, 'utf8')}\n({ createMainWindow, createModelWindow, createSetupWindow, buildMenu, rememberDiary, rememberWindow, setState: value => { workspaceState = value; }, getState: () => workspaceState, currentWindow: () => mainWindow, currentURL: () => activeURL });`, {
     __dirname: path.dirname(mainFile), process: { env: {}, platform }, URL, console,
     setTimeout: () => 1, clearTimeout() {},
-    require: name => name === 'electron' ? electron : name === 'node:fs' ? fileSystem : name === './model-settings' ? model : name === './local-service'
-      ? { startLocalService: async () => {
+    require: name => name === 'electron' ? electron : name === 'node:fs' ? fileSystem : name === './model-settings' ? model : name === './capture-bridge'
+      ? { startCaptureBridge: async () => ({
+        url: 'http://127.0.0.1:45678',
+        port: 45678,
+        token: 'stub-capture-token',
+        stop: async () => { calls.captureStops++; },
+      }) }
+      : name === './local-service'
+      ? { startLocalService: async (opts = {}) => {
         calls.serviceAlive = true;
+        calls.captureEnv = opts.captureEnv || null;
         return { stop: async () => {
           calls.stops++; calls.timeline.push('stop');
           await options.stopService?.();

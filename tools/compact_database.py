@@ -38,7 +38,7 @@ def _state(conn):
     if 'schema_migrations' not in tables or {r[0] for r in conn.execute('SELECT version FROM schema_migrations')} != {m[0] for m in MIGRATIONS}:
         raise RuntimeError('请先按发布流程完成当前 schema 迁移')
     business = {name for name in tables if not name.startswith('sqlite_')}
-    expected = set(TABLES) | set(RUNTIME_TABLES) | set(DERIVED_CACHE_TABLES) | {'sessions', 'schema_migrations'}
+    expected = set(TABLES) | set(RUNTIME_TABLES) | set(DERIVED_CACHE_TABLES) | {'sessions', 'agent_tokens', 'schema_migrations'}
     if expected - business:
         raise RuntimeError('数据库缺少当前 schema 表：' + ', '.join(sorted(expected - business)))
     unknown = business - expected

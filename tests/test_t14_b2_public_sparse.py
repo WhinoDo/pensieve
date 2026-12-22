@@ -741,7 +741,7 @@ def test_migration_15_backfills_facts_and_restart_keeps_them(tmp_path, monkeypat
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(15, 25))
+        assert db.migrations_applied == list(range(15, 26))
         rows = _expectation_rows(db)
         assert rows
         assert all(int(row["expected_version"]) == int(row["entity_version"]) for row in rows)
@@ -802,7 +802,7 @@ def test_migration_15_interrupted_backfill_rolls_back_and_retries(tmp_path, monk
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(15, 25))
+        assert db.migrations_applied == list(range(15, 26))
         rows = _expectation_rows(db)
         assert rows and all(int(row["expected_version"]) == int(row["entity_version"])
                             for row in rows)

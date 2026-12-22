@@ -6,7 +6,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { isLocalURL } = require('./policy');
 
-async function startLocalService({ app, onExit, modelEnv = {}, resourcePaths = null }) {
+async function startLocalService({ app, onExit, modelEnv = {}, captureEnv = {}, resourcePaths = null }) {
   const root = path.resolve(__dirname, '../..');
   const resources = app.isPackaged ? process.resourcesPath : root;
   const data = path.join(app.getPath('userData'), 'local');
@@ -24,6 +24,7 @@ async function startLocalService({ app, onExit, modelEnv = {}, resourcePaths = n
     env: {
       ...process.env,
       ...modelEnv,
+      ...captureEnv,
       PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
       PENSIEVE_DATA_DIR: data, PENSIEVE_DB: path.join(data, 'pensieve.db'),
       PENSIEVE_FRONTEND_DIST: resourcePaths?.frontend || path.join(resources, app.isPackaged ? 'frontend' : 'frontend/dist'),

@@ -1,0 +1,6 @@
+{
+  "name": "pensieve",
+  "version": "0.3.0",
+  "description": "在右侧副栏实时渲染 IBIS 思考画板，支持对话推演出图、选卡挂载上下文、窗口截屏/矢量导出与桌面端无感热更新。",
+  "logo": "assets/logo.svg"
+}
