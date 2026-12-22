@@ -46,6 +46,7 @@ export interface KindWheelDivergePreset {
 export type KindWheelAddId =
   | 'add_fact'
   | 'add_conclusion'
+  | 'add_formula'
   | 'add_issue'
   | 'add_action'
   | 'add_option'
@@ -354,6 +355,34 @@ export function resolveCandidateCardActions(
         },
       ];
 
+    case 'formula':
+      return [
+        {
+          id: 'adopt_formula',
+          label: '✓ 采纳',
+          title: '采纳为正式数学公式卡片',
+          variant: 'adopt',
+          accentVar: '--tg-pro',
+          intent: { type: 'adopt_only' },
+        },
+        {
+          id: 'drill_formula',
+          label: '↘ 推下步',
+          title: '采纳公式并向下拆解推导步骤或等效变形',
+          variant: 'primary',
+          accentVar: '--tg-formula',
+          intent: { type: 'adopt_and_diverge', mode: 'drill_down' },
+        },
+        {
+          id: 'challenge_formula',
+          label: '⚡ 查前提',
+          title: '采纳公式并核验定义域、量纲与成立边界',
+          variant: 'utility',
+          accentVar: '--tg-con',
+          intent: { type: 'adopt_and_diverge', mode: 'challenge' },
+        },
+      ];
+
     case 'ghost_question':
     default:
       return [
@@ -570,6 +599,34 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
         },
       ];
 
+    case 'formula':
+      return [
+        {
+          id: 'diverge_drill',
+          mode: 'drill_down',
+          label: '推导下步',
+          shortHint: '推下步',
+          icon: '↘',
+          colorVar: '--tg-formula',
+        },
+        {
+          id: 'diverge_challenge',
+          mode: 'challenge',
+          label: '成立边界',
+          shortHint: '查边界',
+          icon: '⚡',
+          colorVar: '--tg-con',
+        },
+        {
+          id: 'diverge_action',
+          mode: 'actionize',
+          label: '算例验证',
+          shortHint: '验算例',
+          icon: '▸',
+          colorVar: '--tg-action',
+        },
+      ];
+
     case 'fact':
     case 'ghost_question':
     default:
@@ -680,6 +737,16 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
         ],
       };
 
+    case 'formula':
+      return {
+        defaultKind: 'formula',
+        presets: [
+          { id: 'add_formula', kind: 'formula', label: '推导公式', shortHint: '公式', icon: '∑', colorVar: '--tg-formula' },
+          { id: 'add_fact', kind: 'fact', label: '符号释义', shortHint: '释义', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_con', kind: 'con', label: '成立边界', shortHint: '边界', icon: '⚠️', colorVar: '--tg-con' },
+        ],
+      };
+
     case 'fact':
     case 'ghost_question':
     default:
@@ -687,8 +754,8 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
         defaultKind: 'fact',
         presets: [
           { id: 'add_fact', kind: 'fact', label: '事实·知识', shortHint: '事实', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_formula', kind: 'formula', label: '数学公式', shortHint: '公式', icon: '∑', colorVar: '--tg-formula' },
           { id: 'add_option', kind: 'option', label: '衍生方案', shortHint: '方案', icon: '❖', colorVar: '--tg-option' },
-          { id: 'add_action', kind: 'action', label: '行动待办', shortHint: '行动', icon: '▸', colorVar: '--tg-action' },
         ],
       };
   }
@@ -797,6 +864,20 @@ export function resolveFocusNodeKindConfig(kind: CardKind): FocusNodeKindConfig 
         ],
       };
 
+    case 'formula':
+      return {
+        defaultMode: 'drill_down',
+        placeholder: '输入想继续推导的变换方向、约束条件或代入场景（如「两边取对数」「求导找极值」）…',
+        refPlaceholder: '结合挂载文献核验该公式的推导过程、符号约定与适用边界…',
+        submitLabel: '✦ 推演公式',
+        modeChips: [
+          { mode: 'drill_down', label: '↘ 推导下步', hint: '拆解推导步骤、等效变形或关键子式' },
+          { mode: 'challenge', label: '⚡ 反例边界', hint: '核验成立前提、定义域与数值溢出风险' },
+          { mode: 'actionize', label: '▸ 算例验证', hint: '设计代入边界值的手算或代码验证步骤' },
+          { mode: 'broad_explore', label: '🔀 推广形式', hint: '探索近似式、推广定理或同构公式' },
+        ],
+      };
+
     case 'fact':
     case 'ghost_question':
     default:
@@ -831,6 +912,10 @@ export function formatNodeForBodyInsertion(node: ThinkingNode): string {
   }
   if (node.kind === 'conclusion') {
     return `- 判断结论：${cleanLabel}`;
+  }
+  if (node.kind === 'formula') {
+    const expr = (node.latex ?? '').trim();
+    return expr ? `- ${cleanLabel}\n\n$$\n${expr}\n$$` : `- 公式：${cleanLabel}`;
   }
   if (node.kind === 'option') {
     return `- 备选方案：${cleanLabel}`;

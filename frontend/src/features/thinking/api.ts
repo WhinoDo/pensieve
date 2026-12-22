@@ -4,6 +4,10 @@ import type {
   BatchReviewRoutingCasesResponse,
   CaptureRoutingCasePayload,
   CaptureRoutingCaseResponse,
+  CardChatDeltaPayload,
+  CardChatDonePayload,
+  CardChatMetaPayload,
+  CardChatTurn,
   CheckpointMetrics,
   CheckpointRecord,
   ContextEventPayload,
@@ -37,6 +41,10 @@ import type {
   SynthesizeResponse,
   ThinkingCapabilities,
   ThinkingGraphState,
+  TourDeltaPayload,
+  TourDonePayload,
+  TourMetaPayload,
+  TourStepPayload,
 } from './types';
 
 export interface ThinkingStreamParams {
@@ -946,5 +954,272 @@ export async function deleteThinkingBoard(boardId: string): Promise<void> {
   });
   if (!response.ok) {
     throw new Error(`删除思考画板失败（HTTP ${response.status}）`);
+  }
+}
+
+export interface ImportThinkingBoardPayload {
+  filename?: string;
+  format?: 'auto' | 'json' | 'md' | 'xmind' | 'canvas' | 'opml';
+  content_text?: string;
+  content_base64?: string;
+  title_override?: string;
+  import_mode?: 'deterministic' | 'ai_extract';
+}
+
+export interface ImportThinkingBoardResult {
+  board: ThinkingBoardDetail;
+  checkpoint_id: string;
+  source_format: string;
+  node_count: number;
+  edge_count: number;
+  suggest_ai_extract: boolean;
+  warnings: string[];
+}
+
+export async function importThinkingBoard(
+  payload: ImportThinkingBoardPayload,
+): Promise<ImportThinkingBoardResult> {
+  const response = await fetch(apiURL('api/thinking/boards/import'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '导入思考画板失败'));
+  }
+  return (await response.json()) as ImportThinkingBoardResult;
+}
+
+export async function exportThinkingBoardFile(
+  boardId: string,
+  options: {
+    format: 'json' | 'md' | 'xmind' | 'canvas' | 'opml' | 'mermaid';
+    includeCandidates?: boolean;
+    direction?: 'TD' | 'LR';
+  },
+): Promise<{ blob: Blob; filename: string }> {
+  const params = new URLSearchParams({
+    format: options.format,
+    include_candidates: options.includeCandidates ? 'true' : 'false',
+    direction: options.direction ?? 'TD',
+  });
+  const response = await fetch(
+    apiURL(`api/thinking/boards/${encodeURIComponent(boardId)}/export?${params.toString()}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '导出思考画板失败'));
+  }
+  const disp = response.headers.get('content-disposition') ?? '';
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  const plainMatch = /filename="([^"]+)"/i.exec(disp);
+  const fallbackExt = options.format === 'json' ? '.pensieve-board.json' : options.format === 'mermaid' ? '.mmd' : `.${options.format}`;
+  const filename = utf8Match?.[1]
+    ? decodeURIComponent(utf8Match[1])
+    : plainMatch?.[1] ?? `pensieve-board${fallbackExt}`;
+  return { blob: await response.blob(), filename };
+}
+
+export interface ThinkingTourStreamParams {
+  diary_id: string;
+  body: string;
+  graph: ThinkingGraphState;
+  root_node_id?: string | null;
+  engine_tier?: EngineTier;
+  seq: number;
+}
+
+export interface ThinkingTourStreamHandlers {
+  onMeta?: (payload: TourMetaPayload) => void;
+  onStep?: (payload: TourStepPayload) => void;
+  onDelta?: (payload: TourDeltaPayload) => void;
+  onDone?: (payload: TourDonePayload) => void;
+  onError?: (payload: { seq: number; message: string }) => void;
+}
+
+export async function streamThinkingTour(
+  params: ThinkingTourStreamParams,
+  handlers: ThinkingTourStreamHandlers,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(apiURL('api/thinking/tour'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, 'AI 导读请求失败'));
+  }
+
+  const dispatch = (parsed: ParsedSseBlock) => {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(parsed.data);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    switch (parsed.event) {
+      case 'tour_meta':
+        handlers.onMeta?.(payload as TourMetaPayload);
+        break;
+      case 'tour_step':
+        handlers.onStep?.(payload as TourStepPayload);
+        break;
+      case 'tour_delta':
+        handlers.onDelta?.(payload as TourDeltaPayload);
+        break;
+      case 'done':
+        handlers.onDone?.(payload as TourDonePayload);
+        break;
+      case 'error':
+        handlers.onError?.(payload as { seq: number; message: string });
+        break;
+      default:
+        break;
+    }
+  };
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const fullText = await response.text();
+    for (const block of fullText.split(/\r?\n\r?\n/)) {
+      const parsed = parseSseBlock(block.trim());
+      if (parsed) dispatch(parsed);
+    }
+    return;
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSseBlock(trimmed);
+        if (parsed) dispatch(parsed);
+      }
+    }
+    const tail = (buffer + decoder.decode()).trim();
+    if (tail) {
+      const parsed = parseSseBlock(tail);
+      if (parsed) dispatch(parsed);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface CardChatStreamParams {
+  diary_id: string;
+  target_node_id: string;
+  question: string;
+  body: string;
+  graph: ThinkingGraphState;
+  history: CardChatTurn[];
+  engine_tier?: EngineTier;
+  seq: number;
+}
+
+export interface CardChatStreamHandlers {
+  onMeta?: (payload: CardChatMetaPayload) => void;
+  onDelta?: (payload: CardChatDeltaPayload) => void;
+  onDone?: (payload: CardChatDonePayload) => void;
+  onError?: (payload: { seq: number; message: string }) => void;
+}
+
+export async function streamCardChat(
+  params: CardChatStreamParams,
+  handlers: CardChatStreamHandlers,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(apiURL('api/thinking/card-chat'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '卡片问答请求失败'));
+  }
+
+  const dispatch = (parsed: ParsedSseBlock) => {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(parsed.data);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    switch (parsed.event) {
+      case 'chat_meta':
+        handlers.onMeta?.(payload as CardChatMetaPayload);
+        break;
+      case 'chat_delta':
+        handlers.onDelta?.(payload as CardChatDeltaPayload);
+        break;
+      case 'done':
+        handlers.onDone?.(payload as CardChatDonePayload);
+        break;
+      case 'error':
+        handlers.onError?.(payload as { seq: number; message: string });
+        break;
+      default:
+        break;
+    }
+  };
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const fullText = await response.text();
+    for (const block of fullText.split(/\r?\n\r?\n/)) {
+      const parsed = parseSseBlock(block.trim());
+      if (parsed) dispatch(parsed);
+    }
+    return;
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const parsed = parseSseBlock(trimmed);
+        if (parsed) dispatch(parsed);
+      }
+    }
+    const tail = (buffer + decoder.decode()).trim();
+    if (tail) {
+      const parsed = parseSseBlock(tail);
+      if (parsed) dispatch(parsed);
+    }
+  } finally {
+    reader.releaseLock();
   }
 }

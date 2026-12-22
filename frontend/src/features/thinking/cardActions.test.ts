@@ -66,6 +66,13 @@ test('resolveCandidateCardActions produces distinct per-kind options instead of 
     ['✓ 采纳', '⚡ 审盲区', '▸ 转验证'],
   );
   assert.deepEqual(conclusionActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'challenge' });
+
+  const formulaActs = resolveCandidateCardActions(makeCandidate('formula', { latex: 'E=mc^2' }));
+  assert.deepEqual(
+    formulaActs.map((a) => a.label),
+    ['✓ 采纳', '↘ 推下步', '⚡ 查前提'],
+  );
+  assert.deepEqual(formulaActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'drill_down' });
 });
 
 test('candidate option from unpromoted reference respects personal dataset isolation fence', () => {
@@ -109,6 +116,7 @@ test('fact and source candidates expose open_reference when reference document i
 test('wheel presets and focus bar defaults adapt to card kind', () => {
   assert.equal(resolveWheelDivergePresets('issue')[0]?.mode, 'broad_explore');
   assert.equal(resolveWheelDivergePresets('conclusion')[0]?.mode, 'challenge');
+  assert.equal(resolveWheelDivergePresets('formula')[0]?.mode, 'drill_down');
   assert.equal(resolveWheelDivergePresets('option')[0]?.mode, 'challenge');
   assert.equal(resolveWheelDivergePresets('con')[0]?.mode, 'actionize');
   assert.equal(resolveWheelDivergePresets('action')[0]?.mode, 'actionize');
@@ -116,12 +124,13 @@ test('wheel presets and focus bar defaults adapt to card kind', () => {
 
   assert.equal(resolveWheelAddNodePresets('issue').defaultKind, 'option');
   assert.equal(resolveWheelAddNodePresets('conclusion').defaultKind, 'con');
+  assert.equal(resolveWheelAddNodePresets('formula').defaultKind, 'formula');
   assert.equal(resolveWheelAddNodePresets('option').defaultKind, 'pro');
   assert.equal(resolveWheelAddNodePresets('con').defaultKind, 'action');
   assert.equal(resolveWheelAddNodePresets('action').defaultKind, 'action');
   assert.equal(resolveWheelAddNodePresets('fact').defaultKind, 'fact');
 
-  const kinds: CardKind[] = ['issue', 'conclusion', 'option', 'con', 'pro', 'action', 'fact', 'source'];
+  const kinds: CardKind[] = ['issue', 'conclusion', 'formula', 'option', 'con', 'pro', 'action', 'fact', 'source'];
   for (const kind of kinds) {
     const cfg = resolveFocusNodeKindConfig(kind);
     assert.equal(cfg.modeChips[0]?.mode, cfg.defaultMode);
@@ -151,5 +160,15 @@ test('formatNodeForBodyInsertion formats action checkboxes idempotently', () => 
       parent_id: null,
     }),
     '- [ ] 已有复选框前缀的行动',
+  );
+  assert.equal(
+    formatNodeForBodyInsertion({
+      id: 'f1',
+      kind: 'formula',
+      label: '质能方程',
+      latex: 'E = mc^2',
+      parent_id: null,
+    }),
+    '- 质能方程\n\n$$\nE = mc^2\n$$',
   );
 });

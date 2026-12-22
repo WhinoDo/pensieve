@@ -16,6 +16,8 @@ import {
   resolveCandidateCardActions,
   type CandidateActionIntent,
 } from './cardActions';
+import { FormulaRenderer } from './FormulaRenderer';
+import type { FormulaEquivalenceStatus } from './formulaCompute';
 import {
   CARD_META,
   extractGhostSkeletonPrefix,
@@ -51,7 +53,9 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isPromotePreview?: boolean;
   isWeighedSelected?: boolean;
   isGhostSeeded?: boolean;
+  isTourFocus?: boolean;
   hasVerifiedEvidence: boolean;
+  formulaEquivalence?: FormulaEquivalenceStatus;
   hasChildren?: boolean;
   isCollapsed?: boolean;
   hiddenChildCount?: number;
@@ -67,6 +71,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onFocusDiverge?: (node: ThinkingNode) => void;
   onQuickDiverge?: (node: ThinkingNode, mode: DivergeMode) => void;
   onAttachReference?: (node: ThinkingNode) => void;
+  onAskNode?: (node: ThinkingNode) => void;
   onOpenReference?: (docId: string, highlight?: { start: number; end: number; quote: string }) => void;
   onToggleCollapse?: (nodeId: string) => void;
   onQuickAddChild?: (node: ThinkingNode, anchorPt: Point2D) => void;
@@ -111,6 +116,7 @@ function PinLockIcon() {
 function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY }: NodeProps<ThinkingFlowNode>) {
   const cardRef = useRef<HTMLDivElement>(null);
   const labelRef = useRef<HTMLParagraphElement>(null);
+  const formulaRef = useRef<HTMLDivElement>(null);
   const noteRef = useRef<HTMLParagraphElement>(null);
   const aiReviewRef = useRef<HTMLParagraphElement>(null);
   const quoteRef = useRef<HTMLDivElement>(null);
@@ -137,7 +143,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isPromotePreview = false,
     isWeighedSelected = false,
     isGhostSeeded = false,
+    isTourFocus = false,
     hasVerifiedEvidence,
+    formulaEquivalence,
     hasChildren = false,
     isCollapsed = false,
     hiddenChildCount = 0,
@@ -153,6 +161,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onFocusDiverge,
     onQuickDiverge,
     onAttachReference,
+    onAskNode,
     onOpenReference,
     onToggleCollapse,
     onQuickAddChild,
@@ -174,6 +183,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const meta = CARD_META[node.kind];
   const isGhost = node.kind === 'ghost_question';
   const isSource = node.kind === 'source';
+  const isFormula = node.kind === 'formula';
   const isCandidate = node.stage === 'candidate';
   const isRefEvidence = node.evidence?.source_type === 'inbox_doc' && Boolean(node.evidence.source_id);
   const primaryDocId =
@@ -195,12 +205,18 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     if (isExpanded) return;
     const checkOverflow = () => {
       const labelEl = labelRef.current;
+      const formulaEl = formulaRef.current;
       const noteEl = noteRef.current;
       const aiReviewEl = aiReviewRef.current;
       const quoteEl = quoteRef.current;
       const refQuoteEl = refQuoteRef.current;
       const truncated =
         Boolean(labelEl && labelEl.scrollHeight > labelEl.clientHeight + 1) ||
+        Boolean(
+          formulaEl &&
+            (formulaEl.scrollWidth > formulaEl.clientWidth + 1 ||
+              formulaEl.scrollHeight > formulaEl.clientHeight + 1),
+        ) ||
         Boolean(noteEl && noteEl.scrollHeight > noteEl.clientHeight + 1) ||
         Boolean(aiReviewEl && aiReviewEl.scrollHeight > aiReviewEl.clientHeight + 1) ||
         Boolean(quoteEl && quoteEl.scrollWidth > quoteEl.clientWidth + 1) ||
@@ -215,7 +231,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     return () => ro.disconnect();
   }, [
     isExpanded,
+    node.kind,
     node.label,
+    node.latex,
     node.note,
     node.ai_review,
     node.evidence?.quote,
@@ -246,6 +264,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const heuristicLong =
     Array.from(node.label).length > 46 ||
     node.label.includes('\n') ||
+    Boolean(node.latex && (Array.from(node.latex).length > 44 || node.latex.includes('\n'))) ||
     Boolean(node.note && (Array.from(node.note).length > 32 || node.note.includes('\n'))) ||
     Boolean(node.ai_review && (Array.from(node.ai_review).length > 52 || node.ai_review.includes('\n'))) ||
     Boolean(shownQuote && (Array.from(shownQuote).length > 16 || shownQuote.includes('\n')));
@@ -391,7 +410,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       !isWheelTarget &&
       !isPreviewDimmed &&
       !isDeletePreview &&
-      (onEditNode || onQuickDiverge || onAttachReference || (hasChildren && onToggleCollapse) || isPinned),
+      (onEditNode || onQuickDiverge || onAskNode || onAttachReference || (hasChildren && onToggleCollapse) || isPinned),
   );
 
   return (
@@ -415,6 +434,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       data-pos-y={Math.round(positionAbsoluteY)}
       data-preview-dimmed={isPreviewDimmed ? 'true' : 'false'}
       data-preview-target={isPreviewTarget ? 'true' : 'false'}
+      data-tour-focus={isTourFocus ? 'true' : undefined}
       onMouseEnter={() => onHoverNode(node.id)}
       onMouseLeave={() => onHoverNode(null)}
     >
@@ -430,7 +450,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ref={cardRef}
         role={isGhost ? 'button' : undefined}
         tabIndex={isFoldingOut ? -1 : 0}
-        className={`tg-card tg-card--${node.kind}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
         data-wheel-target={isWheelTarget ? 'true' : 'false'}
         data-delete-preview={isDeletePreview ? 'true' : 'false'}
@@ -477,6 +497,14 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </span>
 
           <div className="tg-card-tools">
+            {isFormula && formulaEquivalence === 'equivalent' ? (
+              <span
+                className="tg-formula-equiv-badge"
+                title="已校验：与父公式代数恒等"
+              >
+                ≡ 恒等
+              </span>
+            ) : null}
             {isWeighedSelected ? (
               <span className="tg-weighed-chip" title="已暂存为当前议题的主选倾向">
                 ★ 已倾向
@@ -556,6 +584,27 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         </div>
 
         <p ref={labelRef} className="tg-card-label">{node.label}</p>
+
+        {isFormula ? (
+          <div
+            ref={formulaRef}
+            className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}`}
+            onPointerDown={(event) => {
+              // 仅在出现横向滚动条时阻断节点拖拽，允许拖动滚动条查看长公式
+              const el = event.currentTarget;
+              if (el.scrollWidth > el.clientWidth + 2) {
+                event.stopPropagation();
+              }
+            }}
+          >
+            <FormulaRenderer
+              latex={node.latex}
+              displayMode
+              compact={!isExpanded}
+              placeholder="双击补充 LaTeX 公式"
+            />
+          </div>
+        ) : null}
 
         {node.note ? (
           <p ref={noteRef} className="tg-card-note" title={isExpanded ? undefined : node.note}>
@@ -814,9 +863,30 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </>
         ) : null}
 
+        {onAskNode ? (
+          <>
+            {onEditNode || onQuickDiverge ? (
+              <span className="tg-node-toolbar-sep" aria-hidden="true" />
+            ) : null}
+            <button
+              type="button"
+              className="tg-node-toolbar-btn"
+              title="围绕这张卡片结合全文向 AI 提问（纯对话，不修改卡片）"
+              aria-label="围绕此卡片向 AI 提问"
+              onClick={(event) => {
+                event.stopPropagation();
+                onAskNode(node);
+              }}
+            >
+              <span aria-hidden="true">💬</span>
+              <span>提问</span>
+            </button>
+          </>
+        ) : null}
+
         {onAttachReference ? (
           <>
-            {onQuickDiverge ? <span className="tg-node-toolbar-sep" aria-hidden="true" /> : null}
+            {onQuickDiverge || onAskNode ? <span className="tg-node-toolbar-sep" aria-hidden="true" /> : null}
             <button
               type="button"
               className="tg-node-toolbar-btn"

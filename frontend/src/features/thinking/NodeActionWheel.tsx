@@ -8,7 +8,8 @@ import {
   type FormEvent,
   type RefObject,
 } from 'react';
-import { CARD_META, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
+import { CARD_META, normalizeLatexInput, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
+import { FormulaRenderer } from './FormulaRenderer.tsx';
 import { playUiSound, playWheelHoverSound } from '../../ui/sound.ts';
 import {
   ARROW_KEY_ANGLE_DEG,
@@ -46,6 +47,7 @@ export type WheelSubActionId =
   | 'diverge_explore'
   | 'add_fact'
   | 'add_conclusion'
+  | 'add_formula'
   | 'add_issue'
   | 'add_action'
   | 'add_option'
@@ -110,6 +112,7 @@ export interface ManualAddNodeInput {
   label: string;
   kind: CardKind;
   note?: string;
+  latex?: string;
 }
 
 // 「稳固缓冲」二阶阻尼弹簧常量（阻尼比 ζ ≈ 0.89，过冲 ≈ 1.6%，刚性同步展开无晃动）
@@ -1223,6 +1226,7 @@ export function NodeActionWheel({
 
 const MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
   { kind: 'conclusion', label: '判断·结论' },
+  { kind: 'formula', label: '数学公式' },
   { kind: 'fact', label: '事实·知识' },
   { kind: 'issue', label: '子问题' },
   { kind: 'option', label: '方案' },
@@ -1233,6 +1237,7 @@ const MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
 
 const ROOT_MANUAL_KIND_OPTIONS: { kind: CardKind; label: string }[] = [
   { kind: 'issue', label: '核心议题' },
+  { kind: 'formula', label: '数学公式' },
   { kind: 'fact', label: '事实·知识' },
   { kind: 'option', label: '方案' },
   { kind: 'action', label: '行动' },
@@ -1257,6 +1262,7 @@ export function ManualNodePopover({
   const [kind, setKind] = useState<CardKind>('fact');
   const [label, setLabel] = useState('');
   const [note, setNote] = useState('');
+  const [latex, setLatex] = useState('');
   const [composing, setComposing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const submittedCountRef = useRef(0);
@@ -1267,6 +1273,7 @@ export function ManualNodePopover({
     setKind(draft.initialKind ?? (draft.parentNode ? 'fact' : 'issue'));
     setLabel('');
     setNote('');
+    setLatex('');
     const raf = requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
@@ -1279,7 +1286,7 @@ export function ManualNodePopover({
   const maxW = rect?.width ?? 640;
   const maxH = rect?.height ?? 480;
   const boxW = 276;
-  const boxH = 178;
+  const boxH = kind === 'formula' ? 276 : 178;
   const left = Math.max(12, Math.min(maxW - boxW - 12, draft.anchorX - boxW / 2));
   const top = Math.max(14, Math.min(maxH - boxH - 14, draft.anchorY - 36));
   const parentMeta = draft.parentNode ? CARD_META[draft.parentNode.kind] : null;
@@ -1294,6 +1301,7 @@ export function ManualNodePopover({
       }
       return;
     }
+    const cleanLatex = kind === 'formula' ? normalizeLatexInput(latex) : '';
     submittedCountRef.current += 1;
     void onSubmit(
       {
@@ -1301,12 +1309,14 @@ export function ManualNodePopover({
         kind,
         label: clean,
         note: note.trim() || undefined,
+        latex: cleanLatex || undefined,
       },
       { keepOpen },
     );
     if (keepOpen) {
       setLabel('');
       setNote('');
+      setLatex('');
       requestAnimationFrame(() => inputRef.current?.focus());
     } else {
       onClose();
@@ -1394,11 +1404,32 @@ export function ManualNodePopover({
         aria-label="知识节点内容"
         maxLength={120}
         value={label}
-        placeholder="输入知识要点、事实或子思考，回车添加…"
+        placeholder={kind === 'formula' ? '输入公式名称（如「勾股定理」）…' : '输入知识要点、事实或子思考，回车添加…'}
         onChange={(e) => setLabel(e.target.value)}
         onCompositionStart={() => setComposing(true)}
         onCompositionEnd={() => setComposing(false)}
       />
+
+      {kind === 'formula' ? (
+        <div className="tg-manual-formula-box">
+          <input
+            type="text"
+            className="tg-manual-node-note tg-manual-formula-input"
+            aria-label="LaTeX 公式表达式"
+            maxLength={600}
+            value={latex}
+            placeholder="输入 LaTeX（如 a^2 + b^2 = c^2）"
+            onChange={(e) => setLatex(e.target.value)}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
+          />
+          {latex.trim() ? (
+            <div className="tg-manual-formula-preview">
+              <FormulaRenderer latex={latex} displayMode compact />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <input
         type="text"

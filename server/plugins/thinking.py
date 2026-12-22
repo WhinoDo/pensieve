@@ -9,9 +9,17 @@ import os
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+
+from ..thinking_io import (
+    ThinkingIOError,
+    export_board_payload,
+    import_board_payload,
+)
 
 from ..inbox import PreviewChanged, apply_documents, document_hash, preview_documents
 from ..memory.profile_kb import (
@@ -41,14 +49,18 @@ from ..thinking_graph import (
     ThinkingCheckpointError,
     ThinkingCheckpointNotFound,
     ThinkingEngineBundle,
+    ThinkingTopology,
     analyze_body_deletion,
     apply_graph_op,
+    auto_title_thinking_board_if_untitled,
     build_answered_ghost_fallback_child_ops,
     build_answered_ghost_pre_ops,
     build_default_thinking_engine,
     build_missing_conclusion_review_ops,
+    build_card_chat_messages,
     build_node_divergence_messages,
     build_prefix_aligned_messages,
+    build_thinking_tour_messages,
     collect_answered_ghost_spans,
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
@@ -56,11 +68,13 @@ from ..thinking_graph import (
     create_checkpoint,
     create_thinking_board,
     delete_thinking_board,
+    derive_first_board_title,
     describe_engine_runtime,
     extract_active_sentence,
     extract_node_ancestor_path,
     get_ancestor_chain,
     get_thinking_board,
+    is_action_breakdown_under_split,
     is_incomplete_trailing_clause,
     is_non_body_origin_node,
     is_unanswered_skeleton_only_text,
@@ -68,6 +82,7 @@ from ..thinking_graph import (
     list_thinking_boards,
     normalize_graph_state,
     pin_reference_to_checkpoint,
+    plan_structural_tour_stops,
     reconcile_deletion_lexical,
     resolve_divergence_client,
     rollback_to_checkpoint,
@@ -76,6 +91,7 @@ from ..thinking_graph import (
     select_reasoning_profile,
     should_auto_checkpoint,
     synthesize_graph_to_markdown,
+    topology_to_entry_mode,
     update_thinking_board,
 )
 from .imports import require_session
@@ -94,7 +110,7 @@ class EvidenceSpan(BaseModel):
 
 class GraphNodeModel(BaseModel):
     id: str = Field(min_length=1, max_length=64)
-    kind: Literal["issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
+    kind: Literal["issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
     label: str = Field(min_length=1, max_length=240)
     parent_id: str | None = None
     evidence: EvidenceSpan | None = None
@@ -107,6 +123,7 @@ class GraphNodeModel(BaseModel):
     collapsed: bool | None = None
     note: str | None = Field(default=None, max_length=400)
     ai_review: str | None = Field(default=None, max_length=280)
+    latex: str | None = Field(default=None, max_length=600)
     ref_doc_ids: list[str] | None = None
     personal_eligible: bool | None = None
 
@@ -145,6 +162,7 @@ class ThinkingStreamRequest(BaseModel):
     pruned_locally: bool = False
     mood: str | None = Field(default=None, max_length=40)
     energy: str | None = Field(default=None, max_length=40)
+    topology_override: ThinkingTopology | None = None
 
 
 class PinnedReferenceItem(BaseModel):
@@ -295,7 +313,7 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
 
 def _graph_structure_signature(
     graph: dict[str, Any],
-) -> tuple[tuple[tuple[str, str, str, str, str], ...], tuple[tuple[str, str], ...]]:
+) -> tuple[tuple[tuple[str, str, str, str, str, str], ...], tuple[tuple[str, str], ...]]:
     """提取图谱节点属性与边集合签名，用于检测前端本地剪枝、盲点卡原地转正或字段编辑产生的实质变更。"""
     state = normalize_graph_state(graph)
     node_sigs = tuple(
@@ -306,6 +324,7 @@ def _graph_structure_signature(
                 str(n.get("stage") or "committed"),
                 str(n.get("label") or ""),
                 str(n.get("ai_review") or ""),
+                str(n.get("latex") or ""),
             )
             for n in state["nodes"]
             if n.get("id")
@@ -319,6 +338,28 @@ def _graph_structure_signature(
         )
     )
     return node_sigs, edge_pairs
+
+
+def _maybe_auto_title_board(
+    db: Any,
+    diary_id: str,
+    *,
+    active_topic: str | None,
+    graph: dict[str, Any],
+) -> str | None:
+    """当独立思考画板在 DB 中仍为默认未命名且画布已有有效节点时，原子写入推导标题（绝不覆盖手改名）。"""
+    if not diary_id.startswith("board-"):
+        return None
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    if not isinstance(nodes, list) or len(nodes) == 0:
+        return None
+    candidate_title = derive_first_board_title(
+        active_topic=active_topic,
+        graph=graph,
+    )
+    if not candidate_title:
+        return None
+    return auto_title_thinking_board_if_untitled(db, diary_id, candidate_title)
 
 
 @router.post("/api/thinking/stream")
@@ -375,6 +416,9 @@ async def stream_thinking_graph(
             gate_ms: float,
             thinking_move: str = "weighing",
             entry_mode: str = "reflection",
+            topology: str = "free_reflection",
+            topology_source: str = "structural_heuristic",
+            sibling_order: str = "semantic_kind",
             effort: str = "off",
             tok_per_sec: float = 0.0,
         ) -> dict[str, Any] | None:
@@ -396,6 +440,9 @@ async def stream_thinking_graph(
                         "effort": effort,
                         "thinking_move": thinking_move,
                         "entry_mode": entry_mode,
+                        "topology": topology,
+                        "topology_source": topology_source,
+                        "sibling_order": sibling_order,
                         "tok_per_sec": round(tok_per_sec, 1),
                         "cache_hit": bool(ancestor_chain),
                     },
@@ -622,6 +669,8 @@ async def stream_thinking_graph(
                 gate_ms=gate.gate_ms,
                 fallback=gate.fallback,
                 entry_mode=gate.entry_mode,
+                topology=gate.resolved_topology,
+                topology_source=gate.topology_source,
             )
         elif not force_deletion_reconcile and (trailing_incomplete or is_unanswered_skeleton_delta):
             # 确定性未完半句/空引导骨架守卫：防止半句残片或仅插入待答冒号行时抢跑调模型出卡
@@ -635,6 +684,8 @@ async def stream_thinking_graph(
                 gate_ms=gate.gate_ms,
                 fallback=gate.fallback,
                 entry_mode=gate.entry_mode,
+                topology=gate.resolved_topology,
+                topology_source=gate.topology_source,
             )
         elif answered_ghost_map and not gate.should_update:
             # 用户已完成待思考盲点的实质回答（即使总增量较短），放行进入转正与子卡生长流
@@ -648,6 +699,22 @@ async def stream_thinking_graph(
                 gate_ms=gate.gate_ms,
                 fallback=gate.fallback,
                 entry_mode=gate.entry_mode,
+                topology=gate.resolved_topology,
+                topology_source=gate.topology_source,
+            )
+        if body.topology_override is not None:
+            gate = GateDecision(
+                should_update=gate.should_update,
+                thinking_move=gate.thinking_move,
+                complexity=gate.complexity,
+                label_mass=gate.label_mass,
+                need_rag=gate.need_rag,
+                profile=gate.profile,
+                gate_ms=gate.gate_ms,
+                fallback=gate.fallback,
+                entry_mode=topology_to_entry_mode(body.topology_override),
+                topology=body.topology_override,
+                topology_source="manual_override",
             )
         yield _format_sse("gate", gate.to_event_dict(seq=body.seq))
         if not gate.should_update:
@@ -672,10 +739,21 @@ async def stream_thinking_graph(
                     gate_ms=gate.gate_ms,
                     thinking_move=gate.thinking_move,
                     entry_mode=gate.entry_mode,
+                    topology=gate.resolved_topology,
+                    topology_source=gate.topology_source,
+                    sibling_order=gate.sibling_order,
                     effort=gate.profile.effort,
                 )
                 if saved_skip_ckpt is not None:
                     yield _format_sse("checkpoint", {"seq": body.seq, "checkpoint": saved_skip_ckpt})
+            auto_skip_board_title: str | None = None
+            if not pure_deletion and len(working_skip["nodes"]) > 0:
+                auto_skip_board_title = _maybe_auto_title_board(
+                    db,
+                    body.diary_id,
+                    active_topic=None,
+                    graph=working_skip,
+                )
             yield _format_sse(
                 "done",
                 {
@@ -683,6 +761,7 @@ async def stream_thinking_graph(
                     "skipped": not (local_graph_changed or bool(local_ghost_ops)),
                     "ops_count": len(local_ghost_ops),
                     **({"ckpt_id": saved_skip_ckpt["ckpt_id"]} if saved_skip_ckpt else {}),
+                    **({"board_title": auto_skip_board_title} if auto_skip_board_title else {}),
                 },
             )
             return
@@ -798,7 +877,9 @@ async def stream_thinking_graph(
         sidecar_finished = sidecar_task is None
         upserted_quotes: list[str] = []
         upserted_parent_ids: set[str] = set()
+        client_disconnected = False
         model_removed_any = False
+        stream_active_topic: str | None = None
 
         # 形态 A（问答父子生长）流前收编：将已实质回答的虚线盲点原地转正为实线子议题，并自动重挂画布中已有的平级回答卡
         if answered_ghost_map:
@@ -853,6 +934,7 @@ async def stream_thinking_graph(
             current_graph=working_graph,
             thinking_move=gate.thinking_move,
             entry_mode=gate.entry_mode,
+            topology=gate.resolved_topology,
             deleted_text=deletion.deleted_text if force_deletion_reconcile else "",
             profile_snapshot=session_profile_snapshot,
             kb_context_blocks=kb_context_blocks,
@@ -890,6 +972,7 @@ async def stream_thinking_graph(
                 allow_remove=force_deletion_reconcile,
             ):
                 if await request.is_disconnected():
+                    client_disconnected = True
                     break
                 op = coalescer.process(raw_op, working_graph)
                 if op is None:
@@ -942,6 +1025,10 @@ async def stream_thinking_graph(
                                 continue
                 ops_count += 1
                 latest_tps = tok_per_sec
+                if stream_active_topic is None:
+                    raw_topic = getattr(engine.stream_client, "last_active_topic", None)
+                    if isinstance(raw_topic, str) and raw_topic.strip():
+                        stream_active_topic = raw_topic.strip()
                 working_graph = apply_graph_op(working_graph, op)
                 if op.get("op") == "upsert_node" and op.get("id"):
                     op_id = str(op["id"])
@@ -988,6 +1075,109 @@ async def stream_thinking_graph(
                 sidecar_task.cancel()
             yield _format_sse("done", {"seq": body.seq, "skipped": False, "ops_count": ops_count})
             return
+
+        if client_disconnected:
+            if sidecar_task is not None and not sidecar_task.done():
+                sidecar_task.cancel()
+            return
+
+        # 行动拆解欠拆 / 输出长度截断一次性自愈重试（仅首轮空画布且未断开时触发）
+        stream_finish_reason = getattr(engine.stream_client, "last_finish_reason", None)
+        should_retry_action_split = (
+            not has_initial_nodes
+            and not force_deletion_reconcile
+            and not isinstance(engine.stream_client, MockThinkingEngine)
+            and (
+                (
+                    gate.resolved_topology == "action_breakdown"
+                    and is_action_breakdown_under_split(sanitized_body, working_graph)
+                )
+                or (
+                    stream_finish_reason == "length"
+                    and len([n for n in working_graph["nodes"] if n.get("kind") != "ghost_question"]) <= 1
+                )
+            )
+        )
+        if should_retry_action_split:
+            retry_messages = list(messages)
+            retry_messages[-1] = {
+                "role": retry_messages[-1]["role"],
+                "content": (
+                    retry_messages[-1]["content"]
+                    + "\n\n补充校验提示：上一轮仅产出 1 张节点或输出被截断。"
+                    "请保留已有根节点 id，并完整拆出正文中每一个时间段/并行行动（上午、下午、晚上、明天等）为独立的 action 子节点（心情/状态作 fact）。"
+                ),
+            }
+            retry_profile = (
+                select_reasoning_profile(4, gate.label_mass)
+                if stream_finish_reason == "length"
+                else gate.profile
+            )
+            try:
+                async for raw_op, tok_per_sec in engine.stream_client.stream_graph_ops(
+                    messages=retry_messages,
+                    profile=retry_profile,
+                    raw_text=body.body,
+                    current_graph=working_graph,
+                    allow_remove=False,
+                ):
+                    if await request.is_disconnected():
+                        client_disconnected = True
+                        break
+                    op = coalescer.process(raw_op, working_graph)
+                    if op is None:
+                        continue
+                    op = route_stream_op_for_answered_ghosts(
+                        op,
+                        raw_text=body.body,
+                        working_graph=working_graph,
+                        answered_ghosts=answered_ghost_map,
+                        dropped_ghost_ids=dropped_ghost_ids,
+                        redirected_child_to_ghost=redirected_child_to_ghost,
+                    )
+                    if op is None or op.get("op") == "remove_node":
+                        continue
+                    if op.get("op") == "upsert_node":
+                        target_id = str(op.get("id") or "")
+                        target_node = next(
+                            (n for n in working_graph["nodes"] if str(n.get("id") or "") == target_id),
+                            None,
+                        )
+                        if target_node is not None and op.get("kind") == "ghost_question" and target_node.get("kind") != "ghost_question":
+                            continue
+                    ops_count += 1
+                    latest_tps = tok_per_sec
+                    working_graph = apply_graph_op(working_graph, op)
+                    if op.get("op") == "upsert_node" and op.get("id"):
+                        op_id = str(op["id"])
+                        if op.get("parent_id"):
+                            upserted_parent_ids.add(str(op["parent_id"]))
+                        ev_obj = op.get("evidence")
+                        if isinstance(ev_obj, dict) and isinstance(ev_obj.get("quote"), str) and ev_obj["quote"].strip():
+                            upserted_quotes.append(ev_obj["quote"].strip())
+                        if op.get("kind") == "issue":
+                            turn_issue_node_id = op_id
+                            upserted_parent_ids.add(op_id)
+                        elif op.get("kind") != "ghost_question" and turn_solid_node_id is None:
+                            turn_solid_node_id = op_id
+                    yield _format_sse(
+                        "graph_op",
+                        {
+                            "seq": body.seq,
+                            "op": op,
+                            "tok_per_sec": round(tok_per_sec, 1),
+                        },
+                    )
+            except asyncio.CancelledError:
+                if sidecar_task is not None and not sidecar_task.done():
+                    sidecar_task.cancel()
+                raise
+            except Exception:
+                pass
+            if client_disconnected:
+                if sidecar_task is not None and not sidecar_task.done():
+                    sidecar_task.cancel()
+                return
 
         # 流末保底：若 :30001 网关超时/返回 None 且主模型在大幅删改轮次未发出任何 remove_node，
         # 使用确定性词法支撑度兜底清理失效 body 卡片与悬空盲点
@@ -1093,6 +1283,9 @@ async def stream_thinking_graph(
                         "effort": gate.profile.effort,
                         "thinking_move": gate.thinking_move,
                         "entry_mode": gate.entry_mode,
+                        "topology": gate.resolved_topology,
+                        "topology_source": gate.topology_source,
+                        "sibling_order": gate.sibling_order,
                         "tok_per_sec": round(latest_tps, 1),
                         "cache_hit": bool(ancestor_chain) if stream_cache_hit is None else bool(stream_cache_hit),
                         **({"generator_model": stream_generator_model} if stream_generator_model else {}),
@@ -1137,6 +1330,22 @@ async def stream_thinking_graph(
             except Exception:
                 pass
 
+        if stream_active_topic is None:
+            raw_topic = getattr(engine.stream_client, "last_active_topic", None)
+            if isinstance(raw_topic, str) and raw_topic.strip():
+                stream_active_topic = raw_topic.strip()
+
+        # 未命名思考画板出图时，由模型输出或当前有效节点原子定名（DB WHERE 守卫保证仅更新默认标题，绝不覆盖手改名；
+        # 不再以 not has_initial_nodes 限制，避免首轮流被抢占/中断或已有手动卡后永久失去自动命名机会）
+        auto_board_title: str | None = None
+        if not pure_deletion and len(working_graph["nodes"]) > 0:
+            auto_board_title = _maybe_auto_title_board(
+                db,
+                body.diary_id,
+                active_topic=stream_active_topic,
+                graph=working_graph,
+            )
+
         yield _format_sse(
             "done",
             {
@@ -1146,6 +1355,7 @@ async def stream_thinking_graph(
                 "ckpt_id": saved_ckpt["ckpt_id"] if saved_ckpt else body.parent_ckpt_id,
                 "tok_per_sec": round(latest_tps, 1),
                 **({"generator_model": stream_generator_model} if stream_generator_model else {}),
+                **({"board_title": auto_board_title} if auto_board_title else {}),
             },
         )
 
@@ -1997,6 +2207,15 @@ async def diverge_thinking_node(
                 },
             )
 
+        auto_diverge_board_title: str | None = None
+        if ops_count > 0 and len(working_graph["nodes"]) > 0 and not await request.is_disconnected():
+            auto_diverge_board_title = _maybe_auto_title_board(
+                db,
+                body.diary_id,
+                active_topic=None,
+                graph=working_graph,
+            )
+
         yield _format_sse(
             "done",
             {
@@ -2005,6 +2224,7 @@ async def diverge_thinking_node(
                 "ops_count": ops_count,
                 "ckpt_id": saved_ckpt["ckpt_id"] if saved_ckpt else body.parent_ckpt_id,
                 "tok_per_sec": round(latest_tps, 1),
+                **({"board_title": auto_diverge_board_title} if auto_diverge_board_title else {}),
             },
         )
 
@@ -2100,6 +2320,384 @@ def synthesize_thinking_graph(
     )
 
 
+class ThinkingTourRequest(BaseModel):
+    diary_id: str = Field(min_length=1, max_length=128)
+    body: str = Field(default="", max_length=200_000)
+    graph: GraphStateModel
+    root_node_id: str | None = Field(default=None, max_length=64)
+    engine_tier: Literal["local", "deep_api", "auto"] = "local"
+    seq: int = Field(default=1, ge=1)
+
+
+class CardChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class CardChatRequest(BaseModel):
+    diary_id: str = Field(min_length=1, max_length=128)
+    target_node_id: str = Field(min_length=1, max_length=64)
+    question: str = Field(min_length=1, max_length=4000)
+    body: str = Field(default="", max_length=200_000)
+    graph: GraphStateModel
+    history: list[CardChatTurn] = Field(default_factory=list, max_length=20)
+    engine_tier: Literal["local", "deep_api", "auto"] = "local"
+    seq: int = Field(default=1, ge=1)
+
+
+@router.post("/api/thinking/tour")
+async def stream_thinking_tour(
+    body: ThinkingTourRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> StreamingResponse:
+    """AI 全局镜头导读流（纯只读 SSE）：分析整棵树结构，逐站推送镜头焦点与实时讲解文本，不修改任何数据。"""
+    db = request.app.state.db
+    engine = _resolve_engine(request)
+    initial_graph = normalize_graph_state(body.graph.to_wire_dict())
+    solid_nodes = [n for n in initial_graph["nodes"] if n.get("kind") != "ghost_question" and n.get("id")]
+    if not solid_nodes:
+        raise HTTPException(422, "当前画布暂无可导读的思考卡片")
+
+    async def event_stream() -> AsyncIterator[str]:
+        node_ids = [str(n["id"]) for n in solid_nodes]
+        bound_refs = await asyncio.to_thread(
+            list_node_references,
+            db,
+            body.diary_id,
+            node_ids=node_ids[:64],
+        )
+        seen_docs: set[str] = set()
+        ref_summaries: list[dict[str, Any]] = []
+        for ref in bound_refs:
+            did = str(ref.get("doc_id") or "")
+            if did and did not in seen_docs:
+                seen_docs.add(did)
+                ref_summaries.append(ref)
+
+        profile_snapshot = await asyncio.to_thread(compile_personal_profile_block, db)
+        messages, planned_stops = build_thinking_tour_messages(
+            graph=initial_graph,
+            body=body.body,
+            root_node_id=body.root_node_id,
+            profile_snapshot=profile_snapshot,
+            reference_summaries=ref_summaries,
+        )
+        valid_ids = [
+            str(n["id"])
+            for n in initial_graph["nodes"]
+            if n.get("id") and n.get("kind") != "ghost_question"
+        ]
+        if not planned_stops:
+            planned_stops = plan_structural_tour_stops(
+                initial_graph,
+                body=body.body,
+                root_node_id=body.root_node_id,
+            )
+
+        client_to_use, tier_used, tier_fallback = resolve_divergence_client(
+            engine,
+            engine_tier=body.engine_tier,
+            mode="broad_explore" if body.engine_tier == "auto" else "drill_down",
+        )
+        profile = select_reasoning_profile(3, 0.88)
+
+        yield _format_sse(
+            "tour_meta",
+            {
+                "seq": body.seq,
+                "total_cards": len(solid_nodes),
+                "planned_steps": len(planned_stops),
+                "tier_used": tier_used,
+                "fallback": tier_fallback,
+                "effort": profile.effort,
+            },
+        )
+
+        emitted_steps = 0
+        latest_tps = 0.0
+
+        async def _consume(active_client: Any, active_profile: Any) -> AsyncIterator[str]:
+            nonlocal emitted_steps, latest_tps
+            kwargs: dict[str, Any] = {
+                "messages": messages,
+                "profile": active_profile,
+                "planned_stops": planned_stops,
+                "valid_node_ids": valid_ids,
+            }
+            async for ev_type, ev_payload, tok_per_sec in active_client.stream_tour(**kwargs):
+                if await request.is_disconnected():
+                    break
+                latest_tps = tok_per_sec
+                if ev_type == "step":
+                    emitted_steps += 1
+                    yield _format_sse(
+                        "tour_step",
+                        {
+                            "seq": body.seq,
+                            **ev_payload,
+                        },
+                    )
+                elif ev_type == "delta":
+                    yield _format_sse(
+                        "tour_delta",
+                        {
+                            "seq": body.seq,
+                            **ev_payload,
+                            "tok_per_sec": round(tok_per_sec, 1),
+                        },
+                    )
+
+        used_structural_fallback = False
+        try:
+            async for frame in _consume(client_to_use, profile):
+                yield frame
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 外部 API 或本地主模型暂时不可达时，平滑回退确定性拓扑导读站点（保持大树导读 100% 离线可用）
+            if emitted_steps == 0:
+                if tier_used == "deep_api" and engine.stream_client is not client_to_use:
+                    try:
+                        tier_used = "local"
+                        tier_fallback = True
+                        async for frame in _consume(engine.stream_client, profile):
+                            yield frame
+                    except Exception:
+                        used_structural_fallback = True
+                else:
+                    used_structural_fallback = True
+            if used_structural_fallback and emitted_steps == 0:
+                for idx, stop in enumerate(planned_stops):
+                    if await request.is_disconnected():
+                        break
+                    emitted_steps += 1
+                    yield _format_sse(
+                        "tour_step",
+                        {
+                            "seq": body.seq,
+                            "step_index": idx,
+                            "kind": stop["kind"],
+                            "title": stop["title"],
+                            "primary_node_id": stop["primary_node_id"],
+                            "focus_node_ids": list(stop["focus_node_ids"]),
+                            "fallback": True,
+                        },
+                    )
+                    yield _format_sse(
+                        "tour_delta",
+                        {
+                            "seq": body.seq,
+                            "step_index": idx,
+                            "delta": str(stop.get("narration") or ""),
+                            "tok_per_sec": 0.0,
+                        },
+                    )
+
+        yield _format_sse(
+            "done",
+            {
+                "seq": body.seq,
+                "steps_count": emitted_steps,
+                "tier_used": tier_used,
+                "fallback": tier_fallback or used_structural_fallback,
+                "tok_per_sec": round(latest_tps, 1),
+            },
+        )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/api/thinking/card-chat")
+async def stream_thinking_card_chat(
+    body: CardChatRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> StreamingResponse:
+    """选卡提问流（纯对话只读 SSE）：围绕选中卡片总结全文并作答，绝不修改卡片、图谱或正文。"""
+    db = request.app.state.db
+    engine = _resolve_engine(request)
+    initial_graph = normalize_graph_state(body.graph.to_wire_dict())
+    ancestor_path = extract_node_ancestor_path(initial_graph, body.target_node_id, max_hops=12)
+    if not ancestor_path:
+        raise HTTPException(404, f"目标节点 {body.target_node_id} 不存在于当前画布")
+    target_node = ancestor_path[-1]
+
+    clean_question = body.question.strip()
+    if not clean_question:
+        raise HTTPException(422, "提问内容不能为空")
+
+    async def event_stream() -> AsyncIterator[str]:
+        path_node_ids = [str(n["id"]) for n in ancestor_path if n.get("id")]
+        bound_refs = await asyncio.to_thread(
+            list_node_references,
+            db,
+            body.diary_id,
+            node_ids=path_node_ids,
+        )
+        inherited_doc_ids = collect_inherited_ref_doc_ids(ancestor_path, bound_refs)
+        search_query = " ".join(
+            part
+            for part in (
+                clean_question,
+                str(target_node.get("label") or "").strip(),
+                str(target_node.get("note") or "").strip(),
+            )
+            if part
+        ).strip()
+
+        retriever_obj = engine.rag_retriever_factory(db)
+        embedder_obj = getattr(retriever_obj, "_embedder", None)
+        chunk_matches = (
+            await asyncio.to_thread(
+                retrieve_reference_chunks,
+                db,
+                inherited_doc_ids,
+                search_query,
+                limit=4,
+                embedder=embedder_obj,
+            )
+            if inherited_doc_ids
+            else []
+        )
+        chunk_dicts = [m.to_dict() for m in chunk_matches]
+
+        ref_summaries: list[dict[str, Any]] = []
+        seen_docs: set[str] = set()
+        for ref in bound_refs:
+            did = str(ref.get("doc_id") or "")
+            if did and did not in seen_docs:
+                seen_docs.add(did)
+                ref_summaries.append(ref)
+
+        profile_snapshot = await asyncio.to_thread(compile_personal_profile_block, db)
+        history_dicts = [{"role": t.role, "content": t.content} for t in body.history]
+        messages = build_card_chat_messages(
+            graph=initial_graph,
+            target_node_id=body.target_node_id,
+            question=clean_question,
+            body=body.body,
+            history=history_dicts,
+            profile_snapshot=profile_snapshot,
+            reference_summaries=ref_summaries,
+            reference_chunks=chunk_dicts,
+        )
+
+        client_to_use, tier_used, tier_fallback = resolve_divergence_client(
+            engine,
+            engine_tier=body.engine_tier,
+            mode="broad_explore" if body.engine_tier == "auto" else "drill_down",
+        )
+        profile = select_reasoning_profile(3, 0.88)
+
+        yield _format_sse(
+            "chat_meta",
+            {
+                "seq": body.seq,
+                "target_node_id": body.target_node_id,
+                "tier_used": tier_used,
+                "fallback": tier_fallback,
+                "effort": profile.effort,
+                "ref_count": len(inherited_doc_ids),
+                "chunk_hits": len(chunk_dicts),
+                "read_only": True,
+            },
+        )
+
+        emitted_chars = 0
+        latest_tps = 0.0
+
+        async def _consume(active_client: Any, active_profile: Any) -> AsyncIterator[str]:
+            nonlocal emitted_chars, latest_tps
+            kwargs: dict[str, Any] = {
+                "messages": messages,
+                "profile": active_profile,
+            }
+            if isinstance(active_client, MockThinkingEngine):
+                kwargs["graph"] = initial_graph
+                kwargs["target_node_id"] = body.target_node_id
+                kwargs["question"] = clean_question
+                kwargs["body"] = body.body
+                kwargs["reference_chunks"] = chunk_dicts
+            async for piece, tok_per_sec in active_client.stream_card_chat(**kwargs):
+                if await request.is_disconnected():
+                    break
+                if piece:
+                    emitted_chars += len(piece)
+                    latest_tps = tok_per_sec
+                    yield _format_sse(
+                        "chat_delta",
+                        {
+                            "seq": body.seq,
+                            "delta": piece,
+                            "tok_per_sec": round(tok_per_sec, 1),
+                        },
+                    )
+
+        try:
+            async for frame in _consume(client_to_use, profile):
+                yield frame
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if tier_used == "deep_api" and emitted_chars == 0 and engine.stream_client is not client_to_use:
+                tier_used = "local"
+                tier_fallback = True
+                fallback_profile = select_reasoning_profile(5, 0.72)
+                yield _format_sse(
+                    "chat_meta",
+                    {
+                        "seq": body.seq,
+                        "target_node_id": body.target_node_id,
+                        "tier_used": "local",
+                        "fallback": True,
+                        "effort": fallback_profile.effort,
+                        "ref_count": len(inherited_doc_ids),
+                        "chunk_hits": len(chunk_dicts),
+                        "read_only": True,
+                    },
+                )
+                try:
+                    async for frame in _consume(engine.stream_client, fallback_profile):
+                        yield frame
+                except Exception as fallback_exc:
+                    yield _format_sse("error", {"seq": body.seq, "message": f"卡片问答暂不可用：{fallback_exc}"})
+                    yield _format_sse("done", {"seq": body.seq, "chars": emitted_chars, "read_only": True})
+                    return
+            else:
+                yield _format_sse("error", {"seq": body.seq, "message": f"卡片问答暂不可用：{exc}"})
+                yield _format_sse("done", {"seq": body.seq, "chars": emitted_chars, "read_only": True})
+                return
+
+        if emitted_chars == 0 and not await request.is_disconnected():
+            yield _format_sse(
+                "error",
+                {"seq": body.seq, "message": "本轮未返回有效回答，请重试。"},
+            )
+
+        yield _format_sse(
+            "done",
+            {
+                "seq": body.seq,
+                "chars": emitted_chars,
+                "tier_used": tier_used,
+                "fallback": tier_fallback,
+                "tok_per_sec": round(latest_tps, 1),
+                "read_only": True,
+            },
+        )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 class ThinkingBoardSummary(BaseModel):
     board_id: str
     title: str
@@ -2138,12 +2736,133 @@ class DeleteThinkingBoardResponse(BaseModel):
     deleted: bool = True
 
 
+class ImportThinkingBoardRequest(BaseModel):
+    filename: str | None = Field(default=None, max_length=255)
+    format: Literal["auto", "json", "md", "xmind", "canvas", "opml"] = "auto"
+    content_text: str | None = Field(default=None, max_length=2_000_000)
+    content_base64: str | None = Field(default=None, max_length=24_000_000)
+    title_override: str | None = Field(default=None, max_length=120)
+    import_mode: Literal["deterministic", "ai_extract"] = "deterministic"
+
+
+class ImportThinkingBoardResponse(BaseModel):
+    board: ThinkingBoardDetail
+    checkpoint_id: str
+    source_format: str
+    node_count: int
+    edge_count: int
+    suggest_ai_extract: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
 @router.get("/api/thinking/boards", response_model=ThinkingBoardListResponse)
 def get_thinking_boards(
     request: Request,
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
     return {"boards": list_thinking_boards(request.app.state.db)}
+
+
+@router.post("/api/thinking/boards/import", response_model=ImportThinkingBoardResponse, status_code=201)
+def import_thinking_board_route(
+    body: ImportThinkingBoardRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        imported = import_board_payload(
+            filename=body.filename,
+            fmt=body.format,
+            content_text=body.content_text,
+            content_base64=body.content_base64,
+        )
+    except ThinkingIOError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    db = request.app.state.db
+    final_title = (body.title_override or "").strip() or imported.title
+    # ai_extract 模式下仅落正文，由前端立即接管流式建图；确定性模式下直接写入首枚检查点。
+    final_body = imported.body
+    if body.import_mode == "ai_extract" and not final_body.strip():
+        final_body = "\n".join(str(n.get("label") or "") for n in imported.graph.get("nodes") or [])
+
+    initial_graph = (
+        {"nodes": [], "edges": []} if body.import_mode == "ai_extract" else imported.graph
+    )
+    board = create_thinking_board(db, title=final_title, body=final_body)
+    if imported.mood or imported.energy:
+        board = update_thinking_board(
+            db,
+            board["board_id"],
+            mood=imported.mood,
+            energy=imported.energy,
+            update_mood=imported.mood is not None,
+            update_energy=imported.energy is not None,
+        )
+    ckpt = create_checkpoint(
+        db,
+        diary_id=board["board_id"],
+        parent_ckpt_id=None,
+        diary_body_snapshot=final_body,
+        graph=initial_graph,
+        metrics={"import_format": imported.source_format, "import_mode": body.import_mode},
+        trigger_kind="manual",
+    )
+    board = get_thinking_board(db, board["board_id"])
+    return {
+        "board": board,
+        "checkpoint_id": ckpt["ckpt_id"],
+        "source_format": imported.source_format,
+        "node_count": len(initial_graph.get("nodes") or []),
+        "edge_count": len(initial_graph.get("edges") or []),
+        "suggest_ai_extract": imported.suggest_ai_extract,
+        "warnings": list(imported.warnings or []),
+    }
+
+
+@router.get("/api/thinking/boards/{board_id}/export")
+def export_thinking_board_route(
+    board_id: str,
+    request: Request,
+    format: Literal["json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = Query(default="md"),
+    include_candidates: bool = Query(default=False),
+    direction: Literal["TD", "LR"] = Query(default="TD"),
+    _: str = Depends(require_session),
+) -> Response:
+    db = request.app.state.db
+    try:
+        board = get_thinking_board(db, board_id)
+    except ThinkingBoardNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    checkpoints = list_checkpoints(db, board_id)
+    active_ckpts = [item for item in checkpoints if item.get("status") == "active"]
+    latest_ckpt = active_ckpts[-1] if active_ckpts else None
+    graph = (
+        normalize_graph_state(latest_ckpt.get("graph") or {})
+        if latest_ckpt is not None
+        else {"nodes": [], "edges": []}
+    )
+    try:
+        data, mime, filename = export_board_payload(
+            fmt=format,
+            board_id=board_id,
+            title=str(board.get("title") or "思考画板"),
+            body=str(board.get("body") or ""),
+            graph=graph,
+            mood=board.get("mood"),
+            energy=board.get("energy"),
+            include_candidates=include_candidates or (format == "json"),
+            direction=direction,
+        )
+    except ThinkingIOError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    encoded_name = quote(filename, safe="")
+    headers = {
+        "Content-Disposition": f"attachment; filename=\"board.{filename.rsplit('.', 1)[-1]}\"; filename*=UTF-8''{encoded_name}",
+    }
+    return Response(content=data, media_type=mime, headers=headers)
 
 
 @router.post("/api/thinking/boards", response_model=ThinkingBoardDetail, status_code=201)

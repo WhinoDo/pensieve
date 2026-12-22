@@ -62,6 +62,11 @@ import {
   type WheelTriggerMode,
 } from './NodeActionWheel';
 import {
+  collectFormulaChildPairs,
+  evaluateGraphFormulaEquivalences,
+  type FormulaEquivalenceStatus,
+} from './formulaCompute';
+import {
   ThinkingCardNode,
   type OutgoingPortSide,
   type ThinkingCardNodeData,
@@ -79,6 +84,7 @@ import {
   EFFORT_LABELS,
   ENTRY_MODE_LABELS,
   MOVE_LABELS,
+  TOPOLOGY_LABELS,
   resolveGhostPromptInBody,
   verifyCodePointEvidenceFromPoints,
   type CardKind,
@@ -225,6 +231,7 @@ export interface ThinkingGraphPaneProps {
   pinnedPositions: PinnedPositionMap;
   onPinPosition: (nodeId: string, pos: Point2D) => void;
   onUnlockPin: (nodeId: string) => void;
+  onResetAllPins?: () => void;
   hoveredNodeId: string | null;
   onHoverNode: (nodeId: string | null) => void;
   selectedNodeId?: string | null;
@@ -243,6 +250,19 @@ export interface ThinkingGraphPaneProps {
   onFocusDiverge?: (node: ThinkingNode) => void;
   onQuickDiverge?: (node: ThinkingNode, mode: DivergeMode) => void;
   onAttachReference?: (node: ThinkingNode | null) => void;
+  onAskNode?: (node: ThinkingNode) => void;
+  onStartTour?: () => void;
+  tourActive?: boolean;
+  tourFocusRequest?: {
+    nodeIds: string[];
+    primaryNodeId: string;
+    isOverview: boolean;
+    stepIndex: number;
+    nonce: number;
+  } | null;
+  tourHighlightedNodeIds?: ReadonlySet<string>;
+  onTourUserPan?: () => void;
+  tourHudSlot?: ReactNode;
   onOpenReference?: (docId: string, highlight?: { start: number; end: number; quote: string }) => void;
   onToggleCollapse?: (nodeId: string) => void;
   onAddManualNode?: (input: ManualAddNodeInput) => Promise<unknown> | void;
@@ -256,6 +276,7 @@ export interface ThinkingGraphPaneProps {
   weighedOptionNodeIds?: ReadonlySet<string>;
   onSynthesizeToDiary?: () => void;
   synthesizing?: boolean;
+  headerExtraSlot?: ReactNode;
   previewDimmedNodeIds?: ReadonlySet<string>;
   previewTargetNodeIds?: ReadonlySet<string>;
   collapsingNodes?: CollapsingNodePhantom[];
@@ -290,6 +311,7 @@ interface InnerCanvasProps {
   onPaneClick?: () => void;
   onViewportMoveStateChange?: (moving: boolean) => void;
   fitViewNonce: number;
+  arrangeNonce: number;
   nodeCount: number;
   pinnedCount: number;
   focusNodeRequest: { nodeId: string; nonce: number } | null;
@@ -301,6 +323,8 @@ interface InnerCanvasProps {
   layoutMode: LayoutMode;
   safeViewportInsets?: ViewportSafeInsets;
   reducedMotion: boolean;
+  tourFocusRequest?: ThinkingGraphPaneProps['tourFocusRequest'];
+  onTourUserPan?: () => void;
 }
 
 function FlowViewport({
@@ -316,6 +340,7 @@ function FlowViewport({
   onPaneClick,
   onViewportMoveStateChange,
   fitViewNonce,
+  arrangeNonce,
   nodeCount,
   pinnedCount,
   focusNodeRequest,
@@ -327,12 +352,15 @@ function FlowViewport({
   layoutMode,
   safeViewportInsets,
   reducedMotion,
+  tourFocusRequest,
+  onTourUserPan,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
   const prevCountRef = useRef(0);
   const prevModeRef = useRef<LayoutMode>(layoutMode);
   const prevNonceRef = useRef(fitViewNonce);
+  const prevArrangeNonceRef = useRef(arrangeNonce);
   const prevRefocusNonceRef = useRef(manualRefocusNonce);
   const pannedBatchIdRef = useRef(-1);
   const currentBatchIdRef = useRef(0);
@@ -361,8 +389,9 @@ function FlowViewport({
     if (event) {
       pannedBatchIdRef.current = currentBatchIdRef.current;
       onViewportMoveStateChange?.(true);
+      onTourUserPan?.();
     }
-  }, [onViewportMoveStateChange]);
+  }, [onViewportMoveStateChange, onTourUserPan]);
 
   const handleMoveEnd = useCallback<OnMoveEnd>(() => {
     onViewportMoveStateChange?.(false);
@@ -376,25 +405,27 @@ function FlowViewport({
     }
   }, [layoutMode, updateNodeInternals]);
 
-  // 全图概览适配：仅在显式点击「适配」、切换纵向/横向/放射布局、回滚检查点或静态挂载初始图谱时触发，
-  // 布局切换直接基于目标终态 targetPositions 同步推进镜头（零 160ms 半途弹簧采样漂移）。
+  // 全图概览适配：仅在显式点击「适配」、点击「整理」、切换纵向/横向/放射布局、回滚检查点或静态挂载初始图谱时触发，
+  // 布局切换与一键整理直接基于目标终态 targetPositions 同步推进镜头（零 160ms 半途弹簧采样漂移）。
   useEffect(() => {
     const firstBloom = prevCountRef.current === 0 && nodeCount > 0;
     const modeChanged = prevModeRef.current !== layoutMode && nodeCount > 0;
     const explicitFit = prevNonceRef.current !== fitViewNonce && nodeCount > 0;
+    const arranged = prevArrangeNonceRef.current !== arrangeNonce && nodeCount > 0;
     prevCountRef.current = nodeCount;
     prevModeRef.current = layoutMode;
     prevNonceRef.current = fitViewNonce;
+    prevArrangeNonceRef.current = arrangeNonce;
 
-    if (explicitFit || modeChanged) {
+    if (explicitFit || modeChanged || arranged) {
       pannedBatchIdRef.current = -1;
     }
 
     const staticFirstBloom =
       firstBloom && (!generationFocusRef.current || !autoFocusRef.current);
-    if (!staticFirstBloom && !modeChanged && !explicitFit) return;
+    if (!staticFirstBloom && !modeChanged && !explicitFit && !arranged) return;
 
-    if (modeChanged) {
+    if (modeChanged || arranged) {
       const wrapEl = canvasWrapRef.current;
       const containerSize: NodeSize = {
         width: wrapEl?.clientWidth || 960,
@@ -408,9 +439,9 @@ function FlowViewport({
         containerSize,
         safeInsetsRef.current,
         {
-          minZoom: 0.28,
+          minZoom: 0.12,
           maxZoom: 1.06,
-          readableMinZoom: 0.28,
+          readableMinZoom: 0.12,
         },
       );
       if (vp) {
@@ -426,12 +457,12 @@ function FlowViewport({
       void fitView({
         padding: toFlowPadding(safeInsetsRef.current),
         maxZoom: 1.08,
-        minZoom: 0.28,
+        minZoom: 0.12,
         duration,
       });
     }, 48);
     return () => window.clearTimeout(timer);
-  }, [nodeCount, layoutMode, fitViewNonce, canvasWrapRef, fitView, setViewport, reducedMotion]);
+  }, [nodeCount, layoutMode, fitViewNonce, arrangeNonce, canvasWrapRef, fitView, setViewport, reducedMotion]);
 
   const activeFocusMeasuredKey = useMemo(() => {
     if (!isGenerating || !generationFocus) return '';
@@ -521,7 +552,7 @@ function FlowViewport({
         {
           anchorNodeId,
           latestNodeId,
-          minZoom: 0.28,
+          minZoom: 0.12,
           maxZoom: 1.04,
           readableMinZoom: 0.68,
         },
@@ -553,6 +584,44 @@ function FlowViewport({
       duration: reducedMotion ? 0 : 320,
     });
   }, [focusNodeRequest, fitView, reducedMotion]);
+
+  // AI 全局导读镜头推进：总览站放宽至 minZoom 0.12 完整纳管超大图谱，重点站平滑聚焦该簇并保持可读缩放
+  const prevTourNonceRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!tourFocusRequest || tourFocusRequest.nonce === prevTourNonceRef.current) return;
+    prevTourNonceRef.current = tourFocusRequest.nonce;
+    const delay = reducedMotion ? 0 : 80;
+    const timer = window.setTimeout(() => {
+      const wrapEl = canvasWrapRef.current;
+      const containerSize: NodeSize = {
+        width: wrapEl?.clientWidth || 960,
+        height: wrapEl?.clientHeight || 640,
+      };
+      const allIds = tourFocusRequest.isOverview
+        ? flowNodesRef.current.map((n) => n.id)
+        : tourFocusRequest.nodeIds;
+      const vp = computeFocusViewport(
+        allIds,
+        targetPositionsRef.current,
+        measuredSizesRef.current,
+        containerSize,
+        safeInsetsRef.current,
+        {
+          anchorNodeId: tourFocusRequest.primaryNodeId,
+          latestNodeId: tourFocusRequest.primaryNodeId,
+          minZoom: 0.12,
+          maxZoom: tourFocusRequest.isOverview ? 1.02 : 1.08,
+          readableMinZoom: tourFocusRequest.isOverview ? 0.12 : 0.6,
+        },
+      );
+      if (vp) {
+        void setViewport(vp, {
+          duration: reducedMotion ? 0 : 560,
+        });
+      }
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [tourFocusRequest, canvasWrapRef, setViewport, reducedMotion]);
 
   // 窗口或画布尺寸变化后（含悬浮写作舱随之改变安全区），若已有卡片被挤出未遮挡安全视口，
   // 自动重新适配；卡片仍完整可见时不动镜头，尊重用户手动平移缩放。生成中交给局部聚焦逻辑。
@@ -589,7 +658,7 @@ function FlowViewport({
         void fitView({
           padding: toFlowPadding(safeInsetsRef.current),
           maxZoom: 1.08,
-          minZoom: 0.28,
+          minZoom: 0.12,
           duration: reducedMotion ? 0 : 280,
         });
       }, 240);
@@ -605,7 +674,7 @@ function FlowViewport({
     () => ({
       padding: toFlowPadding(safeViewportInsets),
       maxZoom: 1.05,
-      minZoom: 0.28,
+      minZoom: 0.12,
     }),
     [safeViewportInsets],
   );
@@ -634,7 +703,7 @@ function FlowViewport({
       zoomOnPinch
       zoomOnScroll
       zoomOnDoubleClick={false}
-      minZoom={0.25}
+      minZoom={0.12}
       maxZoom={1.75}
       fitViewOptions={initialFitOptions}
       proOptions={{ hideAttribution: true }}
@@ -657,6 +726,7 @@ export function ThinkingGraphPane({
   pinnedPositions,
   onPinPosition,
   onUnlockPin,
+  onResetAllPins,
   hoveredNodeId,
   onHoverNode,
   selectedNodeId = null,
@@ -675,6 +745,13 @@ export function ThinkingGraphPane({
   onFocusDiverge,
   onQuickDiverge,
   onAttachReference,
+  onAskNode,
+  onStartTour,
+  tourActive = false,
+  tourFocusRequest = null,
+  tourHighlightedNodeIds,
+  onTourUserPan,
+  tourHudSlot,
   onOpenReference,
   onToggleCollapse,
   onAddManualNode,
@@ -688,6 +765,7 @@ export function ThinkingGraphPane({
   weighedOptionNodeIds,
   onSynthesizeToDiary,
   synthesizing = false,
+  headerExtraSlot,
   previewDimmedNodeIds,
   previewTargetNodeIds,
   collapsingNodes = [],
@@ -756,11 +834,49 @@ export function ThinkingGraphPane({
   const [autoFocusGeneration, setAutoFocusGeneration] = useState(true);
   const [manualRefocusNonce, setManualRefocusNonce] = useState(0);
   const [localFitNonce, setLocalFitNonce] = useState(0);
+  const [arrangeNonce, setArrangeNonce] = useState(0);
+  const handleAutoArrange = useCallback(() => {
+    if (graph.nodes.length === 0) return;
+    playUiSound('pill');
+    setDraggingId(null);
+    onResetAllPins?.();
+    setArrangeNonce((v) => v + 1);
+  }, [graph.nodes.length, onResetAllPins]);
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
   const [wheelRequest, setWheelRequest] = useState<WheelOpenRequest | null>(null);
   const [wheelTargetId, setWheelTargetId] = useState<string | null>(null);
   const [wheelPreview, setWheelPreview] = useState<WheelPreviewSelection | null>(null);
   const [manualNodeDraft, setManualNodeDraft] = useState<ManualNodeDraft | null>(null);
+  const [formulaEquivalenceMap, setFormulaEquivalenceMap] = useState<
+    Record<string, FormulaEquivalenceStatus>
+  >({});
+
+  const formulaPairsKey = useMemo(
+    () =>
+      collectFormulaChildPairs(graph)
+        .map((p) => `${p.childId}|${p.parentLatex}|${p.childLatex}`)
+        .sort()
+        .join('\n'),
+    [graph],
+  );
+
+  useEffect(() => {
+    if (!formulaPairsKey) {
+      setFormulaEquivalenceMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    let cancelled = false;
+    evaluateGraphFormulaEquivalences(graph)
+      .then((res) => {
+        if (!cancelled) setFormulaEquivalenceMap(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFormulaEquivalenceMap({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [formulaPairsKey]);
   const [osReducedMotion, setOsReducedMotion] = useState(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -915,10 +1031,17 @@ export function ThinkingGraphPane({
     return map;
   }, [nodeReferences]);
 
-  // 自动森林排版仅依赖拓扑、方向与尺寸，彻底与 pinnedPositions 解耦（单卡拖拽期间零 d3-hierarchy 重排）
+  // 自动森林排版仅依赖拓扑、方向、同级排序策略与尺寸，彻底与 pinnedPositions 解耦（单卡拖拽期间零 d3-hierarchy 重排）
+  const siblingOrder = telemetry.siblingOrder ?? 'semantic_kind';
   const autoForest = useMemo(
-    () => computeAutoForestLayout(postCollapseProjection.graph, layoutMode, measuredSizes),
-    [postCollapseProjection.graph, layoutMode, measuredSizes],
+    () =>
+      computeAutoForestLayout(
+        postCollapseProjection.graph,
+        layoutMode,
+        measuredSizes,
+        siblingOrder,
+      ),
+    [postCollapseProjection.graph, layoutMode, measuredSizes, siblingOrder],
   );
 
   const postCollapseTargets = useMemo(
@@ -1398,7 +1521,7 @@ export function ThinkingGraphPane({
           tag === 'TEXTAREA' ||
           tag === 'SELECT' ||
           target.isContentEditable ||
-          Boolean(target.closest('.tg-ref-reader-drawer'))
+          Boolean(target.closest('.tg-ref-reader-drawer, .tg-qa-panel, .tg-tour-hud'))
         ) {
           return;
         }
@@ -1414,6 +1537,18 @@ export function ThinkingGraphPane({
           : activeSel.anchorNode.parentElement
         )?.closest('.tg-ref-reader-drawer')
       ) {
+        return;
+      }
+
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'l' &&
+        onResetAllPins
+      ) {
+        event.preventDefault();
+        handleAutoArrange();
         return;
       }
 
@@ -1755,6 +1890,8 @@ export function ThinkingGraphPane({
     onDeleteNode,
     handleDeleteNodeWithFocus,
     focusCardDom,
+    onResetAllPins,
+    handleAutoArrange,
   ]);
 
   // Stage 1：构建节点业务载荷字典（与 springPositions / targetPositions / measuredSizes 完全隔离，逐节点浅比较复用引用）
@@ -1801,7 +1938,9 @@ export function ThinkingGraphPane({
         isPromotePreview: promotePreviewIds.has(node.id),
         isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
         isGhostSeeded: seededGhostNodeIds.has(node.id),
+        isTourFocus: Boolean(tourHighlightedNodeIds?.has(node.id)),
         hasVerifiedEvidence: verifiedNodeIds.has(node.id),
+        formulaEquivalence: formulaEquivalenceMap[node.id],
         hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
         isCollapsed: effectiveCollapsed.has(node.id),
         hiddenChildCount: hiddenDescendantCount[node.id] ?? 0,
@@ -1817,6 +1956,7 @@ export function ThinkingGraphPane({
         onFocusDiverge,
         onQuickDiverge,
         onAttachReference: attachHandler,
+        onAskNode,
         onOpenReference,
         onToggleCollapse: collapseHandler,
         onQuickAddChild: quickAddHandler,
@@ -1864,6 +2004,7 @@ export function ThinkingGraphPane({
     weighedOptionNodeIds,
     seededGhostNodeIds,
     verifiedNodeIds,
+    formulaEquivalenceMap,
     childrenCountByNode,
     effectiveCollapsed,
     hiddenDescendantCount,
@@ -1879,6 +2020,8 @@ export function ThinkingGraphPane({
     onFocusDiverge,
     onQuickDiverge,
     onAttachReference,
+    onAskNode,
+    tourHighlightedNodeIds,
     handleAttachNodeReference,
     onOpenReference,
     onToggleCollapse,
@@ -1959,7 +2102,6 @@ export function ThinkingGraphPane({
         if (!nodeById.has(edge.from) || !targetNode) return false;
         if (
           edge.edge_kind !== 'reference_link' &&
-          targetNode.parent_id !== null &&
           edge.from !== targetNode.parent_id
         ) {
           return false;
@@ -2651,7 +2793,9 @@ export function ThinkingGraphPane({
   const hasNodes = graph.nodes.length > 0;
   const isFlowActive = telemetry.phase === 'gating' || telemetry.phase === 'streaming';
 
-  const sceneLabel = ENTRY_MODE_LABELS[telemetry.entryMode];
+  const sceneLabel = telemetry.topology
+    ? TOPOLOGY_LABELS[telemetry.topology]
+    : ENTRY_MODE_LABELS[telemetry.entryMode];
   const statusText =
     telemetry.phase === 'pending'
       ? '感知停笔…'
@@ -2795,6 +2939,19 @@ export function ThinkingGraphPane({
                 </button>
               ) : null}
 
+              {hasNodes && onStartTour ? (
+                <button
+                  type="button"
+                  className={`tg-icon-btn tg-tour-launch-btn${tourActive ? ' is-active' : ''}`}
+                  aria-pressed={tourActive}
+                  title="AI 分析整棵思考树并逐站推进镜头，在右上角实时讲解全局脉络"
+                  aria-label="启动 AI 全局导读"
+                  onClick={onStartTour}
+                >
+                  AI 导读
+                </button>
+              ) : null}
+
               {hasNodes ? (
                 <button
                   type="button"
@@ -2815,6 +2972,32 @@ export function ThinkingGraphPane({
                   }}
                 >
                   聚焦生成
+                </button>
+              ) : null}
+
+              {headerExtraSlot}
+
+              {hasNodes && onResetAllPins ? (
+                <button
+                  type="button"
+                  className={`tg-icon-btn tg-arrange-btn${pinnedCount > 0 ? ' is-configured' : ''}`}
+                  title={
+                    pinnedCount > 0
+                      ? `解除 ${pinnedCount} 张手动锚定卡片并自动整理排版（⌘/Ctrl+Shift+L）`
+                      : '按当前拓扑重新对齐全部卡片并适配视野（⌘/Ctrl+Shift+L）'
+                  }
+                  aria-label="自动整理卡片排列顺序"
+                  onClick={(e) => {
+                    handleAutoArrange();
+                    if (e.detail > 0 && selectedNodeId) {
+                      focusCardDom(selectedNodeId);
+                    }
+                  }}
+                >
+                  <span>整理</span>
+                  {pinnedCount > 0 ? (
+                    <span className="tg-profile-count">{pinnedCount}</span>
+                  ) : null}
                 </button>
               ) : null}
 
@@ -3012,6 +3195,7 @@ export function ThinkingGraphPane({
                 onPaneClick={onClearSelection}
                 onViewportMoveStateChange={setViewportMoving}
                 fitViewNonce={fitViewNonce + localFitNonce}
+                arrangeNonce={arrangeNonce}
                 nodeCount={postCollapseProjection.graph.nodes.length}
                 pinnedCount={pinnedCount}
                 focusNodeRequest={focusNodeRequest}
@@ -3023,6 +3207,8 @@ export function ThinkingGraphPane({
                 layoutMode={layoutMode}
                 safeViewportInsets={safeViewportInsets}
                 reducedMotion={reducedMotion}
+                tourFocusRequest={tourFocusRequest}
+                onTourUserPan={onTourUserPan}
               />
             </ReactFlowProvider>
           )}
@@ -3115,6 +3301,8 @@ export function ThinkingGraphPane({
           onPreviewChange={setWheelPreview}
           onTriggerAction={handleTriggerWheelAction}
         />
+
+        {tourHudSlot}
 
         <ManualNodePopover
           containerRef={paneRef}

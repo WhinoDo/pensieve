@@ -10,8 +10,11 @@ _Avoid_：思维导图、脑图
 **思考画板**（thinking board）：不绑定具体日期、可随时新建与归档的独立自由推演画布，保存标题、正文草稿、思考图谱与检查点。
 _Avoid_：思维导图、脑图
 
-**语义卡片**（thinking card / node）：思考图谱中的单个节点，包含 `issue` / `conclusion` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source` 类型。
+**语义卡片**（thinking card / node）：思考图谱中的单个节点，包含 `issue` / `conclusion` / `formula` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source` 类型。
 _Avoid_：条目（“数据条目”专指个人数据集条目）
+
+**公式卡片**（formula card）：承载数学定义、方程或推导步骤的 `formula` 类型语义卡片，保存简短标题与独立 LaTeX 表达式。
+_Avoid_：富文本块
 
 **检查点**（checkpoint）：思考过程中的可回退里程碑状态，保存正文快照、图谱状态与显式引入的参考，支持分支分叉与旧分支折叠归档。
 _Avoid_：存档点、快照（“快照”专指同步快照）

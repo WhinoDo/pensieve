@@ -6,6 +6,16 @@ import { isApiAvailable, isLocalDesktop } from '../../api/base';
 import { playUiSound } from '../../ui/sound';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
+import { BoardIoMenu } from '../thinking/BoardIoMenu';
+import { CardQaPanel } from '../thinking/CardQaPanel';
+import { ThinkingTourHud } from '../thinking/ThinkingTourHud';
+import { useThinkingTour } from '../thinking/useThinkingTour';
+import {
+  exportGraphAsSvgOrPng,
+  triggerBlobDownload,
+  type BoardExportFormat,
+  type ReadImportFileResult,
+} from '../thinking/boardIo';
 import { DeletionUndoToast } from '../thinking/DeletionUndoToast';
 import {
   formatNodeForBodyInsertion,
@@ -31,9 +41,12 @@ import {
   type ViewportSafeInsets,
 } from '../thinking/ThinkingGraphPane';
 import {
+  exportThinkingBoardFile,
   fetchKnowledgeDocuments,
   fetchPersonalProfile,
   fetchThinkingBoard,
+  importThinkingBoard,
+  streamCardChat,
   updateThinkingBoard,
 } from '../thinking/api';
 import { useThinkingSession } from '../thinking/useThinkingSession';
@@ -45,7 +58,9 @@ import {
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   verifyCodePointEvidenceFromPoints,
+  type CardChatMessage,
   type EditorSpotlightSpan,
+  type EngineTier,
   type Point2D,
   type RagHintItem,
   type ThinkingNode,
@@ -97,6 +112,7 @@ type LocalDraft = {
 
 const MOOD_OPTIONS = ['不错', '平静', '专注', '疲惫', '焦虑'] as const;
 const ENERGY_OPTIONS = ['高', '中', '低'] as const;
+const DEFAULT_BOARD_TITLE = '未命名思考画板';
 type SaveState = 'loading' | 'dirty' | 'saving' | 'saved' | 'offline' | 'conflict' | 'error' | 'storage-error';
 type GhostFlightState = {
   id: string;
@@ -543,7 +559,15 @@ function Editor({
     highlight: ReferenceHighlightSpan | null;
     parentNodeId: string | null;
   }>({ docId: null, highlight: null, parentNodeId: null });
+  const [qaNodeId, setQaNodeId] = useState<string | null>(null);
+  const [qaMessagesByNode, setQaMessagesByNode] = useState<Record<string, CardChatMessage[]>>({});
+  const [qaStreamingNodeId, setQaStreamingNodeId] = useState<string | null>(null);
+  const [railTopPx, setRailTopPx] = useState<number | null>(null);
+  const qaAbortRef = useRef<AbortController | null>(null);
+  const qaSeqRef = useRef(0);
+  const qaDiaryRef = useRef(thinkingDiaryId);
   const [synthesizing, setSynthesizing] = useState(false);
+  const [boardIoBusy, setBoardIoBusy] = useState(false);
   const [mergingToDiary, setMergingToDiary] = useState(false);
   const [revisions, setRevisions] = useState<DiaryRevision[]>([]);
   const [revisionsOpen, setRevisionsOpen] = useState(false);
@@ -587,6 +611,22 @@ function Editor({
     activeCellId,
     onRestoreBody: (restoredBody) => {
       change(restoredBody, [], restoreCellsForBody(restoredBody));
+    },
+    onBoardTitleSuggested: (suggestedTitle) => {
+      if (!boardId) return;
+      const clean = suggestedTitle.trim();
+      if (!clean || clean === DEFAULT_BOARD_TITLE) return;
+      const localTitle = (current.current.title ?? '').trim();
+      const baseTitle = (current.current.baseTitle ?? DEFAULT_BOARD_TITLE).trim();
+      const stillUntitled =
+        (localTitle === '' || localTitle === DEFAULT_BOARD_TITLE) &&
+        (baseTitle === '' || baseTitle === DEFAULT_BOARD_TITLE);
+      if (!stillUntitled) return;
+      current.current.title = clean;
+      current.current.baseTitle = clean;
+      setBoardTitle(clean);
+      persist();
+      onDiaryReadyRef.current?.();
     },
   });
 
@@ -919,6 +959,301 @@ function Editor({
     setScrubCkptId(null);
     setPreviewCkptId(null);
   }, [date]);
+
+  // 切换日记或画板时清理临时会话态纯对话记录，防止跨画板串话
+  useEffect(() => {
+    if (qaDiaryRef.current !== thinkingDiaryId) {
+      qaDiaryRef.current = thinkingDiaryId;
+      qaAbortRef.current?.abort();
+      qaAbortRef.current = null;
+      setQaNodeId(null);
+      setQaMessagesByNode({});
+      setQaStreamingNodeId(null);
+    }
+  }, [thinkingDiaryId]);
+
+  useEffect(() => {
+    return () => {
+      qaAbortRef.current?.abort();
+      qaAbortRef.current = null;
+    };
+  }, []);
+
+  // 动态测量 .tg-top-chrome（含顶栏、错误条与检查点时间轴）的真实渲染底边，确保右侧导读与提问轨道始终留出 10px 安全间隙，绝不压住检查点栏
+  useLayoutEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const chromeEl = stageEl.querySelector<HTMLElement>('.tg-top-chrome');
+    if (!chromeEl) {
+      setRailTopPx(null);
+      return;
+    }
+    const measure = () => {
+      const stageRect = stageEl.getBoundingClientRect();
+      const chromeRect = chromeEl.getBoundingClientRect();
+      if (chromeRect.height <= 0) return;
+      const nextTop = Math.max(56, Math.ceil(chromeRect.bottom - stageRect.top + 10));
+      setRailTopPx((prev) => (prev === nextTop ? prev : nextTop));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(chromeEl);
+    ro.observe(stageEl);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [thinking.checkpoints.length, thinking.telemetry.errorMessage]);
+
+  const handleEnsureNodesVisible = useCallback(
+    (nodeIds: string[]) => {
+      const collapsed = thinking.collapsedNodeIds;
+      if (collapsed.size === 0 || nodeIds.length === 0) return;
+      const byId = new Map(thinking.graph.nodes.map((n) => [n.id, n]));
+      const toExpand = new Set<string>();
+      for (const nid of nodeIds) {
+        const seen = new Set<string>([nid]);
+        let cursor = byId.get(nid)?.parent_id ?? null;
+        while (cursor && !seen.has(cursor)) {
+          seen.add(cursor);
+          if (collapsed.has(cursor)) {
+            toExpand.add(cursor);
+          }
+          cursor = byId.get(cursor)?.parent_id ?? null;
+        }
+      }
+      for (const ancId of toExpand) {
+        thinking.toggleCollapseNode(ancId);
+      }
+    },
+    [thinking.collapsedNodeIds, thinking.graph.nodes, thinking.toggleCollapseNode],
+  );
+
+  const tour = useThinkingTour({
+    diaryId: thinkingDiaryId,
+    body: displayedText,
+    graph: displayedGraph,
+    windowActive,
+    onEnsureNodesVisible: handleEnsureNodesVisible,
+  });
+
+  const tourHighlightedSet = useMemo<ReadonlySet<string>>(
+    () => new Set(tour.highlightedNodeIds),
+    [tour.highlightedNodeIds],
+  );
+
+  const qaNode = useMemo<ThinkingNode | null>(
+    () => (qaNodeId ? (displayedGraph.nodes.find((n) => n.id === qaNodeId) ?? null) : null),
+    [qaNodeId, displayedGraph.nodes],
+  );
+
+  const handleOpenAskNode = useCallback((node: ThinkingNode) => {
+    setSelectedNodeId(node.id);
+    setReaderState({ docId: null, highlight: null, parentNodeId: null });
+    setQaNodeId(node.id);
+  }, []);
+
+  const handleOpenAskNodeById = useCallback(
+    (nodeId: string) => {
+      const target = displayedGraph.nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      handleOpenAskNode(target);
+      thinking.requestNodeFocus(nodeId);
+    },
+    [displayedGraph.nodes, handleOpenAskNode, thinking],
+  );
+
+  const handleStopQaStreaming = useCallback(() => {
+    qaSeqRef.current += 1;
+    qaAbortRef.current?.abort();
+    qaAbortRef.current = null;
+    setQaStreamingNodeId(null);
+    if (!qaNodeId) return;
+    setQaMessagesByNode((prev) => {
+      const list = prev[qaNodeId];
+      if (!list) return prev;
+      return {
+        ...prev,
+        [qaNodeId]: list.map((msg) => (msg.streaming ? { ...msg, streaming: false } : msg)),
+      };
+    });
+  }, [qaNodeId]);
+
+  const handleSendQaQuestion = useCallback(
+    (question: string, engineTier: EngineTier) => {
+      if (!qaNode) return;
+      const targetId = qaNode.id;
+      const cleanQuestion = question.trim();
+      if (!cleanQuestion) return;
+
+      qaAbortRef.current?.abort();
+      const nextSeq = qaSeqRef.current + 1;
+      qaSeqRef.current = nextSeq;
+      const controller = new AbortController();
+      qaAbortRef.current = controller;
+
+      const existingHistory = (qaMessagesByNode[targetId] ?? [])
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const userMsgId = `q_${nextSeq}_u`;
+      const assistantMsgId = `q_${nextSeq}_a`;
+      setQaStreamingNodeId(targetId);
+      setQaMessagesByNode((prev) => {
+        const currentList = prev[targetId] ?? [];
+        return {
+          ...prev,
+          [targetId]: [
+            ...currentList,
+            { id: userMsgId, role: 'user', content: cleanQuestion },
+            {
+              id: assistantMsgId,
+              role: 'assistant',
+              content: '',
+              streaming: true,
+              meta: {
+                tierUsed: engineTier === 'deep_api' ? 'deep_api' : 'local',
+                fallback: false,
+                chunkHits: 0,
+                tokPerSec: null,
+              },
+            },
+          ],
+        };
+      });
+
+      const patchAssistant = (updater: (msg: CardChatMessage) => CardChatMessage) => {
+        setQaMessagesByNode((prev) => {
+          const list = prev[targetId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [targetId]: list.map((m) => (m.id === assistantMsgId ? updater(m) : m)),
+          };
+        });
+      };
+
+      void streamCardChat(
+        {
+          diary_id: thinkingDiaryId,
+          target_node_id: targetId,
+          question: cleanQuestion,
+          body: displayedText,
+          graph: {
+            nodes: displayedGraph.nodes.map((n) => ({
+              id: n.id,
+              kind: n.kind,
+              label: n.label,
+              parent_id: n.parent_id,
+              evidence: n.evidence,
+              insert_skeleton: n.insert_skeleton,
+              pinned: n.pinned,
+              x: n.x,
+              y: n.y,
+              origin: n.origin,
+              stage: n.stage,
+              collapsed: n.collapsed,
+              note: n.note,
+              ai_review: n.ai_review,
+              ref_doc_ids: n.ref_doc_ids,
+              personal_eligible: n.personal_eligible,
+            })),
+            edges: displayedGraph.edges.map((e) => ({
+              id: e.id,
+              from: e.from,
+              to: e.to,
+              relation: e.relation,
+              edge_kind: e.edge_kind,
+            })),
+          },
+          history: existingHistory,
+          engine_tier: engineTier,
+          seq: nextSeq,
+        },
+        {
+          onMeta: (payload) => {
+            if (qaSeqRef.current !== nextSeq) return;
+            patchAssistant((m) => ({
+              ...m,
+              meta: {
+                tierUsed: payload.tier_used,
+                fallback: payload.fallback,
+                chunkHits: payload.chunk_hits,
+                tokPerSec: m.meta?.tokPerSec ?? null,
+              },
+            }));
+          },
+          onDelta: (payload) => {
+            if (qaSeqRef.current !== nextSeq) return;
+            patchAssistant((m) => ({
+              ...m,
+              content: m.content + payload.delta,
+              meta: m.meta
+                ? { ...m.meta, tokPerSec: payload.tok_per_sec || m.meta.tokPerSec }
+                : undefined,
+            }));
+          },
+          onError: (payload) => {
+            if (qaSeqRef.current !== nextSeq) return;
+            patchAssistant((m) => ({
+              ...m,
+              content: m.content || payload.message,
+              streaming: false,
+              error: true,
+            }));
+          },
+          onDone: (payload) => {
+            if (qaSeqRef.current !== nextSeq) return;
+            patchAssistant((m) => ({
+              ...m,
+              streaming: false,
+              meta: m.meta
+                ? {
+                    ...m.meta,
+                    tierUsed: payload.tier_used ?? m.meta.tierUsed,
+                    fallback: payload.fallback ?? m.meta.fallback,
+                    tokPerSec: payload.tok_per_sec ?? m.meta.tokPerSec,
+                  }
+                : undefined,
+            }));
+            setQaStreamingNodeId((cur) => (cur === targetId ? null : cur));
+          },
+        },
+        controller.signal,
+      )
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || qaSeqRef.current !== nextSeq) return;
+          patchAssistant((m) => ({
+            ...m,
+            content: m.content || (err instanceof Error ? err.message : '卡片问答请求失败'),
+            streaming: false,
+            error: true,
+          }));
+          setQaStreamingNodeId((cur) => (cur === targetId ? null : cur));
+        })
+        .finally(() => {
+          if (qaAbortRef.current === controller) {
+            qaAbortRef.current = null;
+          }
+        });
+    },
+    [qaNode, qaMessagesByNode, thinkingDiaryId, displayedText, displayedGraph],
+  );
+
+  const handleClearQaHistory = useCallback(() => {
+    if (!qaNodeId || qaStreamingNodeId === qaNodeId) return;
+    setQaMessagesByNode((prev) => {
+      if (!prev[qaNodeId]) return prev;
+      const next = { ...prev };
+      delete next[qaNodeId];
+      return next;
+    });
+  }, [qaNodeId, qaStreamingNodeId]);
 
   const freshGhostNodeId = !scrubCkpt ? (freshInsertSpan?.ghostNodeId ?? null) : null;
   const ghostSlots = useMemo(
@@ -1491,16 +1826,19 @@ function Editor({
   );
 
   const effectiveSafeInsets = useMemo<ViewportSafeInsets>(() => {
-    if (!readerState.docId) return safeInsets;
+    const hasRightDrawer = Boolean(readerState.docId || qaNode);
+    const hasRightTour = tour.isTourOpen;
+    if (!hasRightDrawer && !hasRightTour) return safeInsets;
     const stageW =
       stageRef.current?.clientWidth ??
       (typeof window !== 'undefined' ? window.innerWidth : 1360);
+    const desiredRight = readerState.docId ? 484 : 400;
     const maxRight = Math.max(36, stageW - safeInsets.left - 280);
     return {
       ...safeInsets,
-      right: Math.max(safeInsets.right, Math.min(484, maxRight)),
+      right: Math.max(safeInsets.right, Math.min(desiredRight, maxRight)),
     };
-  }, [safeInsets, readerState.docId]);
+  }, [safeInsets, readerState.docId, qaNode, tour.isTourOpen]);
 
   const handleOpenAttachDialog = useCallback((node: ThinkingNode | null) => {
     setAttachDialogState({ open: true, targetNode: node });
@@ -1696,6 +2034,92 @@ function Editor({
     ],
   );
 
+  const handleImportBoardFile = useCallback(
+    async (filePayload: ReadImportFileResult) => {
+      if (boardIoBusy || !isApiAvailable()) return;
+      setBoardIoBusy(true);
+      try {
+        const res = await importThinkingBoard({
+          filename: filePayload.filename,
+          format: filePayload.format,
+          content_text: filePayload.contentText,
+          content_base64: filePayload.contentBase64,
+        });
+        notifyDiaryChangedSoon();
+        setMessage(
+          `已导入为新思考画板「${res.board.title}」（${res.node_count} 张语义卡片）` +
+            (res.suggest_ai_extract ? '；检测到为报告型 Markdown，可在画板内触发 AI 提炼。' : ''),
+        );
+        navigate(`/write?board=${encodeURIComponent(res.board.board_id)}`);
+      } catch (err: unknown) {
+        setMessage(err instanceof Error ? err.message : '导入思考画板失败');
+      } finally {
+        setBoardIoBusy(false);
+      }
+    },
+    [boardIoBusy, navigate, notifyDiaryChangedSoon],
+  );
+
+  const handleExportBoardFormat = useCallback(
+    async (format: BoardExportFormat, includeCandidates: boolean) => {
+      if (boardIoBusy) return;
+      setBoardIoBusy(true);
+      const displayTitle = isBoardMode ? boardTitle : `${date} 思考图谱`;
+      try {
+        if (format === 'svg' || format === 'png') {
+          const isDark =
+            document.documentElement.dataset.theme === 'dark' ||
+            document.documentElement.classList.contains('dark');
+          await exportGraphAsSvgOrPng(format, {
+            graph: thinking.graph,
+            title: displayTitle,
+            pinnedPositions: thinking.pinnedPositions,
+            includeCandidates,
+            dark: isDark,
+          });
+          setMessage(`已导出 ${format.toUpperCase()} 图像`);
+          return;
+        }
+        if (boardId && isApiAvailable()) {
+          const { blob, filename } = await exportThinkingBoardFile(boardId, {
+            format,
+            includeCandidates,
+          });
+          triggerBlobDownload(blob, filename);
+          setMessage(`已导出 ${filename}`);
+          return;
+        }
+        // 日记模式或无服务端：直接导出原生无损 JSON 快照
+        if (format === 'json') {
+          const payload = JSON.stringify(
+            {
+              schema_version: 1,
+              format: 'pensieve-board',
+              exported_at: new Date().toISOString(),
+              title: displayTitle,
+              body: current.current.body,
+              graph: thinking.graph,
+            },
+            null,
+            2,
+          );
+          triggerBlobDownload(
+            new Blob([payload], { type: 'application/json;charset=utf-8' }),
+            `${displayTitle}.pensieve-board.json`,
+          );
+          setMessage('已导出原生思考图谱 JSON');
+          return;
+        }
+        setMessage('日记草稿请先导出为 JSON / SVG / PNG，或保存为独立思考画板后导出该格式。');
+      } catch (err: unknown) {
+        setMessage(err instanceof Error ? err.message : '导出失败');
+      } finally {
+        setBoardIoBusy(false);
+      }
+    },
+    [boardId, boardIoBusy, boardTitle, date, isBoardMode, thinking.graph, thinking.pinnedPositions],
+  );
+
   const handleSynthesizeToDiary = useCallback(async () => {
     if (synthesizing || !isApiAvailable()) return;
     setSynthesizing(true);
@@ -1809,29 +2233,49 @@ function Editor({
           alive.current &&
           !blocked.current &&
           (current.current.body !== current.current.baseBody ||
-            (current.current.title ?? '未命名思考画板') !== (current.current.baseTitle ?? '未命名思考画板'))
+            (current.current.title ?? DEFAULT_BOARD_TITLE) !== (current.current.baseTitle ?? DEFAULT_BOARD_TITLE))
         ) {
           const body = current.current.body;
-          const nextTitle = (current.current.title ?? '').trim() || '未命名思考画板';
+          const prevBaseTitle = current.current.baseTitle ?? DEFAULT_BOARD_TITLE;
+          const sentTitleDirty = (current.current.title ?? DEFAULT_BOARD_TITLE) !== prevBaseTitle;
+          const nextTitle = (current.current.title ?? '').trim() || DEFAULT_BOARD_TITLE;
           setSaveState('saving');
           try {
-            const saved = await updateThinkingBoard(boardId, {
-              title: nextTitle,
+            const payload: {
+              title?: string;
+              body: string;
+              mood: string | null;
+              energy: string | null;
+            } = {
               body,
               mood: current.current.mood ?? null,
               energy: current.current.energy ?? null,
-            });
+            };
+            if (sentTitleDirty) {
+              payload.title = nextTitle;
+            }
+            const saved = await updateThinkingBoard(boardId, payload);
             if (!alive.current) return;
             current.current.baseBody = saved.body;
+            const userEditedTitleDuringSave =
+              !sentTitleDirty &&
+              (current.current.title ?? DEFAULT_BOARD_TITLE) !== prevBaseTitle;
+            const titleChangedOnServer = saved.title !== prevBaseTitle;
             current.current.baseTitle = saved.title;
-            current.current.title = saved.title;
-            setBoardTitle(saved.title);
+            if (!userEditedTitleDuringSave) {
+              current.current.title = saved.title;
+              setBoardTitle(saved.title);
+            }
             stateDirtyRef.current = false;
             if (persist()) {
               const clean = current.current.body === saved.body && (current.current.title ?? '') === saved.title;
               setSaveState(clean ? 'saved' : 'dirty');
             }
-            notifyDiaryChangedSoon();
+            if (titleChangedOnServer) {
+              onDiaryReadyRef.current?.();
+            } else {
+              notifyDiaryChangedSoon();
+            }
           } catch {
             setSaveState(!isLocalDesktop && !isApiAvailable() ? 'offline' : 'error');
             return;
@@ -2172,6 +2616,12 @@ function Editor({
     }
   }, [isBoardMode, mergingToDiary, flush, thinking, boardTitle, onDiaryReady, navigate]);
 
+  const { resetAllPins } = thinking;
+  const handleResetAllPins = useCallback(() => {
+    markEdited();
+    resetAllPins();
+  }, [markEdited, resetAllPins]);
+
   function resolve(loadServer: boolean) {
     if (!conflict) return;
     // Keep both original copies before the user explicitly resolves the conflict.
@@ -2295,6 +2745,7 @@ function Editor({
         pinnedPositions={thinking.pinnedPositions}
         onPinPosition={thinking.pinPosition}
         onUnlockPin={thinking.unlockPin}
+        onResetAllPins={handleResetAllPins}
         hoveredNodeId={hoveredNodeId}
         onHoverNode={setHoveredNodeId}
         selectedNodeId={selectedNodeId}
@@ -2313,6 +2764,18 @@ function Editor({
         onFocusDiverge={handleFocusDivergeNode}
         onQuickDiverge={handleQuickDivergeNode}
         onAttachReference={handleOpenAttachDialog}
+        onAskNode={handleOpenAskNode}
+        onStartTour={() => {
+          if (tour.isTourOpen) {
+            tour.stopTour();
+          } else {
+            tour.startTour();
+          }
+        }}
+        tourActive={tour.isTourOpen}
+        tourFocusRequest={tour.focusRequest}
+        tourHighlightedNodeIds={tourHighlightedSet}
+        onTourUserPan={tour.pauseForUserPan}
         onOpenReference={handleOpenReferenceReader}
         onToggleCollapse={handleToggleCollapseNode}
         onAddManualNode={async (input) => {
@@ -2360,6 +2823,14 @@ function Editor({
         weighedOptionNodeIds={weighedOptionNodeIds}
         onSynthesizeToDiary={() => void handleSynthesizeToDiary()}
         synthesizing={synthesizing}
+        headerExtraSlot={
+          <BoardIoMenu
+            hasNodes={thinking.graph.nodes.length > 0}
+            busy={boardIoBusy}
+            onImportFile={isApiAvailable() ? handleImportBoardFile : undefined}
+            onExportFormat={handleExportBoardFormat}
+          />
+        }
         previewDimmedNodeIds={previewDimmedNodeIds}
         previewTargetNodeIds={previewTargetNodeIds}
         collapsingNodes={collapsingNodes}
@@ -2468,6 +2939,53 @@ function Editor({
         }}
       />
 
+      {tour.isTourOpen || qaNode ? (
+        <div
+          className={`tg-right-assistant-rail${thinking.checkpoints.length > 0 ? ' has-timeline' : ''}${tour.isTourOpen && qaNode ? ' is-split' : ''}`}
+          style={railTopPx !== null ? { top: `${railTopPx}px` } : undefined}
+        >
+          <ThinkingTourHud
+            status={tour.status}
+            steps={tour.steps}
+            activeStepIndex={tour.activeStepIndex}
+            streamDone={tour.streamDone}
+            meta={tour.meta}
+            errorMessage={tour.errorMessage}
+            pausedByUserPan={tour.pausedByUserPan}
+            tokPerSec={tour.tokPerSec}
+            fallbackUsed={tour.fallbackUsed}
+            reducedMotion={reducedMotion}
+            onPrev={tour.prevStep}
+            onNext={tour.nextStep}
+            onTogglePlayPause={tour.togglePlayPause}
+            onJumpToStep={(idx) => tour.goToStep(idx, { keepPaused: true })}
+            onAskPrimaryNode={handleOpenAskNodeById}
+            onRetry={() => tour.startTour()}
+            onClose={tour.stopTour}
+          />
+
+          <CardQaPanel
+            open={Boolean(qaNode)}
+            node={qaNode}
+            messages={qaNodeId ? (qaMessagesByNode[qaNodeId] ?? []) : []}
+            streaming={Boolean(qaNodeId && qaStreamingNodeId === qaNodeId)}
+            capabilities={thinking.capabilities}
+            reducedMotion={reducedMotion}
+            onSendQuestion={handleSendQaQuestion}
+            onStopStreaming={handleStopQaStreaming}
+            onClearHistory={handleClearQaHistory}
+            onLocateNode={(nodeId) => {
+              setSelectedNodeId(nodeId);
+              thinking.requestNodeFocus(nodeId);
+            }}
+            onClose={() => {
+              if (qaStreamingNodeId) handleStopQaStreaming();
+              setQaNodeId(null);
+            }}
+          />
+        </div>
+      ) : null}
+
       <div className="thinking-stage-foreground">
         <FloatingEditorPod
           stageRef={stageRef}
@@ -2483,6 +3001,7 @@ function Editor({
           toggleShortcut={podToggleKey}
           hasTimeline={thinking.checkpoints.length > 0}
           isBoardMode={isBoardMode}
+          isNodeFocused={Boolean(focusedNode)}
           onToggleExpanded={togglePodExpanded}
           onSafeInsetsChange={setSafeInsets}
           onDockPresetChange={() => setDockFitNonce((v) => v + 1)}
@@ -2505,6 +3024,17 @@ function Editor({
                 markEdited();
                 return thinking.updateNode(params);
               }}
+              onDeriveChildFormula={async (params) => {
+                markEdited();
+                await thinking.addManualChildNode({
+                  parentNodeId: params.parentNodeId,
+                  kind: 'formula',
+                  label: params.label,
+                  latex: params.latex,
+                  relation: params.relation,
+                  note: params.note,
+                });
+              }}
               onExitFocus={() => thinking.setFocusedNodeId(null)}
               onSelectFocusNode={(id) => {
                 setSelectedNodeId(id);
@@ -2517,6 +3047,7 @@ function Editor({
                 return thinking.divergeNode(params);
               }}
               onAttachReference={(n) => handleOpenAttachDialog(n)}
+              onAskNode={handleOpenAskNode}
               onOpenReference={(did) => handleOpenReferenceReader(did)}
               onAdoptAllCandidates={async (ids) => {
                 markEdited();

@@ -5,6 +5,7 @@ import type {
   NodeSize,
   PinnedPositionMap,
   Point2D,
+  SiblingOrderMode,
   ThinkingGraphState,
   ThinkingNode,
   ViewportTransform,
@@ -59,13 +60,14 @@ export interface AutoForestLayout {
 const KIND_ORDER: Record<CardKind, number> = {
   issue: 0,
   conclusion: 1,
-  source: 2,
-  fact: 3,
-  action: 4,
-  option: 5,
-  pro: 6,
-  con: 7,
-  ghost_question: 8,
+  formula: 2,
+  source: 3,
+  fact: 4,
+  action: 5,
+  option: 6,
+  pro: 7,
+  con: 8,
+  ghost_question: 9,
 };
 
 export interface VisibleGraphProjection {
@@ -131,7 +133,10 @@ function clampMeasuredHeight(size: NodeSize | undefined): number {
   return Math.max(CARD_HEIGHT, Math.min(MAX_MEASURED_HEIGHT, quantized));
 }
 
-function buildForestTrees(graph: ThinkingGraphState): {
+function buildForestTrees(
+  graph: ThinkingGraphState,
+  siblingOrder: SiblingOrderMode = 'semantic_kind',
+): {
   trees: TreeDatum[];
   parentById: Map<string, string | null>;
 } {
@@ -193,10 +198,35 @@ function buildForestTrees(graph: ThinkingGraphState): {
     }
   }
 
-  // 树内同级排序：issue → fact → action → option（横向并排便于方案对照）→ pro → con → ghost_question
+  // 树内同级排序：
+  // - semantic_kind（默认/权衡/复盘）：issue → conclusion → source → fact → action → option → pro → con → ghost_question
+  // - document_order（概念拆解/公式推导）：实线卡按 evidence.start 原文顺序升序（缺省保原始插入序），ghost_question 置末
   // 顶层多个根节点则严格保持首次出现顺序，避免后写的新议题跳到先写主题的左侧
-  const sortSiblings = (list: ThinkingNode[]): ThinkingNode[] =>
-    [...list].sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
+  const nodeIndexById = new Map<string, number>();
+  nodes.forEach((node, idx) => {
+    nodeIndexById.set(node.id, idx);
+  });
+
+  const sortSiblings = (list: ThinkingNode[]): ThinkingNode[] => {
+    if (siblingOrder === 'document_order') {
+      return [...list].sort((a, b) => {
+        const aGhost = a.kind === 'ghost_question';
+        const bGhost = b.kind === 'ghost_question';
+        if (aGhost !== bGhost) return aGhost ? 1 : -1;
+        const aStart =
+          typeof a.evidence?.start === 'number' && Number.isFinite(a.evidence.start)
+            ? a.evidence.start
+            : Number.POSITIVE_INFINITY;
+        const bStart =
+          typeof b.evidence?.start === 'number' && Number.isFinite(b.evidence.start)
+            ? b.evidence.start
+            : Number.POSITIVE_INFINITY;
+        if (aStart !== bStart) return aStart - bStart;
+        return (nodeIndexById.get(a.id) ?? 0) - (nodeIndexById.get(b.id) ?? 0);
+      });
+    }
+    return [...list].sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
+  };
 
   const toDatum = (node: ThinkingNode): TreeDatum => {
     const kids = sortSiblings(childrenMap.get(node.id) ?? []);
@@ -440,11 +470,12 @@ export function computeAutoForestLayout(
   graph: ThinkingGraphState,
   mode: LayoutMode,
   measuredSizes?: Record<string, NodeSize>,
+  siblingOrder: SiblingOrderMode = 'semantic_kind',
 ): AutoForestLayout {
   if (!graph.nodes.length) {
     return { autoCoords: new Map(), parentById: new Map() };
   }
-  const { trees, parentById } = buildForestTrees(graph);
+  const { trees, parentById } = buildForestTrees(graph, siblingOrder);
   const projections = trees.map((treeDatum) => {
     if (mode === 'horizontal') return projectHorizontalTree(treeDatum, measuredSizes);
     if (mode === 'radial') return projectRadialTree(treeDatum, measuredSizes);
@@ -519,9 +550,10 @@ export function computeTargetPositions(
   mode: LayoutMode,
   pinnedPositions: PinnedPositionMap,
   measuredSizes?: Record<string, NodeSize>,
+  siblingOrder: SiblingOrderMode = 'semantic_kind',
 ): Record<string, Point2D> {
   if (!graph.nodes.length) return {};
-  const forest = computeAutoForestLayout(graph, mode, measuredSizes);
+  const forest = computeAutoForestLayout(graph, mode, measuredSizes, siblingOrder);
   return applyPinnedPositions(graph.nodes, forest, pinnedPositions);
 }
 

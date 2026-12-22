@@ -14,6 +14,7 @@ import { pruneGraphForText } from './prune.ts';
 import {
   applyGraphOpClient,
   countSolidDescendants,
+  serializeGraphForWire,
   type ThinkingGraphState,
 } from './types.ts';
 import {
@@ -443,6 +444,51 @@ test('applyGraphOpClient enforces single-parent tree edges, preserves reference_
   });
   assert.equal(g.edges.filter((e) => e.to === 'c1').length, 2);
 
+  // 模型将父子边方向写反（子节点 -> 根节点）时自动翻转为正向并保留 relation；跨级指向根节点的实线边被拒绝
+  g = applyGraphOpClient(g, {
+    op: 'upsert_edge',
+    id: 'e_rev_root',
+    from: 'thu',
+    to: 'r',
+    relation: '串行递推',
+  });
+  assert.equal(
+    g.edges.filter((e) => e.to === 'r' && e.edge_kind !== 'reference_link').length,
+    0,
+  );
+  assert.equal(
+    g.edges.find((e) => e.from === 'r' && e.to === 'thu')?.relation,
+    '串行递推',
+  );
+  g = applyGraphOpClient(g, {
+    op: 'upsert_edge',
+    id: 'e_grand_to_root',
+    from: 'c1',
+    to: 'r',
+    relation: '跨级回指',
+  });
+  assert.equal(
+    g.edges.filter((e) => e.to === 'r' && e.edge_kind !== 'reference_link').length,
+    0,
+  );
+
+  // 序列化历史脏图谱时自动剔除指向根节点的非 reference_link 边
+  const serialized = serializeGraphForWire(
+    {
+      ...g,
+      edges: [
+        ...g.edges,
+        { id: 'e_stale_root_loop', from: 'thu', to: 'r', relation: '旧回环' },
+        { id: 'e_ref_root', from: 'c1', to: 'r', relation: '文献引用', edge_kind: 'reference_link' },
+      ],
+    },
+    {},
+  );
+  assert.deepEqual(
+    serialized.edges.filter((e) => e.to === 'r').map((e) => e.id),
+    ['e_ref_root'],
+  );
+
   // 删除父节点 thu 时：未采纳候选 cand1 级联清理，正式子节点 c1 提升到祖先 r 且边唯一
   g = applyGraphOpClient(g, { op: 'remove_node', id: 'thu' });
   assert.equal(g.nodes.some((n) => n.id === 'cand1'), false);
@@ -602,5 +648,65 @@ test('two-tier wheel hit locks parent channel in outer ring, unlocks on retreat,
   assert.deepEqual(
     afterCascade.edges.map((e) => e.id),
     ['e_r_optB'],
+  );
+});
+
+test('resetting all pinned positions restores auto forest layout and fits within safe viewport', () => {
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'r1', kind: 'issue', label: '核心议题', parent_id: null },
+      { id: 'o1', kind: 'option', label: '方案 A', parent_id: 'r1' },
+      { id: 'o2', kind: 'option', label: '方案 B', parent_id: 'r1' },
+      { id: 'p1', kind: 'pro', label: '方案 A 优势', parent_id: 'o1' },
+    ],
+    edges: [
+      { id: 'e_r1_o1', from: 'r1', to: 'o1', relation: '备选方案' },
+      { id: 'e_r1_o2', from: 'r1', to: 'o2', relation: '备选方案' },
+      { id: 'e_o1_p1', from: 'o1', to: 'p1', relation: '支持论据' },
+    ],
+  };
+
+  const baseline = computeTargetPositions(graph, 'vertical', {});
+  const o1Base = baseline['o1']!;
+  const p1Base = baseline['p1']!;
+  const o2Base = baseline['o2']!;
+
+  // 模拟拖拽锚定两张卡片：o1 被大幅拉偏（未锁定子节点 p1 跟随偏移），o2 也被拉偏
+  const pinnedPositions = {
+    o1: { x: o1Base.x + 260, y: o1Base.y + 180 },
+    o2: { x: o2Base.x - 190, y: o2Base.y + 140 },
+  };
+  const scattered = computeTargetPositions(graph, 'vertical', pinnedPositions);
+  assert.deepEqual(scattered['o1'], pinnedPositions.o1);
+  assert.equal(scattered['p1']!.x, Math.round((p1Base.x + 260) * 10) / 10);
+  assert.equal(scattered['p1']!.y, Math.round((p1Base.y + 180) * 10) / 10);
+
+  // 一键整理清空 pinnedPositions → 全部节点 100% 回归初始自动森林坐标
+  const restored = computeTargetPositions(graph, 'vertical', {});
+  assert.deepEqual(restored, baseline);
+
+  // 基于终态坐标计算安全视口（模拟左侧 440px 悬浮写作舱遮挡）
+  const containerSize = { width: 1280, height: 760 };
+  const safeInsets = { top: 76, right: 36, bottom: 96, left: 440 };
+  const vp = computeFocusViewport(
+    Object.keys(restored),
+    restored,
+    undefined,
+    containerSize,
+    safeInsets,
+    { minZoom: 0.28, maxZoom: 1.06, readableMinZoom: 0.28 },
+  );
+  assert.ok(vp, 'expected valid viewport for arranged graph');
+  assert.equal(
+    areNodesReadableInSafeViewport(
+      Object.keys(restored),
+      restored,
+      undefined,
+      vp,
+      containerSize,
+      safeInsets,
+      0.28,
+    ),
+    true,
   );
 });

@@ -158,7 +158,7 @@ def test_thinking_boards_migration_23_rollback_and_v14_v15_backup_restore(tmp_pa
     # 3. 正常升级到 v23/v24，创建思维导图并做 v16 备份与空库恢复
     upgraded = Database(db_path)
     try:
-        assert upgraded.migrations_applied == [23, 24]
+        assert upgraded.migrations_applied == [23, 24, 25]
         with upgraded.transaction():
             upgraded._conn.execute(
                 """
@@ -244,7 +244,7 @@ def test_archival_metadata_diary_purge_checkpoint_closure_and_v15_compat(tmp_pat
 
     upgraded = Database(v23_path)
     try:
-        assert upgraded.migrations_applied == [24]
+        assert upgraded.migrations_applied == [24, 25]
     finally:
         upgraded.close()
 
@@ -346,3 +346,277 @@ def test_archival_metadata_diary_purge_checkpoint_closure_and_v15_compat(tmp_pat
         assert purge_res.status_code == 200
         assert client.get("/api/diaries").json()["diaries"] == []
         assert client.get("/api/thinking/checkpoints", params={"diary_id": "diary-2026-12-18"}).json()["checkpoints"] == []
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
+    import json
+
+    events: list[tuple[str, dict]] = []
+    for block in raw_text.split("\n\n"):
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_first_model_output_auto_titles_untitled_board_without_overwriting_custom_title(tmp_path: Path):
+    from server.thinking_graph import (
+        MockThinkingEngine,
+        NdjsonGraphOpParser,
+        ThinkingEngineBundle,
+        derive_first_board_title,
+    )
+
+    # 1. 验证 NdjsonGraphOpParser 流式跨片解析 XGrammar 头部 active_topic
+    raw_text = "本地推理选方案 A 还是方案 B。"
+    parser = NdjsonGraphOpParser(raw_text)
+    stream_payload = (
+        '```json\n'
+        '{"topology":"tradeoff_decision","anchor_parent_id":null,'
+        '"active_topic":"本地推理模型选型","is_new_topic":true,"ops":['
+        '{"op":"upsert_node","id":"n1","kind":"issue","label":"本地推理选型","parent_id":null,"quote":"本地推理选方案 A 还是方案 B。"}'
+        ']}'
+    )
+    ops = []
+    for i in range(0, len(stream_payload), 13):
+        ops.extend(parser.feed(stream_payload[i : i + 13]))
+    ops.extend(parser.flush())
+    assert parser.active_topic == "本地推理模型选型"
+    assert len(ops) == 1
+
+    # 2. 验证 derive_first_board_title 优先级与清洗规则
+    assert (
+        derive_first_board_title(
+            active_topic="核心议题： 本地推理模型选型。",
+            graph={"nodes": [{"id": "n1", "kind": "issue", "label": "备用节点标题", "parent_id": None}], "edges": []},
+        )
+        == "本地推理模型选型"
+    )
+    assert (
+        derive_first_board_title(
+            active_topic=None,
+            graph={
+                "nodes": [
+                    {"id": "g1", "kind": "ghost_question", "label": "忽略盲点", "parent_id": None},
+                    {"id": "n1", "kind": "issue", "label": "主题：Rust 异步调度分析！", "parent_id": None},
+                ],
+                "edges": [],
+            },
+        )
+        == "Rust 异步调度分析"
+    )
+
+    # 3. 验证 /api/thinking/stream 端到端：未命名新画板在模型输出第一版时自动定名，后续更新与手改标题均不被覆盖
+    class _ActiveTopicStreamEngine(MockThinkingEngine):
+        def __init__(self) -> None:
+            super().__init__(step_delay_ms=0.0)
+            self.forced_topic: str | None = "端侧双模型架构方案"
+
+        async def stream_graph_ops(self, **kwargs):
+            self.last_active_topic = self.forced_topic
+            async for item in super().stream_graph_ops(**kwargs):
+                yield item
+
+    app = create_app(db_path=tmp_path / "auto-title.db", auth_password="pw")
+    custom_engine = _ActiveTopicStreamEngine()
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=custom_engine,
+        stream_client=custom_engine,
+        rag_retriever_factory=lambda _db: type("_NoRag", (), {"retrieve": lambda *a, **k: []})(),
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+
+        # 3a) 新建默认未命名画板 → 第一版模型输出自动定名为 active_topic
+        board = client.post("/api/thinking/boards", json={}).json()
+        assert board["title"] == "未命名思考画板"
+        board_id = board["board_id"]
+
+        res1 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": board_id,
+                "body": "核心议题：设计端侧双模型推理架构，兼顾低延迟与深度推演。",
+                "prev_body": "",
+                "current_graph": {"nodes": [], "edges": []},
+                "seq": 1,
+            },
+        )
+        assert res1.status_code == 200
+        events1 = _parse_sse_events(res1.text)
+        done1 = next(payload for name, payload in events1 if name == "done")
+        assert done1.get("board_title") == "端侧双模型架构方案"
+        assert client.get(f"/api/thinking/boards/{board_id}").json()["title"] == "端侧双模型架构方案"
+
+        # 3b) 第二轮继续追加新话题 → 已有首版标题，绝不再次改名
+        custom_engine.forced_topic = "完全无关的新话题标题"
+        ckpt_events = [payload["checkpoint"] for name, payload in events1 if name == "checkpoint"]
+        first_graph = ckpt_events[-1]["graph"] if ckpt_events else {"nodes": [{"id": "n1", "kind": "issue", "label": "已有节点"}], "edges": []}
+        res2 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": board_id,
+                "body": "核心议题：设计端侧双模型推理架构，兼顾低延迟与深度推演。\n\n另外还要研究内存压缩策略。",
+                "prev_body": "核心议题：设计端侧双模型推理架构，兼顾低延迟与深度推演。",
+                "current_graph": first_graph,
+                "seq": 2,
+            },
+        )
+        assert res2.status_code == 200
+        done2 = next(payload for name, payload in _parse_sse_events(res2.text) if name == "done")
+        assert "board_title" not in done2
+        assert client.get(f"/api/thinking/boards/{board_id}").json()["title"] == "端侧双模型架构方案"
+
+        # 3c) 用户创建时已自定义标题 → 第一版模型输出绝不覆盖用户标题
+        custom_board = client.post("/api/thinking/boards", json={"title": "我手动起的名字"}).json()
+        custom_engine.forced_topic = "模型想覆盖的名字"
+        res3 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": custom_board["board_id"],
+                "body": "核心议题：验证自定义标题不被覆盖。",
+                "prev_body": "",
+                "current_graph": {"nodes": [], "edges": []},
+                "seq": 1,
+            },
+        )
+        assert res3.status_code == 200
+        done3 = next(payload for name, payload in _parse_sse_events(res3.text) if name == "done")
+        assert "board_title" not in done3
+        assert client.get(f"/api/thinking/boards/{custom_board['board_id']}").json()["title"] == "我手动起的名字"
+
+        # 3d) 无 active_topic 时（如 Mock / NDJSON 降级）→ 回退首版顶层 issue 卡片标题
+        fallback_board = client.post("/api/thinking/boards", json={}).json()
+        custom_engine.forced_topic = None
+        res4 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": fallback_board["board_id"],
+                "body": "核心议题：验证无 active_topic 时回退首张议题卡命名。",
+                "prev_body": "",
+                "current_graph": {"nodes": [], "edges": []},
+                "seq": 1,
+            },
+        )
+        assert res4.status_code == 200
+        done4 = next(payload for name, payload in _parse_sse_events(res4.text) if name == "done")
+        assert done4.get("board_title")
+        assert done4["board_title"] != "未命名思考画板"
+        assert client.get(f"/api/thinking/boards/{fallback_board['board_id']}").json()["title"] == done4["board_title"]
+
+        # 3e) 首轮流中途被抢占后，画布已带残留节点（has_initial_nodes=True）但 DB 仍未命名 → 第 2 轮仍应自动命名
+        preempted_board = client.post("/api/thinking/boards", json={}).json()
+        custom_engine.forced_topic = "抢占续写后的端侧方案"
+        res5 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": preempted_board["board_id"],
+                "body": "核心议题：继续补全端侧推理的缓存复用与延迟指标。",
+                "prev_body": "核心议题：继续补全端侧推理",
+                "current_graph": {
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "kind": "issue",
+                            "label": "端侧推理缓存方案",
+                            "parent_id": None,
+                        }
+                    ],
+                    "edges": [],
+                },
+                "seq": 2,
+            },
+        )
+        assert res5.status_code == 200
+        done5 = next(payload for name, payload in _parse_sse_events(res5.text) if name == "done")
+        assert done5.get("board_title") == "抢占续写后的端侧方案"
+        assert client.get(f"/api/thinking/boards/{preempted_board['board_id']}").json()["title"] == "抢占续写后的端侧方案"
+
+        # 3f) 未命名画板已有实线节点且本轮被门控跳过（skipped / not gate.should_update）→ 仍基于已有节点补齐命名
+        skipped_board = client.post("/api/thinking/boards", json={}).json()
+        res6 = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": skipped_board["board_id"],
+                "body": "短句补充",
+                "prev_body": "短句",
+                "current_graph": {
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "kind": "issue",
+                            "label": "增量图谱剪枝策略",
+                            "parent_id": None,
+                        }
+                    ],
+                    "edges": [],
+                },
+                "seq": 2,
+            },
+        )
+        assert res6.status_code == 200
+        done6 = next(payload for name, payload in _parse_sse_events(res6.text) if name == "done")
+        assert done6.get("board_title") == "增量图谱剪枝策略"
+        assert client.get(f"/api/thinking/boards/{skipped_board['board_id']}").json()["title"] == "增量图谱剪枝策略"
+
+        # 3g) 节点发散 /api/thinking/diverge：对仍未命名的画板自动命名，对已命名画板绝不覆盖
+        diverge_board = client.post("/api/thinking/boards", json={}).json()
+        res_div = client.post(
+            "/api/thinking/diverge",
+            json={
+                "diary_id": diverge_board["board_id"],
+                "target_node_id": "n1",
+                "body": "评估本地优先思考工具的数据同步一致性。",
+                "current_graph": {
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "kind": "issue",
+                            "label": "本地优先同步一致性",
+                            "parent_id": None,
+                        }
+                    ],
+                    "edges": [],
+                },
+                "mode": "drill_down",
+                "seq": 1,
+            },
+        )
+        assert res_div.status_code == 200
+        done_div = next(payload for name, payload in _parse_sse_events(res_div.text) if name == "done")
+        assert done_div.get("board_title") == "本地优先同步一致性"
+        assert client.get(f"/api/thinking/boards/{diverge_board['board_id']}").json()["title"] == "本地优先同步一致性"
+
+        # 已命名的画板再次发散时不再返回 board_title，也不覆盖标题
+        res_div2 = client.post(
+            "/api/thinking/diverge",
+            json={
+                "diary_id": diverge_board["board_id"],
+                "target_node_id": "n1",
+                "body": "评估本地优先思考工具的数据同步一致性。",
+                "current_graph": {
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "kind": "issue",
+                            "label": "另一个节点标题",
+                            "parent_id": None,
+                        }
+                    ],
+                    "edges": [],
+                },
+                "mode": "drill_down",
+                "seq": 2,
+            },
+        )
+        assert res_div2.status_code == 200
+        done_div2 = next(payload for name, payload in _parse_sse_events(res_div2.text) if name == "done")
+        assert "board_title" not in done_div2
+        assert client.get(f"/api/thinking/boards/{diverge_board['board_id']}").json()["title"] == "本地优先同步一致性"

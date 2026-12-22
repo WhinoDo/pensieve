@@ -814,7 +814,7 @@ export function restoreGraphFromTombstones(params: {
     if (!addedNodeIdSet.has(edge.from) || !addedNodeIdSet.has(edge.to)) continue;
     if (edge.edge_kind !== 'reference_link') {
       const dst = normalizedNodes.find((n) => n.id === edge.to);
-      if (dst && dst.parent_id && dst.parent_id !== edge.from) continue;
+      if (dst && dst.parent_id !== edge.from) continue;
     }
     if (!hasEdge(edge.from, edge.to, edge.edge_kind)) {
       nextEdges.push({ ...edge, bornAt: nowMs });

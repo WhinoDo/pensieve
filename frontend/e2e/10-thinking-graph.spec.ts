@@ -1336,8 +1336,42 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       else document.documentElement.removeAttribute('data-theme');
     }, prevTheme);
 
-    // 3) 切换为「方案」、改文案并添加备注 -> 点击「✓ 保存并采纳」一步转正
+    // 校验节点聚焦态渐进式披露：顶栏隐藏自由写字数并收纳布局菜单、类型默认折叠、空追问隐藏「记为子节点」
+    const podHeader = page.locator('.floating-pod-header');
+    await expect(podHeader.locator('.floating-pod-count')).toHaveCount(0);
+    const layoutTrigger = podHeader.getByRole('button', { name: '调整输入栏布局' });
+    await expect(layoutTrigger).toBeVisible();
+    await layoutTrigger.click();
+    await expect(page.getByRole('menu', { name: '输入栏布局选项' })).toBeVisible();
+    await expect(page.getByRole('menuitemradio', { name: '停靠左侧' })).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu', { name: '输入栏布局选项' })).toHaveCount(0);
+
+    await expect(focusPanel.getByRole('radiogroup', { name: '卡片类型' })).toHaveCount(0);
+    await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toHaveCount(0);
+    await focusPanel.locator('.tg-focus-textarea').fill('补充一条临时追问');
+    await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toBeVisible();
+    await focusPanel.locator('.tg-focus-textarea').fill('');
+    await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toHaveCount(0);
+
+    const deepSwitch = focusPanel.getByRole('switch', { name: /深度推演/ });
+    await expect(deepSwitch).toHaveAttribute('aria-checked', 'false');
+    await deepSwitch.click();
+    await expect(deepSwitch).toHaveAttribute('aria-checked', 'true');
+    await deepSwitch.click();
+    await expect(deepSwitch).toHaveAttribute('aria-checked', 'false');
+
+    // 验证「+ 文献」精简入口可正常唤起挂载参考文献弹窗
+    await focusPanel.getByRole('button', { name: '+ 挂载参考文献' }).click();
+    const attachDialog = page.getByRole('dialog', { name: '挂载参考文献' });
+    await expect(attachDialog).toBeVisible();
+    await attachDialog.getByRole('button', { name: '关闭弹窗' }).click();
+    await expect(attachDialog).toBeHidden();
+
+    // 3) 点开类型徽章切换为「方案」（选完自动收起）、改文案并添加备注 -> 点击「✓ 保存并采纳」一步转正
+    await focusPanel.getByRole('button', { name: /切换卡片类型/ }).click();
     await focusPanel.getByRole('radio', { name: '方案' }).click();
+    await expect(focusPanel.getByRole('radiogroup', { name: '卡片类型' })).toHaveCount(0);
     await cardLabelInput.fill('润色后的发散方案');
     await focusPanel.getByRole('button', { name: '+ 备注' }).click();
     await focusPanel.getByRole('textbox', { name: '当前卡片备注' }).fill('来自左栏编辑验证');
@@ -1348,13 +1382,19 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(candCard).toContainText('润色后的发散方案');
     await expect(candCard).toContainText('来自左栏编辑验证');
 
-    // 4) 验证切换返回自由写后，再次单击发散卡仍可复编并清空备注
+    // 4) 验证切换返回自由写后，再次单击已确认发散卡：未修改时隐藏保存栏、更多菜单收纳插入草稿，修改后渐进浮现保存按钮并可清空备注
     await focusPanel.getByRole('button', { name: '返回自由写' }).click();
     await expect(editor).toBeVisible();
     await candCard.locator('.tg-card-label').click();
     await expect(focusPanel.getByRole('textbox', { name: '当前卡片内容' })).toHaveValue('润色后的发散方案');
     await expect(focusPanel.getByRole('textbox', { name: '当前卡片备注' })).toHaveValue('来自左栏编辑验证');
+    await expect(focusPanel.getByRole('button', { name: '保存修改' })).toHaveCount(0);
+    await focusPanel.getByRole('button', { name: '更多卡片操作' }).click();
+    await expect(page.getByRole('menuitem', { name: '📝 插入草稿' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu', { name: '更多卡片操作菜单' })).toHaveCount(0);
     await focusPanel.getByRole('textbox', { name: '当前卡片备注' }).fill('');
+    await expect(focusPanel.getByRole('button', { name: '保存修改' })).toBeVisible();
     await focusPanel.getByRole('button', { name: '保存修改' }).click();
     await expect(candCard.locator('.tg-card-note')).toHaveCount(0);
 
@@ -1430,5 +1470,245 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await toolbar.getByRole('button', { name: '≡ 全文' }).click();
     await expect(page.locator('.editor-spotlight-wrap .diary-input')).toBeVisible();
     await page.unroute('**/api/thinking/stream');
+  });
+
+  test('上方工具条「整理」按钮与快捷键一键解除全部锚定、重排归位并适配安全视野', async ({ page }) => {
+    await page.goto('/write?date=2026-12-31');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    await editor.fill(
+      '核心议题：验证顶栏一键整理排列顺序能力。\n方案 A：拖拽打乱多张卡片位置后点击顶栏整理恢复自动排版。\n方案 B：支持快捷键触发整理。',
+    );
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    const issueCard = pane.locator('.tg-card-shell[data-node-kind="issue"]').first();
+    const optionCard = pane.locator('.tg-card-shell[data-node-kind="option"]').first();
+    await expect(issueCard).toBeVisible({ timeout: 8000 });
+    await expect(optionCard).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(600);
+
+    const arrangeBtn = pane.getByRole('button', { name: '自动整理卡片排列顺序' });
+    await expect(arrangeBtn).toBeVisible();
+    await expect(arrangeBtn).not.toHaveClass(/is-configured/);
+    await expect(arrangeBtn.locator('.tg-profile-count')).toHaveCount(0);
+
+    const issueBeforeX = Number(await issueCard.getAttribute('data-pos-x'));
+    const issueBeforeY = Number(await issueCard.getAttribute('data-pos-y'));
+
+    // 1) 手动拖拽两张卡片打乱排列
+    const dragCardBy = async (card: typeof issueCard, dx: number, dy: number) => {
+      const box = await card.boundingBox();
+      expect(box).not.toBeNull();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box!.x + box!.width / 2 + dx, box!.y + box!.height / 2 + dy, { steps: 8 });
+      await page.mouse.up();
+    };
+
+    await dragCardBy(issueCard, 96, 64);
+    await dragCardBy(optionCard, -84, 72);
+
+    await expect(issueCard).toHaveAttribute('data-pinned', 'true');
+    await expect(optionCard).toHaveAttribute('data-pinned', 'true');
+    await expect(pane.locator('.tg-footer-stats')).toContainText('已锚定 2 张');
+    await expect(arrangeBtn).toHaveClass(/is-configured/);
+    await expect(arrangeBtn.locator('.tg-profile-count')).toHaveText('2');
+
+    // 2) 点击顶栏「整理」按钮：清空全部锚定、角标清零、卡片弹性归位至自动森林坐标
+    await arrangeBtn.click();
+    await expect(issueCard).toHaveAttribute('data-pinned', 'false');
+    await expect(optionCard).toHaveAttribute('data-pinned', 'false');
+    await expect(pane.locator('.tg-footer-stats')).not.toContainText('已锚定');
+    await expect(arrangeBtn).not.toHaveClass(/is-configured/);
+    await expect(arrangeBtn.locator('.tg-profile-count')).toHaveCount(0);
+
+    await expect
+      .poll(
+        async () =>
+          Math.hypot(
+            Number(await issueCard.getAttribute('data-pos-x')) - issueBeforeX,
+            Number(await issueCard.getAttribute('data-pos-y')) - issueBeforeY,
+          ),
+        { timeout: 3000 },
+      )
+      .toBeLessThan(2);
+
+    // 校验卡片归位后位于右侧未遮挡视口内（不被左侧悬浮写作舱遮挡）
+    const podBox = await page.locator('.floating-editor-pod').boundingBox();
+    const settledIssueBox = await issueCard.boundingBox();
+    expect(settledIssueBox).not.toBeNull();
+    if (podBox) {
+      expect(settledIssueBox!.x).toBeGreaterThanOrEqual(podBox.x + podBox.width - 16);
+    }
+
+    // 3) 再次拖拽单张卡片并使用快捷键 ⌘/Ctrl+Shift+L 一键整理
+    await dragCardBy(optionCard, 88, 56);
+    await expect(optionCard).toHaveAttribute('data-pinned', 'true');
+    await expect(arrangeBtn.locator('.tg-profile-count')).toHaveText('1');
+
+    // 确保焦点在画布卡片上后触发快捷键 ⌘/Ctrl+Shift+L
+    await optionCard.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Shift+L' : 'Control+Shift+L');
+    await expect(optionCard).toHaveAttribute('data-pinned', 'false');
+    await expect(arrangeBtn.locator('.tg-profile-count')).toHaveCount(0);
+  });
+
+  test('新建思考画板在模型输出第一版图谱时自动命名，后续更新与手改标题不被覆盖', async ({ page }) => {
+    const createdRes = await page.request.post('/api/thinking/boards', { data: {} });
+    expect(createdRes.status()).toBe(201);
+    const createdBoard = (await createdRes.json()) as { board_id: string; title: string };
+    expect(createdBoard.title).toBe('未命名思考画板');
+
+    await page.goto(`/write?board=${encodeURIComponent(createdBoard.board_id)}`);
+    const titleInput = page.getByRole('textbox', { name: '思考画板标题' });
+    const editor = page.getByRole('textbox', { name: '思考画板正文' });
+    await expect(titleInput).toHaveValue('未命名思考画板');
+    await expect(editor).toBeVisible();
+
+    // 1) 输入首段思考触发模型输出第一版 → 画板标题自动从「未命名思考画板」更新为模型第一版主题并落库
+    await editor.fill('核心议题：构建本地优先双模型思考图谱引擎。\n方案 A：使用 0.6B 门控搭配 35B 主推理。');
+    const firstIssueCard = page.locator('.tg-card-shell[data-node-kind="issue"]').first();
+    await expect(firstIssueCard).toBeVisible({ timeout: 8000 });
+
+    await expect
+      .poll(async () => (await titleInput.inputValue()).trim(), { timeout: 8000 })
+      .not.toBe('未命名思考画板');
+    const autoGeneratedTitle = (await titleInput.inputValue()).trim();
+    expect(autoGeneratedTitle).toContain('本地优先双模型思考图谱引擎');
+
+    // 验证后端持久化的标题未被自动保存正文覆盖回默认名
+    await page.waitForTimeout(900);
+    const persistedRes = await page.request.get(`/api/thinking/boards/${encodeURIComponent(createdBoard.board_id)}`);
+    expect(persistedRes.status()).toBe(200);
+    const persisted = (await persistedRes.json()) as { title: string };
+    expect(persisted.title).toBe(autoGeneratedTitle);
+
+    // 2) 追加无关新话题触发第二版流式输出 → 仍保持第一版定名不变
+    await editor.fill(
+      '核心议题：构建本地优先双模型思考图谱引擎。\n方案 A：使用 0.6B 门控搭配 35B 主推理。\n\n另外计划周末整理摄影器材清单。',
+    );
+    await expect(page.locator('.tg-card-shell', { hasText: '摄影器材清单' })).toBeVisible({ timeout: 8000 });
+    await expect(titleInput).toHaveValue(autoGeneratedTitle);
+
+    // 3) 手动改名后刷新仍保留自定义标题
+    await titleInput.fill('自定义思考画板标题');
+    await titleInput.blur();
+    await expect
+      .poll(async () => {
+        const res = await page.request.get(`/api/thinking/boards/${encodeURIComponent(createdBoard.board_id)}`);
+        const data = (await res.json()) as { title: string };
+        return data.title;
+      }, { timeout: 6000 })
+      .toBe('自定义思考画板标题');
+  });
+
+  test('AI 全局导读：右上角实时流式讲解、逐站推进运镜且零修改原图谱', async ({ page }) => {
+    await page.goto('/write?date=2026-12-21');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    await editor.fill(
+      '核心议题：如何高效浏览百卡大型思考图谱？\n方案 A：仅靠手动缩放拖拽。\n方案 B：引入 AI 全局导读自动运镜。\n优势是能先俯瞰全局再逐个重点推进。\n风险是镜头切换太快容易晃眼。\n我的判断是：按阅读节奏缓冲推进并支持拖动暂停。',
+    );
+    const solidCards = page.locator('.tg-card-shell[data-node-kind]:not([data-node-kind="ghost_question"])');
+    await expect(solidCards.first()).toBeVisible({ timeout: 8000 });
+    await expect.poll(async () => solidCards.count(), { timeout: 8000 }).toBeGreaterThanOrEqual(5);
+
+    const cardCountBefore = await solidCards.count();
+    const bodyBefore = await editor.inputValue();
+
+    // 启动 AI 导读
+    const tourBtn = page.getByRole('button', { name: '启动 AI 全局导读' });
+    await expect(tourBtn).toBeVisible();
+    await tourBtn.click();
+
+    const tourHud = page.getByRole('region', { name: 'AI 全局导读讲解' });
+    await expect(tourHud).toBeVisible({ timeout: 6000 });
+    await expect(tourHud).toContainText('全局俯瞰', { timeout: 6000 });
+    await expect(tourHud.locator('.tg-tour-narration')).toContainText('实线卡片', { timeout: 8000 });
+
+    // 暂停自动推进并手动切换下一站，验证镜头焦点高亮出现
+    await tourHud.getByRole('button', { name: '暂停自动推进' }).click();
+    await expect(tourHud).toHaveAttribute('data-tour-status', 'paused');
+
+    const dots = tourHud.locator('.tg-tour-step-dot');
+    await expect.poll(async () => dots.count(), { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+    await tourHud.getByRole('button', { name: '下一站' }).click();
+    await expect(tourHud).toContainText('重点推进', { timeout: 6000 });
+    await expect(page.locator('.tg-card-shell[data-tour-focus="true"]').first()).toBeVisible({ timeout: 6000 });
+
+    // 同时打开右侧「卡片提问」面板，等待进场动画稳定后断言：
+    // 1) 导读舱严格位于 .tg-top-chrome（顶栏 + 检查点时间轴）下方 >= 8px，绝不压住检查点栏
+    // 2) 导读舱与提问舱同列对齐、上下严格分离零重叠
+    await tourHud.getByRole('button', { name: '对当前重点卡片提问' }).click();
+    const qaPanel = page.getByRole('region', { name: '卡片提问对话' });
+    await expect(qaPanel).toBeVisible({ timeout: 4000 });
+    const topChrome = page.locator('.tg-top-chrome');
+    await expect
+      .poll(
+        async () => {
+          const [chromeBox, tourBox, qaBox] = await Promise.all([
+            topChrome.boundingBox(),
+            tourHud.boundingBox(),
+            qaPanel.boundingBox(),
+          ]);
+          if (!chromeBox || !tourBox || !qaBox) {
+            return { chromeGapOk: false, gapOk: false, alignedOk: false, widthOk: false };
+          }
+          return {
+            chromeGapOk: chromeBox.y + chromeBox.height + 8 <= tourBox.y,
+            gapOk: tourBox.y + tourBox.height + 6 <= qaBox.y,
+            alignedOk: Math.abs(tourBox.x - qaBox.x) <= 2,
+            widthOk: Math.abs(tourBox.width - qaBox.width) <= 2,
+          };
+        },
+        { timeout: 4000 },
+      )
+      .toEqual({ chromeGapOk: true, gapOk: true, alignedOk: true, widthOk: true });
+    await qaPanel.getByRole('button', { name: '关闭卡片提问' }).click();
+    await expect(qaPanel).toBeHidden();
+
+    // 关闭导读后，原图谱卡片数量与正文保持 100% 不变
+    await tourHud.getByRole('button', { name: '结束 AI 导读' }).click();
+    await expect(tourHud).toBeHidden();
+    await expect(solidCards).toHaveCount(cardCountBefore);
+    await expect(editor).toHaveValue(bodyBefore);
+  });
+
+  test('选卡提问：基于选中卡片总结全文并作答，且卡片内容零修改', async ({ page }) => {
+    await page.goto('/write?date=2026-12-22');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    await editor.fill(
+      '核心议题：本地知识库如何兼顾隐私与回答质量？\n方案 A：完全离线运行本地小模型。\n方案 B：按需显式调用云端大模型。\n优势是私密正文绝不默认外发。',
+    );
+    const optionCard = page.locator('.tg-card-shell[data-node-kind="option"]').first();
+    await expect(optionCard).toBeVisible({ timeout: 8000 });
+    const cardTextBefore = (await optionCard.locator('.tg-card-label').textContent())?.trim() ?? '';
+    const bodyBefore = await editor.inputValue();
+
+    // 选中卡片后从悬浮工具栏点击「提问」打开纯对话舱
+    await optionCard.locator('.tg-card').click();
+    const askBtn = page.getByRole('button', { name: '围绕此卡片向 AI 提问' });
+    await expect(askBtn).toBeVisible({ timeout: 4000 });
+    await askBtn.click();
+
+    const qaPanel = page.getByRole('region', { name: '卡片提问对话' });
+    await expect(qaPanel).toBeVisible({ timeout: 4000 });
+    await expect(qaPanel).toContainText('纯对话 · 不改卡');
+    await expect(qaPanel.locator('.tg-qa-anchor-label')).toContainText(cardTextBefore);
+
+    // 点击一键总结提问胶囊，验证流式回答包含全文脉络定位
+    await qaPanel.getByRole('button', { name: '结合全文总结这张卡片的脉络与核心作用' }).click();
+    await expect(qaPanel.locator('.tg-qa-msg--assistant').first()).toContainText('全文脉络定位', {
+      timeout: 8000,
+    });
+
+    // 关闭对话舱后，原卡片标题与正文草稿保持逐字不变
+    await qaPanel.getByRole('button', { name: '关闭卡片提问' }).click();
+    await expect(qaPanel).toBeHidden();
+    await expect(optionCard.locator('.tg-card-label')).toHaveText(cardTextBefore);
+    await expect(editor).toHaveValue(bodyBefore);
   });
 });

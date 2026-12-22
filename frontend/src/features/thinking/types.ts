@@ -1,10 +1,22 @@
-export type CardKind = 'issue' | 'conclusion' | 'fact' | 'action' | 'option' | 'pro' | 'con' | 'ghost_question' | 'source';
+export type CardKind = 'issue' | 'conclusion' | 'formula' | 'fact' | 'action' | 'option' | 'pro' | 'con' | 'ghost_question' | 'source';
 export type NodeOrigin = 'body' | 'node_input' | 'reference' | 'ai_diverged';
 export type NodeStage = 'committed' | 'candidate';
 export type DivergeMode = 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore';
 export type EngineTier = 'local' | 'deep_api' | 'auto';
 export type EdgeKind = 'tree' | 'reference_link';
 export type EntryMode = 'daily_plan' | 'decision' | 'reflection';
+export type ThinkingTopology =
+  | 'concept_hierarchy'
+  | 'causal_derivation'
+  | 'tradeoff_decision'
+  | 'action_breakdown'
+  | 'free_reflection';
+export type SiblingOrderMode = 'document_order' | 'semantic_kind';
+export type TopologySource =
+  | 'manual_override'
+  | 'sglang_gate'
+  | 'structural_heuristic'
+  | 'fallback';
 export type ThinkingMove = 'framing' | 'branching' | 'weighing' | 'concluding';
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
 export type RagRelation = 'similar_case' | 'view_shift' | 'archived_attempt';
@@ -88,6 +100,7 @@ export interface ThinkingNode {
   collapsed?: boolean;
   note?: string;
   ai_review?: string;
+  latex?: string;
   ref_doc_ids?: string[];
   personal_eligible?: boolean;
 }
@@ -119,6 +132,7 @@ export type GraphOp =
       stage?: NodeStage;
       note?: string;
       ai_review?: string;
+      latex?: string;
       ref_doc_ids?: string[];
     }
   | {
@@ -218,6 +232,9 @@ export interface GateEventPayload {
   should_update: boolean;
   thinking_move: ThinkingMove;
   entry_mode?: EntryMode;
+  topology?: ThinkingTopology;
+  topology_source?: TopologySource;
+  sibling_order?: SiblingOrderMode;
   complexity: number;
   label_mass: number;
   need_rag: boolean;
@@ -259,6 +276,9 @@ export interface CheckpointMetrics {
   effort?: ReasoningEffort;
   thinking_move?: ThinkingMove;
   entry_mode?: EntryMode;
+  topology?: ThinkingTopology;
+  topology_source?: TopologySource;
+  sibling_order?: SiblingOrderMode;
   tok_per_sec?: number;
   cache_hit?: boolean;
   generator_model?: string | null;
@@ -287,6 +307,7 @@ export interface DoneEventPayload {
   ckpt_id?: string | null;
   tok_per_sec?: number;
   generator_model?: string | null;
+  board_title?: string | null;
 }
 
 export type RoutingWorkflow = 'graph_choice' | 'thinking_gate' | 'sidecar_rag';
@@ -592,6 +613,9 @@ export interface ThinkingTelemetry {
   effort: ReasoningEffort;
   thinkingMove: ThinkingMove;
   entryMode: EntryMode;
+  topology?: ThinkingTopology;
+  topologySource?: TopologySource;
+  siblingOrder?: SiblingOrderMode;
   tokPerSec: number | null;
   cacheHit: boolean;
   fallback: boolean;
@@ -643,6 +667,7 @@ export const CARD_META: Record<
 > = {
   issue: { icon: '🎯', badge: '核心议题', accentVar: 'var(--tg-issue)' },
   conclusion: { icon: '💡', badge: '判断结论', accentVar: 'var(--tg-conclusion)' },
+  formula: { icon: '∑', badge: '数学公式', accentVar: 'var(--tg-formula)' },
   source: { icon: '📚', badge: '文献源', accentVar: 'var(--tg-source)' },
   fact: { icon: '📌', badge: '事实约束', accentVar: 'var(--tg-fact)' },
   action: { icon: '✅', badge: '行动计划', accentVar: 'var(--tg-action)' },
@@ -665,6 +690,28 @@ export const ENTRY_MODE_LABELS: Record<EntryMode, string> = {
   decision: '方案权衡',
   reflection: '复盘梳理',
 };
+
+export const TOPOLOGY_LABELS: Record<ThinkingTopology, string> = {
+  concept_hierarchy: '概念拆解',
+  causal_derivation: '公式推导',
+  tradeoff_decision: '方案权衡',
+  action_breakdown: '行动拆解',
+  free_reflection: '复盘梳理',
+};
+
+export const TOPOLOGY_TO_SIBLING_ORDER: Record<ThinkingTopology, SiblingOrderMode> = {
+  concept_hierarchy: 'document_order',
+  causal_derivation: 'document_order',
+  tradeoff_decision: 'semantic_kind',
+  action_breakdown: 'semantic_kind',
+  free_reflection: 'semantic_kind',
+};
+
+export function resolveTopologyFromEntryMode(entryMode: EntryMode | undefined): ThinkingTopology {
+  if (entryMode === 'daily_plan') return 'action_breakdown';
+  if (entryMode === 'decision') return 'tradeoff_decision';
+  return 'free_reflection';
+}
 
 export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   off: '极速直出',
@@ -906,6 +953,10 @@ export function applyGraphOpClient(
           op.kind === 'conclusion'
             ? (op.ai_review ?? existing.ai_review)
             : op.ai_review,
+        latex:
+          op.kind === 'formula'
+            ? (op.latex ?? existing.latex)
+            : undefined,
         ref_doc_ids: op.ref_doc_ids ?? existing.ref_doc_ids,
       };
     } else {
@@ -920,6 +971,7 @@ export function applyGraphOpClient(
         stage: op.stage,
         note: op.note,
         ai_review: op.ai_review,
+        latex: op.kind === 'formula' ? op.latex : undefined,
         ref_doc_ids: op.ref_doc_ids,
         bornAt: nowMs,
       });
@@ -945,30 +997,51 @@ export function applyGraphOpClient(
   }
 
   if (op.op === 'upsert_edge') {
+    let src = op.from;
+    let dst = op.to;
+    let edgeId = op.id;
+    if (!src || !dst || src === dst) {
+      return prev;
+    }
+    let flippedFromReverse = false;
     if (op.edge_kind !== 'reference_link') {
-      const dstNode = prev.nodes.find((n) => n.id === op.to);
-      if (dstNode && dstNode.parent_id && dstNode.parent_id !== op.from) {
-        return prev;
+      const dstNode = prev.nodes.find((n) => n.id === dst);
+      if (dstNode && dstNode.parent_id !== src) {
+        const srcNode = prev.nodes.find((n) => n.id === src);
+        if (srcNode && srcNode.parent_id === dst) {
+          // 模型将父子边方向写反（如子节点 -> 根节点）：自动翻转为正向父子边并保留 relation
+          src = op.to;
+          dst = op.from;
+          edgeId = `e_${src}_${dst}`;
+          flippedFromReverse = true;
+        } else {
+          return prev;
+        }
       }
     }
     const edges = [...prev.edges];
     const idx = edges.findIndex(
-      (e) => e.id === op.id || (e.from === op.from && e.to === op.to),
+      (e) => e.id === edgeId || (e.from === src && e.to === dst),
     );
     if (idx >= 0) {
+      const existing = edges[idx];
+      const nextRelation =
+        flippedFromReverse && !op.relation && existing?.relation
+          ? existing.relation
+          : op.relation;
       edges[idx] = {
-        ...edges[idx],
-        id: op.id,
-        from: op.from,
-        to: op.to,
-        relation: op.relation,
-        edge_kind: op.edge_kind ?? edges[idx]?.edge_kind,
+        ...existing,
+        id: edgeId,
+        from: src,
+        to: dst,
+        relation: nextRelation,
+        edge_kind: op.edge_kind ?? existing?.edge_kind,
       };
     } else {
       edges.push({
-        id: op.id,
-        from: op.from,
-        to: op.to,
+        id: edgeId,
+        from: src,
+        to: dst,
         relation: op.relation,
         edge_kind: op.edge_kind,
         bornAt: nowMs,
@@ -1028,6 +1101,7 @@ export function applyGraphOpClient(
 export const DEFAULT_TREE_RELATION_BY_KIND: Partial<Record<CardKind, string>> = {
   fact: '补充知识',
   conclusion: '核心判断',
+  formula: '公式推导',
   issue: '拆解子问题',
   option: '备选方案',
   pro: '支持论据',
@@ -1036,10 +1110,49 @@ export const DEFAULT_TREE_RELATION_BY_KIND: Partial<Record<CardKind, string>> = 
   source: '文献依据',
 };
 
+export const MAX_LATEX_LENGTH = 600;
+
+/** 剥离模型或用户误填的 $/$$/\[/\]/\(/\) 外层定界符，并按 Unicode Code Point 截断。 */
+export function normalizeLatexInput(raw: string): string {
+  let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!text) return '';
+  for (let i = 0; i < 2; i += 1) {
+    if (text.length >= 4 && text.startsWith('$$') && text.endsWith('$$')) {
+      text = text.slice(2, -2).trim();
+    } else if (text.length >= 4 && text.startsWith('\\[') && text.endsWith('\\]')) {
+      text = text.slice(2, -2).trim();
+    } else if (text.length >= 4 && text.startsWith('\\(') && text.endsWith('\\)')) {
+      text = text.slice(2, -2).trim();
+    } else if (
+      text.length >= 2 &&
+      text.startsWith('$') &&
+      text.endsWith('$') &&
+      !text.includes('\n') &&
+      !text.slice(1, -1).includes('$')
+    ) {
+      text = text.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  if (!text) return '';
+  if (text.includes('\\begin{')) {
+    text = text
+      .split('\n')
+      .map((line) => line.replace(/\s+$/, ''))
+      .join('\n')
+      .trim();
+  } else {
+    text = text.replace(/\s+/g, ' ').trim();
+  }
+  return clampCodePoints(text, MAX_LATEX_LENGTH);
+}
+
 export interface UpdateNodeFieldsPatch {
   label?: string;
   kind?: CardKind;
   note?: string | null;
+  latex?: string | null;
   origin?: NodeOrigin;
   stage?: NodeStage;
 }
@@ -1094,6 +1207,12 @@ export function updateNodeFieldsClient(
     nextNote = cleanedNote ? cleanedNote : undefined;
   }
 
+  let nextLatex = nextKind === 'formula' ? existing.latex : undefined;
+  if (nextKind === 'formula' && patch.latex !== undefined) {
+    const cleanedLatex = patch.latex === null ? '' : normalizeLatexInput(patch.latex);
+    nextLatex = cleanedLatex ? cleanedLatex : undefined;
+  }
+
   const nextOrigin = patch.origin ?? existing.origin;
   const nextStage = patch.stage ?? existing.stage;
 
@@ -1101,6 +1220,7 @@ export function updateNodeFieldsClient(
     nextLabel !== existing.label ||
     nextKind !== existing.kind ||
     nextNote !== existing.note ||
+    nextLatex !== existing.latex ||
     nextOrigin !== existing.origin ||
     nextStage !== existing.stage;
 
@@ -1113,6 +1233,8 @@ export function updateNodeFieldsClient(
   updatedNode.kind = nextKind;
   if (nextNote !== undefined) updatedNode.note = nextNote;
   else delete updatedNode.note;
+  if (nextLatex !== undefined) updatedNode.latex = nextLatex;
+  else delete updatedNode.latex;
   if (nextKind !== 'conclusion') {
     delete updatedNode.ai_review;
   }
@@ -1549,6 +1671,7 @@ export function serializeGraphForWire(
       if (node.collapsed) base.collapsed = true;
       if (node.note) base.note = node.note;
       if (node.ai_review) base.ai_review = node.ai_review;
+      if (node.latex) base.latex = node.latex;
       if (node.ref_doc_ids && node.ref_doc_ids.length > 0) base.ref_doc_ids = node.ref_doc_ids;
       if (node.personal_eligible) base.personal_eligible = true;
       if (pinned) {
@@ -1563,7 +1686,7 @@ export function serializeGraphForWire(
         if (edge.edge_kind === 'reference_link') return true;
         const dstNode = graph.nodes.find((n) => n.id === edge.to);
         if (!dstNode) return false;
-        if (dstNode.parent_id !== null && dstNode.parent_id !== edge.from) {
+        if (dstNode.parent_id !== edge.from) {
           return false;
         }
         return true;
@@ -1691,4 +1814,95 @@ export interface RollbackGatewayTuningResponse {
   probe_latency_ms: number | null;
   reason: string;
   status: GatewayTuningStatusResponse;
+}
+
+export type TourStepKind = 'overview' | 'milestone';
+
+export interface TourMetaPayload {
+  seq: number;
+  total_cards: number;
+  planned_steps: number;
+  tier_used: 'local' | 'deep_api';
+  fallback: boolean;
+  effort: ReasoningEffort;
+}
+
+export interface TourStepPayload {
+  seq: number;
+  step_index: number;
+  kind: TourStepKind;
+  title: string;
+  primary_node_id: string;
+  focus_node_ids: string[];
+  fallback?: boolean;
+}
+
+export interface TourDeltaPayload {
+  seq: number;
+  step_index: number;
+  delta: string;
+  tok_per_sec: number;
+}
+
+export interface TourDonePayload {
+  seq: number;
+  steps_count: number;
+  tier_used: 'local' | 'deep_api';
+  fallback: boolean;
+  tok_per_sec: number;
+}
+
+export interface TourStepState {
+  stepIndex: number;
+  kind: TourStepKind;
+  title: string;
+  primaryNodeId: string;
+  focusNodeIds: string[];
+  narration: string;
+  fallback?: boolean;
+}
+
+export interface CardChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface CardChatMetaPayload {
+  seq: number;
+  target_node_id: string;
+  tier_used: 'local' | 'deep_api';
+  fallback: boolean;
+  effort: ReasoningEffort;
+  ref_count: number;
+  chunk_hits: number;
+  read_only: boolean;
+}
+
+export interface CardChatDeltaPayload {
+  seq: number;
+  delta: string;
+  tok_per_sec: number;
+}
+
+export interface CardChatDonePayload {
+  seq: number;
+  chars: number;
+  tier_used?: 'local' | 'deep_api';
+  fallback?: boolean;
+  tok_per_sec?: number;
+  read_only: boolean;
+}
+
+export interface CardChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  streaming?: boolean;
+  error?: boolean;
+  meta?: {
+    tierUsed: 'local' | 'deep_api';
+    fallback: boolean;
+    chunkHits: number;
+    tokPerSec: number | null;
+  };
 }

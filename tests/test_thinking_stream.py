@@ -707,10 +707,10 @@ def test_decision_gate_client_sglang_v1_answers_protocol():
         seen_payloads.append(body)
         assert "input" in body and "context" not in body
         q_ids = [q["id"] for q in body["questions"]]
-        if q_ids == ["should_update", "thinking_move", "complexity", "need_rag", "entry_mode"]:
+        if q_ids == ["should_update", "thinking_move", "complexity", "need_rag", "topology"]:
             assert "options" in body["questions"][1]
             assert "levels" in body["questions"][2] and len(body["questions"][2]["levels"]) == 5
-            assert "options" in body["questions"][4]
+            assert "options" in body["questions"][4] and len(body["questions"][4]["options"]) == 5
             return httpx.Response(
                 200,
                 json={
@@ -723,7 +723,7 @@ def test_decision_gate_client_sglang_v1_answers_protocol():
                         # 0-based score=2.2 -> 1-based complexity=3 (effort=low)
                         "complexity": {"type": "score", "score": 2.2, "probabilities": {"0": 0.02, "1": 0.18, "2": 0.45, "3": 0.28, "4": 0.07}, "label_mass": 0.93},
                         "need_rag": {"type": "yes_no", "probabilities": {"yes": 0.84, "no": 0.16}, "label_mass": 0.96},
-                        "entry_mode": {"type": "choice", "choice": "decision", "probabilities": {"daily_plan": 0.05, "decision": 0.88, "reflection": 0.07}, "label_mass": 0.94},
+                        "topology": {"type": "choice", "choice": "tradeoff_decision", "probabilities": {"concept_hierarchy": 0.03, "causal_derivation": 0.03, "tradeoff_decision": 0.86, "action_breakdown": 0.04, "free_reflection": 0.04}, "label_mass": 0.94},
                     },
                 },
             )
@@ -1572,11 +1572,12 @@ def test_multi_root_forest_schema_scene_switch_and_sidecar_target_binding(tmp_pa
     """验证多主题森林：Schema-CoT is_new_topic 锚点、跨空行场景切换、并列双根落库与旁路 RAG 挂到新主题根。"""
     from server.thinking_graph import _resolve_entry_mode_heuristic
 
-    # 1) XGrammar Schema 包含 intent / active_topic / is_new_topic / ops
+    # 1) XGrammar Schema 包含 topology / anchor_parent_id / active_topic / is_new_topic / ops
     rf = build_thinking_response_format(allow_remove=False)
     schema_props = rf["json_schema"]["schema"]["properties"]
-    assert set(schema_props.keys()) == {"intent", "active_topic", "is_new_topic", "ops"}
+    assert set(schema_props.keys()) == {"topology", "anchor_parent_id", "active_topic", "is_new_topic", "ops"}
     assert schema_props["is_new_topic"] == {"type": "boolean"}
+    assert schema_props["anchor_parent_id"] == {"type": ["string", "null"]}
 
     # 2) 场景路由优先响应本轮新段落，不被第一段 daily_plan 锁死
     para1 = "今天开始开发 Pensieve Demo 第一天，打算把输入输出跑通，晚上再学习 SGLang 具体用法。"
@@ -2336,6 +2337,9 @@ def test_local_proxy_gateway_cloud_models_use_cloud_dialect_and_short_circuit_ga
     assert classify_llm_dialect("http://127.0.0.1:4000/v1", "openrouter/qwen3-coder-next") == "openai_cloud"
     assert classify_llm_dialect("http://127.0.0.1:4000/v1", "deepseek-chat") == "openai_cloud"
     assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen/Qwen3-4B-FP8") == "qwen3_sglang"
+    assert classify_llm_dialect("http://127.0.0.1:30000/v1", "RadixArk/DaisyRose-27B") == "qwen3_sglang"
+    assert classify_llm_dialect("http://127.0.0.1:30000/v1", "RadixArk/DaisyRose-27B-FP8") == "qwen3_sglang"
+    assert classify_llm_dialect("https://openrouter.ai/api/v1", "RadixArk/DaisyRose-27B") == "openai_cloud"
     assert classify_llm_dialect("http://127.0.0.1:30000/v1", "Qwen4-35B-A3B") == "qwen4_sglang"
     assert classify_llm_dialect("http://100.64.10.20:30000/v1", "RadixArk/Qwen4-35B-A3B-NVFP4") == "qwen4_sglang"
 
@@ -2967,6 +2971,408 @@ def test_no_decision_gate_lexical_reconcile_and_empty_body_fast_path(tmp_path):
         assert removed_ids == {"n1", "n_stale_cloud"}
         ckpt_empty = next(d["checkpoint"] for n, d in ev_empty if n == "checkpoint")
         assert [n["id"] for n in ckpt_empty["graph"]["nodes"]] == ["n_manual_keep"]
+
+
+def test_topology_routing_prefix_invariance_fanout_guard_and_override(tmp_path):
+    """验证思维拓扑路由防误判、RadixAttention 前缀字节守恒、扇出>=5过载护栏及手动覆盖与旧门控回退。"""
+    import asyncio
+    from server.thinking_graph import (
+        _resolve_entry_mode_heuristic,
+        _resolve_topology_heuristic,
+        build_fanout_guard_hint,
+        serialize_prefix_bytes,
+    )
+
+    # 1) Transformer 长文（含“先/再/准备/学习”及公式符号）绝不误判为 action_breakdown / daily_plan
+    concept_text = (
+        "【模块 0：核心问题与前代架构的局限】\n"
+        "我们要解决的核心问题是：任意两个词如何以 O(1) 步直接交互？"
+        "前代模型有三大结构性瓶颈：1. RNN 串行递推；2. LSTM 容量瓶颈；3. CNN 感受野受限。"
+        "准备先理清前置知识，再学习后续注意力机制。"
+    )
+    derivation_text = (
+        "假设 q_j 与 k_j 独立且 Var(q_j)=Var(k_j)=1，求和 s=∑ q_j k_j 的方差 Var(s)=d_k。"
+        "除以 √d_k 后 Var(s/√d_k)=1，等价于 Softmax 温度 T=√d_k。"
+        "对 Softmax 求导得 ∂p_i/∂z_j = p_i(δ_{ij}-p_j)，先算打分再缩放可防梯度饱和。"
+    )
+    assert _resolve_topology_heuristic(concept_text, concept_text) == "concept_hierarchy"
+    assert _resolve_entry_mode_heuristic(concept_text, concept_text) == "reflection"
+    assert _resolve_topology_heuristic(derivation_text, derivation_text) == "causal_derivation"
+    assert _resolve_entry_mode_heuristic(derivation_text, derivation_text) == "reflection"
+
+    # 日常计划仍准确归入 action_breakdown / daily_plan
+    plan_text = "今天开始开发 Pensieve Demo 第一天，打算把输入输出跑通，晚上再学习 SGLang 用法。"
+    assert _resolve_topology_heuristic(plan_text, plan_text) == "action_breakdown"
+    assert _resolve_entry_mode_heuristic(plan_text, plan_text) == "daily_plan"
+
+    # 2) 跨拓扑切换时 RadixAttention 固化前缀字节 100% 恒等
+    chain = [
+        {
+            "diary_body_snapshot": concept_text,
+            "graph": {"nodes": [{"id": "n1", "kind": "issue", "label": "注意力机制", "parent_id": None}], "edges": []},
+            "pinned_rag": [],
+        },
+        {
+            "diary_body_snapshot": f"{concept_text}\n\n{derivation_text}",
+            "graph": {
+                "nodes": [
+                    {"id": "n1", "kind": "issue", "label": "注意力机制", "parent_id": None},
+                    {"id": "n2", "kind": "fact", "label": "点积方差等于 d_k", "parent_id": "n1"},
+                ],
+                "edges": [{"id": "e1", "from": "n1", "to": "n2", "relation": ""}],
+            },
+            "pinned_rag": [],
+        },
+    ]
+    base_prefix = serialize_prefix_bytes(chain)
+    m_concept = build_prefix_aligned_messages(chain, current_body=f"{concept_text}\n\n{derivation_text}", current_graph=chain[-1]["graph"], topology="concept_hierarchy")
+    m_deriv = build_prefix_aligned_messages(chain, current_body=f"{concept_text}\n\n{derivation_text}", current_graph=chain[-1]["graph"], topology="causal_derivation")
+    m_tradeoff = build_prefix_aligned_messages(chain, current_body=f"{concept_text}\n\n{derivation_text}", current_graph=chain[-1]["graph"], topology="tradeoff_decision")
+    assert m_concept[:-1] == m_deriv[:-1] == m_tradeoff[:-1]
+    assert json.dumps(m_concept[:-1], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") == base_prefix
+    assert "topology=concept_hierarchy" in m_concept[-1]["content"]
+    assert "topology=causal_derivation" in m_deriv[-1]["content"]
+    assert "topology=tradeoff_decision" in m_tradeoff[-1]["content"]
+
+    # 3) 扇出过载护栏：直挂实线子节点 >= 5 时仅在 LIVE_TURN 注入提示，不污染历史前缀
+    flat_graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "理解注意力机制", "parent_id": None},
+            *[{"id": f"n{i}", "kind": "fact", "label": f"分项{i}", "parent_id": "n1"} for i in range(2, 7)],
+            {"id": "g1", "kind": "ghost_question", "label": "盲点", "parent_id": "n1"},
+        ],
+        "edges": [],
+    }
+    hint = build_fanout_guard_hint(flat_graph)
+    assert "结构护栏提示" in hint and "已直挂 5 张同级实线卡片" in hint and "n2(分项2)" in hint
+    m_flat = build_prefix_aligned_messages(chain, current_body=concept_text, current_graph=flat_graph, topology="concept_hierarchy")
+    assert "结构护栏提示" in m_flat[-1]["content"]
+    assert all("结构护栏提示" not in msg["content"] for msg in m_flat[:-1])
+    assert build_fanout_guard_hint({"nodes": flat_graph["nodes"][:5], "edges": []}) == ""
+
+    # 4) 旧式 :30001 仅返回 entry_mode 时向后兼容映射
+    def legacy_gate(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "should_update": {"type": "yes_no", "probabilities": {"yes": 0.9, "no": 0.1}},
+                    "thinking_move": {"type": "choice", "choice": "framing"},
+                    "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.1, "1": 0.2, "2": 0.6, "3": 0.1, "4": 0.0}, "label_mass": 0.9},
+                    "need_rag": {"type": "yes_no", "probabilities": {"yes": 0.1, "no": 0.9}},
+                    "entry_mode": {"type": "choice", "choice": "decision"},
+                }
+            },
+        )
+
+    legacy_client = DecisionGateClient(transport=httpx.MockTransport(legacy_gate))
+    legacy_decision = asyncio.run(legacy_client.evaluate_turn(body="方案 A 和 B 怎么选", prev_body="", graph_summary="{}"))
+    assert legacy_decision.topology == "tradeoff_decision"
+    assert legacy_decision.entry_mode == "decision"
+    assert legacy_decision.sibling_order == "semantic_kind"
+
+    # 5) /api/thinking/stream 支持 topology_override 并落盘至 checkpoint.metrics
+    captured_override_llm: list[dict[str, Any]] = []
+    override_json = (
+        '{"topology":"causal_derivation","anchor_parent_id":null,"active_topic":"缩放因子推导","is_new_topic":true,"ops":['
+        '{"op":"upsert_node","id":"n1","kind":"issue","label":"缩放因子推导","parent_id":null,"quote":"求和 s=∑ q_j k_j"},'
+        '{"op":"upsert_node","id":"n2","kind":"fact","label":"方差等于 d_k","parent_id":"n1","quote":"Var(s)=d_k"}'
+        "]}"
+    )
+
+    def override_llm(request: httpx.Request) -> httpx.Response:
+        captured_override_llm.append(json.loads(request.content.decode("utf-8")))
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': override_json}}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "topo-override.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(transport=httpx.MockTransport(legacy_gate)),
+        stream_client=ThinkingStreamClient(transport=httpx.MockTransport(override_llm)),
+    )
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        res = client.post(
+            "/api/thinking/stream",
+            json={
+                "diary_id": "d-topo",
+                "body": derivation_text,
+                "prev_body": "",
+                "seq": 1,
+                "topology_override": "causal_derivation",
+            },
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        gate_ev = next(d for n, d in events if n == "gate")
+        assert gate_ev["topology"] == "causal_derivation"
+        assert gate_ev["topology_source"] == "manual_override"
+        assert gate_ev["sibling_order"] == "document_order"
+        assert gate_ev["entry_mode"] == "reflection"
+        assert "topology=causal_derivation" in captured_override_llm[-1]["messages"][-1]["content"]
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        assert ckpt["metrics"]["topology"] == "causal_derivation"
+        assert ckpt["metrics"]["topology_source"] == "manual_override"
+        assert ckpt["metrics"]["sibling_order"] == "document_order"
+
+
+def test_action_breakdown_micro_example_budget_retry_and_disconnect_guard(tmp_path):
+    """验证 action_breakdown 微范例、云端低档 1536 tokens 预算、欠拆一次性自愈重试与断连禁落半成品检查点。"""
+    from server.thinking_graph import (
+        TOPOLOGY_POLICIES,
+        is_action_breakdown_under_split,
+        select_reasoning_profile,
+    )
+
+    plan_text = (
+        "今天状态不错，开始推进评测流水线重构第一天。\n"
+        "打算上午先跑通基线数据集加载与缓存逻辑，下午补齐超时重试和断点续跑脚本，晚上再整理一份对比基准表给团队评审。\n"
+        "明天安排把新指标接入 CI 自动化回归。"
+    )
+
+    # 1) action_breakdown 微范例注入 LIVE_TURN + openai_cloud 低档预算升至 1536
+    assert "action_breakdown" in TOPOLOGY_POLICIES["action_breakdown"].micro_example
+    msgs = build_prefix_aligned_messages(
+        [],
+        current_body=plan_text,
+        current_graph={"nodes": [], "edges": []},
+        topology="action_breakdown",
+    )
+    assert "【本轮 3 层拓扑微范例 · action_breakdown】" in msgs[-1]["content"]
+
+    cloud_client = ThinkingStreamClient(
+        base_url="https://api.example.com/v1",
+        model="auto/deepseek-v4.1-flash",
+    )
+    low_payload = cloud_client.build_request_payload(
+        messages=msgs,
+        profile=select_reasoning_profile(3, 0.90),
+    )
+    high_payload = cloud_client.build_request_payload(
+        messages=msgs,
+        profile=select_reasoning_profile(5, 0.90),
+    )
+    assert low_payload["max_tokens"] == 1536
+    assert high_payload["max_tokens"] == 2048
+
+    # 2) is_action_breakdown_under_split 精确识别“仅 1 张根卡且无 action 子节点”的欠拆状态
+    only_root = {
+        "nodes": [{"id": "n1", "kind": "issue", "label": "评测流水线重构第 1 天", "parent_id": None}],
+        "edges": [],
+    }
+    with_actions = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "评测流水线重构第 1 天", "parent_id": None},
+            {"id": "n2", "kind": "action", "label": "上午跑通基线加载", "parent_id": "n1"},
+        ],
+        "edges": [],
+    }
+    assert is_action_breakdown_under_split(plan_text, only_root) is True
+    assert is_action_breakdown_under_split(plan_text, with_actions) is False
+
+    # 3) 端到端：首轮仅吐 1 张 issue 卡 → 自动触发一次性重试并补齐 action 子节点
+    call_count = 0
+    retry_prompts: list[str] = []
+    first_json = (
+        '{"topology":"action_breakdown","anchor_parent_id":null,"active_topic":"评测重构","is_new_topic":true,"ops":['
+        '{"op":"upsert_node","id":"n1","kind":"issue","label":"评测流水线重构第 1 天","parent_id":null,"quote":"开始推进评测流水线重构第一天"}'
+        "]}"
+    )
+    second_json = (
+        '{"topology":"action_breakdown","anchor_parent_id":"n1","active_topic":"评测重构","is_new_topic":false,"ops":['
+        '{"op":"upsert_node","id":"n2","kind":"fact","label":"今日状态不错","parent_id":"n1","quote":"今天状态不错"},'
+        '{"op":"upsert_node","id":"n3","kind":"action","label":"上午跑通基线加载与缓存","parent_id":"n1","quote":"上午先跑通基线数据集加载与缓存逻辑"},'
+        '{"op":"upsert_node","id":"n4","kind":"action","label":"下午补齐超时重试与续跑","parent_id":"n1","quote":"下午补齐超时重试和断点续跑脚本"}'
+        "]}"
+    )
+
+    def flaky_action_llm(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        req_body = json.loads(request.content.decode("utf-8"))
+        retry_prompts.append(req_body["messages"][-1]["content"])
+        content = first_json if call_count == 1 else second_json
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': content}, 'finish_reason': 'stop'}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    app = create_app(db_path=tmp_path / "action-retry.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(enabled=False),
+        stream_client=ThinkingStreamClient(
+            base_url="https://api.example.com/v1",
+            model="auto/deepseek-v4.1-flash",
+            transport=httpx.MockTransport(flaky_action_llm),
+        ),
+    )
+    with TestClient(app) as client:
+        app.state.job_worker.stop()
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        res = client.post(
+            "/api/thinking/stream",
+            json={"diary_id": "d-act", "body": plan_text, "prev_body": "", "seq": 1},
+        )
+        assert res.status_code == 200
+        assert call_count == 2
+        assert "补充校验提示" in retry_prompts[1]
+        events = _parse_sse(res.text)
+        ckpt = next(d["checkpoint"] for n, d in events if n == "checkpoint")
+        kinds = [n["kind"] for n in ckpt["graph"]["nodes"]]
+        assert kinds == ["issue", "fact", "action", "action"]
+
+    # 4) 客户端在首张卡后断连：严禁触发重试或持久化 1 节点半成品检查点
+    import asyncio
+    from server.plugins.thinking import ThinkingStreamRequest, stream_thinking_graph
+    from server.thinking_graph import list_checkpoints
+
+    class _FakeDisconnectRequest:
+        def __init__(self, state_app: Any) -> None:
+            self.app = state_app
+            self._checks = 0
+
+        async def is_disconnected(self) -> bool:
+            self._checks += 1
+            return self._checks >= 2
+
+    disc_app = create_app(db_path=tmp_path / "action-disconnect.db", auth_password="pw")
+    disc_calls = 0
+
+    def two_op_llm(_request: httpx.Request) -> httpx.Response:
+        nonlocal disc_calls
+        disc_calls += 1
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': second_json}, 'finish_reason': 'stop'}]}, ensure_ascii=False)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    disc_app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(enabled=False),
+        stream_client=ThinkingStreamClient(
+            base_url="https://api.example.com/v1",
+            model="auto/deepseek-v4.1-flash",
+            transport=httpx.MockTransport(two_op_llm),
+        ),
+    )
+
+    async def _run_disconnect() -> list[str]:
+        resp = await stream_thinking_graph(
+            ThinkingStreamRequest(diary_id="d-disc", body=plan_text, prev_body="", seq=1),
+            _FakeDisconnectRequest(disc_app),
+        )
+        chunks: list[str] = []
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+        return chunks
+
+    disc_app.state.job_worker.stop()
+    try:
+        chunks = asyncio.run(_run_disconnect())
+        assert disc_calls == 1
+        assert all("event: checkpoint" not in c for c in chunks)
+        assert list_checkpoints(disc_app.state.db, "d-disc") == []
+    finally:
+        disc_app.state.db.close()
+
+
+def test_formula_card_schema_cleaning_and_mock_stream(tmp_path):
+    from server.thinking_graph import (
+        build_divergence_ops_json_schema,
+        build_thinking_ops_json_schema,
+        clean_latex_expression,
+        parse_and_validate_graph_op,
+    )
+
+    # 1) 定界符剥离与换行保留
+    assert clean_latex_expression(r"$$\frac{a}{b}$$") == r"\frac{a}{b}"
+    assert clean_latex_expression(r"\[E = mc^2\]") == r"E = mc^2"
+    assert clean_latex_expression(r"$x^2 + y^2 = r^2$") == r"x^2 + y^2 = r^2"
+    aligned = "\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}"
+    assert clean_latex_expression(f"$$\n{aligned}\n$$") == aligned
+
+    # 2) Schema 强约束：formula 必带 latex，且与通用分支互斥
+    schema = build_thinking_ops_json_schema()
+    variants = schema["properties"]["ops"]["items"]["oneOf"]
+    formula_branch = next(
+        v for v in variants if v.get("properties", {}).get("kind", {}).get("const") == "formula"
+    )
+    assert "latex" in formula_branch["required"]
+    div_schema = build_divergence_ops_json_schema()
+    div_node = div_schema["properties"]["ops"]["items"]["oneOf"][0]
+    assert "formula" in div_node["properties"]["kind"]["enum"]
+    assert "latex" in div_node["properties"]
+
+    # 3) 解析校验 + apply_graph_op 保留与类型切换清理
+    raw_text = "缩放点积注意力要除以根号 d_k，否则点积方差等于 d_k 会导致 softmax 饱和。"
+    quote = "缩放点积注意力要除以根号 d_k"
+    op = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "f1",
+                "kind": "formula",
+                "label": "缩放点积注意力公式",
+                "parent_id": "n1",
+                "quote": quote,
+                "latex": r"$$\frac{QK^T}{\sqrt{d_k}}$$",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op is not None
+    assert op["kind"] == "formula"
+    assert op["latex"] == r"\frac{QK^T}{\sqrt{d_k}}"
+    assert op["evidence"]["quote"] == quote
+    assert raw_text[op["evidence"]["start"] : op["evidence"]["end"]] == quote
+
+    graph = apply_graph_op({"nodes": [], "edges": []}, op)
+    assert graph["nodes"][0]["latex"] == r"\frac{QK^T}{\sqrt{d_k}}"
+    # 同 kind=formula 未传新 latex 时保留既有公式；切换为 fact 时清除 latex
+    graph_keep = apply_graph_op(
+        graph,
+        {"op": "upsert_node", "id": "f1", "kind": "formula", "label": "更新标题", "parent_id": "n1"},
+    )
+    assert graph_keep["nodes"][0]["latex"] == r"\frac{QK^T}{\sqrt{d_k}}"
+    graph_fact = apply_graph_op(
+        graph_keep,
+        {"op": "upsert_node", "id": "f1", "kind": "fact", "label": "改为事实卡", "parent_id": "n1"},
+    )
+    assert "latex" not in graph_fact["nodes"][0]
+
+    # 4) MockThinkingEngine 对公式正文产出 formula 卡片，并支持经 FastAPI SSE 流式落库
+    app = create_app(db_path=tmp_path / "formula.db", auth_password="pw")
+    app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=DecisionGateClient(enabled=False),
+        stream_client=MockThinkingEngine(step_delay_ms=0.0),
+    )
+    app.state.job_worker.stop()
+    try:
+        client = TestClient(app)
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        body = "理解能量与质量关系。质能等价方程满足 $E = mc^2$。"
+        res = client.post(
+            "/api/thinking/stream",
+            json={"diary_id": "d-formula", "body": body, "prev_body": "", "seq": 1},
+        )
+        assert res.status_code == 200
+        events = _parse_sse(res.text)
+        ops = [d["op"] for n, d in events if n == "graph_op"]
+        formula_ops = [o for o in ops if o.get("op") == "upsert_node" and o.get("kind") == "formula"]
+        assert len(formula_ops) == 1
+        assert formula_ops[0]["latex"] == "E = mc^2"
+        ev = formula_ops[0]["evidence"]
+        assert body[ev["start"] : ev["end"]] == ev["quote"]
+    finally:
+        app.state.db.close()
+
 
 
 

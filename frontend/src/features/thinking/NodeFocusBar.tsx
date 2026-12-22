@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { resolveFocusNodeKindConfig } from './cardActions';
+import { FormulaComputePanel } from './FormulaComputePanel';
+import {
+  checkFormulaEquivalence,
+  type FormulaEquivalenceStatus,
+} from './formulaCompute';
+import { FormulaFieldEditor } from './FormulaFieldEditor';
 import { IbisWeighingStrip } from './IbisWeighingStrip';
 import { findWeighableIssueContext, isPersonalEligibleNode } from './routingSampling';
 import {
   CARD_META,
+  normalizeLatexInput,
   type CardKind,
   type DivergeMetaPayload,
   type DivergeMode,
@@ -21,12 +28,14 @@ import type { WeighedIssueSelection } from './useThinkingSession';
 export interface CardEditDraft {
   label: string;
   note: string;
+  latex: string;
   kind: CardKind;
 }
 
 const EDITABLE_CARD_KINDS: ReadonlyArray<{ kind: CardKind; label: string }> = [
   { kind: 'issue', label: '议题' },
   { kind: 'conclusion', label: '判断' },
+  { kind: 'formula', label: '公式' },
   { kind: 'option', label: '方案' },
   { kind: 'pro', label: '论据' },
   { kind: 'con', label: '顾虑' },
@@ -48,9 +57,17 @@ export interface NodeFocusBarProps {
     nodeId: string;
     label: string;
     note?: string | null;
+    latex?: string | null;
     kind?: CardKind;
     adoptIfCandidate?: boolean;
   }) => Promise<{ updated: boolean; adopted: boolean }> | void;
+  onDeriveChildFormula?: (options: {
+    parentNodeId: string;
+    label: string;
+    latex: string;
+    relation: string;
+    note?: string;
+  }) => Promise<unknown> | void;
   onExitFocus: () => void;
   onSelectFocusNode: (nodeId: string) => void;
   onDiverge: (options: {
@@ -61,6 +78,7 @@ export interface NodeFocusBarProps {
     autoCommit: boolean;
   }) => Promise<void>;
   onAttachReference: (node: ThinkingNode) => void;
+  onAskNode?: (node: ThinkingNode) => void;
   onOpenReference: (docId: string) => void;
   onAdoptAllCandidates: (candidateIds: string[]) => Promise<void>;
   onDismissAllCandidates: (candidateIds: string[]) => void;
@@ -88,10 +106,12 @@ export function NodeFocusBar({
   focusNonce = 0,
   candidateDrafts,
   onUpdateNode,
+  onDeriveChildFormula,
   onExitFocus,
   onSelectFocusNode,
   onDiverge,
   onAttachReference,
+  onAskNode,
   onOpenReference,
   onAdoptAllCandidates,
   onDismissAllCandidates,
@@ -122,6 +142,7 @@ export function NodeFocusBar({
     return {
       label: focusedNode.label,
       note: focusedNode.note ?? '',
+      latex: focusedNode.latex ?? '',
       kind: focusedNode.kind,
     };
   };
@@ -131,15 +152,20 @@ export function NodeFocusBar({
   const [useDeepApi, setUseDeepApi] = useState(false);
   const [editLabel, setEditLabel] = useState(() => initialDraft().label);
   const [editNote, setEditNote] = useState(() => initialDraft().note);
+  const [editLatex, setEditLatex] = useState(() => initialDraft().latex);
   const [editKind, setEditKind] = useState<CardKind>(() => initialDraft().kind);
   const [noteOpen, setNoteOpen] = useState(() => Boolean(initialDraft().note));
+  const [kindPickerOpen, setKindPickerOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editComposing, setEditComposing] = useState(false);
   const [divergeComposing, setDivergeComposing] = useState(false);
   const [savingCard, setSavingCard] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saved' | 'empty'>('idle');
+  const [parentFormulaEquiv, setParentFormulaEquiv] = useState<FormulaEquivalenceStatus | undefined>(undefined);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editLabelRef = useRef<HTMLTextAreaElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const savedTimerRef = useRef<number | null>(null);
   const onUpdateNodeRef = useRef(onUpdateNode);
   onUpdateNodeRef.current = onUpdateNode;
@@ -147,10 +173,14 @@ export function NodeFocusBar({
   const prevStageRef = useRef<NodeStage>(focusedNode.stage ?? 'committed');
 
   const renderedForCurrentNode = prevNodeIdRef.current === focusedNode.id;
+  const effectiveEditKind = kindLocked ? focusedNode.kind : editKind;
+  const normalizedEditLatex = effectiveEditKind === 'formula' ? normalizeLatexInput(editLatex) : '';
+  const normalizedSavedLatex = focusedNode.kind === 'formula' ? normalizeLatexInput(focusedNode.latex ?? '') : '';
   const isDirty =
     renderedForCurrentNode &&
     (editLabel.trim() !== focusedNode.label.trim() ||
       editNote.trim() !== (focusedNode.note ?? '').trim() ||
+      normalizedEditLatex !== normalizedSavedLatex ||
       (!kindLocked && editKind !== focusedNode.kind));
 
   const draftRef = useRef<{
@@ -159,6 +189,7 @@ export function NodeFocusBar({
     kindLocked: boolean;
     label: string;
     note: string;
+    latex: string;
     kind: CardKind;
     dirty: boolean;
   }>({
@@ -167,6 +198,7 @@ export function NodeFocusBar({
     kindLocked,
     label: editLabel,
     note: editNote,
+    latex: editLatex,
     kind: editKind,
     dirty: isDirty,
   });
@@ -178,6 +210,7 @@ export function NodeFocusBar({
       kindLocked,
       label: editLabel,
       note: editNote,
+      latex: editLatex,
       kind: editKind,
       dirty: isDirty,
     };
@@ -195,6 +228,7 @@ export function NodeFocusBar({
       draftsMapRef.current.set(snap.nodeId, {
         label: snap.label,
         note: snap.note,
+        latex: snap.latex,
         kind: snap.kind,
       });
       return;
@@ -206,6 +240,7 @@ export function NodeFocusBar({
       nodeId: snap.nodeId,
       label: cleanLabel,
       note: snap.note,
+      latex: snap.kind === 'formula' ? snap.latex : null,
       kind: snap.kindLocked ? undefined : snap.kind,
     });
   }, []);
@@ -236,24 +271,32 @@ export function NodeFocusBar({
       const savedDraft = nextStage === 'candidate' ? draftsMapRef.current.get(focusedNode.id) : undefined;
       const nextLabel = savedDraft ? savedDraft.label : focusedNode.label;
       const nextNote = savedDraft ? savedDraft.note : (focusedNode.note ?? '');
+      const nextLatex = savedDraft ? savedDraft.latex : (focusedNode.latex ?? '');
       const nextKind = savedDraft ? savedDraft.kind : focusedNode.kind;
       const nextKindLocked = focusedNode.kind === 'source' || focusedNode.kind === 'ghost_question';
+      const effNextKind = nextKindLocked ? focusedNode.kind : nextKind;
       draftRef.current = {
         nodeId: focusedNode.id,
         stage: nextStage,
         kindLocked: nextKindLocked,
         label: nextLabel,
         note: nextNote,
+        latex: nextLatex,
         kind: nextKind,
         dirty:
           nextLabel.trim() !== focusedNode.label.trim() ||
           nextNote.trim() !== (focusedNode.note ?? '').trim() ||
+          (effNextKind === 'formula' ? normalizeLatexInput(nextLatex) : '') !==
+            (focusedNode.kind === 'formula' ? normalizeLatexInput(focusedNode.latex ?? '') : '') ||
           (!nextKindLocked && nextKind !== focusedNode.kind),
       };
       setEditLabel(nextLabel);
       setEditNote(nextNote);
+      setEditLatex(nextLatex);
       setEditKind(nextKind);
       setNoteOpen(Boolean(nextNote));
+      setKindPickerOpen(false);
+      setMoreMenuOpen(false);
       setSaveFeedback('idle');
       setMode(resolveFocusNodeKindConfig(focusedNode.kind).defaultMode);
       return;
@@ -268,11 +311,13 @@ export function NodeFocusBar({
         kindLocked: focusedNode.kind === 'source' || focusedNode.kind === 'ghost_question',
         label: focusedNode.label,
         note: focusedNode.note ?? '',
+        latex: focusedNode.latex ?? '',
         kind: focusedNode.kind,
         dirty: false,
       };
       setEditLabel(focusedNode.label);
       setEditNote(focusedNode.note ?? '');
+      setEditLatex(focusedNode.latex ?? '');
       setEditKind(focusedNode.kind);
       setNoteOpen(Boolean(focusedNode.note));
       setSaveFeedback('idle');
@@ -283,6 +328,7 @@ export function NodeFocusBar({
     if (!draftRef.current.dirty) {
       setEditLabel(focusedNode.label);
       setEditNote(focusedNode.note ?? '');
+      setEditLatex(focusedNode.latex ?? '');
       setEditKind(focusedNode.kind);
       if (focusedNode.note) setNoteOpen(true);
     }
@@ -291,9 +337,33 @@ export function NodeFocusBar({
     focusedNode.kind,
     focusedNode.label,
     focusedNode.note,
+    focusedNode.latex,
     focusedNode.stage,
     flushDraftOnLeave,
   ]);
+
+  // 点击外部或按 Esc 收起「更多卡片操作」弹层
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && moreMenuRef.current?.contains(target)) return;
+      setMoreMenuOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [moreMenuOpen]);
 
   // 按入口来源精准聚焦：双击/快捷编辑聚焦上方编辑框；轮盘 AI 发散聚焦下方追问框；画布单选/方向键游走保持画布焦点
   useEffect(() => {
@@ -345,6 +415,7 @@ export function NodeFocusBar({
         nodeId: focusedNode.id,
         label: cleanLabel,
         note: editNote,
+        latex: effectiveEditKind === 'formula' ? editLatex : null,
         kind: kindLocked ? undefined : editKind,
         adoptIfCandidate: isCandidate,
       });
@@ -361,17 +432,18 @@ export function NodeFocusBar({
     } finally {
       setSavingCard(false);
     }
-  }, [onUpdateNode, savingCard, editLabel, editNote, editKind, kindLocked, isCandidate, focusedNode.id]);
+  }, [onUpdateNode, savingCard, editLabel, editNote, editLatex, editKind, effectiveEditKind, kindLocked, isCandidate, focusedNode.id]);
 
   const handleRevertCard = useCallback(() => {
     draftsMapRef.current.delete(focusedNode.id);
     draftRef.current.dirty = false;
     setEditLabel(focusedNode.label);
     setEditNote(focusedNode.note ?? '');
+    setEditLatex(focusedNode.latex ?? '');
     setEditKind(focusedNode.kind);
     setNoteOpen(Boolean(focusedNode.note));
     setSaveFeedback('idle');
-  }, [focusedNode.id, focusedNode.label, focusedNode.note, focusedNode.kind]);
+  }, [focusedNode.id, focusedNode.label, focusedNode.note, focusedNode.latex, focusedNode.kind]);
 
   // 计算根 → 当前聚焦节点的祖先路径
   const ancestorPath = useMemo(() => {
@@ -415,6 +487,35 @@ export function NodeFocusBar({
     [graph, focusedNode],
   );
 
+  // 若当前卡片及父节点均为 formula，异步比对两者代数等价性（仅此时按需加载 Compute Engine）
+  const parentFormulaNode = useMemo(() => {
+    if (!focusedNode.parent_id) return null;
+    const parent = graph.nodes.find((n) => n.id === focusedNode.parent_id);
+    if (!parent || parent.kind !== 'formula' || !parent.latex?.trim()) return null;
+    return parent;
+  }, [graph.nodes, focusedNode.parent_id]);
+
+  useEffect(() => {
+    const curKind = kindLocked ? focusedNode.kind : editKind;
+    const curLatex = curKind === 'formula' ? normalizeLatexInput(editLatex) : '';
+    const parentLatex = parentFormulaNode?.latex?.trim() ?? '';
+    if (!curLatex || !parentLatex) {
+      setParentFormulaEquiv(undefined);
+      return;
+    }
+    let cancelled = false;
+    checkFormulaEquivalence(parentLatex, curLatex)
+      .then((status) => {
+        if (!cancelled) setParentFormulaEquiv(status);
+      })
+      .catch(() => {
+        if (!cancelled) setParentFormulaEquiv(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [focusedNode.kind, kindLocked, editKind, editLatex, parentFormulaNode?.latex]);
+
   const handleRunDiverge = async (autoCommit: boolean) => {
     if (diverging) return;
     const clean = prompt.trim();
@@ -438,6 +539,11 @@ export function NodeFocusBar({
   };
 
   const meta = CARD_META[focusedNode.kind];
+  const activeKind: CardKind = kindLocked ? focusedNode.kind : editKind;
+  const activeMeta = CARD_META[activeKind];
+  const activeKindShortLabel =
+    EDITABLE_CARD_KINDS.find((item) => item.kind === activeKind)?.label ?? activeMeta.badge;
+  const parentPath = useMemo(() => ancestorPath.slice(0, -1), [ancestorPath]);
   const primaryDocId =
     (focusedNode.evidence?.source_type === 'inbox_doc' ? focusedNode.evidence.source_id : undefined) ??
     focusedNode.ref_doc_ids?.[0] ??
@@ -456,114 +562,80 @@ export function NodeFocusBar({
       (showSingleOptionPreferBtn && onPreferOption) ||
       (focusedNode.kind === 'source' && primaryDocId),
   );
+  const showSaveActions = Boolean(onUpdateNode && (isDirty || isCandidate));
+  const hasPromptText = prompt.trim().length > 0;
+  const isCloudPrimary =
+    capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false;
+  const deepSwitchTitle = capabilities.deep_api_configured
+    ? useDeepApi
+      ? `当前已开启外部广域大模型 API（${capabilities.deep_model ?? '已配置'}），点击切回默认引擎`
+      : `默认使用${isCloudPrimary ? '云端主模型' : '本地极速引擎'}；点击开启外部广域大模型 API（${capabilities.deep_model ?? '已配置'}）`
+    : isCloudPrimary
+      ? useDeepApi
+        ? '当前已开启云端深度思考档位（high），点击切回常规档位'
+        : '当前默认使用云端主模型；点击开启深度思考档位（high）'
+      : useDeepApi
+        ? '当前已开启本地深度思考档位（high），点击切回极速档位'
+        : '当前默认使用本地极速引擎；点击开启深度思考档位（high）';
+
+  const handleDismissOrExit = useCallback(() => {
+    if (moreMenuOpen) {
+      setMoreMenuOpen(false);
+      return;
+    }
+    if (kindPickerOpen) {
+      setKindPickerOpen(false);
+      return;
+    }
+    handleExit();
+  }, [moreMenuOpen, kindPickerOpen, handleExit]);
 
   return (
     <div className="tg-focus-panel" aria-label="节点局部聚焦发散面板">
+      {/* 第 1 层：精简父路径导航（仅展示祖先链，避免重复当前卡片标题） */}
       <div className="tg-focus-header">
-        <div className="tg-focus-breadcrumb" aria-label="思维路径面包屑">
-          <span
-            className="tg-focus-kind-dot"
-            style={{ background: meta.accentVar }}
-            aria-hidden="true"
-          />
-          {ancestorPath.map((item, idx) => {
-            const isLast = idx === ancestorPath.length - 1;
-            return (
-              <span key={item.id} className="tg-focus-crumb-wrap">
-                {idx > 0 ? <span className="tg-focus-sep" aria-hidden="true">/</span> : null}
-                <button
-                  type="button"
-                  className={`tg-focus-crumb${isLast ? ' is-current' : ''}`}
-                  title={item.label}
-                  onClick={() => handleSelectCrumb(item.id)}
-                >
-                  {isLast ? `${meta.icon} ` : ''}
-                  {item.label.slice(0, isLast ? 20 : 12)}
-                </button>
-              </span>
-            );
-          })}
+        <div className="tg-focus-nav">
+          <button
+            type="button"
+            className={`tg-focus-back-btn${parentPath.length === 0 ? ' is-labeled' : ''}`}
+            aria-label="返回自由写"
+            title="退出节点聚焦，回到自由全局输入（Esc）"
+            onClick={handleExit}
+          >
+            <span className="tg-focus-back-arrow" aria-hidden="true">←</span>
+            {parentPath.length === 0 ? <span>返回自由写</span> : null}
+          </button>
+          {parentPath.length > 0 ? (
+            <div className="tg-focus-breadcrumb" aria-label="思维路径面包屑">
+              {parentPath.map((item, idx) => {
+                const isDirectParent = idx === parentPath.length - 1;
+                return (
+                  <span key={item.id} className="tg-focus-crumb-wrap">
+                    {idx > 0 ? <span className="tg-focus-sep" aria-hidden="true">/</span> : null}
+                    <button
+                      type="button"
+                      className={`tg-focus-crumb${isDirectParent ? ' is-parent' : ''}`}
+                      title={`切换到父卡片：${item.label}`}
+                      onClick={() => handleSelectCrumb(item.id)}
+                    >
+                      {item.label.slice(0, isDirectParent ? 18 : 12)}
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
-        <div className="tg-focus-header-right">
-          {useDeepApi && capabilities.deep_api_configured ? (
+        {useDeepApi && capabilities.deep_api_configured ? (
+          <div className="tg-focus-header-right">
             <span
               className="ps-badge ps-badge--issue"
               title={`已启用广域深推模型：${capabilities.deep_model ?? '外部 API'}`}
             >
               广域深推
             </span>
-          ) : null}
-          <button
-            type="button"
-            className="tg-focus-exit-btn"
-            title="退出节点聚焦，回到自由全局输入（Esc）"
-            onClick={handleExit}
-          >
-            返回自由写
-          </button>
-        </div>
-      </div>
-
-      <div className="tg-focus-ref-row">
-        {inheritedRefs.length > 0 ? (
-          <div className="tg-focus-ref-list">
-            {inheritedRefs.map((ref) => (
-              <button
-                key={ref.doc_id}
-                type="button"
-                className="tg-focus-ref-pill"
-                title={`点击阅读文献《${ref.title}》（共 ${ref.chunk_count} 个检索块）`}
-                onClick={() => onOpenReference(ref.doc_id)}
-              >
-                📚 {ref.title.slice(0, 16)}
-              </button>
-            ))}
           </div>
-        ) : (
-          <span />
-        )}
-        <div className="tg-focus-ref-actions tg-focus-action-group">
-          {showInsertToBodyBtn && onInsertNodeToBody ? (
-            <button
-              type="button"
-              className="tg-focus-utility-btn"
-              title="将该卡片按语义格式写入日记草稿（支持一键撤销）"
-              onClick={() => onInsertNodeToBody(focusedNode)}
-            >
-              📝 插入草稿
-            </button>
-          ) : null}
-          {showSingleOptionPreferBtn && onPreferOption ? (
-            <button
-              type="button"
-              className={`tg-focus-utility-btn${isFocusedOptionPreferred ? ' is-active' : ''}`}
-              title="将该备选方案标记为当前倾向"
-              onClick={() => onPreferOption(focusedNode)}
-            >
-              {isFocusedOptionPreferred ? '★ 已标为倾向' : '★ 设为倾向'}
-            </button>
-          ) : null}
-          {focusedNode.kind === 'source' && primaryDocId ? (
-            <button
-              type="button"
-              className="tg-focus-utility-btn"
-              title="打开侧边阅读器阅读文献原文并支持划词深挖"
-              onClick={() => onOpenReference(primaryDocId)}
-            >
-              📖 阅读原文
-            </button>
-          ) : null}
-          {hasUtilityAction ? (
-            <span className="tg-focus-toolbar-divider" aria-hidden="true" />
-          ) : null}
-          <button
-            type="button"
-            className="tg-focus-attach-btn"
-            onClick={() => onAttachReference(focusedNode)}
-          >
-            + 挂载参考文献
-          </button>
-        </div>
+        ) : null}
       </div>
 
       {weighableContext && onCaptureIbisWeighing ? (
@@ -576,76 +648,191 @@ export function NodeFocusBar({
         />
       ) : null}
 
-      {onUpdateNode ? (
-        <section
-          className={`tg-focus-card-editor${isCandidate ? ' is-candidate' : ''}`}
-          aria-label="编辑当前卡片内容"
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || editComposing) return;
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              handleExit();
-              return;
-            }
-            // 只接管 ⌘S；⌘⇧S 留给全局「打点」（保存检查点）
-            if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
-              e.preventDefault();
-              e.stopPropagation();
-              void handleSaveCard();
-            }
-          }}
-        >
-          <div className="tg-focus-card-editor-head">
-            <div className="tg-focus-card-editor-title">
-              <span>当前卡片</span>
-              {isCandidate ? (
-                <span className="tg-focus-candidate-tag">待确认候选</span>
-              ) : null}
-              {saveFeedback === 'saved' ? (
-                <span className="tg-focus-saved-tag" role="status">已保存</span>
-              ) : saveFeedback === 'empty' ? (
-                <span className="tg-focus-error-tag" role="alert">内容不能为空</span>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              className="tg-focus-note-toggle"
-              aria-expanded={noteOpen}
-              onClick={() => setNoteOpen((prev) => !prev)}
-            >
-              {noteOpen ? '收起备注' : editNote.trim() ? '查看备注' : '+ 备注'}
-            </button>
+      {/* 第 2 层：当前语义卡片轻量直编区（类型徽章点击展开、备注/文献/保存条均按需披露） */}
+      <section
+        className={`tg-focus-card-editor${isCandidate ? ' is-candidate' : ''}`}
+        aria-label="编辑当前卡片内容"
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || editComposing) return;
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            handleDismissOrExit();
+            return;
+          }
+          // 只接管 ⌘S；⌘⇧S 留给全局「打点」（保存检查点）
+          if (onUpdateNode && (e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            e.stopPropagation();
+            void handleSaveCard();
+          }
+        }}
+      >
+        <div className="tg-focus-card-toolbar">
+          <div className="tg-focus-card-toolbar-left">
+            {onUpdateNode && !kindLocked ? (
+              <button
+                type="button"
+                className={`tg-focus-kind-trigger${kindPickerOpen ? ' is-open' : ''}`}
+                aria-label={`切换卡片类型（当前：${activeKindShortLabel}）`}
+                aria-expanded={kindPickerOpen}
+                style={{ '--chip-accent': activeMeta.accentVar } as CSSProperties}
+                title="点击切换卡片语义类型"
+                onClick={() => setKindPickerOpen((prev) => !prev)}
+              >
+                <span className="tg-focus-kind-trigger-icon" aria-hidden="true">
+                  {activeMeta.icon}
+                </span>
+                <span>{activeKindShortLabel}</span>
+                <span className="tg-focus-kind-chevron" aria-hidden="true">
+                  {kindPickerOpen ? '▴' : '▾'}
+                </span>
+              </button>
+            ) : (
+              <span
+                className="tg-focus-kind-locked"
+                style={{ '--chip-accent': meta.accentVar } as CSSProperties}
+                title={kindLocked ? '当前类型已锁定' : undefined}
+              >
+                <span aria-hidden="true">{meta.icon}</span>
+                <span>{kindLocked ? meta.badge : activeKindShortLabel}</span>
+              </span>
+            )}
+            {isCandidate ? (
+              <span className="tg-focus-candidate-tag">待确认候选</span>
+            ) : null}
+            {saveFeedback === 'saved' ? (
+              <span className="tg-focus-saved-tag" role="status">已保存</span>
+            ) : saveFeedback === 'empty' ? (
+              <span className="tg-focus-error-tag" role="alert">内容不能为空</span>
+            ) : null}
           </div>
 
-          {kindLocked ? (
-            <div className="tg-focus-kind-locked">
-              <span>{meta.icon} {meta.badge}（类型已锁定）</span>
-            </div>
-          ) : (
-            <div className="tg-focus-kind-row" role="radiogroup" aria-label="卡片类型">
-              {EDITABLE_CARD_KINDS.map((opt) => {
-                const active = editKind === opt.kind;
-                return (
-                  <button
-                    key={opt.kind}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    className={`tg-focus-kind-chip${active ? ' is-active' : ''}`}
-                    style={active ? ({ '--chip-accent': CARD_META[opt.kind].accentVar } as CSSProperties) : undefined}
-                    onClick={() => {
-                      setEditKind(opt.kind);
-                      setSaveFeedback('idle');
-                    }}
+          <div className="tg-focus-card-toolbar-right">
+            {onUpdateNode ? (
+              <button
+                type="button"
+                className={`tg-focus-ghost-btn${noteOpen || editNote.trim() ? ' is-active' : ''}`}
+                aria-expanded={noteOpen}
+                onClick={() => setNoteOpen((prev) => !prev)}
+              >
+                {noteOpen ? '收起备注' : editNote.trim() ? '备注' : '+ 备注'}
+              </button>
+            ) : null}
+            {onAskNode ? (
+              <button
+                type="button"
+                className="tg-focus-ghost-btn"
+                aria-label="围绕此卡片提问"
+                title="围绕这张卡片结合全文向 AI 提问（纯对话，不修改卡片内容）"
+                onClick={() => onAskNode(focusedNode)}
+              >
+                💬 提问
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="tg-focus-ghost-btn"
+              aria-label="+ 挂载参考文献"
+              title="挂载本地文档、粘贴摘录或收件箱文献"
+              onClick={() => onAttachReference(focusedNode)}
+            >
+              + 文献
+            </button>
+            {hasUtilityAction ? (
+              <div ref={moreMenuRef} className="tg-focus-more-wrap">
+                <button
+                  type="button"
+                  className={`tg-focus-ghost-btn tg-focus-more-trigger${moreMenuOpen || isFocusedOptionPreferred ? ' is-active' : ''}`}
+                  aria-label="更多卡片操作"
+                  aria-haspopup="menu"
+                  aria-expanded={moreMenuOpen}
+                  title="更多卡片操作"
+                  onClick={() => setMoreMenuOpen((prev) => !prev)}
+                >
+                  ⋯
+                </button>
+                {moreMenuOpen ? (
+                  <div
+                    className="tg-focus-more-popover"
+                    role="menu"
+                    aria-label="更多卡片操作菜单"
                   >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+                    {showInsertToBodyBtn && onInsertNodeToBody ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="tg-focus-more-item"
+                        title="将该卡片按语义格式写入日记草稿（支持一键撤销）"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onInsertNodeToBody(focusedNode);
+                        }}
+                      >
+                        📝 插入草稿
+                      </button>
+                    ) : null}
+                    {showSingleOptionPreferBtn && onPreferOption ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={`tg-focus-more-item${isFocusedOptionPreferred ? ' is-active' : ''}`}
+                        title="将该备选方案标记为当前倾向"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onPreferOption(focusedNode);
+                        }}
+                      >
+                        {isFocusedOptionPreferred ? '★ 取消方案倾向' : '★ 设为倾向'}
+                      </button>
+                    ) : null}
+                    {focusedNode.kind === 'source' && primaryDocId ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="tg-focus-more-item"
+                        title="打开侧边阅读器阅读文献原文并支持划词深挖"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onOpenReference(primaryDocId);
+                        }}
+                      >
+                        📖 阅读原文
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
 
+        {onUpdateNode && !kindLocked && kindPickerOpen ? (
+          <div className="tg-focus-kind-row" role="radiogroup" aria-label="卡片类型">
+            {EDITABLE_CARD_KINDS.map((opt) => {
+              const active = editKind === opt.kind;
+              return (
+                <button
+                  key={opt.kind}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`tg-focus-kind-chip${active ? ' is-active' : ''}`}
+                  style={active ? ({ '--chip-accent': CARD_META[opt.kind].accentVar } as CSSProperties) : undefined}
+                  onClick={() => {
+                    setEditKind(opt.kind);
+                    setKindPickerOpen(false);
+                    setSaveFeedback('idle');
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {onUpdateNode ? (
           <textarea
             ref={editLabelRef}
             className="tg-focus-card-textarea"
@@ -653,7 +840,7 @@ export function NodeFocusBar({
             rows={2}
             maxLength={240}
             value={editLabel}
-            placeholder="输入卡片核心内容…"
+            placeholder={activeKind === 'formula' ? '输入公式短标题（如「缩放点积注意力」）…' : '输入卡片核心内容…'}
             onChange={(e) => {
               setEditLabel(e.target.value);
               if (saveFeedback !== 'idle') setSaveFeedback('idle');
@@ -661,59 +848,111 @@ export function NodeFocusBar({
             onCompositionStart={() => setEditComposing(true)}
             onCompositionEnd={() => setEditComposing(false)}
           />
+        ) : (
+          <p className="tg-focus-card-readonly">{focusedNode.label}</p>
+        )}
 
-          {noteOpen ? (
-            <textarea
-              className="tg-focus-card-note-input"
-              aria-label="当前卡片备注"
-              rows={2}
-              maxLength={400}
-              value={editNote}
-              placeholder="补充说明或出处备注（留空保存可清空备注）…"
-              onChange={(e) => {
-                setEditNote(e.target.value);
-                if (saveFeedback === 'saved') setSaveFeedback('idle');
-              }}
-              onCompositionStart={() => setEditComposing(true)}
-              onCompositionEnd={() => setEditComposing(false)}
-            />
-          ) : null}
+        {onUpdateNode && activeKind === 'formula' ? (
+          <FormulaFieldEditor
+            value={editLatex}
+            disabled={savingCard}
+            onChange={(next) => {
+              setEditLatex(next);
+              if (saveFeedback !== 'idle') setSaveFeedback('idle');
+            }}
+            onSaveShortcut={() => void handleSaveCard()}
+            onComposingChange={setEditComposing}
+          />
+        ) : null}
 
-          {focusedNode.ai_review ? (
-            <div className="tg-focus-ai-review" aria-label="AI 评价参考">
-              <div className="tg-focus-ai-review-head">
-                <span className="tg-focus-ai-review-badge">✦ AI 评价</span>
-                <button
-                  type="button"
-                  className="tg-focus-ai-review-btn"
-                  disabled={diverging}
-                  title="顺着 AI 评价指出的盲区继续反向深挖子卡片"
-                  onClick={() => {
-                    void onDiverge({
-                      targetNodeId: focusedNode.id,
-                      mode: 'challenge',
-                      userPrompt: focusedNode.ai_review
-                        ? `请顺着这条审视评价深入拆解潜在风险与边界：${focusedNode.ai_review}`
-                        : '',
-                      engineTier: useDeepApi ? 'deep_api' : 'local',
-                      autoCommit: false,
+        {activeKind === 'formula' && (editLatex.trim() || focusedNode.latex?.trim()) ? (
+          <FormulaComputePanel
+            latex={onUpdateNode ? editLatex : (focusedNode.latex ?? '')}
+            parentEquivalence={parentFormulaEquiv}
+            parentFormulaLabel={parentFormulaNode?.label}
+            onDeriveChildFormula={
+              onDeriveChildFormula
+                ? async (opts) => {
+                    if (!isCandidate && isDirty && editLabel.trim() && onUpdateNode) {
+                      await handleSaveCard();
+                    }
+                    await onDeriveChildFormula({
+                      parentNodeId: focusedNode.id,
+                      ...opts,
                     });
-                  }}
-                >
-                  ⚡ 深挖盲区
-                </button>
-              </div>
-              <p className="tg-focus-ai-review-text">{focusedNode.ai_review}</p>
-            </div>
-          ) : null}
+                  }
+                : undefined
+            }
+          />
+        ) : null}
 
+        {onUpdateNode && noteOpen ? (
+          <textarea
+            className="tg-focus-card-note-input"
+            aria-label="当前卡片备注"
+            rows={2}
+            maxLength={400}
+            value={editNote}
+            placeholder="补充说明或出处备注（留空保存可清空备注）…"
+            onChange={(e) => {
+              setEditNote(e.target.value);
+              if (saveFeedback === 'saved') setSaveFeedback('idle');
+            }}
+            onCompositionStart={() => setEditComposing(true)}
+            onCompositionEnd={() => setEditComposing(false)}
+          />
+        ) : null}
+
+        {inheritedRefs.length > 0 ? (
+          <div className="tg-focus-ref-strip" aria-label="已挂载参考文献">
+            {inheritedRefs.map((ref) => (
+              <button
+                key={ref.doc_id}
+                type="button"
+                className="tg-focus-ref-pill"
+                title={`点击阅读文献《${ref.title}》（共 ${ref.chunk_count} 个检索块）`}
+                onClick={() => onOpenReference(ref.doc_id)}
+              >
+                📚 {ref.title.slice(0, 16)}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {focusedNode.ai_review ? (
+          <div className="tg-focus-ai-review" aria-label="AI 评价参考">
+            <div className="tg-focus-ai-review-head">
+              <span className="tg-focus-ai-review-badge">✦ AI 评价</span>
+              <button
+                type="button"
+                className="tg-focus-ai-review-btn"
+                disabled={diverging}
+                title="顺着 AI 评价指出的盲区继续反向深挖子卡片"
+                onClick={() => {
+                  void onDiverge({
+                    targetNodeId: focusedNode.id,
+                    mode: 'challenge',
+                    userPrompt: focusedNode.ai_review
+                      ? `请顺着这条审视评价深入拆解潜在风险与边界：${focusedNode.ai_review}`
+                      : '',
+                    engineTier: useDeepApi ? 'deep_api' : 'local',
+                    autoCommit: false,
+                  });
+                }}
+              >
+                ⚡ 深挖盲区
+              </button>
+            </div>
+            <p className="tg-focus-ai-review-text">{focusedNode.ai_review}</p>
+          </div>
+        ) : null}
+
+        {showSaveActions ? (
           <div className="tg-focus-card-editor-actions">
             <span className="tg-focus-card-hint">
               {isCandidate
-                ? '改完点采纳转实线'
-                : isDirty
-                  ? '⌘/Ctrl+S 保存 · 切走自动存'
-                  : '切走自动保存改动'}
+                ? '改完采纳转正式卡'
+                : '⌘/Ctrl+S 保存 · 切走自动存'}
             </span>
             <div className="tg-focus-card-btns">
               {isDirty ? (
@@ -739,7 +978,7 @@ export function NodeFocusBar({
                 <button
                   type="button"
                   className="tg-focus-card-save-btn"
-                  disabled={savingCard || !isDirty || !editLabel.trim()}
+                  disabled={savingCard || !editLabel.trim()}
                   onClick={() => void handleSaveCard()}
                 >
                   {savingCard ? '保存中…' : '保存修改'}
@@ -747,114 +986,105 @@ export function NodeFocusBar({
               )}
             </div>
           </div>
-        </section>
-      ) : null}
+        ) : null}
+      </section>
 
-      <div className="tg-focus-diverge-head">
-        <span>继续向外发散</span>
-      </div>
+      {/* 第 3 & 4 层融合：向外发散一体舱（方向胶囊 + 追问框 + 底部动作同框无硬割裂） */}
+      <div className="tg-focus-diverge-box">
+        <div className="tg-focus-mode-row" role="group" aria-label="发散方向">
+          {focusConfig.modeChips.map((chip) => {
+            const active = mode === chip.mode;
+            return (
+              <button
+                key={chip.mode}
+                type="button"
+                className={`tg-focus-mode-chip${active ? ' is-active' : ''}`}
+                aria-pressed={active}
+                title={chip.hint}
+                onClick={() => setMode(chip.mode)}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
 
-      <div className="tg-focus-mode-row" role="group" aria-label="发散方向">
-        {focusConfig.modeChips.map((chip) => {
-          const active = mode === chip.mode;
-          return (
-            <button
-              key={chip.mode}
-              type="button"
-              className={`tg-focus-mode-chip${active ? ' is-active' : ''}`}
-              aria-pressed={active}
-              title={chip.hint}
-              onClick={() => setMode(chip.mode)}
-            >
-              {chip.label}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="tg-focus-input-box">
-        <textarea
-          ref={inputRef}
-          className="tg-focus-textarea"
-          rows={4}
-          value={prompt}
-          placeholder={
-            inheritedRefs.length > 0
-              ? focusConfig.refPlaceholder
-              : focusConfig.placeholder
-          }
-          onChange={(e) => setPrompt(e.target.value)}
-          onCompositionStart={() => setDivergeComposing(true)}
-          onCompositionEnd={() => setDivergeComposing(false)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || divergeComposing) return;
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              handleExit();
-              return;
+        <div className="tg-focus-input-box">
+          <textarea
+            ref={inputRef}
+            className="tg-focus-textarea"
+            rows={4}
+            value={prompt}
+            placeholder={
+              inheritedRefs.length > 0
+                ? focusConfig.refPlaceholder
+                : focusConfig.placeholder
             }
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault();
-              void handleRunDiverge(false);
-            }
-          }}
-        />
-      </div>
-
-      <div className="tg-focus-footer">
-        <label
-          className={`tg-tier-toggle${useDeepApi ? ' is-deep' : ''}`}
-          title={
-            capabilities.deep_api_configured
-              ? `启用外部广域大模型 API（${capabilities.deep_model ?? '已配置'}）`
-              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
-                ? '当前已直连云端主模型 API，开启后将使用深度思考档位（high）'
-                : '尚未配置外部大模型 API，开启后将自动回退本地深度思考档位（high）'
-          }
-        >
-          <input
-            type="checkbox"
-            checked={useDeepApi}
-            onChange={(e) => setUseDeepApi(e.target.checked)}
+            onChange={(e) => setPrompt(e.target.value)}
+            onCompositionStart={() => setDivergeComposing(true)}
+            onCompositionEnd={() => setDivergeComposing(false)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || divergeComposing) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                handleDismissOrExit();
+                return;
+              }
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void handleRunDiverge(false);
+              }
+            }}
           />
-          <span>
-            {useDeepApi
-              ? capabilities.deep_api_configured
-                ? '🌐 广域大模型 API'
-                : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
-                  ? '🌐 深度思考（云端主模型）'
-                  : '🌐 广域深推（离线回退本地）'
-              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
-                ? '☁️ 云端主模型'
-                : '⚡ 本地极速引擎'}
-          </span>
-        </label>
+        </div>
 
-        <div className="tg-focus-actions">
+        <div className="tg-focus-footer">
           <button
             type="button"
-            className="tg-focus-btn-secondary"
-            disabled={diverging || !prompt.trim()}
-            title="把输入内容直接结构化为当前节点下的正式子节点"
-            onClick={() => void handleRunDiverge(true)}
+            role="switch"
+            aria-checked={useDeepApi}
+            className={`tg-tier-switch${useDeepApi ? ' is-deep' : ''}`}
+            title={deepSwitchTitle}
+            onClick={() => setUseDeepApi((prev) => !prev)}
           >
-            ✎ 记为子节点
+            <span className="tg-tier-switch-dot" aria-hidden="true" />
+            <span>
+              {useDeepApi
+                ? capabilities.deep_api_configured
+                  ? '🌐 广域深推'
+                  : '✦ 深度推演中'
+                : '✦ 深度推演'}
+            </span>
           </button>
-          <button
-            type="button"
-            className="tg-focus-btn-primary"
-            disabled={diverging}
-            aria-label={
-              diverging
-                ? '正在发散…'
-                : focusConfig.submitLabel === '✦ 向外发散'
-                  ? '✦ 向外发散'
-                  : `✦ 向外发散（${focusConfig.submitLabel.replace(/^✦\s*/, '')}）`
-            }
-            onClick={() => void handleRunDiverge(false)}
-          >
-            {diverging ? '正在发散…' : focusConfig.submitLabel}
-          </button>
+
+          <div className="tg-focus-actions">
+            {hasPromptText ? (
+              <button
+                type="button"
+                className="tg-focus-btn-secondary"
+                disabled={diverging}
+                title="把输入内容直接结构化为当前节点下的正式子节点"
+                onClick={() => void handleRunDiverge(true)}
+              >
+                ✎ 记为子节点
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="tg-focus-btn-primary"
+              disabled={diverging}
+              aria-label={
+                diverging
+                  ? '正在发散…'
+                  : focusConfig.submitLabel === '✦ 向外发散'
+                    ? '✦ 向外发散'
+                    : `✦ 向外发散（${focusConfig.submitLabel.replace(/^✦\s*/, '')}）`
+              }
+              onClick={() => void handleRunDiverge(false)}
+            >
+              {diverging ? '正在发散…' : focusConfig.submitLabel}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -864,11 +1094,11 @@ export function NodeFocusBar({
             上次发散：
             {lastDivergeMeta.tier_used === 'deep_api'
               ? '🌐 外部大模型'
-              : capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+              : isCloudPrimary
                 ? '☁️ 云端主模型'
                 : '⚡ 本地模型'}
             {lastDivergeMeta.fallback
-              ? capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false
+              ? isCloudPrimary
                 ? '（已自动使用云端主模型）'
                 : '（已自动回退本地）'
               : ''}

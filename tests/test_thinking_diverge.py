@@ -439,6 +439,37 @@ def test_diverge_stream_namespaces_colliding_ids_and_blocks_cross_branch_sequent
     )
     assert [e["from"] for e in rejected["edges"] if e["to"] == "d_1"] == ["n_thu"]
 
+    # 模型将父子边方向写反（子节点 -> 根节点）时，自动翻转为正向父子边并保留 relation，绝不生成指向根节点的回环
+    flipped = apply_graph_op(
+        rejected,
+        {"op": "upsert_edge", "id": "e_rev_root", "from": "n_thu", "to": "n_root", "relation": "串行递推"},
+    )
+    assert [e for e in flipped["edges"] if e["to"] == "n_root" and e.get("edge_kind") != "reference_link"] == []
+    fwd_edges = [e for e in flipped["edges"] if e["from"] == "n_root" and e["to"] == "n_thu"]
+    assert len(fwd_edges) == 1
+    assert fwd_edges[0]["relation"] == "串行递推"
+
+    # 非父子关系的孙节点 -> 根节点实线边直接拒绝；但 reference_link 允许指向根节点
+    no_loop = apply_graph_op(
+        flipped,
+        {"op": "upsert_edge", "id": "e_grand_to_root", "from": "d_1", "to": "n_root", "relation": "跨级回指"},
+    )
+    assert [e for e in no_loop["edges"] if e["to"] == "n_root" and e.get("edge_kind") != "reference_link"] == []
+    ref_to_root = apply_graph_op(
+        no_loop,
+        {
+            "op": "upsert_edge",
+            "id": "e_ref_root",
+            "from": "d_1",
+            "to": "n_root",
+            "relation": "文献引用",
+            "edge_kind": "reference_link",
+        },
+    )
+    assert [e["id"] for e in ref_to_root["edges"] if e["to"] == "n_root" and e.get("edge_kind") == "reference_link"] == [
+        "e_ref_root"
+    ]
+
 
 def test_diverge_normalizes_add_node_alias_enforces_token_budget_and_reports_zero_ops(tmp_path):
     """回归验证：外部模型忽略 oneOf schema 输出 add_node / 围栏 JSON 时可正常出卡，确保 max_tokens>=2048，且 0 卡时推送明确错误。"""

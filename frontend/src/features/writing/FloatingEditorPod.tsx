@@ -286,6 +286,8 @@ export interface FloatingEditorPodProps {
   hasTimeline?: boolean;
   /** 独立思考画板模式：独立记忆专属停靠偏好（默认居底紧凑伴写条），避免打字超字数或切换聚焦时跨屏跳位。 */
   isBoardMode?: boolean;
+  /** 节点局部聚焦态：隐藏自由写草稿字数，并将低频停靠/高度控件收纳进轻量布局菜单。 */
+  isNodeFocused?: boolean;
   onToggleExpanded: () => void;
   onSafeInsetsChange: (insets: ViewportSafeInsets) => void;
   onDockPresetChange?: () => void;
@@ -309,6 +311,7 @@ export function FloatingEditorPod({
   toggleShortcut,
   hasTimeline = false,
   isBoardMode = false,
+  isNodeFocused = false,
   onToggleExpanded,
   onSafeInsetsChange,
   onDockPresetChange,
@@ -358,6 +361,36 @@ export function FloatingEditorPod({
   });
   const [dragDelta, setDragDelta] = useState<{ dx: number; dy: number } | null>(null);
   const [orbDragDelta, setOrbDragDelta] = useState<{ dx: number; dy: number } | null>(null);
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const layoutMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isNodeFocused || !expanded) {
+      setLayoutMenuOpen(false);
+    }
+  }, [isNodeFocused, expanded]);
+
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && layoutMenuRef.current?.contains(target)) return;
+      setLayoutMenuOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setLayoutMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [layoutMenuOpen]);
   const [resizeAxis, setResizeAxis] = useState<'none' | 'x' | 'y' | 'xy'>('none');
   const [collapsePullRatio, setCollapsePullRatio] = useState(0);
   const [collapseArmed, setCollapseArmed] = useState(false);
@@ -905,7 +938,7 @@ export function FloatingEditorPod({
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (isCompact || !expanded || isMorphing) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest('button, a, input, textarea, select')) return;
+      if (target?.closest('button, a, input, textarea, select, [role="menu"]')) return;
       const stageEl = stageRef.current;
       const podEl = podRef.current;
       if (!stageEl || !podEl) return;
@@ -1299,7 +1332,7 @@ export function FloatingEditorPod({
           ) : null}
 
           <div
-            className="floating-pod-header"
+            className={`floating-pod-header${isNodeFocused ? ' floating-pod-header--focused' : ''}`}
             onPointerDown={handleDragStart}
             title={isCompact ? undefined : '拖拽移动悬浮写作舱位置'}
           >
@@ -1332,12 +1365,81 @@ export function FloatingEditorPod({
                   {date}
                 </strong>
               )}
-              <span className="floating-pod-count">{wordCount} 字</span>
+              {!isNodeFocused ? (
+                <span className="floating-pod-count">{wordCount} 字</span>
+              ) : null}
               {headerExtraSlot}
             </div>
 
             <div className="floating-pod-controls">
-              {!isCompact ? (
+              {!isCompact && isNodeFocused ? (
+                <div ref={layoutMenuRef} className="floating-pod-layout-menu">
+                  <button
+                    type="button"
+                    className={`floating-pod-btn floating-pod-layout-trigger${layoutMenuOpen ? ' active' : ''}`}
+                    aria-label="调整输入栏布局"
+                    aria-haspopup="menu"
+                    aria-expanded={layoutMenuOpen}
+                    title="调整停靠位置与高度"
+                    onClick={() => setLayoutMenuOpen((prev) => !prev)}
+                  >
+                    布局 ▾
+                  </button>
+                  {layoutMenuOpen ? (
+                    <div
+                      className="floating-pod-layout-popover"
+                      role="menu"
+                      aria-label="输入栏布局选项"
+                    >
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={effectiveDock === 'left'}
+                        className={`floating-pod-layout-item${effectiveDock === 'left' ? ' is-active' : ''}`}
+                        onClick={() => {
+                          switchDock('left');
+                          setLayoutMenuOpen(false);
+                        }}
+                      >
+                        <span>停靠左侧</span>
+                        {effectiveDock === 'left' ? <span className="floating-pod-layout-check" aria-hidden="true">✓</span> : null}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={effectiveDock === 'bottom'}
+                        className={`floating-pod-layout-item${effectiveDock === 'bottom' ? ' is-active' : ''}`}
+                        onClick={() => {
+                          switchDock('bottom');
+                          setLayoutMenuOpen(false);
+                        }}
+                      >
+                        <span>停靠底部</span>
+                        {effectiveDock === 'bottom' ? <span className="floating-pod-layout-check" aria-hidden="true">✓</span> : null}
+                      </button>
+                      {effectiveDock !== 'bottom' ? (
+                        <>
+                          <div className="floating-pod-layout-sep" role="separator" />
+                          <button
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={tall}
+                            className={`floating-pod-layout-item${tall ? ' is-active' : ''}`}
+                            onClick={() => {
+                              toggleTall();
+                              setLayoutMenuOpen(false);
+                            }}
+                          >
+                            <span>{tall ? '恢复标准高度' : '拉高面板'}</span>
+                            {tall ? <span className="floating-pod-layout-check" aria-hidden="true">✓</span> : null}
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {!isCompact && !isNodeFocused ? (
                 <div className="floating-pod-dock-group" role="group" aria-label="输入框停靠位置">
                   <button
                     type="button"
@@ -1359,7 +1461,7 @@ export function FloatingEditorPod({
                   </button>
                 </div>
               ) : null}
-              {!isCompact && effectiveDock !== 'bottom' ? (
+              {!isCompact && !isNodeFocused && effectiveDock !== 'bottom' ? (
                 <button
                   type="button"
                   className={`floating-pod-btn${tall ? ' active' : ''}`}

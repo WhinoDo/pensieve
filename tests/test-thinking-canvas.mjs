@@ -231,4 +231,27 @@ const {
   assert.equal(mixed.slice(verified.utf16Start, verified.utf16End), '与𠀀推演');
 }
 
+// 4. document_order 同级排序校验（概念拆解/公式推导按 evidence.start 升序，ghost_question 置末）
+{
+  const orderGraph = {
+    nodes: [
+      { id: 'root', kind: 'issue', label: '注意力机制', parent_id: null },
+      { id: 'conc', kind: 'conclusion', label: '结论（来自第 4 段）', parent_id: 'root', evidence: { start: 200, end: 210, quote: '结论' } },
+      { id: 'fact1', kind: 'fact', label: '前置知识（来自第 1 段）', parent_id: 'root', evidence: { start: 10, end: 20, quote: '前置' } },
+      { id: 'ghost', kind: 'ghost_question', label: '待思考盲点', parent_id: 'root' },
+      { id: 'fact2', kind: 'fact', label: '推导步骤（来自第 2 段）', parent_id: 'root', evidence: { start: 80, end: 90, quote: '推导' } },
+    ],
+    edges: [],
+  };
+  const docForest = computeAutoForestLayout(orderGraph, 'horizontal', {}, 'document_order');
+  const docPos = applyPinnedPositions(orderGraph.nodes, docForest, {});
+  assert(docPos.fact1.y < docPos.fact2.y, 'document_order 下前置知识应排在推导步骤之前');
+  assert(docPos.fact2.y < docPos.conc.y, 'document_order 下推导步骤应排在结论之前');
+  assert(docPos.conc.y < docPos.ghost.y, 'document_order 下 ghost_question 应排在最末');
+
+  const semForest = computeAutoForestLayout(orderGraph, 'horizontal', {}, 'semantic_kind');
+  const semPos = applyPinnedPositions(orderGraph.nodes, semForest, {});
+  assert(semPos.conc.y < semPos.fact1.y, 'semantic_kind 下 conclusion 应置顶排在 fact 之前');
+}
+
 console.log('thinking canvas physics, horizontal layout & spatial navigation ok');

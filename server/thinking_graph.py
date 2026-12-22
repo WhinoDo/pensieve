@@ -35,7 +35,16 @@ from .personal import now_iso
 ReasoningEffort = Literal["off", "low", "high", "xhigh"]
 ThinkingMove = Literal["framing", "branching", "weighing", "concluding"]
 EntryMode = Literal["daily_plan", "decision", "reflection"]
-CardKind = Literal["issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
+ThinkingTopology = Literal[
+    "concept_hierarchy",
+    "causal_derivation",
+    "tradeoff_decision",
+    "action_breakdown",
+    "free_reflection",
+]
+SiblingOrderMode = Literal["document_order", "semantic_kind"]
+TopologySource = Literal["manual_override", "sglang_gate", "structural_heuristic", "fallback"]
+CardKind = Literal["issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
 NodeOrigin = Literal["body", "node_input", "reference", "ai_diverged"]
 NodeStage = Literal["committed", "candidate"]
 DivergeMode = Literal["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"]
@@ -49,7 +58,15 @@ GateMode = Literal["sglang_decisions", "heuristic_only", "mock"]
 VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "low", "high", "xhigh"})
 VALID_THINKING_MOVES: frozenset[str] = frozenset({"framing", "branching", "weighing", "concluding"})
 VALID_ENTRY_MODES: frozenset[str] = frozenset({"daily_plan", "decision", "reflection"})
-VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "conclusion", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
+VALID_THINKING_TOPOLOGIES: frozenset[str] = frozenset({
+    "concept_hierarchy",
+    "causal_derivation",
+    "tradeoff_decision",
+    "action_breakdown",
+    "free_reflection",
+})
+VALID_SIBLING_ORDERS: frozenset[str] = frozenset({"document_order", "semantic_kind"})
+VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
 VALID_NODE_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
 VALID_NODE_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
 VALID_DIVERGE_MODES: frozenset[str] = frozenset({"free_prompt", "drill_down", "challenge", "actionize", "broad_explore"})
@@ -60,6 +77,21 @@ VALID_CHECKPOINT_TRIGGERS: frozenset[str] = frozenset({"text_milestone", "node_d
 MAX_GHOST_QUESTIONS = 2
 MAX_DIVERGE_CARDS = 4
 MAX_DIVERGE_CONTEXT_CHARS = 10_000
+MAX_LATEX_CHARS = 600
+FANOUT_GUARD_THRESHOLD = 5
+
+TOPOLOGY_TO_ENTRY_MODE: dict[ThinkingTopology, EntryMode] = {
+    "concept_hierarchy": "reflection",
+    "causal_derivation": "reflection",
+    "tradeoff_decision": "decision",
+    "action_breakdown": "daily_plan",
+    "free_reflection": "reflection",
+}
+ENTRY_MODE_TO_TOPOLOGY: dict[EntryMode, ThinkingTopology] = {
+    "daily_plan": "action_breakdown",
+    "decision": "tradeoff_decision",
+    "reflection": "free_reflection",
+}
 
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:30000/v1"
 DEFAULT_LLM_MODEL = "Qwen4-35B-A3B"
@@ -80,17 +112,23 @@ _EXTENDED_REQUEST_FIELDS: tuple[str, ...] = (
 )
 
 THINKING_SYSTEM_PROMPT = (
-    "你是 Pensieve 的实时语义推演助手。根据用户自由写作的思考内容，先判断本轮聚焦意图 intent、当前聚焦主题 active_topic 以及是否开启了独立新主题 is_new_topic，"
-    "再按结构化 JSON Schema 输出增量图谱操作 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
+    "你是 Pensieve 的实时语义推演助手。根据用户自由写作的思考内容，先判断本轮思维拓扑 topology、最贴切的父挂载锚点 anchor_parent_id、"
+    "当前聚焦主题 active_topic 以及是否开启了独立新主题 is_new_topic，"
+    "再按结构化 JSON Schema 输出增量图谱操作 {\"topology\":\"...\",\"anchor_parent_id\":null,\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
     "核心规则：\n"
     "1. 卡片 kind 与多主题森林规则：\n"
     "   - issue：某条独立思考主线的核心主题/目标/待解议题（根节点优先选真正的工作或思考主线，绝不把「今天还蛮不错的」这类心情评价或日期当根节点）。\n"
     "   - 允许并列多根节点（多主题森林）：当本轮新段落或新句子与画布已有 issue 根节点属于完全无关的新话题（通常空行分段或主体彻底切换，无直接从属关系）时，"
     "必须设 is_new_topic=true，并用全新未占用 id 新建一张 parent_id=null 的并列 issue 根节点，严禁把无关新话题硬挂到旧树下，也不必捏造「今日汇总」虚拟总根，更不可复用旧根 id 覆盖原树。\n"
     "   - 克制建根防碎片化：同一主题下的多项并行待办、同议题的多个方案/论据，仍须挂在同一个 issue 根节点下（常规随笔一般 1-3 个根）。\n"
+    "   - 多级父子归属原则（严禁无故扁平平铺）：同一主题内出现「总括句 + 分项细节」「模块/子主题 + 机制性质」「上游定义/公式 + 推导步/算例」或「方案 + 优缺点」时，"
+    "必须把下位节点挂载到对应的中间父节点（子 issue / 上位 fact / option）下形成 2-3 层树结构；严禁把所有下位细节越级平铺直挂在总根节点下。\n"
     "   - conclusion：用户的个人判断、观点主张、对议题/盲点的回答结论或决策建议（如「我的判断是…」「我认为…」「结论是…」「我建议…」）；"
     "每张 conclusion 卡片必须同时输出 ai_review 字段（25-80 字客观犀利评价：先用半句点出该判断的合理内核，再一针见血指出潜在漏洞、隐含前提假设、边界失效风险或反例盲区，严禁空泛夸奖）；"
     "若当前画布已有 conclusion 卡片尚缺 ai_review，请复用该卡片原 id 输出 upsert_node 补齐 ai_review。\n"
+    "   - formula：正文出现核心数学公式、方程、定义式、损失函数、概率表达式或推导步骤时使用；"
+    "label 仍提炼为 6-18 字短标题（如「缩放点积注意力公式」），必填纯 LaTeX 字段 latex（不含外层 $/$$/\\[ \\] 定界符，如 \\operatorname{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V），"
+    "quote 仍必须逐字取自正文原文（严禁把转写后的 LaTeX 塞进 quote）。\n"
     "   - action：明确要做的具体计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
     "   - fact：纯客观背景、既有事实、状态感受或外部硬性约束（如当日状态、显存上限、客观现状；勿把用户的主观判断或建议标为 fact）。\n"
     "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B）。\n"
@@ -102,18 +140,18 @@ THINKING_SYSTEM_PROMPT = (
     "必须复用原卡片 id 输出 upsert_node 更新 label 与完整 quote，禁止把同一分句拆成两张平行卡。\n"
     "4. 删减对账：仅当本轮附带「本轮删减内容」时，对不再被正文支撑的卡片输出 remove_node。\n"
     "\n"
-    "【对照范例 1 · 日常进展与计划（daily_plan）：心情不作根，并行打算拆成同级 action】\n"
+    "【对照范例 1 · 行动拆解（action_breakdown）：心情不作根，并行打算拆成同级 action】\n"
     "正文：今天状态挺好。开始做 Pensieve Demo 第一天，打算先把输入输出跑通，晚上再学习 SGLang 具体用法。\n"
-    '输出：{"intent":"daily_plan","active_topic":"开发 Pensieve Demo（第 1 天）","is_new_topic":true,"ops":['
+    '输出：{"topology":"action_breakdown","anchor_parent_id":null,"active_topic":"开发 Pensieve Demo（第 1 天）","is_new_topic":true,"ops":['
     '{"op":"upsert_node","id":"n1","kind":"issue","label":"开发 Pensieve Demo（第 1 天）","parent_id":null,"quote":"开始做 Pensieve Demo 第一天"},'
     '{"op":"upsert_node","id":"n2","kind":"action","label":"跑通输入输出链路","parent_id":"n1","quote":"打算先把输入输出跑通"},'
     '{"op":"upsert_node","id":"n3","kind":"action","label":"晚上学习 SGLang 用法","parent_id":"n1","quote":"晚上再学习 SGLang 具体用法"},'
     '{"op":"upsert_node","id":"n4","kind":"fact","label":"当日状态不错","parent_id":"n1","quote":"今天状态挺好"}'
     "]}\n"
     "\n"
-    "【对照范例 2 · 方案对比权衡（decision）：仅真实二选一用 option，明确利弊用 pro/con】\n"
+    "【对照范例 2 · 方案对比权衡（tradeoff_decision）：仅真实二选一用 option，明确利弊用 pro/con】\n"
     "正文：本地推理选方案 A（4B 直出）还是方案 B（35B 思考），A 延迟低但容易漏细节。\n"
-    '输出：{"intent":"decision","active_topic":"本地推理模型选型","is_new_topic":true,"ops":['
+    '输出：{"topology":"tradeoff_decision","anchor_parent_id":null,"active_topic":"本地推理模型选型","is_new_topic":true,"ops":['
     '{"op":"upsert_node","id":"n1","kind":"issue","label":"本地推理模型选型","parent_id":null,"quote":"本地推理选方案 A（4B 直出）还是方案 B（35B 思考）"},'
     '{"op":"upsert_node","id":"n2","kind":"option","label":"方案 A：4B 直出","parent_id":"n1","quote":"方案 A（4B 直出）"},'
     '{"op":"upsert_node","id":"n3","kind":"option","label":"方案 B：35B 思考","parent_id":"n1","quote":"方案 B（35B 思考）"},'
@@ -124,7 +162,7 @@ THINKING_SYSTEM_PROMPT = (
     "【对照范例 3 · 多主题并行（已有画布含 n1「开发 Pensieve Demo」，空行新增无关话题 → 新建并列根）】\n"
     "已有画布含根：n1(issue, 开发 Pensieve Demo（第 1 天）)\n"
     "本轮新增段落：Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚，各自擅长场景不一样。\n"
-    '输出：{"intent":"reflection","active_topic":"对比 Antigravity 与 Codex/Claude","is_new_topic":true,"ops":['
+    '输出：{"topology":"free_reflection","anchor_parent_id":null,"active_topic":"对比 Antigravity 与 Codex/Claude","is_new_topic":true,"ops":['
     '{"op":"upsert_node","id":"n5","kind":"issue","label":"对比 Antigravity 与 Codex/Claude","parent_id":null,"quote":"Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚"},'
     '{"op":"upsert_node","id":"n6","kind":"fact","label":"各工具擅长场景不同","parent_id":"n5","quote":"各自擅长场景不一样"}'
     "]}\n"
@@ -132,8 +170,16 @@ THINKING_SYSTEM_PROMPT = (
     "【对照范例 4 · 个人判断建议与 AI 客观评价（conclusion 必带直指盲区与前提假设的 ai_review）】\n"
     "已有画布含子议题：n4(issue, FDE 与产品团队的边界划分, parent_id=n1)\n"
     "正文：关于「FDE 与产品团队的边界划分」，我的判断是：FDE 应该能够促进产品团队的产品数据回流和迭代优化。\n"
-    '输出：{"intent":"reflection","active_topic":"FDE 与产品团队边界","is_new_topic":false,"ops":['
+    '输出：{"topology":"free_reflection","anchor_parent_id":"n4","active_topic":"FDE 与产品团队边界","is_new_topic":false,"ops":['
     '{"op":"upsert_node","id":"n2","kind":"conclusion","label":"FDE 促进产品数据回流与迭代","parent_id":"n4","quote":"FDE 应该能够促进产品团队的产品数据回流和迭代优化。","ai_review":"抓住了前线反哺标准产品的正向飞轮，但尚未界定驻场定制代码与通用产品特性的拆分准入标准，交付高压下易退化为单向项目外包。"}'
+    "]}\n"
+    "\n"
+    "【对照范例 5 · 数学公式与推导（formula 必填纯 latex 且不含 $/$$，quote 逐字取自原文）】\n"
+    "正文：缩放点积注意力要除以根号 d_k，否则点积方差等于 d_k 会导致 softmax 饱和。\n"
+    '输出：{"topology":"causal_derivation","anchor_parent_id":null,"active_topic":"缩放点积注意力公式","is_new_topic":true,"ops":['
+    '{"op":"upsert_node","id":"n1","kind":"issue","label":"缩放点积注意力推导","parent_id":null,"quote":"缩放点积注意力要除以根号 d_k"},'
+    '{"op":"upsert_node","id":"n2","kind":"formula","label":"缩放点积注意力公式","parent_id":"n1","quote":"缩放点积注意力要除以根号 d_k","latex":"\\\\operatorname{Attention}(Q,K,V)=\\\\operatorname{softmax}\\\\left(\\\\frac{QK^T}{\\\\sqrt{d_k}}\\\\right)V"},'
+    '{"op":"upsert_node","id":"n3","kind":"fact","label":"点积方差随 d_k 线性增长","parent_id":"n2","quote":"点积方差等于 d_k 会导致 softmax 饱和"}'
     "]}"
 )
 
@@ -166,6 +212,20 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "ai_review": {"type": "string", "minLength": 1, "maxLength": 280},
             },
             "required": ["op", "id", "kind", "label", "parent_id", "quote", "ai_review"],
+            "additionalProperties": False,
+        },
+        {
+            "type": "object",
+            "properties": {
+                "op": {"const": "upsert_node"},
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "kind": {"const": "formula"},
+                "label": {"type": "string", "minLength": 1, "maxLength": 240},
+                "parent_id": {"type": ["string", "null"]},
+                "quote": {"type": ["string", "null"]},
+                "latex": {"type": "string", "minLength": 1, "maxLength": MAX_LATEX_CHARS},
+            },
+            "required": ["op", "id", "kind", "label", "parent_id", "quote", "latex"],
             "additionalProperties": False,
         },
         {
@@ -209,7 +269,16 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
     return {
         "type": "object",
         "properties": {
-            "intent": {"enum": ["daily_plan", "decision", "reflection"]},
+            "topology": {
+                "enum": [
+                    "concept_hierarchy",
+                    "causal_derivation",
+                    "tradeoff_decision",
+                    "action_breakdown",
+                    "free_reflection",
+                ]
+            },
+            "anchor_parent_id": {"type": ["string", "null"]},
             "active_topic": {"type": "string", "maxLength": 48},
             "is_new_topic": {"type": "boolean"},
             "ops": {
@@ -218,7 +287,7 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "items": {"oneOf": op_variants},
             },
         },
-        "required": ["intent", "active_topic", "is_new_topic", "ops"],
+        "required": ["topology", "anchor_parent_id", "active_topic", "is_new_topic", "ops"],
         "additionalProperties": False,
     }
 
@@ -299,6 +368,129 @@ def select_reasoning_profile(
 
 
 @dataclass(frozen=True)
+class TopologyPolicy:
+    """思维拓扑声明式策略对象（仅注入末尾 LIVE_TURN 与排版/排序元数据，严禁改写固化前缀）。"""
+
+    topology: ThinkingTopology
+    label: str
+    entry_mode: EntryMode
+    sibling_order: SiblingOrderMode
+    guidance: str
+    micro_example: str
+    encourage_relation_label: bool = False
+
+
+TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
+    "concept_hierarchy": TopologyPolicy(
+        topology="concept_hierarchy",
+        label="概念拆解",
+        entry_mode="reflection",
+        sibling_order="document_order",
+        guidance=(
+            "当前思维拓扑为【概念总分拆解（concept_hierarchy）】：按「总议题 issue → 模块/子概念 issue → 具体机制/性质 fact」建立 2-3 层树结构。"
+            "遇到“总括句 + 多条分项”（如“三大结构性瓶颈”“7 个数学积木”“核心组件”）时，总括句必须建为中间子 issue（或父 fact），"
+            "各分项 parent_id 必须指向该中间节点，严禁越级全部平铺挂在总根节点下；涉及多个编号子点时尽量展开成子节点而非压成单张总括卡。"
+        ),
+        micro_example=(
+            "【本轮 3 层拓扑微范例 · concept_hierarchy】"
+            "总根 n1(issue, 理解注意力机制, parent_id=null) → "
+            "中间子根 n2(issue, 前代模型三大瓶颈, parent_id=n1) → "
+            "分项 n3(fact, RNN 串行难并行, parent_id=n2)、n4(fact, LSTM 仍有容量瓶颈, parent_id=n2)、n5(fact, CNN 感受野受限, parent_id=n2)；"
+            "连线 relation 可填简短结构词如“组成部分”“前置概念”。"
+        ),
+        encourage_relation_label=False,
+    ),
+    "causal_derivation": TopologyPolicy(
+        topology="causal_derivation",
+        label="公式推导",
+        entry_mode="reflection",
+        sibling_order="document_order",
+        guidance=(
+            "当前思维拓扑为【公理/公式推导链（causal_derivation）】：按「前提/定义 formula或fact → 中间推导步 formula → 核心推论 conclusion」建立纵深链。"
+            "凡出现明确数学表达式、方程、定义式或推导结果，优先产出 kind=formula 卡片并在 latex 字段填写纯 LaTeX（不含 $/$$）；"
+            "后一步骤、因果后果或具体手算/对比算例必须挂在它所推导或验证的上游节点 parent_id 下（形成 2-3 层），禁止全挂总根；"
+            "请尽量在 upsert_edge 中填写 ≤12 字的简短推导关系 relation（如“方差齐次推出”“导致梯度饱和”“特例验证”）。"
+        ),
+        micro_example=(
+            "【本轮 3 层拓扑微范例 · causal_derivation】"
+            "总根 n1(issue, 缩放因子推导, parent_id=null) → "
+            "前提 n2(formula, 点积方差等于 d_k, parent_id=n1, latex=\"\\\\operatorname{Var}(q\\\\cdot k)=d_k\") → "
+            "推论 n3(conclusion, 除以√d_k稳定梯度, parent_id=n2, ai_review=...) → "
+            "算例 n4(fact, d_k=64未缩放梯度归零, parent_id=n3)；"
+            "对应边 relation 填“方差齐次推出”“特例验证”。"
+        ),
+        encourage_relation_label=True,
+    ),
+    "tradeoff_decision": TopologyPolicy(
+        topology="tradeoff_decision",
+        label="方案权衡",
+        entry_mode="decision",
+        sibling_order="semantic_kind",
+        guidance=(
+            "当前思维拓扑为【多方案权衡（tradeoff_decision）】：围绕对应议题 issue 拆出各竞争备选 option 分支，"
+            "仅对正文明确写出的优势或风险挂 pro/con 到对应 option 下，有拍板结论时标为 conclusion（必附客观犀利 ai_review），严禁脑补未提及的优缺点；"
+            "若本轮是与画布已有根无关的新选型议题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+        ),
+        micro_example=(
+            "【本轮 3 层拓扑微范例 · tradeoff_decision】"
+            "总根 n1(issue, 注意力头数路线, parent_id=null) → "
+            "方案 n2(option, 单头注意力, parent_id=n1)、n3(option, 多头注意力, parent_id=n1) → "
+            "利弊 n4(con, 易信息稀释, parent_id=n2)、n5(pro, 多子空间并行, parent_id=n3)。"
+        ),
+        encourage_relation_label=False,
+    ),
+    "action_breakdown": TopologyPolicy(
+        topology="action_breakdown",
+        label="行动拆解",
+        entry_mode="daily_plan",
+        sibling_order="semantic_kind",
+        guidance=(
+            "当前思维拓扑为【目标行动拆解（action_breakdown）】：围绕本轮核心工作/学习主线建或续接 issue 节点，"
+            "必须逐条把“上午/下午/晚上/明天/打算/计划/安排”等多项并行任务拆成多张独立 action（行动计划）卡片"
+            "（跨天或跨阶段时建议先建阶段子 issue，再挂对应 action），状态/心情仅作旁侧 fact；"
+            "严禁只输出 1 张总根 issue 就提前结束；不要把并行计划错标成 option（备选方案），不要编造未提及的优缺点；"
+            "若本轮开启了与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+        ),
+        micro_example=(
+            "【本轮 3 层拓扑微范例 · action_breakdown】"
+            "总根 n1(issue, 推进新模块重构, parent_id=null) → "
+            "状态 n2(fact, 今日状态不错, parent_id=n1)、"
+            "阶段 n3(issue, 今日任务, parent_id=n1) → "
+            "n4(action, 上午跑通加载与缓存, parent_id=n3)、n5(action, 下午补齐超时重试, parent_id=n3)、n6(action, 晚上整理基准表评审, parent_id=n3)、"
+            "阶段 n7(issue, 明日任务, parent_id=n1) → n8(action, 新指标接入 CI 回归, parent_id=n7)。"
+        ),
+        encourage_relation_label=False,
+    ),
+    "free_reflection": TopologyPolicy(
+        topology="free_reflection",
+        label="复盘梳理",
+        entry_mode="reflection",
+        sibling_order="semantic_kind",
+        guidance=(
+            "当前思维拓扑为【复盘与梳理（free_reflection）】：提炼本轮核心主题建或续接 issue 节点，将用户的个人判断/观点/回答建议归为 conclusion（必附客观犀利的 ai_review），"
+            "纯客观背景归为 fact、具体行动归为 action、竞争备选路径归为 option，下位细节尽量挂在对应的上位子议题或机制节点下，未提及的延伸问题仅放虚线 ghost_question；"
+            "若本轮切入与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
+        ),
+        micro_example="",
+        encourage_relation_label=False,
+    ),
+}
+
+
+def resolve_topology_policy(topology: ThinkingTopology | str | None, entry_mode: EntryMode = "reflection") -> TopologyPolicy:
+    if isinstance(topology, str) and topology in TOPOLOGY_POLICIES:
+        return TOPOLOGY_POLICIES[topology]  # type: ignore[index]
+    mapped = ENTRY_MODE_TO_TOPOLOGY.get(entry_mode, "free_reflection")
+    return TOPOLOGY_POLICIES[mapped]
+
+
+def topology_to_entry_mode(topology: ThinkingTopology | str | None) -> EntryMode:
+    if isinstance(topology, str) and topology in TOPOLOGY_TO_ENTRY_MODE:
+        return TOPOLOGY_TO_ENTRY_MODE[topology]  # type: ignore[index]
+    return "reflection"
+
+
+@dataclass(frozen=True)
 class GateDecision:
     should_update: bool
     thinking_move: ThinkingMove
@@ -309,13 +501,29 @@ class GateDecision:
     gate_ms: float
     fallback: bool = False
     entry_mode: EntryMode = "reflection"
+    topology: ThinkingTopology | None = None
+    topology_source: TopologySource = "structural_heuristic"
+
+    @property
+    def resolved_topology(self) -> ThinkingTopology:
+        if self.topology in VALID_THINKING_TOPOLOGIES:
+            return self.topology  # type: ignore[return-value]
+        return ENTRY_MODE_TO_TOPOLOGY.get(self.entry_mode, "free_reflection")
+
+    @property
+    def sibling_order(self) -> SiblingOrderMode:
+        return TOPOLOGY_POLICIES[self.resolved_topology].sibling_order
 
     def to_event_dict(self, *, seq: int) -> dict[str, Any]:
+        resolved = self.resolved_topology
         return {
             "seq": seq,
             "should_update": self.should_update,
             "thinking_move": self.thinking_move,
             "entry_mode": self.entry_mode,
+            "topology": resolved,
+            "topology_source": self.topology_source,
+            "sibling_order": TOPOLOGY_POLICIES[resolved].sibling_order,
             "complexity": self.complexity,
             "label_mass": round(self.label_mass, 4),
             "need_rag": self.need_rag,
@@ -484,6 +692,40 @@ def validate_evidence(
     return None
 
 
+def clean_latex_expression(raw: Any, *, max_len: int = MAX_LATEX_CHARS) -> str:
+    """清洗模型或用户输入生成的 LaTeX 表达式：剥离外层定界符并安全截断（保留环境换行）。"""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    for _ in range(2):
+        if len(text) >= 4 and text.startswith("$$") and text.endswith("$$"):
+            text = text[2:-2].strip()
+        elif len(text) >= 4 and text.startswith("\\[") and text.endswith("\\]"):
+            text = text[2:-2].strip()
+        elif len(text) >= 4 and text.startswith("\\(") and text.endswith("\\)"):
+            text = text[2:-2].strip()
+        elif (
+            len(text) >= 2
+            and text.startswith("$")
+            and text.endswith("$")
+            and "\n" not in text
+            and text[1:-1].count("$") == 0
+        ):
+            text = text[1:-1].strip()
+        else:
+            break
+    if not text:
+        return ""
+    if "\\begin{" in text:
+        lines = [line.rstrip() for line in text.split("\n")]
+        text = "\n".join(lines).strip()
+    else:
+        text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len]
+
+
 def _clean_text(value: Any, *, max_len: int = 240) -> str:
     if not isinstance(value, str):
         return ""
@@ -562,6 +804,7 @@ def parse_and_validate_graph_op(
         )  # type: ignore[assignment]
         raw_note = _clean_text(payload.get("note"), max_len=360)
         raw_ai_review = _clean_text(payload.get("ai_review"), max_len=280)
+        raw_latex = clean_latex_expression(payload.get("latex")) if kind == "formula" else ""
         raw_ref_ids = payload.get("ref_doc_ids")
         ref_doc_ids = (
             [str(x).strip() for x in raw_ref_ids if isinstance(x, str) and x.strip()][:8]
@@ -627,6 +870,8 @@ def parse_and_validate_graph_op(
             result["note"] = raw_note
         if raw_ai_review:
             result["ai_review"] = raw_ai_review
+        if raw_latex:
+            result["latex"] = raw_latex
         if ref_doc_ids:
             result["ref_doc_ids"] = ref_doc_ids
         return result
@@ -735,6 +980,33 @@ def _find_top_level_ops_array_start(buf: str) -> int:
     return -3
 
 
+def _extract_header_active_topic(prefix_text: str) -> str | None:
+    """从 XGrammar 结构化输出 ``"ops":[`` 之前的头部文本中安全提取 ``active_topic`` 字符串。"""
+    if not prefix_text:
+        return None
+    brace_idx = prefix_text.find("{")
+    if brace_idx < 0:
+        return None
+    body = prefix_text[brace_idx:]
+    try:
+        parsed = json.loads(f"{body}]}}")
+        if isinstance(parsed, dict):
+            raw = parsed.get("active_topic")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r'"active_topic"\s*:\s*("(?:\\.|[^"\\])*")', body)
+    if m:
+        try:
+            decoded = json.loads(m.group(1))
+            if isinstance(decoded, str) and decoded.strip():
+                return decoded.strip()
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 class NdjsonGraphOpParser:
     """双模增量流式图谱操作解析器：
     1. SGLang XGrammar 结构化输出 ``{"intent":...,"active_topic":...,"is_new_topic":...,"ops":[{...}]}`` 或 ``{"ops":[...]}``：
@@ -761,6 +1033,7 @@ class NdjsonGraphOpParser:
         self._tag_carry = ""
         self._ghost_ids: set[str] = set(initial_ghost_ids or set())
         self._mode: Literal["auto", "ops_array", "ndjson"] = "auto"
+        self.active_topic: str | None = None
         # ops_array 模式下的增量对象扫描状态
         self._array_done = False
         self._obj_depth = 0
@@ -873,6 +1146,9 @@ class NdjsonGraphOpParser:
         """识别流格式是 XGrammar ``{...,"ops":[...]}`` 还是逐行 NDJSON。"""
         probe = _find_top_level_ops_array_start(self._buffer)
         if probe >= 0:
+            header_topic = _extract_header_active_topic(self._buffer[:probe])
+            if header_topic:
+                self.active_topic = header_topic
             self._mode = "ops_array"
             rest = self._buffer[probe:]
             self._buffer = ""
@@ -928,6 +1204,9 @@ class NdjsonGraphOpParser:
             try:
                 parsed = json.loads(tail.strip())
                 if isinstance(parsed, dict) and isinstance(parsed.get("ops"), list):
+                    raw_topic = parsed.get("active_topic")
+                    if isinstance(raw_topic, str) and raw_topic.strip():
+                        self.active_topic = raw_topic.strip()
                     collected: list[dict[str, Any]] = list(ops_from_carry)
                     for item in parsed["ops"]:
                         if isinstance(item, dict):
@@ -982,7 +1261,7 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
             next_node["evidence"] = op["evidence"]
         if "insert_skeleton" in op and op["insert_skeleton"]:
             next_node["insert_skeleton"] = op["insert_skeleton"]
-        for opt_key in ("origin", "stage", "note", "ai_review", "ref_doc_ids", "collapsed"):
+        for opt_key in ("origin", "stage", "note", "ai_review", "latex", "ref_doc_ids", "collapsed"):
             if opt_key in op and op[opt_key] is not None:
                 next_node[opt_key] = op[opt_key]
         if idx >= 0:
@@ -997,6 +1276,12 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
                 and "ai_review" not in next_node
             ):
                 next_node["ai_review"] = prev["ai_review"]
+            if (
+                next_node.get("kind") == "formula"
+                and "latex" in prev
+                and "latex" not in next_node
+            ):
+                next_node["latex"] = prev["latex"]
             nodes[idx] = next_node
         else:
             nodes.append(next_node)
@@ -1019,17 +1304,30 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
     elif kind == "upsert_edge":
         edge_id = op["id"]
         src, dst = op["from"], op["to"]
+        if not src or not dst or src == dst:
+            return {"nodes": nodes, "edges": edges}
         is_ref_link = op.get("edge_kind") == "reference_link"
+        flipped_from_reverse = False
         if not is_ref_link:
             dst_node = next((n for n in nodes if n.get("id") == dst), None)
-            if dst_node is not None and dst_node.get("parent_id") and dst_node.get("parent_id") != src:
-                # 拒绝与节点明确 parent_id 冲突的跨分支或同级实线顺序边，维持单父树结构
-                return {"nodes": nodes, "edges": edges}
+            if dst_node is not None and dst_node.get("parent_id") != src:
+                src_node = next((n for n in nodes if n.get("id") == src), None)
+                if src_node is not None and src_node.get("parent_id") == dst:
+                    # 模型将父子边方向写反（如子节点 -> 根节点）：自动翻转为正向父子边并保留 relation
+                    src, dst = dst, src
+                    edge_id = f"e_{src}_{dst}"
+                    flipped_from_reverse = True
+                else:
+                    # 拒绝指向根节点（parent_id=None）或与 parent_id 冲突的跨分支/同级实线边，维持单父树结构
+                    return {"nodes": nodes, "edges": edges}
         idx = next(
             (i for i, e in enumerate(edges) if e.get("id") == edge_id or (e.get("from") == src and e.get("to") == dst)),
             -1,
         )
-        next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": op.get("relation", "")}
+        relation = op.get("relation", "")
+        if flipped_from_reverse and not relation and idx >= 0 and edges[idx].get("relation"):
+            relation = edges[idx]["relation"]
+        next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": relation}
         if op.get("edge_kind") in VALID_EDGE_KINDS:
             next_edge["edge_kind"] = op["edge_kind"]
         if idx >= 0:
@@ -2378,26 +2676,122 @@ def sanitize_thinking_input(body: str) -> tuple[str, dict[str, str]]:
     return clean_body, meta
 
 
-def _infer_entry_mode_heuristic(text: str) -> EntryMode:
-    """启发式识别写作场景：方案权衡（decision）/ 日常进展与计划（daily_plan）/ 复盘梳理（reflection）。"""
+_OUTLINE_HEADING_RE = re.compile(r"(?:^|\n)[ \t]*(?:#{1,4}\s+|【[^】]{2,36}】)")
+_NUMBERED_ITEM_RE = re.compile(r"(?:^|\n)[ \t]*(?:\d+[\.、）)]|[-*•]\s+)")
+_DIVIDED_STEPS_RE = re.compile(r"(?:分为|分成|包括)\s*[一二三四五六七八九十\d]+\s*(?:步|个|类|块|层|点)")
+_MATH_SYMBOL_RE = re.compile(r"(?:[=≈∑∏∈√∂→⊙ℝ≤≥≠±]|O\([^)]{1,18}\)|\^T|\[\[|∂L/|softmax\(|exp\(|Var\(|E\[)")
+
+
+def _score_topology_structural(text: str) -> dict[ThinkingTopology, float]:
+    """基于结构特征（而非易误判的泛化动词词频）计算 5 类思维拓扑得分。"""
     clean = (text or "").strip()
+    scores: dict[ThinkingTopology, float] = {
+        "concept_hierarchy": 0.0,
+        "causal_derivation": 0.0,
+        "tradeoff_decision": 0.0,
+        "action_breakdown": 0.0,
+        "free_reflection": 0.5,
+    }
     if not clean:
-        return "reflection"
+        return scores
+
+    # 1. 公理/公式推导链（causal_derivation）
+    math_hits = len(_MATH_SYMBOL_RE.findall(clean))
+    if math_hits >= 2:
+        scores["causal_derivation"] += min(6.0, 1.5 + math_hits * 0.6)
+    elif math_hits == 1:
+        scores["causal_derivation"] += 1.0
+    derivation_kw_hits = sum(
+        1
+        for k in (
+            "推导", "代入", "化简", "求导", "链式法则", "由此推出", "等价于", "手算",
+            "方差", "梯度", "证明", "雅可比", "正交", "旋转矩阵", "递推", "缩放因子",
+            "饱和", "上溢", "凸组合", "等变", "齐次", "定理", "引理", "误差", "复杂度",
+        )
+        if k in clean
+    )
+    scores["causal_derivation"] += min(5.0, derivation_kw_hits * 0.9)
+
+    # 2. 概念总分拆解（concept_hierarchy）
+    if _OUTLINE_HEADING_RE.search(clean):
+        scores["concept_hierarchy"] += 2.2
+    numbered_hits = len(_NUMBERED_ITEM_RE.findall(clean))
+    if numbered_hits >= 2:
+        scores["concept_hierarchy"] += min(3.6, 1.2 + numbered_hits * 0.5)
+    if _DIVIDED_STEPS_RE.search(clean):
+        scores["concept_hierarchy"] += 1.4
+    concept_kw_hits = sum(
+        1
+        for k in (
+            "核心问题是", "前置知识", "必备前置", "定义为", "积木", "组成部分",
+            "三大", "四大", "五大", "架构", "局限", "瓶颈", "总纲", "子空间",
+            "机制", "原理", "概念", "模块", "拼图", "支撑组件", "演进", "本质是",
+        )
+        if k in clean
+    )
+    scores["concept_hierarchy"] += min(5.0, concept_kw_hits * 0.85)
+
+    # 3. 多方案权衡（tradeoff_decision）
     decision_hits = sum(
         1
-        for k in ("方案", "备选", "对比", "权衡", "选型", "二选一", "利弊", "缺点", "代价", "优缺点", "还是", "或者", "vs", "versus")
+        for k in (
+            "方案", "备选", "对比", "权衡", "选型", "二选一", "利弊",
+            "缺点", "代价", "优缺点", "还是", "或者", "vs", "versus", "两条路线", "优势", "折中",
+        )
         if k in clean
     )
-    if decision_hits >= 2 or ("方案" in clean and any(k in clean for k in ("缺点", "风险", "优势", "代价", "对比", "或者"))):
-        return "decision"
-    plan_hits = sum(
+    if decision_hits >= 2 or (
+        "方案" in clean and any(k in clean for k in ("缺点", "风险", "优势", "代价", "对比", "或者"))
+    ):
+        scores["tradeoff_decision"] += 2.0 + decision_hits * 0.9
+    elif decision_hits == 1:
+        scores["tradeoff_decision"] += 0.7
+
+    # 4. 目标行动拆解（action_breakdown）——剔除泛化词“先/再/学习/准备”的单独误触发
+    strong_plan_hits = sum(
         1
-        for k in ("打算", "计划", "准备", "安排", "今天", "上午", "下午", "晚上", "明天", "第一天", "跑通", "学习", "开发", "待办", "先", "再")
+        for k in ("今天", "明天", "今晚", "上午", "下午", "晚上", "第一天", "打算", "计划", "待办", "排期", "跑通", "安排", "开发", "下一步验证", "行动清单")
         if k in clean
     )
-    if plan_hits >= 2 and any(k in clean for k in ("打算", "计划", "准备", "晚上", "明天", "待办", "跑通", "学习")):
-        return "daily_plan"
-    return "reflection"
+    weak_plan_hits = sum(1 for k in ("学习", "准备", "顺便", "晚上再", "先", "再") if k in clean)
+    if strong_plan_hits >= 2:
+        scores["action_breakdown"] += 1.6 + strong_plan_hits * 1.1 + min(1.0, weak_plan_hits * 0.25)
+    elif strong_plan_hits == 1 and weak_plan_hits >= 2:
+        scores["action_breakdown"] += 1.5 + weak_plan_hits * 0.3
+
+    # 抑制规则：当推导或概念结构特征显著时，压制因“先/再/学习/准备”误命中的行动计划分数
+    explicit_todo_header = any(k in clean for k in ("待办", "排期", "下一步验证行动", "打算先", "计划明天", "今晚打算"))
+    if not explicit_todo_header and max(scores["causal_derivation"], scores["concept_hierarchy"]) >= 2.0:
+        scores["action_breakdown"] *= 0.35
+
+    # 显式第一人称复盘/观点信号微调
+    if any(k in clean for k in ("我的判断是", "我认为", "我的结论是", "复盘", "感觉比", "整体体验")):
+        scores["free_reflection"] += 1.6
+
+    return scores
+
+
+def _infer_topology_heuristic(text: str) -> ThinkingTopology:
+    """启发式识别 5 类思维拓扑。"""
+    clean = (text or "").strip()
+    if not clean:
+        return "free_reflection"
+    scores = _score_topology_structural(clean)
+    # 明确存在多方案对比且压过单一概念描述时优先判为 tradeoff_decision
+    best: ThinkingTopology = "free_reflection"
+    best_score = scores["free_reflection"]
+    priority: tuple[ThinkingTopology, ...] = (
+        "tradeoff_decision",
+        "causal_derivation",
+        "concept_hierarchy",
+        "action_breakdown",
+        "free_reflection",
+    )
+    for topo in priority:
+        if scores[topo] > best_score:
+            best = topo
+            best_score = scores[topo]
+    return best
 
 
 def _starts_new_paragraph(prev_body: str, body: str, delta: str) -> bool:
@@ -2412,34 +2806,91 @@ def _starts_new_paragraph(prev_body: str, body: str, delta: str) -> bool:
     return False
 
 
-def _resolve_entry_mode_heuristic(body: str, delta: str = "", *, prev_body: str = "") -> EntryMode:
-    """优先依据本轮新增段落判断场景，避免第一段的日常计划锁定后续无关新话题。"""
+def _resolve_topology_heuristic(body: str, delta: str = "", *, prev_body: str = "") -> ThinkingTopology:
+    """优先依据本轮新增段落判断思维拓扑，避免首段类型锁定后续切换的新话题。"""
     clean_delta = (delta or "").strip()
     if _non_ws_len(clean_delta) >= 8:
-        delta_mode = _infer_entry_mode_heuristic(clean_delta)
-        if delta_mode != "reflection" or _starts_new_paragraph(prev_body, body, delta):
-            return delta_mode
-    return _infer_entry_mode_heuristic(body)
+        delta_topo = _infer_topology_heuristic(clean_delta)
+        if delta_topo != "free_reflection" or _starts_new_paragraph(prev_body, body, delta):
+            return delta_topo
+    return _infer_topology_heuristic(body)
+
+
+def _infer_entry_mode_heuristic(text: str) -> EntryMode:
+    """兼容入口：由思维拓扑确定性映射至历史 3 类 entry_mode。"""
+    return topology_to_entry_mode(_infer_topology_heuristic(text))
+
+
+def _resolve_entry_mode_heuristic(body: str, delta: str = "", *, prev_body: str = "") -> EntryMode:
+    """兼容入口：优先依据本轮新增段落判断场景，映射至历史 3 类 entry_mode。"""
+    return topology_to_entry_mode(_resolve_topology_heuristic(body, delta, prev_body=prev_body))
 
 
 _ENTRY_MODE_GUIDANCE: dict[EntryMode, str] = {
-    "daily_plan": (
-        "当前新增内容偏向【日常进展与计划】：请围绕本轮核心工作/学习主线建或续接 issue 节点，"
-        "把“打算/计划/晚上再”等多项并行任务拆成多张同级 action（行动计划）卡片，状态/心情仅作旁侧 fact；"
-        "不要把并行计划错标成 option（备选方案），不要编造未提及的优缺点；"
-        "若本轮开启了与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
-    ),
-    "decision": (
-        "当前新增内容偏向【方案对比权衡】：围绕对应议题 issue 拆出各竞争备选 option 分支，"
-        "仅对正文明确写出的优势或风险挂 pro/con，严禁脑补未提及的优缺点；"
-        "若本轮是与画布已有根无关的新选型议题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
-    ),
-    "reflection": (
-        "当前新增内容偏向【复盘与梳理】：提炼本轮核心主题建或续接 issue 节点，将用户的个人判断/观点/回答建议归为 conclusion（必附客观犀利的 ai_review），"
-        "纯客观背景归为 fact、具体行动归为 action、竞争备选路径归为 option，未提及的延伸问题仅放虚线 ghost_question；"
-        "若本轮切入与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
-    ),
+    "daily_plan": TOPOLOGY_POLICIES["action_breakdown"].guidance,
+    "decision": TOPOLOGY_POLICIES["tradeoff_decision"].guidance,
+    "reflection": TOPOLOGY_POLICIES["free_reflection"].guidance,
 }
+
+
+_ACTION_CLAUSE_MARKERS: tuple[str, ...] = (
+    "上午", "下午", "晚上", "今晚", "明天", "后天", "周一", "周二", "周三", "周四", "周五",
+    "打算", "计划", "安排", "待办", "排期", "跑通", "补齐", "整理", "接入", "完成", "实现", "验证",
+)
+
+
+def is_action_breakdown_under_split(text: str, graph: dict[str, Any]) -> bool:
+    """判定行动拆解首轮是否异常欠拆（多段计划仅产出 <=1 张实线卡且无任何 action 子节点）。"""
+    clean = (text or "").strip()
+    if len(clean) < 28:
+        return False
+    marker_hits = sum(1 for m in _ACTION_CLAUSE_MARKERS if m in clean)
+    if marker_hits < 2:
+        return False
+    nodes = normalize_graph_state(graph)["nodes"]
+    solid_nodes = [n for n in nodes if n.get("kind") != "ghost_question"]
+    action_nodes = [n for n in solid_nodes if n.get("kind") == "action"]
+    return len(solid_nodes) <= 1 and len(action_nodes) == 0
+
+
+def build_fanout_guard_hint(
+    current_graph: dict[str, Any],
+    *,
+    threshold: int = FANOUT_GUARD_THRESHOLD,
+) -> str:
+    """扫描画布中直挂实线子节点过载（>= threshold）的父节点，生成仅用于当轮 LIVE_TURN 的深挂提示。"""
+    normalized = normalize_graph_state(current_graph)
+    nodes = normalized["nodes"]
+    if len(nodes) < threshold + 1:
+        return ""
+    by_id = {str(n["id"]): n for n in nodes if n.get("id")}
+    solid_children: dict[str, list[dict[str, Any]]] = {}
+    for n in nodes:
+        if n.get("kind") == "ghost_question":
+            continue
+        pid = n.get("parent_id")
+        if isinstance(pid, str) and pid in by_id:
+            solid_children.setdefault(pid, []).append(n)
+    overloaded = [
+        (pid, kids)
+        for pid, kids in solid_children.items()
+        if len(kids) >= max(2, threshold)
+    ]
+    if not overloaded:
+        return ""
+    overloaded.sort(key=lambda item: len(item[1]), reverse=True)
+    parts: list[str] = []
+    for pid, kids in overloaded[:2]:
+        parent_label = str(by_id[pid].get("label") or pid)[:24]
+        candidates = "、".join(
+            f"{k['id']}({str(k.get('label') or '')[:14]})" for k in kids[:6]
+        )
+        parts.append(
+            f"节点 {pid}({parent_label}) 下已直挂 {len(kids)} 张同级实线卡片；"
+            f"若本轮新增内容属于其中某个子主题的下位细节、推导步骤或算例，请把 parent_id 挂载到对应子节点（候选：{candidates}）下，"
+            "或先提炼中间子 issue 卡片分组，禁止全部平铺在根节点。"
+        )
+    return "结构护栏提示：" + " ".join(parts)
 
 
 def build_prefix_aligned_messages(
@@ -2449,6 +2900,7 @@ def build_prefix_aligned_messages(
     current_graph: dict[str, Any],
     thinking_move: ThinkingMove = "framing",
     entry_mode: EntryMode = "reflection",
+    topology: ThinkingTopology | None = None,
     deleted_text: str = "",
     profile_snapshot: str = "",
     kb_context_blocks: list[dict[str, str]] | None = None,
@@ -2519,12 +2971,14 @@ def build_prefix_aligned_messages(
             ]
 
     resolved_mode: EntryMode = entry_mode if entry_mode in VALID_ENTRY_MODES else "reflection"
-    mode_guidance = _ENTRY_MODE_GUIDANCE[resolved_mode]
+    policy = resolve_topology_policy(topology, entry_mode=resolved_mode)
+    effective_mode: EntryMode = policy.entry_mode if topology in VALID_THINKING_TOPOLOGIES else resolved_mode
+    fanout_guard = build_fanout_guard_hint(current_graph)
 
     clean_deleted = (deleted_text or "").strip()
     if clean_deleted:
         live_lines = [
-            f"[LIVE_TURN move={thinking_move} scene={resolved_mode} mode=deletion_reconcile]",
+            f"[LIVE_TURN move={thinking_move} scene={effective_mode} topology={policy.topology} mode=deletion_reconcile]",
             "当前最新正文：",
             current_body,
             "本轮删减内容：",
@@ -2537,7 +2991,8 @@ def build_prefix_aligned_messages(
         if kb_lines:
             live_lines.extend(kb_lines)
         live_lines.append(
-            "本轮检测到正文相对上轮存在显著删减或原地替换。请按结构化 Schema 输出 {\"intent\":\"...\",\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，"
+            "本轮检测到正文相对上轮存在显著删减或原地替换。请按结构化 Schema 输出 "
+            "{\"topology\":\"...\",\"anchor_parent_id\":null,\"active_topic\":\"...\",\"is_new_topic\":false,\"ops\":[...]}，"
             "逐一核对当前画布中源自正文的已有卡片（尤其是没有原文引用的归纳/总结型卡片及虚线盲点），对不再被当前最新正文支撑的卡片输出 "
             "{\"op\":\"remove_node\",\"id\":\"...\"}；仍被正文支撑的卡片保持不变，严禁移除标记为非正文来源（origin 为 node_input/reference/ai_diverged 或 kind=source）的卡片。"
             "若同时有新增或改写后的实质思考内容，可一并增量输出 upsert_node / upsert_edge；若无需任何变更则输出空 ops。"
@@ -2548,7 +3003,7 @@ def build_prefix_aligned_messages(
         active_sentence = extract_active_sentence(current_body)
         clean_delta_core = tail_delta.strip().rstrip("。！？!?；;\n ")
         live_lines = [
-            f"[LIVE_TURN move={thinking_move} scene={resolved_mode}]",
+            f"[LIVE_TURN move={thinking_move} scene={effective_mode} topology={policy.topology}]",
             "当前最新正文增量：",
             tail_delta,
         ]
@@ -2562,6 +3017,8 @@ def build_prefix_aligned_messages(
         if meta_lines:
             live_lines.extend(meta_lines)
         live_lines.extend(["当前画布状态：", _canonical_graph_summary(current_graph)])
+        if fanout_guard:
+            live_lines.append(fanout_guard)
         unreviewed_conclusions = [
             f"{n.get('id')}({str(n.get('label') or '')[:32]})"
             for n in (current_graph.get("nodes") or [])
@@ -2576,9 +3033,12 @@ def build_prefix_aligned_messages(
             )
         if kb_lines:
             live_lines.extend(kb_lines)
+        live_lines.append(policy.guidance)
+        if policy.micro_example:
+            live_lines.append(policy.micro_example)
         live_lines.append(
-            f"{mode_guidance}"
-            "先在 intent、active_topic 与 is_new_topic 中判断本轮意图、聚焦主题以及是否独立新话题，再在 ops 中输出简洁的 6-18 字短标题卡片；"
+            "先在 topology、anchor_parent_id、active_topic 与 is_new_topic 中显式确认本轮思维拓扑、最贴切的挂载父节点 ID（新建并列根时为 null）、聚焦主题以及是否独立新话题，"
+            "再在 ops 中输出简洁的 6-18 字短标题卡片；"
             "若 is_new_topic=true，务必用全新 id 新建 parent_id=null 的并列 issue 根节点（绝不覆盖旧根）；"
             "若本轮是对已有卡片 quote 同一分句的续写补全，务必复用原卡片 id 原位更新而非新建平行卡。"
         )
@@ -2622,8 +3082,82 @@ class ThinkingBoardNotFound(LookupError):
 
 
 BOARD_TITLE_MAX = 120
+AUTO_BOARD_TITLE_MAX = 48
 BOARD_BODY_MAX = 50_000
 DEFAULT_BOARD_TITLE = "未命名思考画板"
+_AUTO_TITLE_PREFIX_RE = re.compile(r"^(?:核心议题|核心主题|主题|议题|问题|待解议题|思考主题)[:：\s]+")
+_AUTO_TITLE_TRAILING_PUNCT_RE = re.compile(r"[。！？；，、:：.!?,\s]+$")
+
+
+def _clean_auto_board_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    compact = " ".join(raw.replace("\0", "").split()).strip()
+    if not compact:
+        return None
+    stripped = _AUTO_TITLE_PREFIX_RE.sub("", compact).strip()
+    compact = stripped or compact
+    compact = _AUTO_TITLE_TRAILING_PUNCT_RE.sub("", compact).strip()
+    if not compact or compact == DEFAULT_BOARD_TITLE:
+        return None
+    if len(compact) > AUTO_BOARD_TITLE_MAX:
+        compact = compact[:AUTO_BOARD_TITLE_MAX].rstrip()
+    return compact or None
+
+
+def derive_first_board_title(
+    *,
+    active_topic: str | None = None,
+    graph: dict[str, Any] | None = None,
+) -> str | None:
+    """从模型第一版结构化输出中推导思考画板标题：优先 active_topic，其次顶层 issue / 首个实线卡片标题。"""
+    from_topic = _clean_auto_board_title(active_topic)
+    if from_topic:
+        return from_topic
+
+    nodes = normalize_graph_state(graph)["nodes"]
+    for node in nodes:
+        if node.get("kind") == "issue" and not node.get("parent_id"):
+            cleaned = _clean_auto_board_title(node.get("label"))
+            if cleaned:
+                return cleaned
+    for node in nodes:
+        if node.get("kind") == "issue":
+            cleaned = _clean_auto_board_title(node.get("label"))
+            if cleaned:
+                return cleaned
+    for node in nodes:
+        if node.get("kind") != "ghost_question":
+            cleaned = _clean_auto_board_title(node.get("label"))
+            if cleaned:
+                return cleaned
+    return None
+
+
+def auto_title_thinking_board_if_untitled(
+    db: Any,
+    board_id: str,
+    suggested_title: str | None,
+) -> str | None:
+    """仅在思考画板仍处于默认未命名状态时，原子写入模型第一版推导的标题，绝不覆盖用户手改标题。"""
+    clean_id = (board_id or "").strip()
+    if not clean_id.startswith("board-"):
+        return None
+    clean_title = _clean_auto_board_title(suggested_title)
+    if not clean_title:
+        return None
+    ts = now_iso()
+    with db.transaction():
+        cursor = db._conn.execute(
+            """
+            UPDATE thinking_boards
+            SET title = ?, updated_at = ?
+            WHERE board_id = ? AND (title IS NULL OR trim(title) = '' OR title = ?)
+            """,
+            (clean_title, ts, clean_id, DEFAULT_BOARD_TITLE),
+        )
+        updated = cursor.rowcount > 0
+    return clean_title if updated else None
 
 
 def _normalize_board_title(raw: str | None) -> str:
@@ -3170,6 +3704,7 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
             move = "weighing"
         mass = 0.88
         profile = select_reasoning_profile(complexity, mass)
+        resolved_topo = _resolve_topology_heuristic(body, added, prev_body=prev_body)
         return GateDecision(
             should_update=True,
             thinking_move=move,
@@ -3179,13 +3714,16 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
             profile=profile,
             gate_ms=gate_ms,
             fallback=True,
-            entry_mode=_resolve_entry_mode_heuristic(body, added, prev_body=prev_body),
+            entry_mode=topology_to_entry_mode(resolved_topo),
+            topology=resolved_topo,
+            topology_source="structural_heuristic",
         )
 
     raw_delta = compute_text_delta(prev_body, body)
     delta = raw_delta.strip()
     if len(body.strip()) < 6 or (has_nodes and len(delta) < 6):
         profile = select_reasoning_profile(1, 0.95)
+        resolved_topo = _resolve_topology_heuristic(body, raw_delta, prev_body=prev_body)
         return GateDecision(
             should_update=False,
             thinking_move="framing",
@@ -3195,7 +3733,9 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
             profile=profile,
             gate_ms=gate_ms,
             fallback=True,
-            entry_mode=_resolve_entry_mode_heuristic(body, raw_delta, prev_body=prev_body),
+            entry_mode=topology_to_entry_mode(resolved_topo),
+            topology=resolved_topo,
+            topology_source="structural_heuristic",
         )
 
     move: ThinkingMove = "framing"
@@ -3219,6 +3759,7 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
 
     mass = 0.88 if complexity <= 4 else 0.76
     profile = select_reasoning_profile(complexity, mass)
+    resolved_topo = _resolve_topology_heuristic(body, raw_delta, prev_body=prev_body)
     return GateDecision(
         should_update=True,
         thinking_move=move,
@@ -3228,7 +3769,9 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
         profile=profile,
         gate_ms=gate_ms,
         fallback=True,
-        entry_mode=_resolve_entry_mode_heuristic(body, raw_delta, prev_body=prev_body),
+        entry_mode=topology_to_entry_mode(resolved_topo),
+        topology=resolved_topo,
+        topology_source="structural_heuristic",
     )
 
 
@@ -3304,7 +3847,7 @@ GATE_QUESTION_ORDER: tuple[str, ...] = (
     "thinking_move",
     "complexity",
     "need_rag",
-    "entry_mode",
+    "topology",
 )
 
 GATE_THINKING_MOVE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -3322,6 +3865,15 @@ GATE_COMPLEXITY_LEVELS: tuple[str, ...] = (
     "高度复杂的系统性决策，含多重隐含前提与尖锐价值冲突",
 )
 
+GATE_TOPOLOGY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("concept_hierarchy", "概念总分拆解：学习新概念、模块综述、总括+分项列举（如前置知识、架构组成、三大瓶颈）"),
+    ("causal_derivation", "公理/公式推导链：数学定义、符号推导、求导证明、手算算例或源码因果追踪"),
+    ("tradeoff_decision", "多方案权衡：多个竞争备选路径对比、架构选型或明确优缺点取舍"),
+    ("action_breakdown", "目标行动拆解：日常工作进展、开发记录、打算或待办排期（如今天做什么、晚上学什么）"),
+    ("free_reflection", "复盘梳理：日常随笔、会议纪要、经历复盘或个人观点判断"),
+)
+
+# 兼容保留历史 3 类 entry_mode 选项常量（仅用于旧训练夹具兼容，线上门控使用 GATE_TOPOLOGY_OPTIONS）。
 GATE_ENTRY_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("daily_plan", "日常工作进展、开发记录、打算或待办计划（如今天做什么、晚上学什么）"),
     ("decision", "多方案对比、架构选型或明确的优缺点权衡取舍"),
@@ -3358,6 +3910,13 @@ GATE_QUESTION_SPECS: dict[str, dict[str, Any]] = {
         "question": "当前段落是否涉及个人过往经验、长期约束或需要对照历史资料？",
         "yes": "需要检索历史日记、复盘经验或已收集资料作旁路参考",
         "no": "纯当下新话题，无需检索历史资料",
+    },
+    "topology": {
+        "id": "topology",
+        "sglang_type": "choice",
+        "agentjev_type": "choice",
+        "question": "优先根据【本轮新增片段】（无新增时看当前正文）判断最适合表达这段思考的思维拓扑类型：",
+        "options": GATE_TOPOLOGY_OPTIONS,
     },
     "entry_mode": {
         "id": "entry_mode",
@@ -3752,6 +4311,8 @@ class DecisionGateClient:
                     gate_ms=decision.gate_ms,
                     fallback=decision.fallback,
                     entry_mode=decision.entry_mode,
+                    topology=decision.topology,
+                    topology_source=decision.topology_source,
                 )
             return decision
         except httpx.ConnectError:
@@ -3775,7 +4336,10 @@ class DecisionGateClient:
         q_move = _extract_decision_entry(data, "thinking_move", 1)
         q_comp = _extract_decision_entry(data, "complexity", 2)
         q_rag = _extract_decision_entry(data, "need_rag", 3)
-        q_mode = _extract_decision_entry(data, "entry_mode", 4)
+        q_topology = _extract_decision_entry_strict(data, "topology")
+        q_mode = _extract_decision_entry_strict(data, "entry_mode")
+        if q_topology is None and q_mode is None:
+            q_topology = _extract_decision_entry(data, "topology", 4)
 
         should_update, _ = _parse_yes_no_entry(q_update, default=True)
 
@@ -3785,15 +4349,42 @@ class DecisionGateClient:
         raw_move = str(raw_move_val or "framing").strip().lower()
         thinking_move: ThinkingMove = raw_move if raw_move in VALID_THINKING_MOVES else "framing"  # type: ignore[assignment]
 
-        raw_mode_val = q_mode.get("choice", q_mode.get("value", q_mode.get("answer")))
-        if not raw_mode_val and isinstance(q_mode.get("probabilities"), dict) and q_mode["probabilities"]:
+        topology: ThinkingTopology
+        topology_source: TopologySource
+        raw_topo_val = (
+            q_topology.get("choice", q_topology.get("value", q_topology.get("answer")))
+            if isinstance(q_topology, dict)
+            else None
+        )
+        if not raw_topo_val and isinstance(q_topology, dict) and isinstance(q_topology.get("probabilities"), dict) and q_topology["probabilities"]:
+            raw_topo_val = max(q_topology["probabilities"].items(), key=lambda kv: float(kv[1] or 0.0))[0]
+        raw_topo = str(raw_topo_val or "").strip().lower()
+
+        raw_mode_val = (
+            q_mode.get("choice", q_mode.get("value", q_mode.get("answer")))
+            if isinstance(q_mode, dict)
+            else None
+        )
+        if not raw_mode_val and isinstance(q_mode, dict) and isinstance(q_mode.get("probabilities"), dict) and q_mode["probabilities"]:
             raw_mode_val = max(q_mode["probabilities"].items(), key=lambda kv: float(kv[1] or 0.0))[0]
         raw_mode = str(raw_mode_val or "").strip().lower()
-        entry_mode: EntryMode = (
-            raw_mode
-            if raw_mode in VALID_ENTRY_MODES
-            else _resolve_entry_mode_heuristic(full_body or delta, delta, prev_body=prev_body)
-        )  # type: ignore[assignment]
+
+        if raw_topo in VALID_THINKING_TOPOLOGIES:
+            topology = raw_topo  # type: ignore[assignment]
+            topology_source = "sglang_gate"
+            entry_mode = topology_to_entry_mode(topology)
+        elif raw_topo in VALID_ENTRY_MODES:
+            entry_mode = raw_topo  # type: ignore[assignment]
+            topology = ENTRY_MODE_TO_TOPOLOGY[entry_mode]
+            topology_source = "sglang_gate"
+        elif raw_mode in VALID_ENTRY_MODES:
+            entry_mode = raw_mode  # type: ignore[assignment]
+            topology = ENTRY_MODE_TO_TOPOLOGY[entry_mode]
+            topology_source = "sglang_gate"
+        else:
+            topology = _resolve_topology_heuristic(full_body or delta, delta, prev_body=prev_body)
+            topology_source = "structural_heuristic"
+            entry_mode = topology_to_entry_mode(topology)
 
         # SGLang 1.0 DecisionScoreQuestion 的 levels 索引为 0..4（score 期望值在 0.0..4.0），需 +1 映射到 1..5 档
         if "value" in q_comp or "answer" in q_comp:
@@ -3840,6 +4431,8 @@ class DecisionGateClient:
             gate_ms=gate_ms,
             fallback=False,
             entry_mode=entry_mode,
+            topology=topology,
+            topology_source=topology_source,
         )
 
     async def filter_sidecar_candidates(
@@ -4035,9 +4628,11 @@ _CLOUD_GATEWAY_MODEL_PREFIXES: tuple[str, ...] = (
 
 
 def is_qwen3_model(model_name: str) -> bool:
-    """判断模型标识或路径是否属于 Qwen3 平替系列（不区分大小写，排除 Qwen4）。"""
+    """判断模型标识或路径是否属于 Qwen3 / Qwen3.8 衍生系列（含 DaisyRose-27B，不区分大小写，排除 Qwen4）。"""
     lowered = (model_name or "").strip().lower()
-    return "qwen3" in lowered and "qwen4" not in lowered
+    if "qwen4" in lowered:
+        return False
+    return "qwen3" in lowered or "daisyrose" in lowered
 
 
 def is_qwen4_model(model_name: str) -> bool:
@@ -4172,6 +4767,8 @@ class ThinkingStreamClient:
         )
         self.last_request_payload: dict[str, Any] | None = None
         self.last_cache_hit: bool | None = None
+        self.last_finish_reason: str | None = None
+        self.last_active_topic: str | None = None
 
     def build_request_payload(
         self,
@@ -4234,6 +4831,9 @@ class ThinkingStreamClient:
                 request_payload["max_tokens"] = 2048
                 if _supports_cloud_reasoning_effort(self.model):
                     request_payload["reasoning_effort"] = "high"
+            else:
+                # 常规/低档位预留 1536 tokens，防止带思考链的外部模型在拆解多条并行行动时中途截断 JSON
+                request_payload["max_tokens"] = 1536
         return request_payload
 
     async def stream_graph_ops(
@@ -4264,6 +4864,8 @@ class ThinkingStreamClient:
             headers["authorization"] = f"Bearer {self.api_key}"
 
         self.last_cache_hit = None
+        self.last_finish_reason = None
+        self.last_active_topic = None
         had_schema_initially = "response_format" in request_payload
         attempts = _build_fallback_attempts(request_payload)
 
@@ -4309,6 +4911,9 @@ class ThinkingStreamClient:
                         choices = chunk_json.get("choices") or []
                         if not choices or not isinstance(choices[0], dict):
                             continue
+                        finish_reason = choices[0].get("finish_reason")
+                        if isinstance(finish_reason, str) and finish_reason:
+                            self.last_finish_reason = finish_reason
                         delta = choices[0].get("delta") or {}
                         reasoning_part = delta.get("reasoning_content")
                         if isinstance(reasoning_part, str) and reasoning_part:
@@ -4320,12 +4925,18 @@ class ThinkingStreamClient:
                         elapsed = max(0.01, time.perf_counter() - started)
                         tok_per_sec = approx_tokens / elapsed
                         for op in parser.feed(content):
+                            if parser.active_topic and not self.last_active_topic:
+                                self.last_active_topic = parser.active_topic
                             yield op, tok_per_sec
 
                 elapsed = max(0.01, time.perf_counter() - started)
                 final_tps = approx_tokens / elapsed
                 for op in parser.flush():
+                    if parser.active_topic and not self.last_active_topic:
+                        self.last_active_topic = parser.active_topic
                     yield op, final_tps
+                if parser.active_topic and not self.last_active_topic:
+                    self.last_active_topic = parser.active_topic
                 return
 
     async def stream_diverge_ops(
@@ -4457,6 +5068,9 @@ class ThinkingStreamClient:
                         choices = chunk_json.get("choices") or []
                         if not choices or not isinstance(choices[0], dict):
                             continue
+                        finish_reason = choices[0].get("finish_reason")
+                        if isinstance(finish_reason, str) and finish_reason:
+                            self.last_finish_reason = finish_reason
                         delta = choices[0].get("delta") or {}
                         reasoning_part = delta.get("reasoning_content")
                         if isinstance(reasoning_part, str) and reasoning_part:
@@ -4480,6 +5094,130 @@ class ThinkingStreamClient:
                         yield sanitized_op, final_tps
                 return
 
+    async def stream_text_completion(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[tuple[str, float]]:
+        """通用流式纯文本输出（自动清洗模型内联 <think> 思考块与非兼容扩展字段，供 AI 导读与选卡对话共用）。"""
+        request_payload = self.build_request_payload(
+            messages=messages,
+            profile=profile,
+            allow_remove=False,
+            structured_output=False,
+        )
+        request_payload["max_tokens"] = max(int(request_payload.get("max_tokens") or 1024), int(max_tokens))
+        self.last_request_payload = copy.deepcopy(request_payload)
+
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+
+        self.last_cache_hit = None
+        self.last_finish_reason = None
+        attempts = _build_fallback_attempts(request_payload)
+
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            transport=self._transport,
+            trust_env=_should_trust_env(self.base_url),
+        ) as client:
+            for attempt_idx, payload in enumerate(attempts):
+                think_filter = StripThinkTagFilter()
+                started = time.perf_counter()
+                approx_tokens = 0
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as response:
+                    if response.status_code in (400, 422) and attempt_idx + 1 < len(attempts):
+                        await response.aread()
+                        self.last_request_payload = copy.deepcopy(attempts[attempt_idx + 1])
+                        continue
+                    response.raise_for_status()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_json = json.loads(data_str)
+                        except (TypeError, ValueError):
+                            continue
+                        usage = chunk_json.get("usage")
+                        if isinstance(usage, dict):
+                            prompt_details = usage.get("prompt_tokens_details")
+                            if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+                                self.last_cache_hit = prompt_details["cached_tokens"] > 0
+                        choices = chunk_json.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        finish_reason = choices[0].get("finish_reason")
+                        if isinstance(finish_reason, str) and finish_reason:
+                            self.last_finish_reason = finish_reason
+                        delta = choices[0].get("delta") or {}
+                        reasoning_part = delta.get("reasoning_content")
+                        if isinstance(reasoning_part, str) and reasoning_part:
+                            approx_tokens += max(1, len(reasoning_part) // 2)
+                        content = delta.get("content")
+                        if not isinstance(content, str) or not content:
+                            continue
+                        approx_tokens += max(1, len(content) // 2)
+                        elapsed = max(0.01, time.perf_counter() - started)
+                        tok_per_sec = approx_tokens / elapsed
+                        clean_piece = think_filter.feed(content)
+                        if clean_piece:
+                            yield clean_piece, tok_per_sec
+
+                elapsed = max(0.01, time.perf_counter() - started)
+                final_tps = approx_tokens / elapsed
+                tail_piece = think_filter.flush()
+                if tail_piece:
+                    yield tail_piece, final_tps
+                return
+
+    async def stream_tour(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        planned_stops: list[dict[str, Any]],
+        valid_node_ids: list[str],
+    ) -> AsyncIterator[tuple[str, dict[str, Any], float]]:
+        """流式解析 AI 全局导读站点与实时讲解增量（逐站触发镜头推进 + 逐块输出讲解）。"""
+        parser = TourStreamParser(valid_node_ids=valid_node_ids, planned_stops=planned_stops)
+        latest_tps = 0.0
+        async for chunk, tok_per_sec in self.stream_text_completion(
+            messages=messages,
+            profile=profile,
+            max_tokens=2048,
+        ):
+            latest_tps = tok_per_sec
+            for ev_type, ev_payload in parser.feed(chunk):
+                yield ev_type, ev_payload, tok_per_sec
+        for ev_type, ev_payload in parser.flush():
+            yield ev_type, ev_payload, latest_tps
+
+    async def stream_card_chat(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+    ) -> AsyncIterator[tuple[str, float]]:
+        """围绕选中卡片结合全文脉络流式输出纯对话回答（不生成或修改任何图谱节点）。"""
+        async for chunk, tok_per_sec in self.stream_text_completion(
+            messages=messages,
+            profile=profile,
+            max_tokens=2048,
+        ):
+            yield chunk, tok_per_sec
+
 
 # ———————————————————— 节点级发散、局部路径上下文与笔记汇编 ————————————————————
 
@@ -4489,7 +5227,7 @@ DIVERGENCE_SYSTEM_PROMPT = (
     "请严格按 JSON Schema 输出 {\"focus_angle\":\"...\",\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
     "核心规则：\n"
     "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），每条节点操作必须使用 \"op\":\"upsert_node\"，全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
-    "2. 卡片 kind 仅限 issue / conclusion / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据（若输出 conclusion 则附上客观审视 ai_review）。\n"
+    "2. 卡片 kind 仅限 issue / conclusion / formula / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据（若输出 conclusion 则附上客观审视 ai_review；若输出 formula 则必填不含 $/$$ 的纯 LaTeX 字段 latex）。\n"
     "3. 若上下文提供了【参考文献原文片段】：优先基于文献原文进行开卷深挖，quote 必须逐字摘自所提供文献段落并填对应 source_doc_id，绝不可编造文献未写的数据或结论。\n"
     "4. 若当前处于 challenge 模式，重点揭示隐含前提、边界失效条件与潜在代价（优先 con / fact）；"
     "actionize 模式重点拆出可验证的落地步骤（优先 action）；drill_down 模式逐层拆解核心机制与细分子议题（issue / fact / option）；"
@@ -4541,6 +5279,10 @@ _TARGET_KIND_DIVERGE_HINTS: dict[tuple[str, DivergeMode], str] = {
     ("conclusion", "drill_down"): "目标节点为【判断结论】，请补齐支撑该判断所需的实证论据（pro）、底层机制与关键约束指标（fact）。",
     ("conclusion", "actionize"): "目标节点为【判断结论】，请设计能以最小成本验证或证伪该判断的具体行动步骤（action）。",
     ("conclusion", "broad_explore"): "目标节点为【判断结论】，请提出与该判断视角不同或可替代的备选方案（option）。",
+    ("formula", "drill_down"): "目标节点为【数学公式】，请向下拆解推导步骤、等效变形或关键子式（优先 formula 附纯 latex），并解释各符号角色（fact）。",
+    ("formula", "challenge"): "目标节点为【数学公式】，请重点审视成立前提、定义域/收敛边界、量纲隐患或数值溢出风险（优先 con / fact）。",
+    ("formula", "actionize"): "目标节点为【数学公式】，请设计具体的手算代入算例、边界测试或代码数值验证步骤（action / fact）。",
+    ("formula", "broad_explore"): "目标节点为【数学公式】，请补充推广形式、近似替代式或跨领域同构公式（option / formula）。",
 }
 
 
@@ -4566,11 +5308,12 @@ def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
                             "properties": {
                                 "op": {"const": "upsert_node"},
                                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
-                                "kind": {"enum": ["issue", "conclusion", "fact", "action", "option", "pro", "con"]},
+                                "kind": {"enum": ["issue", "conclusion", "formula", "fact", "action", "option", "pro", "con"]},
                                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                                 "parent_id": {"type": "string", "minLength": 1, "maxLength": 64},
                                 "note": {"type": ["string", "null"], "maxLength": 360},
                                 "ai_review": {"type": ["string", "null"], "maxLength": 280},
+                                "latex": {"type": ["string", "null"], "maxLength": MAX_LATEX_CHARS},
                                 "quote": {"type": ["string", "null"]},
                                 "source_doc_id": {"type": ["string", "null"]},
                             },
@@ -4719,6 +5462,8 @@ def build_node_divergence_messages(
     for depth, node in enumerate(ancestor_path, start=1):
         marker = "★ 当前目标" if node["id"] == target_node_id else f"L{depth}"
         line = f"- ({marker}) [{node['id']} | {node.get('kind', 'fact')}] {node.get('label', '')}"
+        if node.get("latex"):
+            line += f" | LaTeX: {str(node['latex'])[:160]}"
         if node.get("note"):
             line += f"（补充：{str(node['note'])[:120]}）"
         ev = node.get("evidence")
@@ -4730,7 +5475,10 @@ def build_node_divergence_messages(
         lines.append("")
         lines.append("【目标节点已有子节点（勿重复生成）】")
         for child in existing_children[:10]:
-            lines.append(f"- [{child['id']} | {child.get('kind', 'fact')}] {child.get('label', '')}")
+            child_line = f"- [{child['id']} | {child.get('kind', 'fact')}] {child.get('label', '')}"
+            if child.get("latex"):
+                child_line += f" | LaTeX: {str(child['latex'])[:120]}"
+            lines.append(child_line)
 
     if user_prompt.strip():
         lines.append("")
@@ -4851,6 +5599,7 @@ def synthesize_graph_to_markdown(
     kind_prefix = {
         "issue": "议题",
         "conclusion": "判断",
+        "formula": "公式",
         "fact": "事实",
         "action": "行动",
         "option": "方案",
@@ -4869,11 +5618,14 @@ def synthesize_graph_to_markdown(
         included_ids.append(nid)
         label = str(node.get("label") or "").strip()
         note = str(node.get("note") or "").strip()
+        latex = clean_latex_expression(node.get("latex"))
         kind = str(node.get("kind") or "fact")
         if depth == 0:
             if md_lines:
                 md_lines.append("")
             md_lines.append(f"## {label}")
+            if latex:
+                md_lines.append(f"$$\n{latex}\n$$")
             if note:
                 md_lines.append(note)
         else:
@@ -4883,6 +5635,8 @@ def synthesize_graph_to_markdown(
             if note:
                 bullet += f"：{note}"
             md_lines.append(bullet)
+            if latex:
+                md_lines.append(f"{indent}  $$\n{indent}  {latex}\n{indent}  $$")
         for child in children_map.get(nid, []):
             _visit(child, depth + 1)
 
@@ -4901,6 +5655,958 @@ def synthesize_graph_to_markdown(
     }
 
 
+# ———————————————————— AI 全局镜头导读与选卡全文问答引擎 ————————————————————
+
+MAX_TOUR_CONTEXT_CHARS = 12_000
+MAX_CARD_CHAT_CONTEXT_CHARS = 12_000
+
+CARD_KIND_CN_LABELS: dict[str, str] = {
+    "issue": "核心议题",
+    "conclusion": "判断结论",
+    "formula": "数学公式",
+    "fact": "事实约束",
+    "action": "行动计划",
+    "option": "备选方案",
+    "pro": "支撑论据",
+    "con": "潜在顾虑",
+    "source": "参考文献",
+    "ghost_question": "待思考盲点",
+}
+
+TOUR_SYSTEM_PROMPT = (
+    "你是 Pensieve 的思考图谱全局导读助手。面对一棵结构庞大、层级较多的思考图谱，请先帮用户建立宏观全局视野，再像专业讲解员一样按逻辑顺序逐个重点推进运镜并讲解。\n"
+    "请严格按以下分段流式标记格式输出（不要使用 Markdown 代码块，不要输出额外前言）：\n"
+    "@@STEP|overview|ALL|全局脉络总览\n"
+    "用 2–4 句精炼自然语言概括整棵树（或多棵主题树）的核心主旨、整体拆解结构、主要分叉权衡以及最终收敛方向，帮用户一眼看懂大图全貌。\n"
+    "@@STEP|milestone|主焦点ID,同框关联ID1,同框关联ID2|4到12字重点标题\n"
+    "用 2–4 句自然语言深入浅出地讲解这一重点节点簇在整棵树中的承上启下作用、关键论据对比、隐含风险或核心判断结论。\n"
+    "核心规则：\n"
+    "1. 第 1 站必须固定为 `@@STEP|overview|ALL|<标题>`；随后输出 2–6 个最具代表性的 `@@STEP|milestone|<节点ID列表>|<标题>` 重点站（切忌机械逐张复读所有细碎叶子节点，必须提炼真正的结构重镇：核心议题与前提、方案分叉对比、关键风险/文献支撑、核心判断与落地行动）。\n"
+    "2. `milestone` 的节点 ID 必须严格取自输入图谱中真实存在的 `[node_id]`（首个 ID 为镜头主焦点，最多附带 3 个紧密关联的同框节点 ID，用英文逗号分隔，不加方括号）。\n"
+    "3. 讲解正文直接写自然流畅的中文句子，不要在讲解正文中暴露内部 `n1`、`d_xxx` 等机器节点 ID，改用「“卡片标题”」自然指代。"
+)
+
+CARD_CHAT_SYSTEM_PROMPT = (
+    "你是 Pensieve 的卡片锚定全文问答助手。用户在思考图谱上选中了一张具体的语义卡片并向你提问。\n"
+    "核心职责与规则：\n"
+    "1. 先以该【当前选中卡片】为支点，简明归纳它在整篇正文与整棵思考图谱中的全局位置（上游核心议题与前置约束、横向并列方案或论据对比、下游推演结论或行动项），帮用户把局部卡片放回全文脉络中理解。\n"
+    "2. 紧扣这张卡片的内容、备注、原文引文、AI 评价及已挂载参考文献，针对用户的问题给出直接、清晰、有深度的回答。\n"
+    "3. 严守事实边界：严格区分「全文与图谱已明确写出的内容」与「基于现有脉络的延伸分析或建议」，不编造原文没有的事实。\n"
+    "4. 本回答仅作为独立对话参考，绝不修改卡片内容，也绝不输出 JSON GraphOp 图谱操作指令。"
+)
+
+
+class StripThinkTagFilter:
+    """流式剥离模型可能内联输出的 ``<think>...</think>`` 思考块，确保前端实时讲解与问答零标签泄漏。"""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+        self._started_output = False
+
+    def feed(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self._buf += piece
+        out: list[str] = []
+        while self._buf:
+            if self._in_think:
+                end_idx = self._buf.find(self._CLOSE)
+                if end_idx >= 0:
+                    self._buf = self._buf[end_idx + len(self._CLOSE) :]
+                    self._in_think = False
+                    if not self._started_output:
+                        self._buf = self._buf.lstrip("\r\n ")
+                    continue
+                keep = len(self._CLOSE) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+
+            open_idx = self._buf.find(self._OPEN)
+            if open_idx >= 0:
+                if open_idx > 0:
+                    emit = self._buf[:open_idx]
+                    if not self._started_output:
+                        emit = emit.lstrip("\r\n")
+                    if emit:
+                        self._started_output = True
+                        out.append(emit)
+                self._buf = self._buf[open_idx + len(self._OPEN) :]
+                self._in_think = True
+                continue
+
+            tail_hold = 0
+            max_prefix = min(len(self._buf), len(self._OPEN) - 1)
+            for k in range(max_prefix, 0, -1):
+                if self._OPEN.startswith(self._buf[-k:]):
+                    tail_hold = k
+                    break
+            emit_len = len(self._buf) - tail_hold
+            if emit_len > 0:
+                emit = self._buf[:emit_len]
+                if not self._started_output:
+                    emit = emit.lstrip("\r\n")
+                if emit:
+                    self._started_output = True
+                    out.append(emit)
+                self._buf = self._buf[emit_len:]
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            self._in_think = False
+            return ""
+        rem = self._buf
+        self._buf = ""
+        if not self._started_output:
+            rem = rem.lstrip("\r\n")
+        return rem
+
+
+def _collect_tour_scope_nodes(
+    graph: dict[str, Any],
+    *,
+    root_node_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """提取用于导读与全局大纲的实线节点树（优先已确认实线节点；若全为候选卡则回退包含候选实线卡）。"""
+    state = normalize_graph_state(graph)
+    all_nodes = state["nodes"]
+    ghost_nodes = [n for n in all_nodes if n.get("kind") == "ghost_question" and n.get("id")]
+    committed_solid = [
+        n
+        for n in all_nodes
+        if n.get("id")
+        and n.get("kind") != "ghost_question"
+        and n.get("stage", "committed") != "candidate"
+    ]
+    solid_nodes = committed_solid or [
+        n for n in all_nodes if n.get("id") and n.get("kind") != "ghost_question"
+    ]
+    by_id = {str(n["id"]): n for n in solid_nodes}
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
+
+    for node in solid_nodes:
+        nid = str(node["id"])
+        raw_pid = node.get("parent_id")
+        pid = str(raw_pid) if isinstance(raw_pid, str) and raw_pid in by_id and raw_pid != nid else None
+        seen = {nid}
+        cur = pid
+        while cur is not None:
+            if cur in seen:
+                pid = None
+                break
+            seen.add(cur)
+            nxt = by_id[cur].get("parent_id") if cur in by_id else None
+            cur = str(nxt) if isinstance(nxt, str) and nxt in by_id else None
+        if pid is None:
+            roots.append(node)
+        else:
+            children_map.setdefault(pid, []).append(node)
+
+    clean_root = (root_node_id or "").strip()
+    if clean_root and clean_root in by_id:
+        scoped_nodes: list[dict[str, Any]] = []
+        visited: set[str] = set()
+
+        def _collect_sub(n: dict[str, Any]) -> None:
+            nid = str(n["id"])
+            if nid in visited:
+                return
+            visited.add(nid)
+            scoped_nodes.append(n)
+            for child in children_map.get(nid, []):
+                _collect_sub(child)
+
+        _collect_sub(by_id[clean_root])
+        scoped_ids = {str(n["id"]) for n in scoped_nodes}
+        scoped_children = {
+            k: [c for c in v if str(c["id"]) in scoped_ids]
+            for k, v in children_map.items()
+            if k in scoped_ids
+        }
+        return scoped_nodes, [by_id[clean_root]], scoped_children, ghost_nodes
+
+    return solid_nodes, roots, children_map, ghost_nodes
+
+
+def plan_structural_tour_stops(
+    graph: dict[str, Any],
+    *,
+    body: str = "",
+    root_node_id: str | None = None,
+    max_milestones: int = 6,
+) -> list[dict[str, Any]]:
+    """对思考图谱执行确定性拓扑重点提取，生成「全局总览 + 关键节点簇」导读基线（兼作 LLM 规划蓝图与离线回退）。"""
+    solid_nodes, roots, children_map, ghost_nodes = _collect_tour_scope_nodes(
+        graph,
+        root_node_id=root_node_id,
+    )
+    if not solid_nodes:
+        return []
+
+    by_id = {str(n["id"]): n for n in solid_nodes}
+    all_solid_ids = [str(n["id"]) for n in solid_nodes]
+
+    depth_by_id: dict[str, int] = {}
+    subtree_size: dict[str, int] = {}
+
+    def _measure(nid: str, depth: int) -> int:
+        depth_by_id[nid] = depth
+        total = 1
+        for child in children_map.get(nid, []):
+            cid = str(child["id"])
+            if cid not in depth_by_id:
+                total += _measure(cid, depth + 1)
+        subtree_size[nid] = total
+        return total
+
+    for r in roots:
+        _measure(str(r["id"]), 1)
+    for n in solid_nodes:
+        nid = str(n["id"])
+        if nid not in depth_by_id:
+            _measure(nid, 1)
+
+    max_depth = max(depth_by_id.values(), default=1)
+    kind_counts: dict[str, int] = {}
+    for n in solid_nodes:
+        k = str(n.get("kind") or "fact")
+        kind_counts[k] = kind_counts.get(k, 0) + 1
+
+    root_titles = "、".join(f"“{str(r.get('label') or '')[:24]}”" for r in roots[:3])
+    extra_roots = f"等 {len(roots)} 条主题主线" if len(roots) > 3 else (
+        f"共 {len(roots)} 条并行主线" if len(roots) > 1 else "单条主干脉络"
+    )
+    structure_parts: list[str] = []
+    if kind_counts.get("option"):
+        structure_parts.append(f"{kind_counts['option']} 项备选方案对比")
+    if kind_counts.get("pro") or kind_counts.get("con"):
+        structure_parts.append(
+            f"{kind_counts.get('pro', 0)} 条支撑论据与 {kind_counts.get('con', 0)} 条风险顾虑"
+        )
+    if kind_counts.get("conclusion"):
+        structure_parts.append(f"{kind_counts['conclusion']} 条判断结论")
+    if kind_counts.get("action"):
+        structure_parts.append(f"{kind_counts['action']} 项落地行动")
+    if kind_counts.get("source"):
+        structure_parts.append(f"{kind_counts['source']} 处挂载文献")
+    detail_summary = "，包含" + "、".join(structure_parts) if structure_parts else ""
+    ghost_tail = (
+        f"；末端还留有 {len(ghost_nodes)} 处待思考追问可供补全。"
+        if ghost_nodes
+        else "。下面我们按核心议题、关键分叉与收敛结论逐站推进。"
+    )
+
+    first_root_id = str(roots[0]["id"]) if roots else all_solid_ids[0]
+    stops: list[dict[str, Any]] = [
+        {
+            "kind": "overview",
+            "title": "全局脉络总览",
+            "primary_node_id": first_root_id,
+            "focus_node_ids": all_solid_ids,
+            "narration": (
+                f"整幅思考图谱围绕{root_titles}展开（{extra_roots}），"
+                f"共沉淀 {len(solid_nodes)} 张实线卡片、纵深 {max_depth} 层{detail_summary}{ghost_tail}"
+            ),
+        }
+    ]
+
+    covered_primary: set[str] = set()
+    milestones: list[dict[str, Any]] = []
+
+    def _add_milestone(
+        primary_id: str,
+        related_ids: list[str],
+        title: str,
+        narration: str,
+    ) -> None:
+        if primary_id in covered_primary or primary_id not in by_id or len(milestones) >= max_milestones:
+            return
+        covered_primary.add(primary_id)
+        focus_ids = [primary_id]
+        for rid in related_ids:
+            if rid in by_id and rid not in focus_ids and len(focus_ids) < 4:
+                focus_ids.append(rid)
+        milestones.append(
+            {
+                "kind": "milestone",
+                "title": title[:22],
+                "primary_node_id": primary_id,
+                "focus_node_ids": focus_ids,
+                "narration": narration,
+            }
+        )
+
+    for r_idx, root in enumerate(roots[:2]):
+        rid = str(root["id"])
+        r_label = str(root.get("label") or "")
+        kids = children_map.get(rid, [])
+        facts = [c for c in kids if c.get("kind") in ("fact", "source")]
+        options = [c for c in kids if c.get("kind") == "option"]
+        related = [str(c["id"]) for c in (facts[:2] + kids[:2])]
+        fact_hint = (
+            f"，并锚定了“{str(facts[0].get('label') or '')[:24]}”等关键前置约束"
+            if facts
+            else ""
+        )
+        branch_hint = (
+            f"，向下拆解出 {len(options)} 条备选路线与 {subtree_size.get(rid, 1) - 1} 张推演子卡。"
+            if options
+            else f"，向下延伸出 {max(0, subtree_size.get(rid, 1) - 1)} 张下位推演卡片。"
+        )
+        title_prefix = f"主线 {r_idx + 1}：" if len(roots) > 1 else "核心议题："
+        _add_milestone(
+            rid,
+            related,
+            f"{title_prefix}{r_label[:12]}",
+            f"这里确立了思考起点“{r_label}”{fact_hint}{branch_hint}",
+        )
+
+    for node in solid_nodes:
+        if len(milestones) >= max_milestones - 1:
+            break
+        nid = str(node["id"])
+        kids = children_map.get(nid, [])
+        opt_kids = [c for c in kids if c.get("kind") == "option"]
+        if len(opt_kids) >= 2:
+            opt_names = " 与 ".join(f"“{str(o.get('label') or '')[:20]}”" for o in opt_kids[:3])
+            anchor_opt_id = str(opt_kids[0]["id"])
+            eval_kids = [
+                c
+                for o in opt_kids[:2]
+                for c in children_map.get(str(o["id"]), [])
+                if c.get("kind") in ("pro", "con")
+            ]
+            eval_hint = (
+                f"；围绕分叉进一步权衡了“{str(eval_kids[0].get('label') or '')[:22]}”等利弊论据。"
+                if eval_kids
+                else "，将模糊纠结转化为可横向比对的竞争路径。"
+            )
+            _add_milestone(
+                anchor_opt_id,
+                [nid, *[str(o["id"]) for o in opt_kids[1:3]], *[str(e["id"]) for e in eval_kids[:1]]],
+                "关键方案分叉对比",
+                f"在“{str(node.get('label') or '')[:22]}”下分化出 {opt_names} 等备选方案{eval_hint}",
+            )
+
+    mid_branches = sorted(
+        [
+            n
+            for n in solid_nodes
+            if depth_by_id.get(str(n["id"]), 1) >= 2
+            and len(children_map.get(str(n["id"]), [])) >= 2
+            and str(n["id"]) not in covered_primary
+        ],
+        key=lambda item: (subtree_size.get(str(item["id"]), 1), depth_by_id.get(str(item["id"]), 1)),
+        reverse=True,
+    )
+    for branch in mid_branches[:2]:
+        if len(milestones) >= max_milestones - 1:
+            break
+        bid = str(branch["id"])
+        b_kids = children_map.get(bid, [])
+        b_kind_cn = CARD_KIND_CN_LABELS.get(str(branch.get("kind") or "fact"), "核心节点")
+        kid_preview = "、".join(f"“{str(c.get('label') or '')[:18]}”" for c in b_kids[:2])
+        _add_milestone(
+            bid,
+            [str(c["id"]) for c in b_kids[:3]],
+            f"纵深拆解：{str(branch.get('label') or '')[:12]}",
+            f"推进到第 {depth_by_id.get(bid, 2)} 层的{b_kind_cn}“{str(branch.get('label') or '')}”，"
+            f"此处向下细拆出 {kid_preview} 等 {len(b_kids)} 项具体支撑与边界分析。",
+        )
+
+    con_or_src = [
+        n
+        for n in solid_nodes
+        if n.get("kind") in ("con", "source") and str(n["id"]) not in covered_primary
+    ]
+    if con_or_src and len(milestones) < max_milestones - 1:
+        focus_n = con_or_src[0]
+        fid = str(focus_n["id"])
+        pid = str(focus_n.get("parent_id") or "")
+        if focus_n.get("kind") == "con":
+            note_part = f"（{str(focus_n.get('note') or '')[:60]}）" if focus_n.get("note") else ""
+            _add_milestone(
+                fid,
+                [pid, *[str(c["id"]) for c in children_map.get(fid, [])[:2]]],
+                "关键风险与边界审视",
+                f"需要重点留意此处的潜在顾虑：“{str(focus_n.get('label') or '')}”{note_part}，它是决定方案能否稳健落地的关键约束。",
+            )
+        else:
+            _add_milestone(
+                fid,
+                [pid, *[str(c["id"]) for c in children_map.get(fid, [])[:2]]],
+                "外部文献证据支撑",
+                f"此处挂载了参考文献源“{str(focus_n.get('label') or '')}”，为当前分支提供了可溯源的客观材料支撑。",
+            )
+
+    conclusions = [n for n in solid_nodes if n.get("kind") == "conclusion" and str(n["id"]) not in covered_primary]
+    actions = [n for n in solid_nodes if n.get("kind") == "action" and str(n["id"]) not in covered_primary]
+    if conclusions:
+        c_node = conclusions[-1]
+        cid = str(c_node["id"])
+        review = str(c_node.get("ai_review") or "").strip()
+        review_sentence = f" 审视提示：{review[:90]}" if review else ""
+        related_acts = [str(a["id"]) for a in actions[:2]]
+        if c_node.get("parent_id"):
+            related_acts.insert(0, str(c_node["parent_id"]))
+        _add_milestone(
+            cid,
+            related_acts,
+            "核心判断与盲区审视",
+            f"推演收敛至判断结论：“{str(c_node.get('label') or '')}”。{review_sentence}",
+        )
+    if actions and len(milestones) < max_milestones:
+        a_node = actions[0]
+        aid = str(a_node["id"])
+        sibling_acts = [str(a["id"]) for a in actions[1:3]]
+        if a_node.get("parent_id"):
+            sibling_acts.insert(0, str(a_node["parent_id"]))
+        act_list = "、".join(f"“{str(a.get('label') or '')[:18]}”" for a in actions[:3])
+        _add_milestone(
+            aid,
+            sibling_acts,
+            "可执行落地行动",
+            f"最后落回具体执行面，明确了 {act_list} 等 {len(actions)} 项行动计划，形成从思考推演到下一步验证的闭环。",
+        )
+
+    if len(milestones) == 1 and len(solid_nodes) >= 2:
+        for candidate in solid_nodes[1:]:
+            cid = str(candidate["id"])
+            if cid not in covered_primary:
+                c_kind_cn = CARD_KIND_CN_LABELS.get(str(candidate.get("kind") or "fact"), "关键要点")
+                _add_milestone(
+                    cid,
+                    [str(candidate.get("parent_id") or first_root_id)],
+                    f"{c_kind_cn}：{str(candidate.get('label') or '')[:12]}",
+                    f"顺着主干向下看，这张{c_kind_cn}卡片聚焦于“{str(candidate.get('label') or '')}”"
+                    + (f"：{str(candidate.get('note') or '')[:80]}" if candidate.get("note") else "，补充了当前推演的具体细节。"),
+                )
+                break
+
+    stops.extend(milestones[:max_milestones])
+    return stops
+
+
+def _render_indented_tree_outline(
+    roots: list[dict[str, Any]],
+    children_map: dict[str, list[dict[str, Any]]],
+    *,
+    max_chars: int = 7200,
+    highlight_node_id: str | None = None,
+) -> str:
+    """将思考图谱渲染为带节点 ID、语义类型与关键备注的层级缩进树大纲，受字符预算严格保护。"""
+    lines: list[str] = []
+    used = 0
+    visited: set[str] = set()
+
+    def _walk(node: dict[str, Any], depth: int) -> bool:
+        nonlocal used
+        nid = str(node["id"])
+        if nid in visited:
+            return True
+        visited.add(nid)
+        indent = "  " * min(depth, 8)
+        kind = str(node.get("kind") or "fact")
+        kind_cn = CARD_KIND_CN_LABELS.get(kind, kind)
+        label = str(node.get("label") or "").strip()
+        star = " ★[当前选中卡片]" if highlight_node_id and nid == highlight_node_id else ""
+        entry = f"{indent}- [{nid} | {kind_cn}] {label}{star}"
+        note = str(node.get("note") or "").strip()
+        review = str(node.get("ai_review") or "").strip()
+        if note:
+            entry += f"（备注：{note[:72]}）"
+        if review:
+            entry += f"（AI审视：{review[:72]}）"
+        if used + len(entry) + 2 > max_chars:
+            lines.append(f"{indent}  …（其余旁支节点已按上下文预算折叠）")
+            return False
+        lines.append(entry)
+        used += len(entry) + 1
+        for child in children_map.get(nid, []):
+            if not _walk(child, depth + 1):
+                return False
+        return True
+
+    for root in roots:
+        if not _walk(root, 0):
+            break
+    return "\n".join(lines)
+
+
+def build_thinking_tour_messages(
+    *,
+    graph: dict[str, Any],
+    body: str = "",
+    root_node_id: str | None = None,
+    profile_snapshot: str = "",
+    reference_summaries: list[dict[str, Any]] | None = None,
+    max_context_chars: int = MAX_TOUR_CONTEXT_CHARS,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """构造 AI 全局导读 Prompt 与拓扑兜底站点列表。"""
+    solid_nodes, roots, children_map, ghost_nodes = _collect_tour_scope_nodes(
+        graph,
+        root_node_id=root_node_id,
+    )
+    planned_stops = plan_structural_tour_stops(
+        graph,
+        body=body,
+        root_node_id=root_node_id,
+    )
+    system_content = TOUR_SYSTEM_PROMPT
+    if profile_snapshot.strip():
+        system_content = (
+            f"{TOUR_SYSTEM_PROMPT}\n\n"
+            "[PERSONAL_PROFILE]\n"
+            f"{profile_snapshot.strip()[:500]}"
+        )
+
+    tree_outline = _render_indented_tree_outline(roots, children_map, max_chars=6800)
+    target_milestone_count = max(1, min(6, len(planned_stops) - 1))
+
+    lines: list[str] = [
+        f"[THINKING_GRAPH_TOUR total_solid_cards={len(solid_nodes)} root_trees={len(roots)} recommended_milestones={target_milestone_count}]",
+        "",
+        "【完整思考图谱层级结构（括号内为真实 node_id 与卡片类型）】",
+        tree_outline,
+    ]
+
+    if ghost_nodes:
+        lines.append("")
+        lines.append("【待思考盲点（可作为收尾提示，勿作为 milestone 主焦点 ID）】")
+        for g in ghost_nodes[:3]:
+            lines.append(f"- {str(g.get('label') or '').strip()}")
+
+    if planned_stops and len(planned_stops) > 1:
+        lines.append("")
+        lines.append("【拓扑重点候选参考（可据此优化串联顺序与深层洞察讲解）】")
+        for idx, stop in enumerate(planned_stops[1:], start=1):
+            ids_str = ",".join(stop["focus_node_ids"])
+            lines.append(f"- 候选重点 {idx}（IDs: {ids_str}）：{stop['title']}")
+
+    clean_body = (body or "").strip()
+    if clean_body:
+        lines.append("")
+        lines.append("【关联正文草稿摘录】")
+        lines.append(clean_body[:2400])
+
+    if reference_summaries:
+        lines.append("")
+        lines.append("【已挂载参考文献概览】")
+        for ref in reference_summaries[:4]:
+            lines.append(
+                f"- 《{str(ref.get('title') or '未命名文献')}》：{str(ref.get('summary_text') or '').strip()[:180]}"
+            )
+
+    lines.append("")
+    lines.append(
+        f"请立即开始输出导读：先输出 1 站 `@@STEP|overview|ALL|全局脉络总览`，再输出 {target_milestone_count} 站左右关键重点 `@@STEP|milestone|...|...`。"
+    )
+    user_content = "\n".join(lines)
+    if len(user_content) > max_context_chars:
+        user_content = user_content[: max_context_chars - 1] + "…"
+    return (
+        [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": user_content},
+        ],
+        planned_stops,
+    )
+
+
+class TourStreamParser:
+    """增量解析 ``@@STEP|<kind>|<node_ids>|<title>`` 导读流，确保任意分块边界下实时输出镜头站点与讲解文本。"""
+
+    def __init__(
+        self,
+        *,
+        valid_node_ids: list[str],
+        planned_stops: list[dict[str, Any]],
+    ) -> None:
+        self._all_ids = [nid for nid in valid_node_ids if nid]
+        self._valid_set = set(self._all_ids)
+        self._planned = planned_stops
+        self._line_buf = ""
+        self._current_step_idx = -1
+        self._emitted_steps = 0
+        self._step_chars: dict[int, int] = {}
+        self._covered_primary: set[str] = set()
+
+    def _parse_header_line(self, raw_line: str) -> dict[str, Any] | None:
+        clean = raw_line.strip().lstrip("#*- ")
+        if not clean.startswith("@@STEP|"):
+            return None
+        parts = clean[len("@@STEP|") :].split("|", 2)
+        if len(parts) < 3:
+            return None
+        raw_kind, raw_ids, raw_title = parts[0].strip().lower(), parts[1].strip(), parts[2].strip()
+        is_overview = raw_kind == "overview" or raw_ids.upper() == "ALL" or self._emitted_steps == 0
+        kind: Literal["overview", "milestone"] = "overview" if is_overview else "milestone"
+        title = (raw_title or ("全局脉络总览" if kind == "overview" else f"重点脉络 {self._emitted_steps}"))[:28]
+
+        if kind == "overview":
+            primary_id = self._all_ids[0] if self._all_ids else ""
+            focus_ids = list(self._all_ids)
+        else:
+            tokens = [
+                tok.strip().strip("[]()\"' ")
+                for tok in re.split(r"[,，\s]+", raw_ids)
+                if tok.strip()
+            ]
+            valid = [t for t in tokens if t in self._valid_set]
+            if not valid:
+                fallback_idx = min(len(self._planned) - 1, max(1, self._emitted_steps))
+                if 0 <= fallback_idx < len(self._planned):
+                    valid = [
+                        nid
+                        for nid in self._planned[fallback_idx].get("focus_node_ids", [])
+                        if nid in self._valid_set
+                    ]
+            if not valid and self._all_ids:
+                valid = [self._all_ids[min(self._emitted_steps, len(self._all_ids) - 1)]]
+            dedup: list[str] = []
+            for nid in valid:
+                if nid not in dedup and len(dedup) < 4:
+                    dedup.append(nid)
+            primary_id = dedup[0] if dedup else (self._all_ids[0] if self._all_ids else "")
+            focus_ids = dedup
+
+        step_index = self._emitted_steps
+        self._emitted_steps += 1
+        self._current_step_idx = step_index
+        self._step_chars[step_index] = 0
+        if kind == "milestone" and primary_id:
+            self._covered_primary.add(primary_id)
+        return {
+            "step_index": step_index,
+            "kind": kind,
+            "title": title,
+            "primary_node_id": primary_id,
+            "focus_node_ids": focus_ids,
+        }
+
+    def _ensure_fallback_overview(self) -> list[tuple[str, dict[str, Any]]]:
+        if self._current_step_idx >= 0:
+            return []
+        primary_id = self._all_ids[0] if self._all_ids else ""
+        step_payload = {
+            "step_index": 0,
+            "kind": "overview",
+            "title": "全局脉络总览",
+            "primary_node_id": primary_id,
+            "focus_node_ids": list(self._all_ids),
+        }
+        self._emitted_steps = 1
+        self._current_step_idx = 0
+        self._step_chars[0] = 0
+        return [("step", step_payload)]
+
+    def _emit_narration_piece(self, text: str) -> list[tuple[str, dict[str, Any]]]:
+        if not text:
+            return []
+        events: list[tuple[str, dict[str, Any]]] = []
+        if self._current_step_idx < 0:
+            if not text.strip():
+                return []
+            events.extend(self._ensure_fallback_overview())
+        idx = self._current_step_idx
+        prev_len = self._step_chars.get(idx, 0)
+        piece = text.lstrip("\r\n ") if prev_len == 0 else text
+        if not piece:
+            return events
+        self._step_chars[idx] = prev_len + len(piece)
+        events.append(("delta", {"step_index": idx, "delta": piece}))
+        return events
+
+    def feed(self, chunk: str) -> list[tuple[str, dict[str, Any]]]:
+        if not chunk:
+            return []
+        self._line_buf += chunk
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        while self._line_buf:
+            nl_idx = self._line_buf.find("\n")
+            probe = self._line_buf.lstrip("#*- \t")
+            if probe.startswith("@@") or "@@STEP|".startswith(probe[:7]):
+                if nl_idx < 0:
+                    break
+                line = self._line_buf[:nl_idx]
+                self._line_buf = self._line_buf[nl_idx + 1 :]
+                parsed_step = self._parse_header_line(line)
+                if parsed_step is not None:
+                    events.append(("step", parsed_step))
+                else:
+                    events.extend(self._emit_narration_piece(line + "\n"))
+                continue
+
+            marker_pos = self._line_buf.find("\n@@")
+            if marker_pos >= 0:
+                before = self._line_buf[:marker_pos]
+                self._line_buf = self._line_buf[marker_pos + 1 :]
+                events.extend(self._emit_narration_piece(before))
+                continue
+
+            if nl_idx >= 0:
+                line_with_nl = self._line_buf[: nl_idx + 1]
+                self._line_buf = self._line_buf[nl_idx + 1 :]
+                events.extend(self._emit_narration_piece(line_with_nl))
+                continue
+
+            if self._current_step_idx >= 0:
+                hold = 1 if self._line_buf.endswith(("\n", "@")) else 0
+                emit_len = len(self._line_buf) - hold
+                if emit_len > 0:
+                    piece = self._line_buf[:emit_len]
+                    self._line_buf = self._line_buf[emit_len:]
+                    events.extend(self._emit_narration_piece(piece))
+            break
+
+        return events
+
+    def flush(self) -> list[tuple[str, dict[str, Any]]]:
+        events: list[tuple[str, dict[str, Any]]] = []
+        if self._line_buf:
+            rem = self._line_buf
+            self._line_buf = ""
+            parsed = self._parse_header_line(rem)
+            if parsed is not None:
+                events.append(("step", parsed))
+            else:
+                events.extend(self._emit_narration_piece(rem))
+
+        for idx in range(self._emitted_steps):
+            if self._step_chars.get(idx, 0) == 0 and idx < len(self._planned):
+                fallback_text = str(self._planned[idx].get("narration") or "").strip()
+                if fallback_text:
+                    self._step_chars[idx] = len(fallback_text)
+                    events.append(("delta", {"step_index": idx, "delta": fallback_text}))
+
+        if self._emitted_steps == 0 and self._planned:
+            for stop in self._planned:
+                idx = self._emitted_steps
+                self._emitted_steps += 1
+                events.append(
+                    (
+                        "step",
+                        {
+                            "step_index": idx,
+                            "kind": stop["kind"],
+                            "title": stop["title"],
+                            "primary_node_id": stop["primary_node_id"],
+                            "focus_node_ids": stop["focus_node_ids"],
+                        },
+                    )
+                )
+                events.append(("delta", {"step_index": idx, "delta": stop["narration"]}))
+        elif self._emitted_steps == 1 and len(self._planned) > 1:
+            for stop in self._planned[1:4]:
+                if stop["primary_node_id"] in self._covered_primary:
+                    continue
+                idx = self._emitted_steps
+                self._emitted_steps += 1
+                events.append(
+                    (
+                        "step",
+                        {
+                            "step_index": idx,
+                            "kind": "milestone",
+                            "title": stop["title"],
+                            "primary_node_id": stop["primary_node_id"],
+                            "focus_node_ids": stop["focus_node_ids"],
+                        },
+                    )
+                )
+                events.append(("delta", {"step_index": idx, "delta": stop["narration"]}))
+
+        return events
+
+
+def build_card_chat_messages(
+    *,
+    graph: dict[str, Any],
+    target_node_id: str,
+    question: str,
+    body: str = "",
+    history: list[dict[str, str]] | None = None,
+    profile_snapshot: str = "",
+    reference_summaries: list[dict[str, Any]] | None = None,
+    reference_chunks: list[dict[str, Any]] | None = None,
+    max_context_chars: int = MAX_CARD_CHAT_CONTEXT_CHARS,
+) -> list[dict[str, str]]:
+    """构造「选卡提问 · 基于卡片锚点总结全文并作答」的完整上下文 Prompt（纯对话只读，不修改图谱）。"""
+    state = normalize_graph_state(graph)
+    by_id = {str(n["id"]): n for n in state["nodes"] if n.get("id")}
+    if target_node_id not in by_id:
+        raise ValueError(f"目标节点 {target_node_id} 不存在于当前画布")
+    target_node = by_id[target_node_id]
+    ancestor_path = extract_node_ancestor_path(state, target_node_id, max_hops=12)
+
+    solid_nodes, roots, children_map, _ = _collect_tour_scope_nodes(state)
+    parent_id = str(target_node.get("parent_id") or "") or None
+    siblings = [
+        n
+        for n in solid_nodes
+        if (str(n.get("parent_id") or "") or None) == parent_id and str(n["id"]) != target_node_id
+    ]
+    direct_children = [
+        n
+        for n in state["nodes"]
+        if str(n.get("parent_id") or "") == target_node_id and n.get("kind") != "ghost_question"
+    ]
+
+    system_content = CARD_CHAT_SYSTEM_PROMPT
+    if profile_snapshot.strip():
+        system_content = (
+            f"{CARD_CHAT_SYSTEM_PROMPT}\n\n"
+            "[PERSONAL_PROFILE]\n"
+            f"{profile_snapshot.strip()[:550]}"
+        )
+
+    target_kind = str(target_node.get("kind") or "fact")
+    target_kind_cn = CARD_KIND_CN_LABELS.get(target_kind, target_kind)
+    lines: list[str] = [
+        f"[CARD_ANCHORED_QA target_id={target_node_id} kind={target_kind}]",
+        "",
+        "【当前选中的锚点卡片】",
+        f"- 类型：{target_kind_cn}",
+        f"- 卡片内容：{str(target_node.get('label') or '').strip()}",
+    ]
+    if target_node.get("note"):
+        lines.append(f"- 卡片备注：{str(target_node['note']).strip()}")
+    ev = target_node.get("evidence")
+    if isinstance(ev, dict) and ev.get("quote"):
+        lines.append(f"- 对应原文切片：“{str(ev['quote']).strip()[:240]}”")
+    if target_node.get("ai_review"):
+        lines.append(f"- 既有 AI 评价：{str(target_node['ai_review']).strip()}")
+
+    if ancestor_path:
+        lines.append("")
+        lines.append("【该卡片在树中的上游推理路径（根 → 当前卡片）】")
+        for depth, anc in enumerate(ancestor_path, start=1):
+            anc_kind_cn = CARD_KIND_CN_LABELS.get(str(anc.get("kind") or "fact"), "节点")
+            tag = "★ 当前卡片" if str(anc["id"]) == target_node_id else f"第 {depth} 层"
+            lines.append(f"- ({tag} · {anc_kind_cn}) {str(anc.get('label') or '').strip()}")
+
+    if siblings:
+        lines.append("")
+        lines.append("【同级并列/竞争卡片（横向对照）】")
+        for sib in siblings[:8]:
+            sib_kind_cn = CARD_KIND_CN_LABELS.get(str(sib.get("kind") or "fact"), "节点")
+            lines.append(f"- [{sib_kind_cn}] {str(sib.get('label') or '').strip()}")
+
+    if direct_children:
+        lines.append("")
+        lines.append("【该卡片下属子卡片（下游推演）】")
+        for child in direct_children[:10]:
+            c_kind_cn = CARD_KIND_CN_LABELS.get(str(child.get("kind") or "fact"), "节点")
+            c_line = f"- [{c_kind_cn}] {str(child.get('label') or '').strip()}"
+            if child.get("note"):
+                c_line += f"（{str(child['note']).strip()[:80]}）"
+            lines.append(c_line)
+
+    root_of_target = str(ancestor_path[0]["id"]) if ancestor_path else None
+    ordered_roots = sorted(
+        roots,
+        key=lambda r: 0 if (root_of_target and str(r["id"]) == root_of_target) else 1,
+    )
+    tree_outline = _render_indented_tree_outline(
+        ordered_roots,
+        children_map,
+        max_chars=4200,
+        highlight_node_id=target_node_id,
+    )
+    if tree_outline:
+        lines.append("")
+        lines.append("【整棵思考图谱全局脉络大纲】")
+        lines.append(tree_outline)
+
+    clean_body = (body or "").strip()
+    synthesized_md = str(
+        synthesize_graph_to_markdown(state, include_reference_footnotes=True).get("markdown") or ""
+    ).strip()
+    lines.append("")
+    lines.append("【全文内容（日记/画板正文与图谱全量合流）】")
+    if clean_body:
+        lines.append(clean_body[:3600])
+        if synthesized_md and len(clean_body) < 1200:
+            lines.append("\n[图谱非正文扩展卡片合流补充]\n" + synthesized_md[:1800])
+    elif synthesized_md:
+        lines.append(synthesized_md[:4200])
+    else:
+        lines.append("（当前无独立线性正文，全部内容已体现在上方思考图谱卡片中）")
+
+    if reference_summaries:
+        lines.append("")
+        lines.append("【关联参考文献概览】")
+        for ref in reference_summaries[:4]:
+            lines.append(
+                f"- 《{str(ref.get('title') or '未命名文献')}》：{str(ref.get('summary_text') or '').strip()[:220]}"
+            )
+
+    if reference_chunks:
+        lines.append("")
+        lines.append("【命中的参考文献原文片段】")
+        used_now = sum(len(x) for x in lines)
+        for chunk in reference_chunks[:4]:
+            block = (
+                f"[《{chunk.get('doc_title', '')}》 · {chunk.get('heading', '')}]\n"
+                f"{str(chunk.get('chunk_text') or '').strip()}"
+            )
+            if used_now + len(block) + 900 > max_context_chars:
+                break
+            lines.append(block)
+            used_now += len(block)
+
+    context_block = "\n".join(lines)
+    if len(context_block) > max_context_chars:
+        context_block = context_block[: max_context_chars - 1] + "…"
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_content},
+    ]
+    cleaned_history: list[dict[str, str]] = []
+    for turn in (history or [])[-10:]:
+        role = str(turn.get("role") or "").strip()
+        content = str(turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            cleaned_history.append({"role": role, "content": content[:1600]})
+
+    clean_question = question.strip()[:2000]
+    if not cleaned_history:
+        messages.append(
+            {
+                "role": "user",
+                "content": f"{context_block}\n\n【用户围绕该卡片的提问】\n{clean_question}",
+            }
+        )
+    else:
+        first_user_inserted = False
+        for turn in cleaned_history:
+            if turn["role"] == "user" and not first_user_inserted:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"{context_block}\n\n【对话历史 - 用户首问】\n{turn['content']}",
+                    }
+                )
+                first_user_inserted = True
+            else:
+                messages.append(turn)
+        if not first_user_inserted:
+            messages.append({"role": "user", "content": f"{context_block}\n\n【用户围绕该卡片的提问】\n{clean_question}"})
+        else:
+            messages.append({"role": "user", "content": f"【用户继续围绕该卡片追问】\n{clean_question}"})
+
+    return messages
+
+
 # ———————————————————— 内置 MockThinkingEngine（无卡开发/E2E 联调） ————————————————————
 
 
@@ -4917,9 +6623,46 @@ def _locate_slice(raw_text: str, fragment: str) -> dict[str, Any] | None:
     return {"start": idx, "end": idx + len(frag), "quote": frag}
 
 
+_EXPLICIT_LATEX_BLOCK_RE = re.compile(
+    r"\$\$([^$]+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)|(?<!\$)\$([^$\n]{2,200})\$(?!\$)",
+    re.DOTALL,
+)
+_SIMPLE_EQUATION_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_^{}()\\]{0,28}\s*(?:=|≈|≤|≥)\s*[A-Za-z0-9_^{}()\\+\-*/·×÷√∑∏∂\s.]{1,64})"
+)
+
+
+def _extract_mock_latex(sentence: str) -> str:
+    """从句子中提取显式 LaTeX 定界符公式或简单等式，供 Mock 引擎产出 formula 卡片。"""
+    raw = (sentence or "").strip()
+    if not raw:
+        return ""
+    match = _EXPLICIT_LATEX_BLOCK_RE.search(raw)
+    if match:
+        candidate = next((g for g in match.groups() if g), "")
+        cleaned = clean_latex_expression(candidate)
+        if cleaned:
+            return cleaned
+    if "\\" in raw and any(tok in raw for tok in ("\\frac", "\\sqrt", "\\sum", "\\int", "\\prod", "\\partial", "\\operatorname", "\\alpha", "\\beta", "\\sigma", "\\lambda", "\\nabla")):
+        return clean_latex_expression(raw)
+    eq_match = _SIMPLE_EQUATION_RE.search(raw)
+    if eq_match:
+        expr = eq_match.group(1).strip()
+        expr = expr.replace("·", r"\cdot ").replace("×", r"\times ").replace("≈", r"\approx ").replace("≤", r"\le ").replace("≥", r"\ge ")
+        if "√" in expr:
+            expr = re.sub(r"√\(([^)]+)\)", r"\\sqrt{\1}", expr)
+            expr = re.sub(r"√([A-Za-z0-9_]+)", r"\\sqrt{\1}", expr)
+        return clean_latex_expression(expr)
+    return ""
+
+
 def _classify_sentence(sentence: str, *, is_first: bool) -> CardKind:
     if is_first:
         return "issue"
+    if any(k in sentence for k in ("我的判断是", "我认为", "我的结论是", "结论是", "我的建议是", "建议是", "我的看法是")):
+        return "conclusion"
+    if _extract_mock_latex(sentence):
+        return "formula"
     if any(k in sentence for k in ("方案", "路径", "或者", "备选", "对比", "选择", "采用", "option")):
         return "option"
     if any(k in sentence for k in ("打算", "计划", "准备", "晚上", "明天", "跑通", "学习", "待办")):
@@ -4930,8 +6673,6 @@ def _classify_sentence(sentence: str, *, is_first: bool) -> CardKind:
         return "con"
     if any(k in sentence for k in ("如何", "怎么", "目标", "问题", "思考", "?", "？")):
         return "option"
-    if any(k in sentence for k in ("我的判断是", "我认为", "我的结论是", "结论是", "我的建议是", "建议是", "我的看法是")):
-        return "conclusion"
     return "fact"
 
 
@@ -4941,6 +6682,7 @@ class MockThinkingEngine:
     def __init__(self, *, step_delay_ms: float = 45.0) -> None:
         self.step_delay_ms = max(0.0, float(step_delay_ms))
         self.recorded_prompts: list[dict[str, Any]] = []
+        self.last_active_topic: str | None = None
 
     async def evaluate_turn(
         self,
@@ -4964,6 +6706,8 @@ class MockThinkingEngine:
             gate_ms=gate_ms,
             fallback=False,
             entry_mode=decision.entry_mode,
+            topology=decision.topology,
+            topology_source=decision.topology_source,
         )
 
     async def filter_sidecar_candidates(
@@ -5280,10 +7024,15 @@ class MockThinkingEngine:
                     op["evidence"] = ev
                 if kind == "conclusion":
                     op["ai_review"] = build_fallback_conclusion_ai_review(label, answer_quote=seg)
+                elif kind == "formula":
+                    mock_latex = _extract_mock_latex(seg)
+                    if mock_latex:
+                        op["latex"] = mock_latex
                 ops_to_emit.append(op)
                 if parent_id:
                     rel = {
                         "conclusion": "核心判断",
+                        "formula": "公式推导",
                         "action": "行动计划",
                         "option": "备选路径",
                         "pro": "支撑论据",
@@ -5520,6 +7269,18 @@ class MockThinkingEngine:
                     ("con", f"盲区审视：「{focus}」依赖的隐含前提可能不成立", "核验高压或异常场景下的职责与边界偏移"),
                     ("fact", f"证伪指标：界定「{focus}」失效的观测阈值", "补充量化准入线以防执行走形"),
                 ],
+                ("formula", "drill_down"): [
+                    ("formula", f"推导展开：「{focus}」变量分解", "将原表达式拆解为可逐项检查的子项"),
+                    ("fact", f"符号释义：明确「{focus}」各变量单位与取值范围", "核对输入向量维度与常数假设"),
+                ],
+                ("formula", "challenge"): [
+                    ("con", f"边界风险：「{focus}」在零分母或极大输入时可能失效", "检查定义域限制与数值稳定性"),
+                    ("fact", f"成立前提：核验「{focus}」依赖的独立性或线性假设", "标注近似失效时的误差上界"),
+                ],
+                ("formula", "actionize"): [
+                    ("action", f"算例验证：代入两组极端边界值手算「{focus}」", "比对输出量级与直觉趋势"),
+                    ("fact", f"量纲检查：验证等式两侧物理单位或矩阵形状一致", "防止维度错配引发隐蔽错误"),
+                ],
             }
             templates: dict[DivergeMode, list[tuple[CardKind, str, str]]] = {
                 "drill_down": [
@@ -5551,18 +7312,22 @@ class MockThinkingEngine:
             chosen = kind_specific.get((target_kind, mode), templates.get(mode, templates["drill_down"]))[:max_cards]
             for idx, (kind, label, note) in enumerate(chosen, start=1):
                 nid = f"d_{prefix_hash}_{idx}"
-                ops_to_emit.append(
-                    {
-                        "op": "upsert_node",
-                        "id": nid,
-                        "kind": kind,
-                        "label": label,
-                        "parent_id": target_node_id,
-                        "origin": default_origin,
-                        "stage": default_stage,
-                        "note": note,
-                    }
-                )
+                node_op: dict[str, Any] = {
+                    "op": "upsert_node",
+                    "id": nid,
+                    "kind": kind,
+                    "label": label,
+                    "parent_id": target_node_id,
+                    "origin": default_origin,
+                    "stage": default_stage,
+                    "note": note,
+                }
+                if kind == "formula":
+                    node_op["latex"] = (
+                        clean_latex_expression(target_node.get("latex"))
+                        or r"f(x) = g(x) + \varepsilon"
+                    )
+                ops_to_emit.append(node_op)
                 ops_to_emit.append(
                     {
                         "op": "upsert_edge",
@@ -5588,6 +7353,138 @@ class MockThinkingEngine:
             if validated is not None:
                 simulated_tps = 128.0 + (step_idx * 5.0) % 26.0
                 yield validated, simulated_tps
+
+    async def stream_tour(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        planned_stops: list[dict[str, Any]],
+        valid_node_ids: list[str],
+    ) -> AsyncIterator[tuple[str, dict[str, Any], float]]:
+        self.recorded_prompts.append(
+            {
+                "kind": "tour",
+                "messages": copy.deepcopy(messages),
+                "profile": profile.to_dict(),
+            }
+        )
+        for step_idx, stop in enumerate(planned_stops):
+            if self.step_delay_ms > 0:
+                await asyncio.sleep(min(0.03, self.step_delay_ms / 1000.0))
+            simulated_tps = 136.0 + (step_idx * 6.0) % 22.0
+            yield (
+                "step",
+                {
+                    "step_index": step_idx,
+                    "kind": stop["kind"],
+                    "title": stop["title"],
+                    "primary_node_id": stop["primary_node_id"],
+                    "focus_node_ids": list(stop["focus_node_ids"]),
+                },
+                simulated_tps,
+            )
+            narration = str(stop.get("narration") or "")
+            chunk_size = 18
+            for offset in range(0, len(narration), chunk_size):
+                if self.step_delay_ms > 0:
+                    await asyncio.sleep(min(0.02, self.step_delay_ms / 1000.0))
+                yield (
+                    "delta",
+                    {
+                        "step_index": step_idx,
+                        "delta": narration[offset : offset + chunk_size],
+                    },
+                    simulated_tps,
+                )
+
+    async def stream_card_chat(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        profile: ReasoningProfile,
+        graph: dict[str, Any] | None = None,
+        target_node_id: str = "",
+        question: str = "",
+        body: str = "",
+        reference_chunks: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[tuple[str, float]]:
+        self.recorded_prompts.append(
+            {
+                "kind": "card_chat",
+                "target_node_id": target_node_id,
+                "question": question,
+                "messages": copy.deepcopy(messages),
+                "profile": profile.to_dict(),
+            }
+        )
+        state = normalize_graph_state(graph or {"nodes": [], "edges": []})
+        by_id = {str(n["id"]): n for n in state["nodes"] if n.get("id")}
+        target = by_id.get(target_node_id, {})
+        t_label = str(target.get("label") or target_node_id or "当前卡片").strip()
+        t_kind = CARD_KIND_CN_LABELS.get(str(target.get("kind") or "fact"), "语义卡片")
+        ancestor_path = extract_node_ancestor_path(state, target_node_id, max_hops=10) if target_node_id in by_id else []
+        root_label = str(ancestor_path[0].get("label") or t_label).strip() if ancestor_path else t_label
+        solid_nodes = [n for n in state["nodes"] if n.get("kind") != "ghost_question"]
+        children = [
+            n
+            for n in solid_nodes
+            if str(n.get("parent_id") or "") == target_node_id
+        ]
+        parent_id = str(target.get("parent_id") or "") or None
+        siblings = [
+            n
+            for n in solid_nodes
+            if (str(n.get("parent_id") or "") or None) == parent_id and str(n.get("id") or "") != target_node_id
+        ]
+
+        path_str = " → ".join(f"“{str(n.get('label') or '')[:20]}”" for n in ancestor_path) or f"“{t_label}”"
+        summary_lines = [
+            f"**全文脉络定位**：当前选中的{t_kind}卡“{t_label}”位于主线“{root_label}”下（整幅图谱共 {len(solid_nodes)} 张卡片，推导路径：{path_str}）。"
+        ]
+        if siblings:
+            sib_preview = "、".join(f"“{str(s.get('label') or '')[:18]}”" for s in siblings[:3])
+            summary_lines.append(f"横向对照同级的 {sib_preview}，它承担着当前层级的分支论点与对比锚点。")
+        if children:
+            child_preview = "、".join(f"“{str(c.get('label') or '')[:18]}”" for c in children[:3])
+            summary_lines.append(f"向下已进一步延伸出 {child_preview} 等 {len(children)} 项具体细化。")
+        if body.strip():
+            first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")[:56]
+            if first_line:
+                summary_lines.append(f"结合正文草稿（“{first_line}…”），全篇核心围绕“{root_label}”的约束权衡与落地展开。")
+
+        answer_parts = ["".join(summary_lines), ""]
+        clean_q = question.strip()
+        note_text = str(target.get("note") or "").strip()
+        review_text = str(target.get("ai_review") or "").strip()
+        detail_basis: list[str] = []
+        if note_text:
+            detail_basis.append(f"卡片备注指出：{note_text}")
+        if review_text:
+            detail_basis.append(f"既有审视提示：{review_text}")
+        if reference_chunks:
+            top_chunk = reference_chunks[0]
+            detail_basis.append(
+                f"挂载文献《{top_chunk.get('doc_title', '')}》相关段落提到：“{str(top_chunk.get('chunk_text') or '').strip()[:72]}”"
+            )
+
+        basis_str = f"（{'；'.join(detail_basis)}）" if detail_basis else ""
+        answer_parts.append(
+            f"**针对提问「{clean_q[:48]}」的解答**：围绕“{t_label}”来看{basis_str}，"
+            f"它在整篇推演中的关键价值是把上游“{root_label}”的目标收敛为可检验的判断支点；"
+            + (
+                f"建议优先对照下游 {len(children)} 张子卡逐项核验前提条件。"
+                if children
+                else "若希望继续推进，可重点核查其成立的边界条件与最小验证动作（本回答仅作对话参考，未修改原卡片）。"
+            )
+        )
+        full_reply = "\n".join(answer_parts)
+        chunk_size = 20
+        for idx, offset in enumerate(range(0, len(full_reply), chunk_size), start=1):
+            if self.step_delay_ms > 0:
+                await asyncio.sleep(min(0.02, self.step_delay_ms / 1000.0))
+            simulated_tps = 138.0 + (idx * 3.5) % 18.0
+            yield full_reply[offset : offset + chunk_size], simulated_tps
 
 
 # ———————————————————— 双轨编排器与三层模型路由 ————————————————————

@@ -26,34 +26,6 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
 
 export type ThinkingFlowEdge = Edge<ThinkingEdgeData, 'thinkingEdge'>;
 
-const REDUNDANT_TREE_RELATIONS = new Set([
-  'leads_to',
-  'option',
-  'pro',
-  'con',
-  'fact',
-  'action',
-  'issue',
-  '选项',
-  '备选方案',
-  '方案',
-  '优势',
-  '支撑论据',
-  '论据',
-  '风险',
-  '潜在顾虑',
-  '顾虑',
-  '行动',
-  '行动计划',
-  '计划',
-  '事实',
-  '事实约束',
-  '子问题',
-  '追问',
-  '拆解',
-  '延伸',
-]);
-
 function resolveRadialPositions(
   sourceX: number,
   sourceY: number,
@@ -211,9 +183,7 @@ function ThinkingEdgeComponent({
           </circle>
         </g>
       ) : null}
-      {relation &&
-      !isFoldingOut &&
-      (isRefLink || isHighlighted || !REDUNDANT_TREE_RELATIONS.has(relation.trim())) ? (
+      {relation && !isFoldingOut && (isRefLink || isHighlighted) ? (
         <EdgeLabelRenderer>
           <div
             className={`tg-edge-label${isHighlighted ? ' tg-edge-label--active' : ''}${isPreviewDimmed ? ' tg-edge-label--dimmed' : ''}${freshGlow && !reducedMotion && active ? ' tg-edge-label--fresh' : ''}`}

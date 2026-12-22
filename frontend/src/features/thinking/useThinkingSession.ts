@@ -50,6 +50,8 @@ import {
   EMPTY_GRAPH,
   extractPinnedPositions,
   serializeGraphForWire,
+  TOPOLOGY_TO_SIBLING_ORDER,
+  resolveTopologyFromEntryMode,
   updateNodeFieldsClient,
   type CardKind,
   type CheckpointRecord,
@@ -84,11 +86,12 @@ export interface UseThinkingSessionParams {
   manualMode?: boolean;
   activeCellId?: string | null;
   onRestoreBody?: (body: string) => void;
+  onBoardTitleSuggested?: (title: string) => void;
 }
 
 function computeGraphSignature(graph: ThinkingGraphState): string {
   const nodeSigs = graph.nodes
-    .map((n) => `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.label}`)
+    .map((n) => `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.label}|${n.latex ?? ''}`)
     .sort()
     .join(';');
   const edgeSigs = graph.edges
@@ -143,6 +146,9 @@ const INITIAL_TELEMETRY: ThinkingTelemetry = {
   effort: 'off',
   thinkingMove: 'framing',
   entryMode: 'reflection',
+  topology: 'free_reflection',
+  topologySource: 'structural_heuristic',
+  siblingOrder: 'semantic_kind',
   tokPerSec: null,
   cacheHit: false,
   fallback: false,
@@ -165,6 +171,7 @@ export function useThinkingSession({
   manualMode = false,
   activeCellId = null,
   onRestoreBody,
+  onBoardTitleSuggested,
 }: UseThinkingSessionParams) {
   const [graph, setGraph] = useState<ThinkingGraphState>(EMPTY_GRAPH);
   const [pinnedPositions, setPinnedPositions] = useState<PinnedPositionMap>({});
@@ -237,6 +244,8 @@ export function useThinkingSession({
   const skipNextAutoTriggerRef = useRef(false);
   const skipPreemptForBodyRef = useRef<string | null>(null);
   const diaryIdRef = useRef(diaryId);
+  const onBoardTitleSuggestedRef = useRef(onBoardTitleSuggested);
+  onBoardTitleSuggestedRef.current = onBoardTitleSuggested;
   const lastGatePredictionRef = useRef<GatePredictionSnapshot | null>(null);
   const nodeGatePredictionRef = useRef<Map<string, GatePredictionSnapshot>>(new Map());
   const generatorModelRef = useRef<string | null>(null);
@@ -422,6 +431,19 @@ export function useThinkingSession({
           effort: active.metrics.effort ?? prev.effort,
           thinkingMove: active.metrics.thinking_move ?? prev.thinkingMove,
           entryMode: active.metrics.entry_mode ?? prev.entryMode,
+          topology:
+            active.metrics.topology ??
+            (active.metrics.entry_mode
+              ? resolveTopologyFromEntryMode(active.metrics.entry_mode)
+              : prev.topology),
+          topologySource: active.metrics.topology_source ?? prev.topologySource,
+          siblingOrder:
+            active.metrics.sibling_order ??
+            (active.metrics.topology
+              ? TOPOLOGY_TO_SIBLING_ORDER[active.metrics.topology]
+              : active.metrics.entry_mode
+                ? TOPOLOGY_TO_SIBLING_ORDER[resolveTopologyFromEntryMode(active.metrics.entry_mode)]
+                : prev.siblingOrder),
           tokPerSec: active.metrics.tok_per_sec ?? prev.tokPerSec,
           cacheHit: Boolean(active.metrics.cache_hit),
         }));
@@ -469,6 +491,19 @@ export function useThinkingSession({
         effort: active.metrics.effort ?? prev.effort,
         thinkingMove: active.metrics.thinking_move ?? prev.thinkingMove,
         entryMode: active.metrics.entry_mode ?? prev.entryMode,
+        topology:
+          active.metrics.topology ??
+          (active.metrics.entry_mode
+            ? resolveTopologyFromEntryMode(active.metrics.entry_mode)
+            : prev.topology),
+        topologySource: active.metrics.topology_source ?? prev.topologySource,
+        siblingOrder:
+          active.metrics.sibling_order ??
+          (active.metrics.topology
+            ? TOPOLOGY_TO_SIBLING_ORDER[active.metrics.topology]
+            : active.metrics.entry_mode
+              ? TOPOLOGY_TO_SIBLING_ORDER[resolveTopologyFromEntryMode(active.metrics.entry_mode)]
+              : prev.siblingOrder),
         tokPerSec: active.metrics.tok_per_sec ?? prev.tokPerSec,
         cacheHit: Boolean(active.metrics.cache_hit),
       }));
@@ -983,6 +1018,19 @@ export function useThinkingSession({
               effort: gate.effort,
               thinkingMove: gate.thinking_move,
               entryMode: gate.entry_mode ?? prev.entryMode,
+              topology:
+                gate.topology ??
+                (gate.entry_mode
+                  ? resolveTopologyFromEntryMode(gate.entry_mode)
+                  : prev.topology),
+              topologySource: gate.topology_source ?? prev.topologySource,
+              siblingOrder:
+                gate.sibling_order ??
+                (gate.topology
+                  ? TOPOLOGY_TO_SIBLING_ORDER[gate.topology]
+                  : gate.entry_mode
+                    ? TOPOLOGY_TO_SIBLING_ORDER[resolveTopologyFromEntryMode(gate.entry_mode)]
+                    : prev.siblingOrder),
               fallback: gate.fallback,
               gatePulseKey: prev.gatePulseKey + 1,
               errorMessage: null,
@@ -1124,6 +1172,9 @@ export function useThinkingSession({
             }
             if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
               generatorModelRef.current = evt.generator_model.trim();
+            }
+            if (typeof evt.board_title === 'string' && evt.board_title.trim()) {
+              onBoardTitleSuggestedRef.current?.(evt.board_title.trim());
             }
             if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
               bumpRoutingCasesVersion();
@@ -1331,6 +1382,9 @@ export function useThinkingSession({
                 effort: telemetry.effort,
                 thinking_move: telemetry.thinkingMove,
                 entry_mode: telemetry.entryMode,
+                topology: telemetry.topology,
+                topology_source: telemetry.topologySource,
+                sibling_order: telemetry.siblingOrder,
                 tok_per_sec: telemetry.tokPerSec ?? undefined,
                 cache_hit: Boolean(activeCkptRef.current),
                 ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
@@ -1579,6 +1633,26 @@ export function useThinkingSession({
     });
   }, []);
 
+  const resetAllPins = useCallback(() => {
+    const hasMapPins = Object.keys(pinnedRef.current).length > 0;
+    const hasNodePins = graphRef.current.nodes.some((n) => n.pinned);
+    if (!hasMapPins && !hasNodePins) return;
+
+    pinnedRef.current = {};
+    setPinnedPositions({});
+
+    if (hasNodePins) {
+      const cleaned: ThinkingGraphState = {
+        ...graphRef.current,
+        nodes: graphRef.current.nodes.map((n) =>
+          n.pinned ? { ...n, pinned: undefined, x: undefined, y: undefined } : n,
+        ),
+      };
+      graphRef.current = cleaned;
+      setGraph(cleaned);
+    }
+  }, []);
+
   const removeNodeLocal = useCallback((nodeId: string) => {
     const nextGraph = applyGraphOpClient(graphRef.current, { op: 'remove_node', id: nodeId });
     graphRef.current = nextGraph;
@@ -1703,6 +1777,9 @@ export function useThinkingSession({
           effort: telemetry.effort,
           thinking_move: telemetry.thinkingMove,
           entry_mode: telemetry.entryMode,
+          topology: telemetry.topology,
+          topology_source: telemetry.topologySource,
+          sibling_order: telemetry.siblingOrder,
           tok_per_sec: telemetry.tokPerSec ?? undefined,
           cache_hit: Boolean(activeCkptRef.current),
         },
@@ -1845,6 +1922,19 @@ export function useThinkingSession({
               effort: gate.effort,
               thinkingMove: gate.thinking_move,
               entryMode: gate.entry_mode ?? prev.entryMode,
+              topology:
+                gate.topology ??
+                (gate.entry_mode
+                  ? resolveTopologyFromEntryMode(gate.entry_mode)
+                  : prev.topology),
+              topologySource: gate.topology_source ?? prev.topologySource,
+              siblingOrder:
+                gate.sibling_order ??
+                (gate.topology
+                  ? TOPOLOGY_TO_SIBLING_ORDER[gate.topology]
+                  : gate.entry_mode
+                    ? TOPOLOGY_TO_SIBLING_ORDER[resolveTopologyFromEntryMode(gate.entry_mode)]
+                    : prev.siblingOrder),
               fallback: gate.fallback,
               gatePulseKey: prev.gatePulseKey + 1,
               errorMessage: null,
@@ -1934,6 +2024,9 @@ export function useThinkingSession({
             if (evt.ckpt_id) setActiveCkptId(evt.ckpt_id);
             if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
               generatorModelRef.current = evt.generator_model.trim();
+            }
+            if (typeof evt.board_title === 'string' && evt.board_title.trim()) {
+              onBoardTitleSuggestedRef.current?.(evt.board_title.trim());
             }
             if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
               bumpRoutingCasesVersion();
@@ -2145,6 +2238,9 @@ export function useThinkingSession({
             onDone: (evt) => {
               if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
               if (evt.ckpt_id) setActiveCkptId(evt.ckpt_id);
+              if (typeof evt.board_title === 'string' && evt.board_title.trim()) {
+                onBoardTitleSuggestedRef.current?.(evt.board_title.trim());
+              }
               if (evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
                 bumpRoutingCasesVersion();
               }
@@ -2407,6 +2503,9 @@ export function useThinkingSession({
                 effort: telemetry.effort,
                 thinking_move: telemetry.thinkingMove,
                 entry_mode: telemetry.entryMode,
+                topology: telemetry.topology,
+                topology_source: telemetry.topologySource,
+                sibling_order: telemetry.siblingOrder,
                 tok_per_sec: telemetry.tokPerSec ?? undefined,
                 cache_hit: Boolean(activeCkptRef.current),
                 ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
@@ -2465,6 +2564,9 @@ export function useThinkingSession({
               effort: telemetry.effort,
               thinking_move: telemetry.thinkingMove,
               entry_mode: telemetry.entryMode,
+              topology: telemetry.topology,
+              topology_source: telemetry.topologySource,
+              sibling_order: telemetry.siblingOrder,
               tok_per_sec: telemetry.tokPerSec ?? undefined,
               cache_hit: Boolean(activeCkptRef.current),
               ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
@@ -2572,11 +2674,14 @@ export function useThinkingSession({
       label: string;
       kind?: CardKind;
       note?: string;
+      latex?: string;
+      relation?: string;
     }): Promise<string | null> => {
       const cleanLabel = options.label.trim();
       if (!cleanLabel) return null;
       const cleanNote = options.note?.trim() || undefined;
       const kind: CardKind = options.kind ?? 'fact';
+      const cleanLatex = kind === 'formula' ? options.latex?.trim() || undefined : undefined;
       const nodeId = `n_manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
       if (options.parentNodeId) {
@@ -2598,6 +2703,7 @@ export function useThinkingSession({
         origin: 'node_input',
         stage: 'committed',
         note: cleanNote,
+        latex: cleanLatex,
       });
 
       if (options.parentNodeId) {
@@ -2606,7 +2712,7 @@ export function useThinkingSession({
           id: `e_${options.parentNodeId}_${nodeId}`,
           from: options.parentNodeId,
           to: nodeId,
-          relation: DEFAULT_TREE_RELATION_BY_KIND[kind] ?? '补充知识',
+          relation: options.relation?.trim() || DEFAULT_TREE_RELATION_BY_KIND[kind] || '补充知识',
           edge_kind: 'tree',
         });
       }
@@ -2649,6 +2755,9 @@ export function useThinkingSession({
               effort: telemetry.effort,
               thinking_move: telemetry.thinkingMove,
               entry_mode: telemetry.entryMode,
+              topology: telemetry.topology,
+              topology_source: telemetry.topologySource,
+              sibling_order: telemetry.siblingOrder,
               tok_per_sec: telemetry.tokPerSec ?? undefined,
               cache_hit: Boolean(activeCkptRef.current),
               ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
@@ -2673,6 +2782,7 @@ export function useThinkingSession({
       nodeId: string;
       label: string;
       note?: string | null;
+      latex?: string | null;
       kind?: CardKind;
       adoptIfCandidate?: boolean;
     }): Promise<{ updated: boolean; adopted: boolean }> => {
@@ -2695,6 +2805,7 @@ export function useThinkingSession({
       const contentCheck = updateNodeFieldsClient(graphRef.current, options.nodeId, {
         label: cleanLabel,
         note: options.note,
+        latex: options.latex,
         kind: nextKind,
       });
       const prevOrigin = prevNode.origin ?? 'body';
@@ -2704,6 +2815,7 @@ export function useThinkingSession({
       const applied = updateNodeFieldsClient(graphRef.current, options.nodeId, {
         label: cleanLabel,
         note: options.note,
+        latex: options.latex,
         kind: nextKind,
         origin: promotedOrigin,
         stage: shouldAdopt ? 'committed' : undefined,
@@ -2779,6 +2891,9 @@ export function useThinkingSession({
             effort: telemetry.effort,
             thinking_move: telemetry.thinkingMove,
             entry_mode: telemetry.entryMode,
+            topology: telemetry.topology,
+            topology_source: telemetry.topologySource,
+            sibling_order: telemetry.siblingOrder,
             tok_per_sec: telemetry.tokPerSec ?? undefined,
             cache_hit: Boolean(activeCkptRef.current),
             ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
@@ -2940,6 +3055,7 @@ export function useThinkingSession({
     fitViewNonce,
     pinPosition,
     unlockPin,
+    resetAllPins,
     removeNodeLocal,
     dismissSidecarHint,
     pinSidecarHint,
