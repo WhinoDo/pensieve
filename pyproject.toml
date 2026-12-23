@@ -1,6 +1,6 @@
 [project]
 name = "pensieve"
-version = "0.2.5"
+version = "0.2.6"
 description = "Pensieve: local-first real-time thinking graph and verifiable personal judgment dataset workstation"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12"

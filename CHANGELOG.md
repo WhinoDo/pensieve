@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-23
+
+### Added
+
+- **Multi-Topology Thinking Graph, Dot-Roam Navigation & Canvas Physics**:
+  - Upgraded the real-time thinking graph with multi-topology layout switching (vertical, horizontal, radial constellation), non-overlapping edge anchor spacing (`edgeAnchors.ts`), 120fps analytical spring physics, keyboard dot-roam spatial navigation (`DotRoamOverlay.tsx`, `dotRoam.ts`), and progressive canvas HUD with tour mode.
+  - Added `conclusion` semantic cards, inline card editing, interactive formula cards (`FormulaFieldEditor.tsx` with MathLive/KaTeX & Compute Engine), card Q&A, board import/export (`.md`/`.xmind`/`.canvas`/`.opml`/`.mmd`), and Jupyter-style thinking cells with instant clear pruning and subtle UI sound feedback.
+- **Local Agent API, MCP App & Desktop Capture Bridge**:
+  - Added SQLite migration `25` (`agent_tokens` runtime table), `/api/agent/v1/*` local Agent API, interactive Pensieve MCP App (`tools/mcp-app/pensieve-app.html`), IDE plugin builder (`tools/build_plugins.py`), and Electron desktop capture bridge (`clients/desktop/capture-bridge.js`).
+- **Unified Pensieve Desktop Icon Suite & Public Mirror Update Support**:
+  - Shipped unified Pensieve `.icns` / `.ico` / `.png` / `.svg` desktop and web icons and refined startup/settings windows.
+  - Added optional build-time public update mirror support (`update-mirror.json` / `PENSIEVE_UPDATE_MIRROR_URL`) in `clients/desktop/update-checker.js` and `tools/build_desktop.py`, supporting both direct installer downloads and Ed25519-signed resource hot updates with automatic GitHub Releases fallback.
+  - Bumped `hotUpdate.minShellVersion` to `0.2.6` because this release upgrades Electron shell icons, capture bridge, and mirror update support; existing `v0.2.4` and earlier users can install `v0.2.6` directly over their previous app while preserving all local SQLite data and OS-encrypted model settings.
+
+### Fixed
+
+- **UI Safety & Desktop Smoke Stability**:
+  - Hardened keyboard safety, deletion undo, `Escape` layering, and 60fps canvas rendering.
+  - Hardened sidebar archive/delete interactions in `clients/desktop/test/smoke.cjs` to wait for in-flight row mutations (`disabled={busy}`) before clicking, preventing macOS arm64 CI timeout flakes.
+
 ## [0.2.5] - 2026-12-19
 
 ### Added
