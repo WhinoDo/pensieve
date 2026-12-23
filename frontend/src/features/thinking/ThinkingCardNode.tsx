@@ -442,7 +442,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         type="target"
         position={targetHandlePos}
         style={isRadial ? RADIAL_HANDLE_STYLE : undefined}
-        className="tg-handle"
+        className={isRadial ? 'tg-handle tg-handle--radial' : 'tg-handle'}
         isConnectable={false}
       />
 
@@ -769,7 +769,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         type="source"
         position={sourceHandlePos}
         style={isRadial ? RADIAL_HANDLE_STYLE : undefined}
-        className="tg-handle"
+        className={isRadial ? 'tg-handle tg-handle--radial' : 'tg-handle'}
         isConnectable={false}
       />
 

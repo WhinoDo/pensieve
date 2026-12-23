@@ -176,14 +176,39 @@
 }
 
 .tg-layout-switch {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
-  padding: 2px;
-  border-radius: 7px;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
   border: 1px solid var(--tg-border);
   background: var(--tg-surface-muted);
 }
 
-.tg-pane .tg-layout-switch button,
+.tg-pane .tg-layout-switch button {
+  position: relative;
+  z-index: 1;
+  min-height: 24px;
+  min-width: 0;
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tg-ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
+}
+
+.tg-pane .tg-layout-switch button:hover:not(:disabled) {
+  color: var(--tg-ink);
+}
+
 .tg-pane .tg-icon-btn {
   position: relative;
   min-height: 24px;
@@ -202,15 +227,39 @@
 
 .tg-layout-switch button.active {
   color: var(--tg-ink);
-  font-weight: 550;
+  font-weight: 600;
+}
+
+[data-theme='dark'] .tg-layout-switch button.active {
+  color: #f8fafc;
 }
 
 .tg-layout-pill {
   position: absolute;
-  inset: 0;
-  border-radius: 5px;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
   background: var(--tg-surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  border: 1px solid color-mix(in srgb, var(--tg-border) 68%, transparent);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.09), 0 1px 1px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme='dark'] .tg-layout-pill {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
+.tg-layout-switch:not([data-slider-ready='true']) button.active {
+  background: var(--tg-surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.09);
+}
+
+[data-theme='dark'] .tg-layout-switch:not([data-slider-ready='true']) button.active {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
 }
 
 .tg-layout-text {
@@ -437,6 +486,14 @@
   height: 6px !important;
   opacity: 0;
   pointer-events: none;
+}
+
+.tg-handle--radial {
+  min-width: 0 !important;
+  min-height: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  border: 0 !important;
 }
 
 .tg-card {
@@ -1774,14 +1831,81 @@
 }
 
 .floating-pod-dock-group {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
+  align-items: center;
+  gap: 2px;
   padding: 2px;
-  border-radius: 7px;
+  border-radius: 999px;
   border: 1px solid var(--glass-border);
   background: var(--accent-soft);
 }
 
-.floating-editor-pod .floating-pod-dock-group button,
+[data-theme='dark'] .floating-pod-dock-group {
+  background: color-mix(in srgb, var(--bg) 52%, transparent);
+}
+
+.floating-pod-dock-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  background: var(--ps-surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 62%, transparent);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+[data-theme='dark'] .floating-pod-dock-pill {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
+.floating-editor-pod .floating-pod-dock-group button {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  min-height: 22px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
+}
+
+.floating-editor-pod .floating-pod-dock-group button:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.floating-editor-pod .floating-pod-dock-group button.active {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+[data-theme='dark'] .floating-editor-pod .floating-pod-dock-group button.active {
+  color: #f8fafc;
+}
+
+.floating-editor-pod .floating-pod-dock-group:not([data-slider-ready='true']) button.active {
+  background: var(--ps-surface, #ffffff);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+[data-theme='dark'] .floating-editor-pod .floating-pod-dock-group:not([data-slider-ready='true']) button.active {
+  background: rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
 .floating-editor-pod .floating-pod-btn {
   min-width: 0;
   min-height: 24px;
@@ -1796,7 +1920,6 @@
   white-space: nowrap;
 }
 
-.floating-editor-pod .floating-pod-dock-group button.active,
 .floating-editor-pod .floating-pod-btn.active {
   background: var(--bg);
   color: var(--ink);
@@ -3960,31 +4083,59 @@
 }
 
 .tg-kb-mode-group {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
   border: 1px solid var(--glass-border, #dedfda);
-  border-radius: 7px;
-  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ps-surface-muted, #f7f8f6);
+}
+
+[data-theme='dark'] .tg-kb-mode-group {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.tg-kb-mode-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  background: var(--accent-soft, rgba(93, 80, 165, 0.16));
+  border: 1px solid color-mix(in srgb, var(--accent, #5d50a5) 28%, transparent);
 }
 
 .tg-kb-mode-group button {
-  padding: 4px 8px;
+  position: relative;
+  z-index: 1;
+  padding: 3px 10px;
   border: 0;
-  border-right: 1px solid var(--glass-border, #dedfda);
-  border-radius: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--ink-secondary, #626963);
   font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
 }
 
-.tg-kb-mode-group button:last-child {
-  border-right: 0;
+.tg-kb-mode-group button:hover:not(:disabled) {
+  color: var(--ink);
 }
 
 .tg-kb-mode-group button.is-selected {
-  background: var(--accent-soft, rgba(93, 80, 165, 0.16));
   color: var(--accent-text, #5d50a5);
   font-weight: 600;
+}
+
+.tg-kb-mode-group:not([data-slider-ready='true']) button.is-selected {
+  background: var(--accent-soft, rgba(93, 80, 165, 0.16));
 }
 
 .tg-kb-doc-list {
@@ -5410,40 +5561,100 @@
 
 .tg-focus-mode-row {
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+  align-items: center;
   padding: 8px 10px 4px;
 }
 
-.tg-focus-panel .tg-focus-mode-chip {
-  min-width: 0;
-  min-height: 24px;
-  padding: 2px 9px;
+.tg-focus-mode-track {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  max-width: 100%;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--glass-border) 86%, transparent);
+  background: color-mix(in srgb, var(--ps-surface-muted, #f4f5f2) 72%, transparent);
+}
+
+[data-theme='dark'] .tg-focus-mode-track {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.tg-focus-mode-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--glass-border) 82%, transparent);
+  pointer-events: none;
+  background: var(--accent-soft, #e9e7f3);
+  border: 1px solid color-mix(in srgb, var(--accent) 44%, transparent);
+  box-shadow:
+    0 1px 4px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+[data-theme='dark'] .tg-focus-mode-pill {
+  background: color-mix(in srgb, var(--accent) 26%, rgba(255, 255, 255, 0.06));
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.34);
+}
+
+.tg-focus-panel .tg-focus-mode-chip {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  min-height: 25px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 0;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 11.5px;
+  font-weight: 500;
   line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
 }
 
 .tg-focus-panel .tg-focus-mode-chip:hover {
-  border-color: var(--accent);
   color: var(--ink);
 }
 
 .tg-focus-panel .tg-focus-mode-chip.is-active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+}
+
+[data-theme='dark'] .tg-focus-panel .tg-focus-mode-chip.is-active {
+  color: #f3f1ff;
+}
+
+.tg-focus-mode-track:not([data-slider-ready='true']) .tg-focus-mode-chip.is-active {
+  background: var(--accent-soft);
+}
+
+.tg-focus-mode-chip-text {
+  position: relative;
+  z-index: 1;
+}
+
+.tg-focus-input-collapse {
+  overflow: hidden;
 }
 
 .tg-focus-input-box {
   display: flex;
   flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, var(--glass-border) 55%, transparent);
+  margin-top: 4px;
 }
 
 /* 与自由写 .thinking-stage .diary-input 完全统一：透明底直透外层 .floating-pod-surface 毛玻璃，深浅模式高对比 */
@@ -5497,7 +5708,33 @@
   flex-wrap: wrap;
   gap: 8px 10px;
   padding: 6px 10px 8px;
-  min-height: 42px;
+  min-height: 40px;
+}
+
+.tg-focus-footer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tg-focus-panel .tg-focus-prompt-collapse-btn {
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-tertiary);
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.tg-focus-panel .tg-focus-prompt-collapse-btn:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--ink);
 }
 
 .tg-focus-panel .tg-tier-switch {
@@ -6148,21 +6385,24 @@ button.tg-focus-btn-secondary:disabled,
 }
 
 .tg-rag-rel-pills {
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
+  gap: 2px;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 999px;
   border: 1px solid var(--tg-border);
   background: var(--tg-surface);
 }
 
 .tg-rag-rel-pill {
   position: relative;
+  z-index: 1;
   min-height: 24px;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
   color: var(--tg-ink-secondary);
   font-size: 10.5px;
@@ -6172,6 +6412,7 @@ button.tg-focus-btn-secondary:disabled,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
 }
 
 .tg-rag-rel-pill.is-active {
@@ -6186,10 +6427,17 @@ button.tg-focus-btn-secondary:disabled,
 
 .tg-rag-rel-pill-bg {
   position: absolute;
-  inset: 0;
-  border-radius: 6px;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
   background: var(--accent-soft, #e9e7f3);
   border: 1px solid rgba(93, 80, 165, 0.24);
+}
+
+.tg-rag-rel-pills:not([data-slider-ready='true']) .tg-rag-rel-pill.is-active {
+  background: var(--accent-soft, #e9e7f3);
 }
 
 .tg-rag-rel-pill-text {
@@ -6376,11 +6624,13 @@ button.tg-focus-btn-secondary:disabled,
 }
 
 .tg-weigh-tiers {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 999px;
   border: 1px solid var(--glass-border, #dedfda);
   background: var(--ps-surface-muted, #f7f8f6);
   flex: 1 1 auto;
@@ -6393,17 +6643,19 @@ button.tg-focus-btn-secondary:disabled,
 
 .tg-weigh-tier-pill {
   position: relative;
+  z-index: 1;
   flex: 1 1 0;
   min-height: 24px;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
 }
 
 .tg-weigh-tier-pill.is-active {
@@ -6413,10 +6665,17 @@ button.tg-focus-btn-secondary:disabled,
 
 .tg-weigh-tier-pill-bg {
   position: absolute;
-  inset: 0;
-  border-radius: 6px;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
   background: var(--accent-soft, #e9e7f3);
   border: 1px solid rgba(93, 80, 165, 0.24);
+}
+
+.tg-weigh-tiers:not([data-slider-ready='true']) .tg-weigh-tier-pill.is-active {
+  background: var(--accent-soft, #e9e7f3);
 }
 
 .tg-weigh-tier-pill-text {
@@ -7175,19 +7434,50 @@ button.tg-ref-outline-chip.is-active {
 }
 
 .tg-cell-seg {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  border-radius: 7px;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
   border: 1px solid var(--glass-border);
+  background: color-mix(in srgb, var(--ps-surface-subtle, #f1f2ef) 86%, transparent);
+}
+
+[data-theme='dark'] .tg-cell-seg {
   background: color-mix(in srgb, var(--bg) 52%, transparent);
 }
 
+.tg-cell-seg-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  background: var(--ps-surface, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 62%, transparent);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1), 0 1px 1px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme='dark'] .tg-cell-seg-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
 .tg-cell-seg button {
-  min-height: 22px;
-  padding: 1px 7px;
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 23px;
+  padding: 2px 10px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 999px;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 11px;
@@ -7195,7 +7485,7 @@ button.tg-ref-outline-chip.is-active {
   line-height: 1.25;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
 }
 
 .tg-cell-seg button:hover:not(:disabled) {
@@ -7203,16 +7493,22 @@ button.tg-ref-outline-chip.is-active {
 }
 
 .tg-cell-seg button.is-active {
-  background: var(--bg);
   color: var(--ink);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.09);
 }
 
 [data-theme='dark'] .tg-cell-seg button.is-active {
-  background: rgba(255, 255, 255, 0.14);
   color: #f8fafc;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.tg-cell-seg:not([data-slider-ready='true']) button.is-active {
+  background: var(--ps-surface, #ffffff);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+[data-theme='dark'] .tg-cell-seg:not([data-slider-ready='true']) button.is-active {
+  background: rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
 }
 
 .tg-cell-tool-btn {
@@ -8548,28 +8844,69 @@ button.tg-ref-outline-chip.is-active {
 }
 
 .tg-formula-mode-switch {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
+  align-items: center;
+  gap: 2px;
   padding: 2px;
-  border-radius: 6px;
+  border-radius: 999px;
   border: 1px solid var(--tg-border);
   background: var(--tg-surface-muted);
 }
 
+.tg-formula-mode-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  background: var(--tg-surface);
+  border: 1px solid color-mix(in srgb, var(--tg-border) 68%, transparent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.09);
+}
+
+[data-theme='dark'] .tg-formula-mode-pill {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
 .tg-formula-mode-switch button {
+  position: relative;
+  z-index: 1;
   border: 0;
   background: transparent;
   color: var(--tg-ink-secondary);
   font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 4px;
+  font-weight: 500;
+  padding: 2px 9px;
+  border-radius: 999px;
   cursor: pointer;
+  transition: color 240ms cubic-bezier(0.6, 0, 0.4, 1);
+}
+
+.tg-formula-mode-switch button:hover:not(:disabled) {
+  color: var(--tg-ink);
 }
 
 .tg-formula-mode-switch button.is-active {
-  background: var(--tg-surface);
   color: var(--tg-ink);
   font-weight: 600;
+}
+
+[data-theme='dark'] .tg-formula-mode-switch button.is-active {
+  color: #f8fafc;
+}
+
+.tg-formula-mode-switch:not([data-slider-ready='true']) button.is-active {
+  background: var(--tg-surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+[data-theme='dark'] .tg-formula-mode-switch:not([data-slider-ready='true']) button.is-active {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .tg-formula-mode-switch button:disabled {
@@ -8905,4 +9242,165 @@ button.tg-ref-outline-chip.is-active {
   margin: 0;
   font-size: 11px;
   color: var(--tg-con);
+}
+
+/* ==========================================================================
+   光点漫游模式（ViewportPortal 世界坐标系零重排图层 + 顶栏开关 + 滑索光轨）
+   ========================================================================== */
+
+.tg-pane .react-flow__viewport-portal {
+  z-index: 12;
+  pointer-events: none;
+}
+
+.tg-pane .tg-dot-roam-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tg-dot-roam-btn-orb {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--tg-option, #0d9488);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg-option, #0d9488) 22%, transparent);
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+
+.tg-dot-roam-btn.is-active {
+  background: color-mix(in srgb, var(--tg-option, #0d9488) 14%, var(--tg-surface));
+  color: var(--tg-option, #0d9488);
+  font-weight: 600;
+}
+
+[data-theme='dark'] .tg-dot-roam-btn.is-active {
+  background: color-mix(in srgb, var(--tg-option, #34d3bf) 18%, var(--tg-surface));
+  color: var(--tg-option, #34d3bf);
+}
+
+.tg-dot-roam-btn.is-active .tg-dot-roam-btn-orb {
+  animation: tg-roam-btn-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes tg-roam-btn-pulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg-option, #0d9488) 28%, transparent);
+  }
+  50% {
+    transform: scale(1.22);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--tg-option, #0d9488) 34%, transparent);
+  }
+}
+
+.tg-footer-hint--roam {
+  color: var(--tg-option, #0d9488);
+  font-weight: 550;
+}
+
+.tg-dot-roam-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.tg-dot-roam-rail {
+  stroke: var(--tg-option, #0d9488);
+  stroke-width: 3.4px;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 6px rgba(13, 148, 136, 0.45));
+}
+
+[data-theme='dark'] .tg-dot-roam-rail {
+  filter: drop-shadow(0 0 8px rgba(52, 211, 191, 0.55));
+}
+
+.tg-dot-roam-tether {
+  stroke: var(--tg-option, #0d9488);
+  stroke-width: 1.5px;
+  stroke-dasharray: 3.5 3.5;
+  stroke-linecap: round;
+}
+
+.tg-dot-roam-port-marker {
+  fill: var(--tg-surface, #ffffff);
+  stroke: var(--tg-option, #0d9488);
+  stroke-width: 1.8px;
+  transition: opacity 140ms ease;
+}
+
+.tg-dot-roam-trail {
+  stroke: color-mix(in srgb, var(--tg-option, #0d9488) 52%, transparent);
+  stroke-width: 4.2px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tg-dot-roam-ripple {
+  stroke: var(--tg-option, #0d9488);
+  stroke-width: 2px;
+}
+
+.tg-dot-roam-halo {
+  fill: color-mix(in srgb, var(--tg-option, #0d9488) 22%, transparent);
+  animation: tg-roam-halo-breathe 1.7s ease-in-out infinite;
+}
+
+@keyframes tg-roam-halo-breathe {
+  0%, 100% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+.tg-dot-roam-orb[data-phase='rail'] .tg-dot-roam-halo {
+  fill: color-mix(in srgb, var(--tg-issue, #5d50a5) 32%, transparent);
+}
+
+.tg-dot-roam-ring {
+  fill: var(--tg-surface, #ffffff);
+  stroke: var(--tg-option, #0d9488);
+  stroke-width: 2.2px;
+}
+
+.tg-dot-roam-orb[data-phase='rail'] .tg-dot-roam-ring {
+  stroke: var(--tg-issue, #5d50a5);
+}
+
+.tg-dot-roam-core {
+  fill: var(--tg-option, #0d9488);
+}
+
+.tg-dot-roam-orb[data-phase='rail'] .tg-dot-roam-core {
+  fill: var(--tg-issue, #5d50a5);
+}
+
+.tg-dot-roam-chevron {
+  fill: var(--tg-option, #0d9488);
+}
+
+.tg-pane[data-active='false'] .tg-dot-roam-btn.is-active .tg-dot-roam-btn-orb,
+.tg-pane[data-active='false'] .tg-dot-roam-halo,
+.desktop-workspace[data-active='false'] .tg-dot-roam-btn.is-active .tg-dot-roam-btn-orb,
+.desktop-workspace[data-active='false'] .tg-dot-roam-halo {
+  animation-play-state: paused !important;
+}
+
+.tg-pane[data-reduced-motion='true'] .tg-dot-roam-btn.is-active .tg-dot-roam-btn-orb,
+.tg-pane[data-reduced-motion='true'] .tg-dot-roam-halo {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-dot-roam-btn.is-active .tg-dot-roam-btn-orb,
+  .tg-dot-roam-halo {
+    animation: none !important;
+  }
 }

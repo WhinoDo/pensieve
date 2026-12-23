@@ -1,4 +1,7 @@
+import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import { resolveFocusNodeKindConfig } from './cardActions';
 import { FormulaComputePanel } from './FormulaComputePanel';
 import {
@@ -148,7 +151,9 @@ export function NodeFocusBar({
   };
 
   const [mode, setMode] = useState<DivergeMode>(() => focusConfig.defaultMode);
+  const [promptOpen, setPromptOpen] = useState(false);
   const [prompt, setPrompt] = useState('');
+  const modeCapsule = useSlidingCapsule(mode);
   const [useDeepApi, setUseDeepApi] = useState(false);
   const [editLabel, setEditLabel] = useState(() => initialDraft().label);
   const [editNote, setEditNote] = useState(() => initialDraft().note);
@@ -297,6 +302,7 @@ export function NodeFocusBar({
       setNoteOpen(Boolean(nextNote));
       setKindPickerOpen(false);
       setMoreMenuOpen(false);
+      setPromptOpen(false);
       setSaveFeedback('idle');
       setMode(resolveFocusNodeKindConfig(focusedNode.kind).defaultMode);
       return;
@@ -365,7 +371,7 @@ export function NodeFocusBar({
     };
   }, [moreMenuOpen]);
 
-  // 按入口来源精准聚焦：双击/快捷编辑聚焦上方编辑框；轮盘 AI 发散聚焦下方追问框；画布单选/方向键游走保持画布焦点
+  // 按入口来源精准聚焦：双击/快捷编辑聚焦上方编辑框；发散输入框默认折叠不抢焦点，展开后自动聚焦
   useEffect(() => {
     if (focusTarget === 'none') return;
     const raf = requestAnimationFrame(() => {
@@ -378,10 +384,35 @@ export function NodeFocusBar({
         }
         return;
       }
-      inputRef.current?.focus();
+      if (promptOpen) {
+        inputRef.current?.focus();
+      }
     });
     return () => cancelAnimationFrame(raf);
-  }, [focusedNode.id, focusTarget, focusNonce]);
+  }, [focusedNode.id, focusTarget, focusNonce, promptOpen]);
+
+  const handleSelectModeChip = useCallback(
+    (nextMode: DivergeMode) => {
+      playUiSound('pill');
+      if (!promptOpen) {
+        setMode(nextMode);
+        setPromptOpen(true);
+        requestAnimationFrame(() => {
+          inputRef.current?.focus();
+        });
+        return;
+      }
+      if (nextMode === mode) {
+        setPromptOpen(false);
+        return;
+      }
+      setMode(nextMode);
+      requestAnimationFrame(() => {
+        inputRef.current?.focus();
+      });
+    },
+    [mode, promptOpen],
+  );
 
   const handleExit = useCallback(() => {
     flushDraftOnLeave();
@@ -587,8 +618,12 @@ export function NodeFocusBar({
       setKindPickerOpen(false);
       return;
     }
+    if (promptOpen) {
+      setPromptOpen(false);
+      return;
+    }
     handleExit();
-  }, [moreMenuOpen, kindPickerOpen, handleExit]);
+  }, [moreMenuOpen, kindPickerOpen, promptOpen, handleExit]);
 
   return (
     <div className="tg-focus-panel" aria-label="节点局部聚焦发散面板">
@@ -989,76 +1024,132 @@ export function NodeFocusBar({
         ) : null}
       </section>
 
-      {/* 第 3 & 4 层融合：向外发散一体舱（方向胶囊 + 追问框 + 底部动作同框无硬割裂） */}
-      <div className="tg-focus-diverge-box">
-        <div className="tg-focus-mode-row" role="group" aria-label="发散方向">
-          {focusConfig.modeChips.map((chip) => {
-            const active = mode === chip.mode;
-            return (
-              <button
-                key={chip.mode}
-                type="button"
-                className={`tg-focus-mode-chip${active ? ' is-active' : ''}`}
-                aria-pressed={active}
-                title={chip.hint}
-                onClick={() => setMode(chip.mode)}
-              >
-                {chip.label}
-              </button>
-            );
-          })}
+      {/* 第 3 & 4 层融合：向外发散一体舱（胶囊滑块方向轨 + 按需展收追问框 + 底部动作） */}
+      <div
+        className={`tg-focus-diverge-box${promptOpen ? ' is-prompt-open' : ''}`}
+        data-prompt-open={promptOpen ? 'true' : 'false'}
+      >
+        <div className="tg-focus-mode-row">
+          <div
+            ref={modeCapsule.trackRef}
+            className="tg-focus-mode-track"
+            role="group"
+            aria-label="发散方向"
+            data-slider-ready={modeCapsule.ready ? 'true' : 'false'}
+          >
+            <SlidingCapsuleThumb
+              geometry={modeCapsule.geometry}
+              animate={modeCapsule.animate}
+              reducedMotion={reducedMotion}
+              className="tg-focus-mode-pill"
+            />
+            {focusConfig.modeChips.map((chip) => {
+              const active = mode === chip.mode;
+              return (
+                <button
+                  key={chip.mode}
+                  ref={(el) => modeCapsule.setItemRef(chip.mode, el)}
+                  type="button"
+                  className={`tg-focus-mode-chip${active ? ' is-active' : ''}`}
+                  aria-pressed={active}
+                  aria-expanded={active ? promptOpen : false}
+                  title={
+                    active && promptOpen
+                      ? `${chip.hint}（再次点击收起输入框）`
+                      : `${chip.hint}（点击展开或切换输入框）`
+                  }
+                  onClick={() => handleSelectModeChip(chip.mode)}
+                >
+                  <span className="tg-focus-mode-chip-text">{chip.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="tg-focus-input-box">
-          <textarea
-            ref={inputRef}
-            className="tg-focus-textarea"
-            rows={4}
-            value={prompt}
-            placeholder={
-              inheritedRefs.length > 0
-                ? focusConfig.refPlaceholder
-                : focusConfig.placeholder
-            }
-            onChange={(e) => setPrompt(e.target.value)}
-            onCompositionStart={() => setDivergeComposing(true)}
-            onCompositionEnd={() => setDivergeComposing(false)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || divergeComposing) return;
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                handleDismissOrExit();
-                return;
+        <AnimatePresence initial={false}>
+          {promptOpen ? (
+            <motion.div
+              key="tg-focus-prompt-collapse"
+              className="tg-focus-input-collapse"
+              initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+              animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
+              exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+              transition={
+                reducedMotion
+                  ? { duration: 0.08 }
+                  : { duration: 0.2, ease: EASE_OUT_EXPO }
               }
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                void handleRunDiverge(false);
-              }
-            }}
-          />
-        </div>
+            >
+              <div className="tg-focus-input-box">
+                <textarea
+                  ref={inputRef}
+                  className="tg-focus-textarea"
+                  rows={4}
+                  value={prompt}
+                  placeholder={
+                    inheritedRefs.length > 0
+                      ? focusConfig.refPlaceholder
+                      : focusConfig.placeholder
+                  }
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onCompositionStart={() => setDivergeComposing(true)}
+                  onCompositionEnd={() => setDivergeComposing(false)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || divergeComposing) return;
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      handleDismissOrExit();
+                      return;
+                    }
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleRunDiverge(false);
+                    }
+                  }}
+                />
+              </div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
 
         <div className="tg-focus-footer">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={useDeepApi}
-            className={`tg-tier-switch${useDeepApi ? ' is-deep' : ''}`}
-            title={deepSwitchTitle}
-            onClick={() => setUseDeepApi((prev) => !prev)}
-          >
-            <span className="tg-tier-switch-dot" aria-hidden="true" />
-            <span>
-              {useDeepApi
-                ? capabilities.deep_api_configured
-                  ? '🌐 广域深推'
-                  : '✦ 深度推演中'
-                : '✦ 深度推演'}
-            </span>
-          </button>
+          <div className="tg-focus-footer-left">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={useDeepApi}
+              className={`tg-tier-switch${useDeepApi ? ' is-deep' : ''}`}
+              title={deepSwitchTitle}
+              onClick={() => setUseDeepApi((prev) => !prev)}
+            >
+              <span className="tg-tier-switch-dot" aria-hidden="true" />
+              <span>
+                {useDeepApi
+                  ? capabilities.deep_api_configured
+                    ? '🌐 广域深推'
+                    : '✦ 深度推演中'
+                  : '✦ 深度推演'}
+              </span>
+            </button>
+            {promptOpen ? (
+              <button
+                type="button"
+                className="tg-focus-prompt-collapse-btn"
+                aria-label="收起发散输入框"
+                title="收起追问输入框（再次点击当前方向胶囊或按 Esc 也可收起）"
+                onClick={() => {
+                  playUiSound('pill');
+                  setPromptOpen(false);
+                }}
+              >
+                收起 ▴
+              </button>
+            ) : null}
+          </div>
 
           <div className="tg-focus-actions">
-            {hasPromptText ? (
+            {promptOpen && hasPromptText ? (
               <button
                 type="button"
                 className="tg-focus-btn-secondary"

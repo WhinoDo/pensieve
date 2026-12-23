@@ -750,6 +750,12 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
 
+    // 发散输入框默认折叠不显示，点击发散方向胶囊后展开，再次点击当前激活胶囊或「收起」可折叠
+    await expect(focusPanel.locator('.tg-focus-textarea')).toHaveCount(0);
+    await expect(focusPanel.locator('.tg-focus-mode-pill')).toBeVisible();
+    await focusPanel.locator('.tg-focus-mode-chip').first().click();
+    await expect(focusPanel.locator('.tg-focus-textarea')).toBeVisible();
+
     // 验证深色模式下节点发散输入框与自由写同源（透明直透深色毛玻璃底，浅色墨迹高对比清晰可读，绝无白底白字）
     const prevTheme = await page.evaluate(() => {
       const prev = document.documentElement.getAttribute('data-theme');
@@ -1349,10 +1355,24 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     await expect(focusPanel.getByRole('radiogroup', { name: '卡片类型' })).toHaveCount(0);
     await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toHaveCount(0);
+    // 发散追问输入框默认收起；点击胶囊滑块任一方向展开，切换另一方向滑块平移且保持展开，再次点击当前方向或「收起」折叠
+    await expect(focusPanel.locator('.tg-focus-textarea')).toHaveCount(0);
+    const modeChips = focusPanel.locator('.tg-focus-mode-chip');
+    await modeChips.nth(0).click();
+    await expect(focusPanel.locator('.tg-focus-textarea')).toBeVisible();
     await focusPanel.locator('.tg-focus-textarea').fill('补充一条临时追问');
     await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toBeVisible();
+    await modeChips.nth(1).click();
+    await expect(modeChips.nth(1)).toHaveAttribute('aria-pressed', 'true');
+    await expect(focusPanel.locator('.tg-focus-textarea')).toBeVisible();
     await focusPanel.locator('.tg-focus-textarea').fill('');
     await expect(focusPanel.getByRole('button', { name: '✎ 记为子节点' })).toHaveCount(0);
+    await modeChips.nth(1).click();
+    await expect(focusPanel.locator('.tg-focus-textarea')).toHaveCount(0);
+    await modeChips.nth(0).click();
+    await expect(focusPanel.locator('.tg-focus-textarea')).toBeVisible();
+    await focusPanel.getByRole('button', { name: '收起发散输入框' }).click();
+    await expect(focusPanel.locator('.tg-focus-textarea')).toHaveCount(0);
 
     const deepSwitch = focusPanel.getByRole('switch', { name: /深度推演/ });
     await expect(deepSwitch).toHaveAttribute('aria-checked', 'false');
@@ -1470,6 +1490,90 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await toolbar.getByRole('button', { name: '≡ 全文' }).click();
     await expect(page.locator('.editor-spotlight-wrap .diary-input')).toBeVisible();
     await page.unroute('**/api/thinking/stream');
+  });
+
+  test('页面切换按钮统一呈现胶囊滑块，并在切换时平滑缓入缓出对齐目标项', async ({ page }) => {
+    await page.setViewportSize({ width: 1400, height: 860 });
+    await page.goto('/write?date=2026-12-30');
+
+    const viewGroup = page.getByRole('group', { name: '输入视图模式' });
+    const syncGroup = page.getByRole('group', { name: '思考图谱同步方式' });
+    const layoutGroup = page.getByRole('group', { name: '图谱生长方向' });
+    const dockGroup = page.getByRole('group', { name: '输入框停靠位置' });
+
+    for (const group of [viewGroup, syncGroup, layoutGroup, dockGroup]) {
+      await expect(group).toBeVisible();
+      await expect(group).toHaveAttribute('data-slider-ready', 'true');
+      const radius = await group.evaluate((el) => getComputedStyle(el).borderRadius);
+      expect(radius).toBe('999px');
+    }
+
+    const assertThumbAligned = async (
+      group: ReturnType<typeof page.getByRole>,
+      thumbSelector: string,
+      targetBtnName: string,
+    ) => {
+      const thumb = group.locator(thumbSelector);
+      const btn = group.getByRole('button', { name: targetBtnName });
+      await expect(thumb).toBeVisible();
+      const [thumbBox, btnBox, thumbRadius] = await Promise.all([
+        thumb.boundingBox(),
+        btn.boundingBox(),
+        thumb.evaluate((el) => getComputedStyle(el).borderRadius),
+      ]);
+      expect(thumbRadius).toBe('999px');
+      expect(thumbBox).not.toBeNull();
+      expect(btnBox).not.toBeNull();
+      if (thumbBox && btnBox) {
+        expect(Math.abs(thumbBox.x - btnBox.x)).toBeLessThanOrEqual(2);
+        expect(Math.abs(thumbBox.y - btnBox.y)).toBeLessThanOrEqual(2);
+        expect(Math.abs(thumbBox.width - btnBox.width)).toBeLessThanOrEqual(2);
+        expect(Math.abs(thumbBox.height - btnBox.height)).toBeLessThanOrEqual(2);
+      }
+    };
+
+    // 1) 思考格 ↔ 全文：验证胶囊滑块存在中段滑移过渡并在结束后精确对齐
+    await assertThumbAligned(viewGroup, '.tg-cell-seg-thumb', '▦ 思考格');
+    const beforeViewBox = await viewGroup.locator('.tg-cell-seg-thumb').boundingBox();
+    const fullBtnBox = await viewGroup.getByRole('button', { name: '≡ 全文' }).boundingBox();
+    await viewGroup.getByRole('button', { name: '≡ 全文' }).click();
+    await page.waitForTimeout(100);
+    const midViewBox = await viewGroup.locator('.tg-cell-seg-thumb').boundingBox();
+    if (beforeViewBox && midViewBox && fullBtnBox) {
+      expect(midViewBox.x).toBeGreaterThan(beforeViewBox.x + 1);
+      expect(midViewBox.x).toBeLessThan(fullBtnBox.x - 1);
+    }
+    await page.waitForTimeout(320);
+    await assertThumbAligned(viewGroup, '.tg-cell-seg-thumb', '≡ 全文');
+
+    // 2) 自动 ↔ 手动
+    await assertThumbAligned(syncGroup, '.tg-cell-seg-thumb', '⚡ 自动');
+    await syncGroup.getByRole('button', { name: '▶ 手动' }).click();
+    await page.waitForTimeout(360);
+    await assertThumbAligned(syncGroup, '.tg-cell-seg-thumb', '▶ 手动');
+
+    // 3) 纵向 ↔ 横向 ↔ 放射
+    await layoutGroup.getByRole('button', { name: '放射' }).click();
+    await page.waitForTimeout(360);
+    await assertThumbAligned(layoutGroup, '.tg-layout-pill', '放射');
+    await layoutGroup.getByRole('button', { name: '横向' }).click();
+    await page.waitForTimeout(360);
+    await assertThumbAligned(layoutGroup, '.tg-layout-pill', '横向');
+
+    // 4) 居左 ↔ 居底（整舱跨画布切换时，滑块保持轨道局部平滑滑移并精准对齐）
+    await dockGroup.getByRole('button', { name: '居底' }).click();
+    await page.waitForTimeout(360);
+    await assertThumbAligned(dockGroup, '.floating-pod-dock-pill', '居底');
+    await dockGroup.getByRole('button', { name: '居左' }).click();
+    await page.waitForTimeout(360);
+    await assertThumbAligned(dockGroup, '.floating-pod-dock-pill', '居左');
+
+    // 5) 减弱动效模式下立即贴合目标项，无延迟
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await viewGroup.getByRole('button', { name: '▦ 思考格' }).click();
+    await page.waitForTimeout(60);
+    await assertThumbAligned(viewGroup, '.tg-cell-seg-thumb', '▦ 思考格');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
   });
 
   test('上方工具条「整理」按钮与快捷键一键解除全部锚定、重排归位并适配安全视野', async ({ page }) => {
@@ -1710,5 +1814,108 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(qaPanel).toBeHidden();
     await expect(optionCard.locator('.tg-card-label')).toHaveText(cardTextBefore);
     await expect(editor).toHaveValue(bodyBefore);
+  });
+
+  test('光点漫游：方向键驱动光点移动，触碰连线自动穿梭并拉动视角聚焦目标卡片，Esc 退出后恢复常规跳卡', async ({
+    page,
+  }) => {
+    await page.goto('/write?date=2026-12-23');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    await page.route('**/api/thinking/stream', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number };
+      const sse = [
+        `event: gate\ndata: ${JSON.stringify({ seq: payload.seq, should_update: true, thinking_move: 'framing', complexity: 2, label_mass: 0.9, need_rag: false, effort: 'low', gate_ms: 9, fallback: false })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'roam_root', kind: 'issue', label: '漫游起点核心议题', parent_id: null, origin: 'body', stage: 'committed', evidence: { start: 0, end: 8, quote: '漫游起点核心议题' } }, tok_per_sec: 150 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'roam_child', kind: 'option', label: '远端滑索目标卡片', parent_id: 'roam_root', origin: 'body', stage: 'committed', evidence: { start: 9, end: 17, quote: '远端滑索目标卡片' } }, tok_per_sec: 150 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'roam_child_b', kind: 'con', label: '并列风险分支卡片', parent_id: 'roam_root', origin: 'body', stage: 'committed', evidence: { start: 18, end: 26, quote: '并列风险分支卡片' } }, tok_per_sec: 150 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_edge', id: 'e_roam_1', from: 'roam_root', to: 'roam_child', relation: '展开方案' }, tok_per_sec: 150 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_edge', id: 'e_roam_2', from: 'roam_root', to: 'roam_child_b', relation: '风险提示' }, tok_per_sec: 150 })}\n\n`,
+        `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 5, tok_per_sec: 150 })}\n\n`,
+      ].join('');
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    });
+
+    await editor.fill('漫游起点核心议题\n远端滑索目标卡片\n并列风险分支卡片');
+
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    const rootCard = page.locator('.tg-card-shell[data-node-id="roam_root"]');
+    const childCard = page.locator('.tg-card-shell[data-node-id="roam_child"]');
+    await expect(rootCard).toBeVisible({ timeout: 8000 });
+    await expect(childCard).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(450);
+
+    // 选中起点根卡片并开启顶栏「光点漫游」
+    await rootCard.locator('.tg-card').click();
+    await expect(rootCard).toHaveAttribute('data-selected', 'true');
+
+    const roamBtn = pane.getByRole('button', { name: '切换光点漫游模式' });
+    await roamBtn.click();
+    await expect(pane).toHaveAttribute('data-dot-roam', 'true');
+
+    const roamDot = page.getByTestId('tg-roam-dot');
+    await expect(roamDot).toBeVisible();
+    await expect(roamDot).toHaveAttribute('data-last-node-id', 'roam_root');
+
+    // 0) 最小端口间距校验：同一根卡底边两条出边端口在画布世界坐标上宽裕拉开（>= 60px），绝不重叠
+    const visiblePortXs = await pane.locator('.tg-dot-roam-port-marker').evaluateAll((els) =>
+      els
+        .filter((el) => Number.parseFloat((el as SVGElement).style.opacity || '0') > 0.1)
+        .map((el) => Number.parseFloat(el.getAttribute('cx') ?? 'NaN'))
+        .filter((v) => Number.isFinite(v))
+        .sort((a, b) => a - b),
+    );
+    expect(visiblePortXs.length).toBe(2);
+    expect(visiblePortXs[1]! - visiblePortXs[0]!).toBeGreaterThanOrEqual(60);
+
+    // 1) 步长校验：单次轻按向右方向键仅在卡片内微移一小步（< 22px）
+    const startX = Number(await roamDot.getAttribute('data-x'));
+    await page.keyboard.down('ArrowRight');
+    await page.waitForTimeout(75);
+    await page.keyboard.up('ArrowRight');
+    await page.waitForTimeout(120);
+    const afterTapX = Number(await roamDot.getAttribute('data-x'));
+    expect(afterTapX - startX).toBeGreaterThanOrEqual(2);
+    expect(afterTapX - startX).toBeLessThanOrEqual(22);
+
+    // 2) 严格卡内约束校验：持续按住无连线的左侧方向键，光点始终停在卡片内壁绝不飞出
+    const rootPosX = Number(await rootCard.getAttribute('data-pos-x'));
+    const rootPosY = Number(await rootCard.getAttribute('data-pos-y'));
+    await page.keyboard.down('ArrowLeft');
+    await page.waitForTimeout(1400);
+    await page.keyboard.up('ArrowLeft');
+    const clampedX = Number(await roamDot.getAttribute('data-x'));
+    const clampedY = Number(await roamDot.getAttribute('data-y'));
+    expect(clampedX).toBeGreaterThanOrEqual(rootPosX + 7);
+    expect(clampedX).toBeLessThanOrEqual(rootPosX + 242);
+    expect(clampedY).toBeGreaterThanOrEqual(rootPosY + 7);
+    await expect(roamDot).toHaveAttribute('data-active-card-id', 'roam_root');
+
+    // 3) 从左内壁按住 ArrowRight + ArrowDown 沿底内壁滑入底边左侧连线端口，自动滑索穿梭并拉动视角至子卡片
+    const viewportEl = pane.locator('.react-flow__viewport');
+    const transformBefore = await viewportEl.evaluate((el) => el.style.transform);
+
+    await page.keyboard.down('ArrowRight');
+    await page.keyboard.down('ArrowDown');
+    await expect
+      .poll(async () => roamDot.getAttribute('data-last-node-id'), { timeout: 5000 })
+      .toBe('roam_child');
+    await page.keyboard.up('ArrowRight');
+    await page.keyboard.up('ArrowDown');
+
+    // 抵达后：目标语义卡片自动高亮选中、光点约束于子卡内，且画布镜头已随滑索快速拉动至新位置
+    await expect(childCard).toHaveAttribute('data-selected', 'true');
+    await expect(roamDot).toHaveAttribute('data-active-card-id', 'roam_child');
+    await expect
+      .poll(async () => viewportEl.evaluate((el) => el.style.transform), { timeout: 3000 })
+      .not.toBe(transformBefore);
+
+    // 按 Esc 退出光点漫游后，光点卸载且常规方向键跳卡恢复正常
+    await page.keyboard.press('Escape');
+    await expect(pane).toHaveAttribute('data-dot-roam', 'false');
+    await expect(roamDot).toHaveCount(0);
+    await page.keyboard.press('ArrowUp');
+    await expect(rootCard).toHaveAttribute('data-selected', 'true');
   });
 });

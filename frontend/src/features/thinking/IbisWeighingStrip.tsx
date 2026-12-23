@@ -1,5 +1,6 @@
-import { motion } from 'motion/react';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import {
   previewIbisSoftProbabilities,
   type WeighableIssueContext,
@@ -39,13 +40,13 @@ export function IbisWeighingStrip({
   compact = false,
   onClose,
 }: IbisWeighingStripProps) {
-  const pillUid = useId();
   const [selectedOptionId, setSelectedOptionId] = useState<string>(
     () => savedSelection?.selectedOptionId ?? context.defaultSelectedOptionId,
   );
   const [tier, setTier] = useState<PreferenceTier>(
     () => savedSelection?.confidenceTier ?? 'clear',
   );
+  const tierCapsule = useSlidingCapsule(tier);
   const [saving, setSaving] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -166,33 +167,35 @@ export function IbisWeighingStrip({
       </div>
 
       <div className="tg-weigh-tier-row">
-        <div className="tg-weigh-tiers" role="group" aria-label="把握度档位">
+        <div
+          ref={tierCapsule.trackRef}
+          className="tg-weigh-tiers"
+          role="group"
+          aria-label="把握度档位"
+          data-slider-ready={tierCapsule.ready ? 'true' : 'false'}
+        >
+          <SlidingCapsuleThumb
+            geometry={tierCapsule.geometry}
+            animate={tierCapsule.animate}
+            reducedMotion={reducedMotion}
+            className="tg-weigh-tier-pill-bg"
+          />
           {PREFERENCE_TIER_OPTIONS.map((item) => {
             const active = tier === item.tier;
             return (
               <button
                 key={item.tier}
+                ref={(el) => tierCapsule.setItemRef(item.tier, el)}
                 type="button"
                 className={`tg-weigh-tier-pill${active ? ' is-active' : ''}`}
                 aria-pressed={active}
                 title={`${item.label}（主选 ${item.shortProb}）：${item.hint}`}
                 onClick={() => {
+                  if (!active) playUiSound('pill');
                   setTier(item.tier);
                   setSavedFeedback(null);
                 }}
               >
-                {active ? (
-                  <motion.span
-                    layoutId={reducedMotion ? undefined : `tg-weigh-tier-${pillUid}`}
-                    className="tg-weigh-tier-pill-bg"
-                    transition={
-                      reducedMotion
-                        ? { duration: 0 }
-                        : { type: 'spring', stiffness: 460, damping: 34 }
-                    }
-                    aria-hidden="true"
-                  />
-                ) : null}
                 <span className="tg-weigh-tier-pill-text">{item.label}</span>
               </button>
             );

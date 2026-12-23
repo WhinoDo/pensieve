@@ -6,6 +6,7 @@ import {
   type Edge,
   type EdgeProps,
 } from '@xyflow/react';
+import type { CardBorderSide } from './edgeAnchors';
 import type { CardKind, EdgeKind, LayoutMode } from './types';
 
 export interface ThinkingEdgeData extends Record<string, unknown> {
@@ -19,12 +20,25 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   isFoldingOut?: boolean;
   targetKind?: CardKind;
   layoutMode?: LayoutMode;
+  sourceOffsetX?: number;
+  sourceOffsetY?: number;
+  targetOffsetX?: number;
+  targetOffsetY?: number;
+  sourceSide?: CardBorderSide;
+  targetSide?: CardBorderSide;
   bornAt?: number;
   reducedMotion: boolean;
   active: boolean;
 }
 
 export type ThinkingFlowEdge = Edge<ThinkingEdgeData, 'thinkingEdge'>;
+
+const BORDER_SIDE_TO_POSITION: Record<CardBorderSide, Position> = {
+  top: Position.Top,
+  bottom: Position.Bottom,
+  left: Position.Left,
+  right: Position.Right,
+};
 
 function resolveRadialPositions(
   sourceX: number,
@@ -73,19 +87,33 @@ function ThinkingEdgeComponent({
     () => typeof bornAt === 'number' && Date.now() - bornAt < 1800,
   );
 
-  const effectivePositions =
+  const effSourceX = sourceX + (data?.sourceOffsetX ?? 0);
+  const effSourceY = sourceY + (data?.sourceOffsetY ?? 0);
+  const effTargetX = targetX + (data?.targetOffsetX ?? 0);
+  const effTargetY = targetY + (data?.targetOffsetY ?? 0);
+
+  const fallbackPositions =
     layoutMode === 'radial'
-      ? resolveRadialPositions(sourceX, sourceY, targetX, targetY)
+      ? resolveRadialPositions(effSourceX, effSourceY, effTargetX, effTargetY)
       : layoutMode === 'horizontal'
         ? { sourcePosition: Position.Right, targetPosition: Position.Left }
         : { sourcePosition: Position.Bottom, targetPosition: Position.Top };
 
+  const effectivePositions = {
+    sourcePosition: data?.sourceSide
+      ? BORDER_SIDE_TO_POSITION[data.sourceSide]
+      : fallbackPositions.sourcePosition,
+    targetPosition: data?.targetSide
+      ? BORDER_SIDE_TO_POSITION[data.targetSide]
+      : fallbackPositions.targetPosition,
+  };
+
   const [edgePath, labelX, labelY] = getBezierPath({
-    sourceX,
-    sourceY,
+    sourceX: effSourceX,
+    sourceY: effSourceY,
     sourcePosition: effectivePositions.sourcePosition,
-    targetX,
-    targetY,
+    targetX: effTargetX,
+    targetY: effTargetY,
     targetPosition: effectivePositions.targetPosition,
     curvature: layoutMode === 'radial' ? 0.28 : layoutMode === 'horizontal' ? 0.34 : 0.36,
   });

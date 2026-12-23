@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import {
   fetchKnowledgeDocuments,
   fetchPersonalProfile,
@@ -34,6 +36,60 @@ const KB_MODE_OPTIONS: { value: KbMode; label: string; title: string }[] = [
   { value: 'sidecar', label: '仅旁路', title: '仅作为卡片右上角 📎 旁路参考提示，不自动进入主拆解模型' },
   { value: 'off', label: '停用', title: '仅保留原文存档，不参与实时思考检索' },
 ];
+
+function KbModeCapsuleSwitch({
+  value,
+  ariaLabel,
+  disabled = false,
+  reducedMotion = false,
+  onChange,
+}: {
+  value: KbMode;
+  ariaLabel: string;
+  disabled?: boolean;
+  reducedMotion?: boolean;
+  onChange: (mode: KbMode) => void;
+}) {
+  const capsule = useSlidingCapsule(value);
+  return (
+    <div
+      ref={capsule.trackRef}
+      className="tg-kb-mode-group"
+      role="group"
+      aria-label={ariaLabel}
+      data-slider-ready={capsule.ready ? 'true' : 'false'}
+    >
+      <SlidingCapsuleThumb
+        geometry={capsule.geometry}
+        animate={capsule.animate}
+        reducedMotion={reducedMotion}
+        className="tg-kb-mode-pill"
+      />
+      {KB_MODE_OPTIONS.map((opt) => {
+        const selected = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            ref={(el) => capsule.setItemRef(opt.value, el)}
+            type="button"
+            disabled={disabled}
+            aria-pressed={selected}
+            className={selected ? 'is-selected' : ''}
+            title={opt.title}
+            onClick={() => {
+              if (!selected && !disabled) {
+                playUiSound('pill');
+                onChange(opt.value);
+              }
+            }}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export function PersonalProfileDrawer({
   open,
@@ -458,18 +514,12 @@ export function PersonalProfileDrawer({
                         onChange={(event) => setQuickContent(event.target.value)}
                       />
                       <div className="tg-kb-quick-actions">
-                        <div className="tg-kb-mode-group" role="group" aria-label="新知识卡片模式">
-                          {KB_MODE_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              className={quickMode === opt.value ? 'is-selected' : ''}
-                              onClick={() => setQuickMode(opt.value)}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
+                        <KbModeCapsuleSwitch
+                          value={quickMode}
+                          ariaLabel="新知识卡片模式"
+                          reducedMotion={reducedMotion}
+                          onChange={(mode) => setQuickMode(mode)}
+                        />
                         <button
                           type="button"
                           className="tg-drawer-primary"
@@ -498,20 +548,13 @@ export function PersonalProfileDrawer({
                             <small>{doc.chunk_count} 段 · {doc.chars.toLocaleString()} 字</small>
                           </div>
                           <p className="tg-kb-doc-preview">{doc.preview}</p>
-                          <div className="tg-kb-mode-group" role="group" aria-label={`${doc.title} 的知识库模式`}>
-                            {KB_MODE_OPTIONS.map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                disabled={updatingDocId === doc.id}
-                                className={doc.kb_mode === opt.value ? 'is-selected' : ''}
-                                title={opt.title}
-                                onClick={() => void handleChangeDocMode(doc.id, opt.value)}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
+                          <KbModeCapsuleSwitch
+                            value={doc.kb_mode}
+                            ariaLabel={`${doc.title} 的知识库模式`}
+                            disabled={updatingDocId === doc.id}
+                            reducedMotion={reducedMotion}
+                            onChange={(mode) => void handleChangeDocMode(doc.id, mode)}
+                          />
                         </li>
                       ))}
                     </ul>

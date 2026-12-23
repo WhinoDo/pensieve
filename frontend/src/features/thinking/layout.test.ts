@@ -710,3 +710,195 @@ test('resetting all pinned positions restores auto forest layout and fits within
     true,
   );
 });
+
+function assertNoCardOverlap(
+  coords: Record<string, { x: number; y: number }>,
+  ids: readonly string[],
+  measuredSizes?: Record<string, { width: number; height: number }>,
+  minGap = 14,
+): void {
+  for (let i = 0; i < ids.length; i += 1) {
+    const idA = ids[i]!;
+    const a = coords[idA];
+    assert.ok(a, `missing coords for ${idA}`);
+    const wA = Math.max(CARD_WIDTH, measuredSizes?.[idA]?.width ?? CARD_WIDTH);
+    const hA = Math.max(CARD_HEIGHT, measuredSizes?.[idA]?.height ?? CARD_HEIGHT);
+    for (let j = i + 1; j < ids.length; j += 1) {
+      const idB = ids[j]!;
+      const b = coords[idB];
+      assert.ok(b, `missing coords for ${idB}`);
+      const wB = Math.max(CARD_WIDTH, measuredSizes?.[idB]?.width ?? CARD_WIDTH);
+      const hB = Math.max(CARD_HEIGHT, measuredSizes?.[idB]?.height ?? CARD_HEIGHT);
+      const gapX = Math.max(b.x - (a.x + wA), a.x - (b.x + wB));
+      const gapY = Math.max(b.y - (a.y + hA), a.y - (b.y + hB));
+      const maxAxisGap = Math.max(gapX, gapY);
+      assert.ok(
+        maxAxisGap >= minGap - 0.5,
+        `cards ${idA} and ${idB} overlap or too close (gapX=${gapX.toFixed(1)}, gapY=${gapY.toFixed(1)}, minGap=${minGap})`,
+      );
+    }
+  }
+}
+
+test('radial layout keeps dense single-ring stars (9 & 16 children) completely overlap-free and ordered', () => {
+  for (const childCount of [9, 16]) {
+    const nodes: ThinkingGraphState['nodes'] = [
+      { id: 'root', kind: 'issue', label: '单头缩放点积注意力前向推导', parent_id: null },
+    ];
+    const edges: ThinkingGraphState['edges'] = [];
+    const measured: Record<string, { width: number; height: number }> = {
+      root: { width: CARD_WIDTH, height: 140 },
+    };
+    for (let i = 0; i < childCount; i += 1) {
+      const id = `c${i}`;
+      nodes.push({
+        id,
+        kind: 'fact',
+        label: `步骤 ${i + 1}`,
+        parent_id: 'root',
+        evidence: { start: i * 10, end: i * 10 + 6, quote: `步骤 ${i + 1}` },
+      });
+      edges.push({ id: `e_${id}`, from: 'root', to: id, relation: '约束' });
+      measured[id] = { width: CARD_WIDTH, height: 132 + (i % 4) * 24 };
+    }
+
+    const pos = computeTargetPositions({ nodes, edges }, 'radial', {}, measured, 'document_order');
+    assertNoCardOverlap(
+      pos,
+      nodes.map((n) => n.id),
+      measured,
+      16,
+    );
+
+    // 根节点固定锚定原点（居中），不因外环碰撞消解而漂移
+    assert.equal(pos['root']?.x, -CARD_WIDTH / 2);
+    assert.equal(pos['root']?.y, -140 / 2);
+
+    // 验证顺时针圆周顺序严格守恒（按起始角归一化后单调递增）
+    const childAngles = Array.from({ length: childCount }, (_, i) => {
+      const id = `c${i}`;
+      const p = pos[id]!;
+      const h = measured[id]!.height;
+      const cx = p.x + CARD_WIDTH / 2;
+      const cy = p.y + h / 2;
+      const raw = Math.atan2(cy, cx);
+      return raw < 0 ? raw + Math.PI * 2 : raw;
+    });
+    const base = childAngles[0]!;
+    const unwrapped = childAngles.map((a) => {
+      const diff = a - base;
+      return diff < -1e-6 ? diff + Math.PI * 2 : diff;
+    });
+    for (let i = 1; i < unwrapped.length; i += 1) {
+      assert.ok(
+        unwrapped[i]! > unwrapped[i - 1]!,
+        `circular sibling order broke at index ${i} (${unwrapped[i - 1]} -> ${unwrapped[i]})`,
+      );
+    }
+
+    // 确定性：连续两次计算坐标逐位一致
+    const posAgain = computeTargetPositions({ nodes, edges }, 'radial', {}, measured, 'document_order');
+    assert.deepEqual(posAgain, pos);
+  }
+});
+
+test('radial layout handles asymmetric multi-depth trees with tall AI-evaluation cards without overlap', () => {
+  // 复现典型不对称星图：根下 1 支重型上分支（含 420px 高卡）、1 支左分支、以及底部 7 张密集事实卡
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'root', kind: 'issue', label: '单头缩放点积注意力前向推导', parent_id: null },
+      { id: 'top_b', kind: 'issue', label: '几何与分布直觉', parent_id: 'root' },
+      { id: 'top_1', kind: 'conclusion', label: '加权求和=注意力分布期望（含AI评价）', parent_id: 'top_b' },
+      { id: 'top_2', kind: 'fact', label: '凸组合保持值空间范围', parent_id: 'top_b' },
+      { id: 'top_3', kind: 'fact', label: '梯度缩放避免饱和', parent_id: 'top_b' },
+      { id: 'top_4', kind: 'formula', label: 'Attention(Q,K,V)', parent_id: 'top_b' },
+      { id: 'top_5', kind: 'pro', label: '并行计算复杂度优势', parent_id: 'top_b' },
+      { id: 'left_b', kind: 'issue', label: 'n=3 手算与闭式公式数值验证', parent_id: 'root' },
+      { id: 'left_1', kind: 'fact', label: '构造 Q/K/V 示例矩阵', parent_id: 'left_b' },
+      { id: 'left_2', kind: 'fact', label: '逐行 softmax 校验', parent_id: 'left_b' },
+      { id: 'left_3', kind: 'conclusion', label: '与闭式结果逐元素一致', parent_id: 'left_b' },
+      { id: 'f1', kind: 'fact', label: '角色投影得 Q、K、V', parent_id: 'root' },
+      { id: 'f2', kind: 'fact', label: 'QK^T 两两相关性打分', parent_id: 'root' },
+      { id: 'f3', kind: 'fact', label: '√d_k 稳定打分方差', parent_id: 'root' },
+      { id: 'f4', kind: 'fact', label: '屏蔽未来与 padding', parent_id: 'root' },
+      { id: 'f5', kind: 'fact', label: 'softmax 保证自回归', parent_id: 'root' },
+      { id: 'f6', kind: 'fact', label: 'A V 加权汇聚得输出', parent_id: 'root' },
+      { id: 'f7', kind: 'fact', label: '闭式公式统一六步', parent_id: 'root' },
+    ],
+    edges: [],
+  };
+  const measured: Record<string, { width: number; height: number }> = {
+    root: { width: CARD_WIDTH, height: 132 },
+    top_b: { width: CARD_WIDTH, height: 148 },
+    top_1: { width: 320, height: 420 }, // 展开态超宽超高评价卡
+    top_2: { width: CARD_WIDTH, height: 164 },
+    top_3: { width: CARD_WIDTH, height: 152 },
+    top_4: { width: 296, height: 188 },
+    top_5: { width: CARD_WIDTH, height: 144 },
+    left_b: { width: CARD_WIDTH, height: 156 },
+    left_1: { width: CARD_WIDTH, height: 140 },
+    left_2: { width: CARD_WIDTH, height: 148 },
+    left_3: { width: CARD_WIDTH, height: 160 },
+    f1: { width: CARD_WIDTH, height: 156 },
+    f2: { width: CARD_WIDTH, height: 156 },
+    f3: { width: CARD_WIDTH, height: 156 },
+    f4: { width: CARD_WIDTH, height: 160 },
+    f5: { width: CARD_WIDTH, height: 156 },
+    f6: { width: CARD_WIDTH, height: 156 },
+    f7: { width: CARD_WIDTH, height: 156 },
+  };
+
+  const pos = computeTargetPositions(graph, 'radial', {}, measured);
+  assertNoCardOverlap(
+    pos,
+    graph.nodes.map((n) => n.id),
+    measured,
+    16,
+  );
+
+  // 验证第 2 层子节点牢牢留在各自父节点的径向扇区内（不跨分支飞到圆对侧导致连线交叉）
+  const angleOf = (id: string) => {
+    const p = pos[id]!;
+    const s = measured[id]!;
+    return Math.atan2(p.y + s.height / 2, p.x + s.width / 2);
+  };
+  const angularDistDeg = (a: number, b: number) => {
+    let diff = Math.abs(a - b) % (Math.PI * 2);
+    if (diff > Math.PI) diff = Math.PI * 2 - diff;
+    return (diff * 180) / Math.PI;
+  };
+  const topParentAngle = angleOf('top_b');
+  for (const cid of ['top_1', 'top_2', 'top_3', 'top_4', 'top_5']) {
+    assert.ok(
+      angularDistDeg(angleOf(cid), topParentAngle) <= 55,
+      `child ${cid} drifted outside top_b radial sector`,
+    );
+  }
+  const leftParentAngle = angleOf('left_b');
+  for (const cid of ['left_1', 'left_2', 'left_3']) {
+    assert.ok(
+      angularDistDeg(angleOf(cid), leftParentAngle) <= 45,
+      `child ${cid} drifted outside left_b radial sector`,
+    );
+  }
+
+  // 多主题放射森林拼接时，相邻两个重型星系之间同样严格无重叠
+  const secondTree: ThinkingGraphState = {
+    nodes: [
+      ...graph.nodes,
+      { id: 'r2', kind: 'issue', label: '第二主题星系', parent_id: null },
+      { id: 'r2_1', kind: 'option', label: '子方案 1', parent_id: 'r2' },
+      { id: 'r2_2', kind: 'option', label: '子方案 2', parent_id: 'r2' },
+      { id: 'r2_3', kind: 'option', label: '子方案 3', parent_id: 'r2' },
+      { id: 'r2_4', kind: 'option', label: '子方案 4', parent_id: 'r2' },
+    ],
+    edges: [],
+  };
+  const forestPos = computeTargetPositions(secondTree, 'radial', {}, measured);
+  assertNoCardOverlap(
+    forestPos,
+    secondTree.nodes.map((n) => n.id),
+    measured,
+    16,
+  );
+});

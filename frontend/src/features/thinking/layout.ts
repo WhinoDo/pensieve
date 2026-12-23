@@ -16,12 +16,20 @@ export const CARD_HEIGHT = 96;
 export const FOREST_TREE_GAP = 104;
 export const FOREST_RADIAL_GAP = 128;
 export const FOREST_HORIZONTAL_V_GAP = 88;
+const MAX_MEASURED_WIDTH = 520;
 const MAX_MEASURED_HEIGHT = 760;
 const VERTICAL_H_GAP = 24;
 const VERTICAL_V_GAP = 52;
 const HORIZONTAL_H_GAP = 68;
 const HORIZONTAL_V_GAP = 22;
-const RADIAL_RING_STEP = 225;
+const RADIAL_RING_MIN_STEP = 216;
+const RADIAL_RING_CLEARANCE = 44;
+const RADIAL_SIBLING_GAP = 26;
+const RADIAL_COLLISION_GAP = 18;
+const RADIAL_ELLIPSE_MIN_ASPECT = 1.18;
+const RADIAL_ELLIPSE_MAX_ASPECT = 1.42;
+const RADIAL_RELAX_PASSES = 6;
+const RADIAL_COLLISION_MAX_ITERS = 28;
 
 export interface SafeViewportPadding {
   top: number;
@@ -122,6 +130,14 @@ export function filterVisibleGraph(
 
 function roundCoord(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+function clampMeasuredWidth(size: NodeSize | undefined): number {
+  if (!size || !Number.isFinite(size.width) || size.width <= 0) {
+    return CARD_WIDTH;
+  }
+  const quantized = Math.ceil(size.width / 4) * 4;
+  return Math.max(CARD_WIDTH, Math.min(MAX_MEASURED_WIDTH, quantized));
 }
 
 function clampMeasuredHeight(size: NodeSize | undefined): number {
@@ -339,23 +355,408 @@ function projectHorizontalTree(
   };
 }
 
+interface RadialPlacement {
+  id: string;
+  parentId: string | null;
+  depth: number;
+  isLeaf: boolean;
+  width: number;
+  height: number;
+  rawX: number;
+  theta: number;
+  cx: number;
+  cy: number;
+}
+
+const TWO_PI = Math.PI * 2;
+
+function normalizeAngle(rad: number): number {
+  const m = rad % TWO_PI;
+  return m < 0 ? m + TWO_PI : m;
+}
+
+function positiveAngleDiff(from: number, to: number): number {
+  const diff = normalizeAngle(to - from);
+  return diff === 0 ? TWO_PI : diff;
+}
+
+function signedAngleDiff(from: number, to: number): number {
+  let diff = (to - from) % TWO_PI;
+  if (diff > Math.PI) diff -= TWO_PI;
+  if (diff < -Math.PI) diff += TWO_PI;
+  return diff;
+}
+
+/**
+ * 单位椭圆 (α cos θ, sin θ) 上，位于中点角 midTheta 的相邻两张矩形卡片所需的切向弧长权重：
+ * 精确反映「上下弧段按卡片宽度占位、左右弧段按卡片高度占位」的非对称矩形几何。
+ */
+function radialPairAngularDemand(
+  a: RadialPlacement,
+  b: RadialPlacement,
+  midTheta: number,
+  ellipseAspect: number,
+): number {
+  const gap = a.parentId === b.parentId ? RADIAL_SIBLING_GAP : RADIAL_SIBLING_GAP + 12;
+  const reqX = (a.width + b.width) / 2 + gap;
+  const reqY = (a.height + b.height) / 2 + gap;
+  const sinAbs = Math.abs(Math.sin(midTheta));
+  const cosAbs = Math.abs(Math.cos(midTheta));
+  const byX = sinAbs > 1e-4 ? reqX / (ellipseAspect * sinAbs) : Number.POSITIVE_INFINITY;
+  const byY = cosAbs > 1e-4 ? reqY / cosAbs : Number.POSITIVE_INFINITY;
+  return Math.min(byX, byY);
+}
+
+/**
+ * 单位椭圆上任意同环两张卡片满足零重叠（净间距 >= gap）所需的精确最小基准半径 r。
+ */
+function radialPairMinRadius(
+  a: RadialPlacement,
+  b: RadialPlacement,
+  ellipseAspect: number,
+  gap: number,
+): number {
+  const dux = Math.abs(ellipseAspect * (Math.cos(b.theta) - Math.cos(a.theta)));
+  const duy = Math.abs(Math.sin(b.theta) - Math.sin(a.theta));
+  const reqX = (a.width + b.width) / 2 + gap;
+  const reqY = (a.height + b.height) / 2 + gap;
+  const rByX = dux > 1e-4 ? reqX / dux : Number.POSITIVE_INFINITY;
+  const rByY = duy > 1e-4 ? reqY / duy : Number.POSITIVE_INFINITY;
+  const needed = Math.min(rByX, rByY);
+  return Number.isFinite(needed) ? needed : 0;
+}
+
+/**
+ * 放射星图三层确定性防重叠布局：
+ * 1) 按层自适应椭圆半径（同时满足层间径向高度清障与同环任意对矩形周长零重叠）；
+ * 2) 保序切向弧度重分配（把左右富余弧度让渡给上下宽卡，且不打乱同级顺序与父子扇区）；
+ * 3) 径向优先 AABB 碰撞消解兜底（消除超高卡与跨层对角擦边，根节点锚定原点不动）。
+ */
 function projectRadialTree(
   treeDatum: TreeDatum,
   measuredSizes?: Record<string, NodeSize>,
 ): LocalTreeProjection {
   const h = hierarchy<TreeDatum>(treeDatum, (d) => d.children);
-  const maxDepth = Math.max(1, h.height);
-  let maxCardH = CARD_HEIGHT;
+  const sizeById = new Map<string, { width: number; height: number }>();
+  let totalW = 0;
+  let totalH = 0;
+  let nodeCount = 0;
   h.each((d) => {
-    const nodeH = clampMeasuredHeight(measuredSizes?.[d.data.id]);
-    if (nodeH > maxCardH) maxCardH = nodeH;
+    const width = clampMeasuredWidth(measuredSizes?.[d.data.id]);
+    const height = clampMeasuredHeight(measuredSizes?.[d.data.id]);
+    sizeById.set(d.data.id, { width, height });
+    totalW += width;
+    totalH += height;
+    nodeCount += 1;
   });
-  const ringStep = Math.max(RADIAL_RING_STEP, maxCardH + 140);
-  const radius = Math.max(ringStep, maxDepth * ringStep);
+
+  // 单节点树快速返回：根节点居中于 (0, 0)
+  if (nodeCount <= 1) {
+    const rootSize = sizeById.get(treeDatum.id) ?? { width: CARD_WIDTH, height: CARD_HEIGHT };
+    const leftX = -rootSize.width / 2;
+    const topY = -rootSize.height / 2;
+    return {
+      coords: new Map([[treeDatum.id, { x: leftX, y: topY }]]),
+      minX: leftX,
+      maxX: leftX + rootSize.width,
+      minY: topY,
+      maxY: topY + rootSize.height,
+    };
+  }
+
+  // 自适应椭圆纵横比 α：扁平卡片取略宽椭圆缓解上下弧段拥挤，高卡自动趋近正圆
+  const avgAspect = totalW / Math.max(1, totalH);
+  const ellipseAspect = Math.max(
+    RADIAL_ELLIPSE_MIN_ASPECT,
+    Math.min(RADIAL_ELLIPSE_MAX_ASPECT, Math.sqrt(avgAspect)),
+  );
+
+  // 初始扇区顺序由 d3-hierarchy 给出，按真实卡片占位比例微调同层 separation
   const layout = tree<TreeDatum>()
-    .size([2 * Math.PI, radius])
-    .separation((a, b) => (a.parent === b.parent ? 1.25 : 1.75) / Math.max(1, a.depth));
+    .size([TWO_PI, 1])
+    .separation((a, b) => {
+      const sa = sizeById.get(a.data.id) ?? { width: CARD_WIDTH, height: CARD_HEIGHT };
+      const sb = sizeById.get(b.data.id) ?? { width: CARD_WIDTH, height: CARD_HEIGHT };
+      const sizeWeight =
+        ((sa.width + sb.width) / (2 * CARD_WIDTH)) * 0.65 +
+        ((sa.height + sb.height) / (2 * CARD_HEIGHT)) * 0.35;
+      const base = a.parent === b.parent ? 1.2 : 1.65;
+      return (base * Math.max(0.85, sizeWeight)) / Math.max(1, a.depth);
+    });
   const positioned = layout(h);
+
+  // 计算每个节点子树在初始 d3 布局中的角扇区（用于保证松弛期间绝不侵入兄弟子树的角通道、零交叉边）
+  const subtreeSpanById = new Map<string, { minX: number; maxX: number }>();
+  positioned.eachAfter((d: HierarchyPointNode<TreeDatum>) => {
+    if (!d.children || d.children.length === 0) {
+      subtreeSpanById.set(d.data.id, { minX: d.x, maxX: d.x });
+      return;
+    }
+    let minX = d.x;
+    let maxX = d.x;
+    for (const child of d.children) {
+      const span = subtreeSpanById.get(child.data.id);
+      if (span) {
+        if (span.minX < minX) minX = span.minX;
+        if (span.maxX > maxX) maxX = span.maxX;
+      }
+    }
+    subtreeSpanById.set(d.data.id, { minX, maxX });
+  });
+
+  const placements: RadialPlacement[] = [];
+  const placementById = new Map<string, RadialPlacement>();
+  const rings = new Map<number, RadialPlacement[]>();
+  let maxDepth = 0;
+
+  positioned.each((d: HierarchyPointNode<TreeDatum>) => {
+    const sz = sizeById.get(d.data.id) ?? { width: CARD_WIDTH, height: CARD_HEIGHT };
+    const theta = normalizeAngle(d.x - Math.PI / 2);
+    const item: RadialPlacement = {
+      id: d.data.id,
+      parentId: d.parent ? d.parent.data.id : null,
+      depth: d.depth,
+      isLeaf: !d.children || d.children.length === 0,
+      width: sz.width,
+      height: sz.height,
+      rawX: d.x,
+      theta,
+      cx: 0,
+      cy: 0,
+    };
+    placements.push(item);
+    placementById.set(item.id, item);
+    if (d.depth > maxDepth) maxDepth = d.depth;
+    const bucket = rings.get(d.depth);
+    if (bucket) bucket.push(item);
+    else rings.set(d.depth, [item]);
+  });
+
+  // 第 2 层：保序且保扇区不交叉的切向弧度重分配
+  // 2a) 第 1 环：当第 1 环全为叶节点（单层星图）时整圈按矩形切向需求重排；
+  //     当第 1 环混有带外层子树的内部节点时，内部节点锚定在其子树角中心，叶节点仅在相邻子树扇区外的自由弧段内平滑展开。
+  const minAngularGap = 0.035;
+  const ring1 = rings.get(1);
+  if (ring1 && ring1.length >= 3) {
+    ring1.sort((a, b) => a.theta - b.theta);
+    const m = ring1.length;
+    const allLeaves = ring1.every((item) => item.isLeaf);
+
+    // 预计算每个第 1 环节点的左右角边界（以相对原点 d.x 映射的角扇区为准，防止叶节点侵入兄弟子树外延通道）
+    const wedgeHalfLeft = new Map<string, number>();
+    const wedgeHalfRight = new Map<string, number>();
+    for (const item of ring1) {
+      const span = subtreeSpanById.get(item.id);
+      if (!span || item.isLeaf) {
+        wedgeHalfLeft.set(item.id, 0);
+        wedgeHalfRight.set(item.id, 0);
+      } else {
+        const leftSpan = Math.max(0, item.rawX - span.minX);
+        const rightSpan = Math.max(0, span.maxX - item.rawX);
+        wedgeHalfLeft.set(item.id, leftSpan);
+        wedgeHalfRight.set(item.id, rightSpan);
+      }
+    }
+
+    for (let pass = 0; pass < RADIAL_RELAX_PASSES; pass += 1) {
+      const deltas = new Array<number>(m).fill(0);
+      for (let i = 0; i < m; i += 1) {
+        const prev = ring1[(i - 1 + m) % m]!;
+        const curr = ring1[i]!;
+        const next = ring1[(i + 1) % m]!;
+        if (!allLeaves && !curr.isLeaf) continue;
+
+        const rawGapLeft = positiveAngleDiff(prev.theta, curr.theta);
+        const rawGapRight = positiveAngleDiff(curr.theta, next.theta);
+        const blockedLeft = wedgeHalfRight.get(prev.id) ?? 0;
+        const blockedRight = wedgeHalfLeft.get(next.id) ?? 0;
+        const freeLeft = Math.max(minAngularGap, rawGapLeft - blockedLeft);
+        const freeRight = Math.max(minAngularGap, rawGapRight - blockedRight);
+
+        const midLeft = normalizeAngle(curr.theta - freeLeft / 2);
+        const midRight = normalizeAngle(curr.theta + freeRight / 2);
+        const demandLeft = radialPairAngularDemand(prev, curr, midLeft, ellipseAspect);
+        const demandRight = radialPairAngularDemand(curr, next, midRight, ellipseAspect);
+        const demandSum = demandLeft + demandRight;
+        if (demandSum <= 1e-6) continue;
+
+        const targetLeft = (freeLeft + freeRight) * (demandLeft / demandSum);
+        let step = (targetLeft - freeLeft) * 0.48;
+        const maxNeg = -(Math.max(0, freeLeft - minAngularGap) * 0.45);
+        const maxPos = Math.max(0, freeRight - minAngularGap) * 0.45;
+        step = Math.max(maxNeg, Math.min(maxPos, step));
+        deltas[i] = step;
+      }
+
+      for (let i = 0; i < m; i += 1) {
+        ring1[i]!.theta = normalizeAngle(ring1[i]!.theta + deltas[i]!);
+      }
+      ring1.sort((a, b) => a.theta - b.theta);
+    }
+  }
+
+  // 2b) 第 2 层及更外层：仅在各自父节点原本的同级扇区跨度内做矩形切向重分配，绝不跨分支拉扯到远端空弧
+  for (let depth = 2; depth <= maxDepth; depth += 1) {
+    const ring = rings.get(depth);
+    if (!ring || ring.length < 3) continue;
+    const byParent = new Map<string, RadialPlacement[]>();
+    for (const item of ring) {
+      if (!item.parentId) continue;
+      const group = byParent.get(item.parentId);
+      if (group) group.push(item);
+      else byParent.set(item.parentId, [item]);
+    }
+    for (const group of byParent.values()) {
+      if (group.length < 3) continue;
+      const parent = placementById.get(group[0]!.parentId!);
+      if (!parent) continue;
+      // 按相对父节点角度的有符号偏移排序，稳健处理跨 0/2π 缝合线
+      const ordered = group
+        .map((item) => ({ item, offset: signedAngleDiff(parent.theta, item.theta) }))
+        .sort((a, b) => a.offset - b.offset);
+      const minOff = ordered[0]!.offset;
+      const maxOff = ordered[ordered.length - 1]!.offset;
+      const span = maxOff - minOff;
+      if (span <= minAngularGap * (ordered.length - 1)) continue;
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        const demands: number[] = [];
+        let totalDemand = 0;
+        for (let i = 0; i < ordered.length - 1; i += 1) {
+          const a = ordered[i]!;
+          const b = ordered[i + 1]!;
+          const midTheta = normalizeAngle(parent.theta + (a.offset + b.offset) / 2);
+          const dem = radialPairAngularDemand(a.item, b.item, midTheta, ellipseAspect);
+          demands.push(dem);
+          totalDemand += dem;
+        }
+        if (totalDemand <= 1e-6) break;
+        let acc = minOff;
+        for (let i = 1; i < ordered.length - 1; i += 1) {
+          acc += span * (demands[i - 1]! / totalDemand);
+          // 柔和插值保持中间节点稳定性
+          ordered[i]!.offset = ordered[i]!.offset * 0.4 + acc * 0.6;
+        }
+      }
+
+      for (const entry of ordered) {
+        entry.item.theta = normalizeAngle(parent.theta + entry.offset);
+      }
+    }
+    ring.sort((a, b) => a.theta - b.theta);
+  }
+
+  // 第 1 层：逐层计算精确最小无碰撞椭圆半径 r_d
+  const maxWidthByDepth = new Map<number, number>();
+  const maxHeightByDepth = new Map<number, number>();
+  for (let depth = 0; depth <= maxDepth; depth += 1) {
+    const ring = rings.get(depth) ?? [];
+    let maxW = CARD_WIDTH;
+    let maxH = CARD_HEIGHT;
+    for (const item of ring) {
+      if (item.width > maxW) maxW = item.width;
+      if (item.height > maxH) maxH = item.height;
+    }
+    maxWidthByDepth.set(depth, maxW);
+    maxHeightByDepth.set(depth, maxH);
+  }
+
+  const radiusByDepth = new Map<number, number>([[0, 0]]);
+  for (let depth = 1; depth <= maxDepth; depth += 1) {
+    const prevR = radiusByDepth.get(depth - 1) ?? 0;
+    const prevW = maxWidthByDepth.get(depth - 1) ?? CARD_WIDTH;
+    const prevH = maxHeightByDepth.get(depth - 1) ?? CARD_HEIGHT;
+    const curW = maxWidthByDepth.get(depth) ?? CARD_WIDTH;
+    const curH = maxHeightByDepth.get(depth) ?? CARD_HEIGHT;
+
+    const radialStepY = (prevH + curH) / 2 + RADIAL_RING_CLEARANCE;
+    const radialStepX = ((prevW + curW) / 2 + RADIAL_RING_CLEARANCE) / ellipseAspect;
+    let r = prevR + Math.max(RADIAL_RING_MIN_STEP, radialStepY, radialStepX);
+
+    // 校验同环任意两张卡片在椭圆投影上的精确最小清障半径
+    const ring = rings.get(depth) ?? [];
+    for (let i = 0; i < ring.length; i += 1) {
+      const a = ring[i]!;
+      for (let j = i + 1; j < ring.length; j += 1) {
+        const b = ring[j]!;
+        const gap = a.parentId === b.parentId ? RADIAL_SIBLING_GAP : RADIAL_SIBLING_GAP + 8;
+        const needed = radialPairMinRadius(a, b, ellipseAspect, gap);
+        if (needed > r) r = needed;
+      }
+    }
+    radiusByDepth.set(depth, r);
+  }
+
+  // 极坐标（椭圆）→ 笛卡尔中心坐标
+  for (const item of placements) {
+    const r = radiusByDepth.get(item.depth) ?? 0;
+    item.cx = item.depth === 0 ? 0 : ellipseAspect * r * Math.cos(item.theta);
+    item.cy = item.depth === 0 ? 0 : r * Math.sin(item.theta);
+  }
+
+  // 第 3 层：确定性 AABB 碰撞消解兜底（优先径向微推外层节点，确保极端高卡/跨层对角零重叠）
+  for (let iter = 0; iter < RADIAL_COLLISION_MAX_ITERS; iter += 1) {
+    let anyOverlap = false;
+    for (let i = 0; i < placements.length; i += 1) {
+      const a = placements[i]!;
+      for (let j = i + 1; j < placements.length; j += 1) {
+        const b = placements[j]!;
+        const dx = b.cx - a.cx;
+        const dy = b.cy - a.cy;
+        const overlapX = (a.width + b.width) / 2 + RADIAL_COLLISION_GAP - Math.abs(dx);
+        const overlapY = (a.height + b.height) / 2 + RADIAL_COLLISION_GAP - Math.abs(dy);
+        if (overlapX <= 0.25 || overlapY <= 0.25) continue;
+
+        anyOverlap = true;
+
+        // 优先由较外层节点沿径向向外避让（根节点固定在原点绝不移动）
+        if (a.depth !== b.depth) {
+          const outer = b.depth > a.depth ? b : a;
+          const inner = b.depth > a.depth ? a : b;
+          const relX = outer.cx - inner.cx;
+          const relY = outer.cy - inner.cy;
+          const rayLen = Math.hypot(outer.cx, outer.cy);
+          const ux = rayLen > 1e-4 ? outer.cx / rayLen : Math.cos(outer.theta);
+          const uy = rayLen > 1e-4 ? outer.cy / rayLen : Math.sin(outer.theta);
+          const tByX =
+            Math.abs(ux) > 0.18 && (relX === 0 || relX * ux > 0)
+              ? overlapX / Math.abs(ux)
+              : Number.POSITIVE_INFINITY;
+          const tByY =
+            Math.abs(uy) > 0.18 && (relY === 0 || relY * uy > 0)
+              ? overlapY / Math.abs(uy)
+              : Number.POSITIVE_INFINITY;
+          const radialPush = Math.min(tByX, tByY);
+          const minAxisPush = Math.min(overlapX, overlapY);
+          if (Number.isFinite(radialPush) && radialPush <= minAxisPush * 2.2) {
+            outer.cx += ux * radialPush;
+            outer.cy += uy * radialPush;
+          } else if (overlapX < overlapY) {
+            const signX = relX === 0 ? (ux >= 0 ? 1 : -1) : Math.sign(relX);
+            outer.cx += signX * overlapX;
+          } else {
+            const signY = relY === 0 ? (uy >= 0 ? 1 : -1) : Math.sign(relY);
+            outer.cy += signY * overlapY;
+          }
+          continue;
+        }
+
+        // 同层碰撞：沿最小穿透轴对称微推
+        if (overlapX < overlapY) {
+          const signX = dx === 0 ? (j > i ? 1 : -1) : Math.sign(dx);
+          const half = overlapX / 2;
+          a.cx -= signX * half;
+          b.cx += signX * half;
+        } else {
+          const signY = dy === 0 ? (j > i ? 1 : -1) : Math.sign(dy);
+          const half = overlapY / 2;
+          a.cy -= signY * half;
+          b.cy += signY * half;
+        }
+      }
+    }
+    if (!anyOverlap) break;
+  }
 
   const coords = new Map<string, Point2D>();
   let minX = Number.POSITIVE_INFINITY;
@@ -363,18 +764,15 @@ function projectRadialTree(
   let minY = Number.POSITIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
 
-  positioned.each((d: HierarchyPointNode<TreeDatum>) => {
-    const r = d.depth === 0 ? 0 : d.depth * ringStep;
-    const theta = d.x - Math.PI / 2;
-    const nodeH = clampMeasuredHeight(measuredSizes?.[d.data.id]);
-    const leftX = r * Math.cos(theta) - CARD_WIDTH / 2;
-    const topY = r * Math.sin(theta) - nodeH / 2;
-    coords.set(d.data.id, { x: leftX, y: topY });
+  for (const item of placements) {
+    const leftX = item.cx - item.width / 2;
+    const topY = item.cy - item.height / 2;
+    coords.set(item.id, { x: leftX, y: topY });
     if (leftX < minX) minX = leftX;
-    if (leftX + CARD_WIDTH > maxX) maxX = leftX + CARD_WIDTH;
+    if (leftX + item.width > maxX) maxX = leftX + item.width;
     if (topY < minY) minY = topY;
-    if (topY + nodeH > maxY) maxY = topY + nodeH;
-  });
+    if (topY + item.height > maxY) maxY = topY + item.height;
+  }
 
   return {
     coords,

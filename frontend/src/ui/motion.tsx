@@ -1,10 +1,18 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useEscapeLayer } from './escapeLayer';
 import { playUiSound } from './sound';
 
 export const EASE_OUT_EXPO = [0.22, 1, 0.36, 1] as const;
+
+/** 胶囊滑块专用缓入缓出曲线：柔和起步、中段顺滑滑行、温柔收尾，零弹簧过冲。 */
+export const PILL_EASE_IN_OUT = [0.6, 0, 0.4, 1] as const;
+
+export const PILL_SLIDE_TRANSITION = {
+  duration: 0.26,
+  ease: PILL_EASE_IN_OUT,
+} as const;
 
 export const PILL_SPRING = {
   type: 'spring' as const,
@@ -12,6 +20,216 @@ export const PILL_SPRING = {
   damping: 34,
   mass: 0.9,
 };
+
+export interface CapsuleThumbGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface CapsuleThumbState {
+  geometry: CapsuleThumbGeometry | null;
+  animate: boolean;
+}
+
+function sameCapsuleGeometry(
+  a: CapsuleThumbGeometry | null,
+  b: CapsuleThumbGeometry | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.x - b.x) < 0.25 &&
+    Math.abs(a.y - b.y) < 0.25 &&
+    Math.abs(a.width - b.width) < 0.25 &&
+    Math.abs(a.height - b.height) < 0.25
+  );
+}
+
+function measureCapsuleThumb(
+  trackEl: HTMLElement,
+  activeEl: HTMLElement,
+): CapsuleThumbGeometry | null {
+  const offsetW = trackEl.offsetWidth;
+  const offsetH = trackEl.offsetHeight;
+  if (
+    offsetW <= 0 ||
+    offsetH <= 0 ||
+    activeEl.offsetWidth <= 0 ||
+    activeEl.offsetHeight <= 0
+  ) {
+    return null;
+  }
+  const trackRect = trackEl.getBoundingClientRect();
+  const btnRect = activeEl.getBoundingClientRect();
+  const scaleX = trackRect.width / offsetW;
+  const scaleY = trackRect.height / offsetH;
+  if (Math.abs(scaleX) < 0.05 || Math.abs(scaleY) < 0.05) {
+    return {
+      x: activeEl.offsetLeft,
+      y: activeEl.offsetTop,
+      width: activeEl.offsetWidth,
+      height: activeEl.offsetHeight,
+    };
+  }
+  const style = getComputedStyle(trackEl);
+  const borderLeft = parseFloat(style.borderLeftWidth) || 0;
+  const borderTop = parseFloat(style.borderTopWidth) || 0;
+  return {
+    x: (btnRect.left - trackRect.left) / scaleX - borderLeft,
+    y: (btnRect.top - trackRect.top) / scaleY - borderTop,
+    width: btnRect.width / scaleX,
+    height: btnRect.height / scaleY,
+  };
+}
+
+/**
+ * 容器局部坐标系下的胶囊滑块测量 Hook：
+ * - 严格按轨道内部局部几何定位，面板拖拽、停靠位移或顶栏遥测宽度变化时滑块不跨屏飞移；
+ * - 首次挂载、显隐恢复与窗口缩放走零时长贴合，仅在激活项切换时触发缓入缓出滑移。
+ */
+export function useSlidingCapsule<T extends string | null>(activeKey: T) {
+  const [trackEl, setTrackEl] = useState<HTMLDivElement | null>(null);
+  const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const prevKeyRef = useRef<T | undefined>(undefined);
+  const hasMeasuredRef = useRef(false);
+  const [thumb, setThumb] = useState<CapsuleThumbState>({
+    geometry: null,
+    animate: false,
+  });
+
+  const setItemRef = useCallback((key: string, el: HTMLElement | null) => {
+    if (el) {
+      itemRefs.current.set(key, el);
+    } else {
+      itemRefs.current.delete(key);
+    }
+  }, []);
+
+  const syncMeasure = useCallback(
+    (allowAnimate: boolean) => {
+      if (!trackEl || activeKey === null) {
+        hasMeasuredRef.current = false;
+        setThumb((prev) =>
+          prev.geometry === null && !prev.animate
+            ? prev
+            : { geometry: null, animate: false },
+        );
+        return;
+      }
+      const activeEl = itemRefs.current.get(activeKey);
+      if (!activeEl) {
+        hasMeasuredRef.current = false;
+        setThumb((prev) =>
+          prev.geometry === null && !prev.animate
+            ? prev
+            : { geometry: null, animate: false },
+        );
+        return;
+      }
+      const next = measureCapsuleThumb(trackEl, activeEl);
+      if (!next) {
+        hasMeasuredRef.current = false;
+        setThumb((prev) =>
+          prev.geometry === null && !prev.animate
+            ? prev
+            : { geometry: null, animate: false },
+        );
+        return;
+      }
+      const shouldAnimate = allowAnimate && hasMeasuredRef.current;
+      hasMeasuredRef.current = true;
+      setThumb((prev) => {
+        if (sameCapsuleGeometry(prev.geometry, next)) {
+          return prev;
+        }
+        return { geometry: next, animate: shouldAnimate };
+      });
+    },
+    [trackEl, activeKey],
+  );
+
+  useLayoutEffect(() => {
+    const keyChanged =
+      prevKeyRef.current !== undefined && prevKeyRef.current !== activeKey;
+    prevKeyRef.current = activeKey;
+    syncMeasure(keyChanged);
+  }, [activeKey, syncMeasure]);
+
+  useEffect(() => {
+    if (!trackEl) return;
+    let rafId: number | null = null;
+    const scheduleResync = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        syncMeasure(false);
+      });
+    };
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(scheduleResync);
+      ro.observe(trackEl);
+      for (const el of itemRefs.current.values()) {
+        ro.observe(el);
+      }
+    }
+
+    let cancelled = false;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) syncMeasure(false);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [trackEl, activeKey, syncMeasure]);
+
+  return {
+    trackRef: setTrackEl,
+    setItemRef,
+    geometry: thumb.geometry,
+    animate: thumb.animate,
+    ready: thumb.geometry !== null,
+  };
+}
+
+/** 共享胶囊滑块指示器（Motion v12 驱动，严格遵循 prefers-reduced-motion）。 */
+export function SlidingCapsuleThumb({
+  geometry,
+  animate,
+  reducedMotion,
+  className,
+}: {
+  geometry: CapsuleThumbGeometry | null;
+  animate: boolean;
+  reducedMotion?: boolean;
+  className: string;
+}) {
+  const systemReduced = useReducedMotion();
+  const isReduced = Boolean(reducedMotion || systemReduced);
+  if (!geometry) return null;
+  return (
+    <motion.span
+      aria-hidden="true"
+      className={className}
+      initial={false}
+      animate={{
+        x: geometry.x,
+        y: geometry.y,
+        width: geometry.width,
+        height: geometry.height,
+      }}
+      transition={isReduced || !animate ? { duration: 0 } : PILL_SLIDE_TRANSITION}
+    />
+  );
+}
 
 export function BrandMark({ size = 26 }: { size?: number }) {
   return (
@@ -64,19 +282,20 @@ export interface SegmentedOption<T extends string> {
   label: string;
   count?: number;
   disabled?: boolean;
+  title?: string;
 }
 
-/** 共享胶囊滑块（与思考图谱顶栏滑块同源）。 */
+/** 共享胶囊滑块（容器局部缓入缓出滑移，与思考图谱顶栏滑块同源）。 */
 export function SegmentedPill<T extends string>({
   options,
   value,
   onChange,
   ariaLabel,
-  layoutId,
   size = 'md',
   disabled = false,
   className = '',
   asTabs = false,
+  reducedMotion,
 }: {
   options: readonly SegmentedOption<T>[];
   value: T;
@@ -87,28 +306,37 @@ export function SegmentedPill<T extends string>({
   disabled?: boolean;
   className?: string;
   asTabs?: boolean;
+  reducedMotion?: boolean;
 }) {
-  const fallbackId = useId();
-  const pillId = layoutId ?? `ps-pill-${fallbackId}`;
-  const reduced = useReducedMotion();
+  const capsule = useSlidingCapsule(value);
 
   return (
     <div
+      ref={capsule.trackRef}
       className={`ps-segmented ps-segmented--${size}${className ? ` ${className}` : ''}`}
       role={asTabs ? 'tablist' : 'group'}
       aria-label={ariaLabel}
+      data-slider-ready={capsule.ready ? 'true' : 'false'}
     >
+      <SlidingCapsuleThumb
+        geometry={capsule.geometry}
+        animate={capsule.animate}
+        reducedMotion={reducedMotion}
+        className="ps-segmented-indicator"
+      />
       {options.map((opt) => {
         const active = opt.value === value;
         const isDisabled = disabled || Boolean(opt.disabled);
         return (
           <button
             key={opt.value}
+            ref={(el) => capsule.setItemRef(opt.value, el)}
             type="button"
             role={asTabs ? 'tab' : undefined}
             aria-selected={asTabs ? active : undefined}
             aria-pressed={asTabs ? undefined : active}
             disabled={isDisabled}
+            title={opt.title}
             className={`ps-segmented-btn${active ? ' is-active' : ''}`}
             onClick={() => {
               if (!active && !isDisabled) {
@@ -117,14 +345,6 @@ export function SegmentedPill<T extends string>({
               }
             }}
           >
-            {active ? (
-              <motion.span
-                layoutId={pillId}
-                className="ps-segmented-indicator"
-                transition={reduced ? { duration: 0 } : PILL_SPRING}
-                aria-hidden="true"
-              />
-            ) : null}
             <span className="ps-segmented-label">
               {opt.label}
               {typeof opt.count === 'number' && opt.count > 0 ? (

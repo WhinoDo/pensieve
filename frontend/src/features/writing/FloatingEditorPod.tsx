@@ -11,6 +11,7 @@ import {
   type RefObject,
 } from 'react';
 import type { ViewportSafeInsets } from '../thinking/ThinkingGraphPane';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 
 export type FloatingDockMode = 'left' | 'bottom' | 'free';
@@ -1261,6 +1262,9 @@ export function FloatingEditorPod({
   const orbOnRight = Boolean(
     !isCompact && clampedOrbPos && clampedOrbPos.x + ORB_SIZE / 2 > stageSize.width * 0.56,
   );
+  const dockCapsule = useSlidingCapsule(
+    effectiveDock === 'left' || effectiveDock === 'bottom' ? effectiveDock : null,
+  );
 
   return (
     <div
@@ -1440,8 +1444,20 @@ export function FloatingEditorPod({
                 </div>
               ) : null}
               {!isCompact && !isNodeFocused ? (
-                <div className="floating-pod-dock-group" role="group" aria-label="输入框停靠位置">
+                <div
+                  ref={dockCapsule.trackRef}
+                  className="floating-pod-dock-group"
+                  role="group"
+                  aria-label="输入框停靠位置"
+                  data-slider-ready={dockCapsule.ready ? 'true' : 'false'}
+                >
+                  <SlidingCapsuleThumb
+                    geometry={dockCapsule.geometry}
+                    animate={dockCapsule.animate}
+                    className="floating-pod-dock-pill"
+                  />
                   <button
+                    ref={(el) => dockCapsule.setItemRef('left', el)}
                     type="button"
                     className={effectiveDock === 'left' ? 'active' : ''}
                     aria-pressed={effectiveDock === 'left'}
@@ -1451,6 +1467,7 @@ export function FloatingEditorPod({
                     居左
                   </button>
                   <button
+                    ref={(el) => dockCapsule.setItemRef('bottom', el)}
                     type="button"
                     className={effectiveDock === 'bottom' ? 'active' : ''}
                     aria-pressed={effectiveDock === 'bottom'}

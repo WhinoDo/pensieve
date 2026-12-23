@@ -1,5 +1,7 @@
 import { useReducedMotion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import type { GatewayTuningRunSummary, RoutingCaseItem } from '../thinking/types';
 
 export interface DitherMetricChartProps {
@@ -131,6 +133,8 @@ export function DitherMetricChart({
   const [scrubPos, setScrubPos] = useState<{ x: number; y: number } | null>(null);
 
   const effectiveMode: ChartMetricMode = metricMode === 'runs' && canShowRuns ? 'runs' : 'cases';
+  const metricCapsule = useSlidingCapsule(effectiveMode);
+  const rangeCapsule = useSlidingCapsule(String(rangeDays));
 
   const points = useMemo<ChartPoint[]>(
     () =>
@@ -396,18 +400,40 @@ export function DitherMetricChart({
 
         <div className="ps-dither-controls">
           {canShowRuns ? (
-            <div className="ps-dither-pill-group" role="group" aria-label="切换趋势指标">
+            <div
+              ref={metricCapsule.trackRef}
+              className="ps-dither-pill-group"
+              role="group"
+              aria-label="切换趋势指标"
+              data-slider-ready={metricCapsule.ready ? 'true' : 'false'}
+            >
+              <SlidingCapsuleThumb
+                geometry={metricCapsule.geometry}
+                animate={metricCapsule.animate}
+                reducedMotion={reducedMotion}
+                className="ps-dither-pill-indicator"
+              />
               <button
+                ref={(el) => metricCapsule.setItemRef('cases', el)}
                 type="button"
+                aria-pressed={effectiveMode === 'cases'}
                 className={`ps-dither-pill${effectiveMode === 'cases' ? ' is-active' : ''}`}
-                onClick={() => setMetricMode('cases')}
+                onClick={() => {
+                  if (effectiveMode !== 'cases') playUiSound('pill');
+                  setMetricMode('cases');
+                }}
               >
                 样本
               </button>
               <button
+                ref={(el) => metricCapsule.setItemRef('runs', el)}
                 type="button"
+                aria-pressed={effectiveMode === 'runs'}
                 className={`ps-dither-pill${effectiveMode === 'runs' ? ' is-active' : ''}`}
-                onClick={() => setMetricMode('runs')}
+                onClick={() => {
+                  if (effectiveMode !== 'runs') playUiSound('pill');
+                  setMetricMode('runs');
+                }}
               >
                 微调
               </button>
@@ -415,13 +441,30 @@ export function DitherMetricChart({
           ) : null}
 
           {effectiveMode === 'cases' ? (
-            <div className="ps-dither-pill-group" role="group" aria-label="趋势时间范围">
+            <div
+              ref={rangeCapsule.trackRef}
+              className="ps-dither-pill-group"
+              role="group"
+              aria-label="趋势时间范围"
+              data-slider-ready={rangeCapsule.ready ? 'true' : 'false'}
+            >
+              <SlidingCapsuleThumb
+                geometry={rangeCapsule.geometry}
+                animate={rangeCapsule.animate}
+                reducedMotion={reducedMotion}
+                className="ps-dither-pill-indicator"
+              />
               {RANGE_OPTIONS.map((opt) => (
                 <button
                   key={opt.days}
+                  ref={(el) => rangeCapsule.setItemRef(String(opt.days), el)}
                   type="button"
+                  aria-pressed={rangeDays === opt.days}
                   className={`ps-dither-pill${rangeDays === opt.days ? ' is-active' : ''}`}
-                  onClick={() => setRangeDays(opt.days)}
+                  onClick={() => {
+                    if (rangeDays !== opt.days) playUiSound('pill');
+                    setRangeDays(opt.days);
+                  }}
                 >
                   {opt.label}
                 </button>

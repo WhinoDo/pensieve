@@ -28,6 +28,7 @@ import {
   type RefObject,
 } from 'react';
 import { hasActiveEscapeLayer } from '../../ui/escapeLayer';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
   resolveWheelAddNodePresets,
@@ -61,6 +62,8 @@ import {
   type WheelSubActionId,
   type WheelTriggerMode,
 } from './NodeActionWheel';
+import { DotRoamOverlay } from './DotRoamOverlay';
+import { computeDistributedEdgeAnchors } from './edgeAnchors';
 import {
   collectFormulaChildPairs,
   evaluateGraphFormulaEquivalences,
@@ -323,8 +326,14 @@ interface InnerCanvasProps {
   layoutMode: LayoutMode;
   safeViewportInsets?: ViewportSafeInsets;
   reducedMotion: boolean;
+  windowActive: boolean;
   tourFocusRequest?: ThinkingGraphPaneProps['tourFocusRequest'];
   onTourUserPan?: () => void;
+  dotRoamActive: boolean;
+  dotRoamPaused: boolean;
+  dotRoamGraph: ThinkingGraphState;
+  selectedNodeId: string | null;
+  onDotRoamArriveNode: (nodeId: string) => void;
 }
 
 function FlowViewport({
@@ -352,8 +361,14 @@ function FlowViewport({
   layoutMode,
   safeViewportInsets,
   reducedMotion,
+  windowActive,
   tourFocusRequest,
   onTourUserPan,
+  dotRoamActive,
+  dotRoamPaused,
+  dotRoamGraph,
+  selectedNodeId,
+  onDotRoamArriveNode,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -714,6 +729,23 @@ function FlowViewport({
         size={1}
         className="tg-canvas-dots"
       />
+      {dotRoamActive && flowNodes.length > 0 ? (
+        <DotRoamOverlay
+          windowActive={windowActive}
+          reducedMotion={reducedMotion}
+          paused={dotRoamPaused}
+          graph={dotRoamGraph}
+          flowNodes={flowNodes}
+          targetPositions={targetPositions}
+          measuredSizes={measuredSizes}
+          layoutMode={layoutMode}
+          selectedNodeId={selectedNodeId}
+          focusedNodeId={focusedNodeId}
+          canvasWrapRef={canvasWrapRef}
+          safeViewportInsets={safeViewportInsets}
+          onArriveNode={onDotRoamArriveNode}
+        />
+      ) : null}
     </ReactFlow>
   );
 }
@@ -805,6 +837,7 @@ export function ThinkingGraphPane({
   });
 
   const [layoutMode, setLayoutModeState] = useState<LayoutMode>(readStoredLayoutMode);
+  const layoutCapsule = useSlidingCapsule(layoutMode);
   const setLayoutMode = useCallback((next: LayoutMode) => {
     setLayoutModeState(next);
     writeStoredLayoutMode(next);
@@ -843,6 +876,7 @@ export function ThinkingGraphPane({
     setArrangeNonce((v) => v + 1);
   }, [graph.nodes.length, onResetAllPins]);
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
+  const [dotRoamActive, setDotRoamActive] = useState(false);
   const [wheelRequest, setWheelRequest] = useState<WheelOpenRequest | null>(null);
   const [wheelTargetId, setWheelTargetId] = useState<string | null>(null);
   const [wheelPreview, setWheelPreview] = useState<WheelPreviewSelection | null>(null);
@@ -1471,6 +1505,64 @@ export function ThinkingGraphPane({
     [onDeleteNode, onSelectNode, focusCardDom],
   );
 
+  useEffect(() => {
+    if (graph.nodes.length === 0 && dotRoamActive) {
+      setDotRoamActive(false);
+    }
+  }, [graph.nodes.length, dotRoamActive]);
+
+  const handleToggleDotRoam = useCallback(() => {
+    const visibleNodes = postCollapseProjection.graph.nodes;
+    if (visibleNodes.length === 0) return;
+    playUiSound('pill');
+    setDotRoamActive((prev) => {
+      const next = !prev;
+      if (next) {
+        onTourUserPan?.();
+        const activeId = selectedNodeId ?? focusedNodeId;
+        const anchorNode =
+          (activeId ? visibleNodes.find((n) => n.id === activeId) : undefined) ??
+          visibleNodes.find((n) => !n.parent_id) ??
+          visibleNodes[0];
+        if (anchorNode) {
+          if (selectedNodeId !== anchorNode.id) {
+            onSelectNode(anchorNode);
+          }
+          onHoverNode(anchorNode.id);
+          pendingFocusDomIdRef.current = anchorNode.id;
+          requestAnimationFrame(() => {
+            if (!focusCardDom(anchorNode.id)) {
+              const activeEl = document.activeElement;
+              if (activeEl instanceof HTMLElement && activeEl !== document.body) {
+                activeEl.blur();
+              }
+            }
+          });
+        }
+      }
+      return next;
+    });
+  }, [
+    postCollapseProjection.graph.nodes,
+    onTourUserPan,
+    selectedNodeId,
+    focusedNodeId,
+    onSelectNode,
+    onHoverNode,
+    focusCardDom,
+  ]);
+
+  const handleDotRoamArriveNode = useCallback(
+    (nodeId: string) => {
+      const targetNode = postCollapseProjection.graph.nodes.find((n) => n.id === nodeId);
+      if (!targetNode) return;
+      onSelectNode(targetNode);
+      onHoverNode(targetNode.id);
+      focusCardDom(targetNode.id);
+    },
+    [postCollapseProjection.graph.nodes, onSelectNode, onHoverNode, focusCardDom],
+  );
+
   // 思维导图空间键盘流向导航：方向键按布局方向游走、Tab 新建子卡、⌘/Ctrl+Enter 新建同级、Shift+Enter 快发散、Enter 深挖/采纳、Space 折叠/展开
   useEffect(() => {
     const visibleNodes = postCollapseProjection.graph.nodes;
@@ -1513,6 +1605,20 @@ export function ThinkingGraphPane({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('dialog[open], [role="dialog"]')) return;
+
+      // ⌘/Ctrl + Shift + G：即使光标在写作输入框内也可一键启停光点漫游
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'g'
+      ) {
+        event.preventDefault();
+        handleToggleDotRoam();
+        return;
+      }
+
       const target = event.target;
       if (target instanceof HTMLElement) {
         const tag = target.tagName;
@@ -1526,7 +1632,6 @@ export function ThinkingGraphPane({
           return;
         }
       }
-      if (document.querySelector('dialog[open], [role="dialog"]')) return;
       const activeSel = window.getSelection();
       if (
         activeSel &&
@@ -1537,6 +1642,18 @@ export function ThinkingGraphPane({
           : activeSel.anchorNode.parentElement
         )?.closest('.tg-ref-reader-drawer')
       ) {
+        return;
+      }
+
+      if (
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'g'
+      ) {
+        event.preventDefault();
+        handleToggleDotRoam();
         return;
       }
 
@@ -1554,6 +1671,12 @@ export function ThinkingGraphPane({
 
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
         if (hasActiveEscapeLayer() || document.querySelector('.tg-ref-reader-drawer')) return;
+        if (dotRoamActive) {
+          event.preventDefault();
+          playUiSound('pill');
+          setDotRoamActive(false);
+          return;
+        }
         if (focusedNodeId && onExitFocusNode) {
           event.preventDefault();
           onExitFocusNode();
@@ -1573,6 +1696,7 @@ export function ThinkingGraphPane({
 
       if (!activeNode) {
         if (
+          !dotRoamActive &&
           isArrowDirectionKey(event.key) &&
           !event.metaKey &&
           !event.ctrlKey &&
@@ -1598,6 +1722,7 @@ export function ThinkingGraphPane({
 
       // 0) Alt + 逆流方向键（按当前节点出流端口的反向键，覆盖横向/纵向/放射四扇区）：快速折叠当前子树，若自身无展开子树则回退并收拢父节点
       if (
+        !dotRoamActive &&
         event.altKey &&
         !event.metaKey &&
         !event.ctrlKey &&
@@ -1628,8 +1753,9 @@ export function ThinkingGraphPane({
         }
       }
 
-      // 1) 方向键：按当前布局方向（横向左→右 / 纵向上→下 / 放射扇区）游走，折叠节点沿出流方向先展开子树
+      // 1) 方向键：按当前布局方向（横向左→右 / 纵向上→下 / 放射扇区）游走，折叠节点沿出流方向先展开子树（光点漫游开启时交由 DotRoamOverlay 连续操控）
       if (
+        !dotRoamActive &&
         isArrowDirectionKey(event.key) &&
         !event.metaKey &&
         !event.ctrlKey &&
@@ -1892,6 +2018,8 @@ export function ThinkingGraphPane({
     focusCardDom,
     onResetAllPins,
     handleAutoArrange,
+    dotRoamActive,
+    handleToggleDotRoam,
   ]);
 
   // Stage 1：构建节点业务载荷字典（与 springPositions / targetPositions / measuredSizes 完全隔离，逐节点浅比较复用引用）
@@ -2092,6 +2220,24 @@ export function ThinkingGraphPane({
     measuredSizes,
   ]);
 
+  const edgeAnchorMap = useMemo(
+    () =>
+      computeDistributedEdgeAnchors(
+        postCollapseProjection.graph.nodes,
+        postCollapseProjection.graph.edges,
+        targetPositions,
+        measuredSizes,
+        layoutMode,
+      ),
+    [
+      postCollapseProjection.graph.nodes,
+      postCollapseProjection.graph.edges,
+      targetPositions,
+      measuredSizes,
+      layoutMode,
+    ],
+  );
+
   const flowEdges = useMemo<ThinkingFlowEdge[]>(() => {
     const prevEdges = prevFlowEdgesRef.current;
     const nextEdges = new Map<string, ThinkingFlowEdge>();
@@ -2113,6 +2259,7 @@ export function ThinkingGraphPane({
         const targetKind = targetNode?.kind ?? 'issue';
         const isFoldingOut =
           foldingAncestorByNode.has(edge.from) || foldingAncestorByNode.has(edge.to);
+        const distributed = isFoldingOut ? undefined : edgeAnchorMap.get(edge.id);
         const candidateEdgeData: ThinkingEdgeData = {
           relation: edge.relation,
           isGhost: targetKind === 'ghost_question',
@@ -2120,6 +2267,12 @@ export function ThinkingGraphPane({
           edgeKind: edge.edge_kind,
           targetKind,
           layoutMode,
+          sourceOffsetX: distributed?.source.offsetX,
+          sourceOffsetY: distributed?.source.offsetY,
+          targetOffsetX: distributed?.target.offsetX,
+          targetOffsetY: distributed?.target.offsetY,
+          sourceSide: distributed?.source.side,
+          targetSide: distributed?.target.side,
           isHighlighted:
             hoveredNodeId === edge.from ||
             hoveredNodeId === edge.to ||
@@ -2168,6 +2321,7 @@ export function ThinkingGraphPane({
     visibleGraph.edges,
     visibleGraph.nodes,
     foldingAncestorByNode,
+    edgeAnchorMap,
     layoutMode,
     hoveredNodeId,
     selectedNodeId,
@@ -2844,6 +2998,7 @@ export function ThinkingGraphPane({
         data-fullscreen={fullScreenStage ? 'true' : 'false'}
         data-phase={telemetry.phase}
         data-layout-mode={layoutMode}
+        data-dot-roam={dotRoamActive ? 'true' : 'false'}
         data-interacting={isCanvasInteracting ? 'true' : 'false'}
         data-active={windowActive ? 'true' : 'false'}
         data-reduced-motion={reducedMotion ? 'true' : 'false'}
@@ -2863,12 +3018,25 @@ export function ThinkingGraphPane({
             </div>
 
             <div className="tg-header-actions">
-              <div className="tg-layout-switch" role="group" aria-label="图谱生长方向">
+              <div
+                ref={layoutCapsule.trackRef}
+                className="tg-layout-switch"
+                role="group"
+                aria-label="图谱生长方向"
+                data-slider-ready={layoutCapsule.ready ? 'true' : 'false'}
+              >
+                <SlidingCapsuleThumb
+                  geometry={layoutCapsule.geometry}
+                  animate={layoutCapsule.animate}
+                  reducedMotion={reducedMotion}
+                  className="tg-layout-pill"
+                />
                 {LAYOUT_PILL_OPTIONS.map((opt) => {
                   const active = layoutMode === opt.key;
                   return (
                     <button
                       key={opt.key}
+                      ref={(el) => layoutCapsule.setItemRef(opt.key, el)}
                       type="button"
                       className={active ? 'active' : ''}
                       aria-pressed={active}
@@ -2881,17 +3049,6 @@ export function ThinkingGraphPane({
                         }
                       }}
                     >
-                      {active ? (
-                        <motion.span
-                          layoutId="tg-layout-pill"
-                          className="tg-layout-pill"
-                          transition={
-                            reducedMotion
-                              ? { duration: 0.12 }
-                              : { type: 'spring', stiffness: 420, damping: 34 }
-                          }
-                        />
-                      ) : null}
                       <span className="tg-layout-text">{opt.label}</span>
                     </button>
                   );
@@ -2946,9 +3103,26 @@ export function ThinkingGraphPane({
                   aria-pressed={tourActive}
                   title="AI 分析整棵思考树并逐站推进镜头，在右上角实时讲解全局脉络"
                   aria-label="启动 AI 全局导读"
-                  onClick={onStartTour}
+                  onClick={() => {
+                    if (dotRoamActive) setDotRoamActive(false);
+                    onStartTour();
+                  }}
                 >
                   AI 导读
+                </button>
+              ) : null}
+
+              {hasNodes ? (
+                <button
+                  type="button"
+                  className={`tg-icon-btn tg-dot-roam-btn${dotRoamActive ? ' is-active' : ''}`}
+                  aria-pressed={dotRoamActive}
+                  title="光点漫游：用键盘方向键在卡片内精细移动，触碰边框连线端口自动穿梭并拉动视角到目标卡片（G 或 ⌘/Ctrl+Shift+G，Esc 退出）"
+                  aria-label="切换光点漫游模式"
+                  onClick={handleToggleDotRoam}
+                >
+                  <span className="tg-dot-roam-btn-orb" aria-hidden="true" />
+                  <span>光点漫游</span>
                 </button>
               ) : null}
 
@@ -3207,8 +3381,14 @@ export function ThinkingGraphPane({
                 layoutMode={layoutMode}
                 safeViewportInsets={safeViewportInsets}
                 reducedMotion={reducedMotion}
+                windowActive={windowActive}
                 tourFocusRequest={tourFocusRequest}
                 onTourUserPan={onTourUserPan}
+                dotRoamActive={dotRoamActive}
+                dotRoamPaused={Boolean(wheelTargetId || manualNodeDraft)}
+                dotRoamGraph={postCollapseProjection.graph}
+                selectedNodeId={selectedNodeId}
+                onDotRoamArriveNode={handleDotRoamArriveNode}
               />
             </ReactFlowProvider>
           )}
@@ -3252,7 +3432,13 @@ export function ThinkingGraphPane({
               ) : null}
             </div>
             {footerExtraSlot ??
-              (sidecarHints.length > 0 ? (
+              (dotRoamActive ? (
+                <div className="tg-footer-refs">
+                  <span className="tg-footer-hint tg-footer-hint--roam" role="status">
+                    ● 光点漫游：方向键卡内移动（Shift 加速）· 触碰边框连线端口自动穿梭 · Enter 操作卡片 · Esc 退出
+                  </span>
+                </div>
+              ) : sidecarHints.length > 0 ? (
                 <div className="tg-footer-refs">
                   <button
                     type="button"

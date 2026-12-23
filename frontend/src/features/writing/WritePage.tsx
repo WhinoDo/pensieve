@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
@@ -299,6 +300,8 @@ function Editor({
   cellsRef.current = cells;
   const [editorViewMode, setEditorViewMode] = useState<EditorViewMode>(() => readStoredEditorViewMode());
   const [editorSyncMode, setEditorSyncMode] = useState<EditorSyncMode>(() => readStoredEditorSyncMode());
+  const viewModeCapsule = useSlidingCapsule(editorViewMode);
+  const syncModeCapsule = useSlidingCapsule(editorSyncMode);
   const [activeCellId, setActiveCellId] = useState<string | null>(initialCells[0]?.id ?? null);
   const [hoveredCellId, setHoveredCellId] = useState<string | null>(null);
   const [cellFocusRequest, setCellFocusRequest] = useState<CellFocusRequest | null>(null);
@@ -646,6 +649,7 @@ function Editor({
   }, [thinking.syncedBody]);
 
   const handleToggleViewMode = useCallback((mode: EditorViewMode) => {
+    if (mode === editorViewModeRef.current) return;
     saveStoredEditorViewMode(mode);
     setEditorViewMode(mode);
     playUiSound('pill');
@@ -655,9 +659,12 @@ function Editor({
   }, [syncCellsFromBody]);
 
   const handleToggleSyncMode = useCallback((mode: EditorSyncMode) => {
-    saveStoredEditorSyncMode(mode);
-    setEditorSyncMode(mode);
-    playUiSound('pill');
+    setEditorSyncMode((prev) => {
+      if (prev === mode) return prev;
+      saveStoredEditorSyncMode(mode);
+      playUiSound('pill');
+      return mode;
+    });
   }, []);
 
   useEffect(() => {
@@ -3082,8 +3089,21 @@ function Editor({
             ) : null}
             <div className="tg-cell-toolbar" role="toolbar" aria-label="输入舱模式与同步控制">
               <div className="tg-cell-toolbar-left">
-                <div className="tg-cell-seg" role="group" aria-label="输入视图模式">
+                <div
+                  ref={viewModeCapsule.trackRef}
+                  className="tg-cell-seg"
+                  role="group"
+                  aria-label="输入视图模式"
+                  data-slider-ready={viewModeCapsule.ready ? 'true' : 'false'}
+                >
+                  <SlidingCapsuleThumb
+                    geometry={viewModeCapsule.geometry}
+                    animate={viewModeCapsule.animate}
+                    reducedMotion={reducedMotion}
+                    className="tg-cell-seg-thumb"
+                  />
                   <button
+                    ref={(el) => viewModeCapsule.setItemRef('cells', el)}
                     type="button"
                     className={editorViewMode === 'cells' ? 'is-active' : ''}
                     aria-pressed={editorViewMode === 'cells'}
@@ -3093,6 +3113,7 @@ function Editor({
                     ▦ 思考格
                   </button>
                   <button
+                    ref={(el) => viewModeCapsule.setItemRef('full', el)}
                     type="button"
                     className={editorViewMode === 'full' ? 'is-active' : ''}
                     aria-pressed={editorViewMode === 'full'}
@@ -3102,8 +3123,21 @@ function Editor({
                     ≡ 全文
                   </button>
                 </div>
-                <div className="tg-cell-seg" role="group" aria-label="思考图谱同步方式">
+                <div
+                  ref={syncModeCapsule.trackRef}
+                  className="tg-cell-seg"
+                  role="group"
+                  aria-label="思考图谱同步方式"
+                  data-slider-ready={syncModeCapsule.ready ? 'true' : 'false'}
+                >
+                  <SlidingCapsuleThumb
+                    geometry={syncModeCapsule.geometry}
+                    animate={syncModeCapsule.animate}
+                    reducedMotion={reducedMotion}
+                    className="tg-cell-seg-thumb"
+                  />
                   <button
+                    ref={(el) => syncModeCapsule.setItemRef('auto', el)}
                     type="button"
                     className={editorSyncMode === 'auto' ? 'is-active' : ''}
                     aria-pressed={editorSyncMode === 'auto'}
@@ -3113,6 +3147,7 @@ function Editor({
                     ⚡ 自动
                   </button>
                   <button
+                    ref={(el) => syncModeCapsule.setItemRef('manual', el)}
                     type="button"
                     className={editorSyncMode === 'manual' ? 'is-active' : ''}
                     aria-pressed={editorSyncMode === 'manual'}

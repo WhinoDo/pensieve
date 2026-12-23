@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MathfieldElement } from 'mathlive';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import { FormulaRenderer } from './FormulaRenderer';
 import { MAX_LATEX_LENGTH, normalizeLatexInput } from './types';
 
@@ -53,6 +55,7 @@ export function FormulaFieldEditor({
   const [editorMode, setEditorMode] = useState<'visual' | 'source'>('visual');
   const [mathLiveStatus, setMathLiveStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const modeCapsule = useSlidingCapsule(editorMode);
 
   const hostRef = useRef<HTMLDivElement>(null);
   const mfRef = useRef<MathfieldElement | null>(null);
@@ -225,23 +228,42 @@ export function FormulaFieldEditor({
               ⌨ 键盘
             </button>
           ) : null}
-          <div className="tg-formula-mode-switch" role="tablist" aria-label="公式编辑模式">
+          <div
+            ref={modeCapsule.trackRef}
+            className="tg-formula-mode-switch"
+            role="tablist"
+            aria-label="公式编辑模式"
+            data-slider-ready={modeCapsule.ready ? 'true' : 'false'}
+          >
+            <SlidingCapsuleThumb
+              geometry={modeCapsule.geometry}
+              animate={modeCapsule.animate}
+              className="tg-formula-mode-pill"
+            />
             <button
+              ref={(el) => modeCapsule.setItemRef('visual', el)}
               type="button"
               role="tab"
               aria-selected={editorMode === 'visual'}
               className={editorMode === 'visual' ? 'is-active' : undefined}
               disabled={mathLiveStatus === 'failed'}
-              onClick={() => setEditorMode('visual')}
+              onClick={() => {
+                if (editorMode !== 'visual') playUiSound('pill');
+                setEditorMode('visual');
+              }}
             >
               可视化
             </button>
             <button
+              ref={(el) => modeCapsule.setItemRef('source', el)}
               type="button"
               role="tab"
               aria-selected={editorMode === 'source'}
               className={editorMode === 'source' ? 'is-active' : undefined}
-              onClick={() => setEditorMode('source')}
+              onClick={() => {
+                if (editorMode !== 'source') playUiSound('pill');
+                setEditorMode('source');
+              }}
             >
               源码
             </button>

@@ -2,6 +2,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useEscapeLayer } from '../../ui/escapeLayer';
+import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { playUiSound } from '../../ui/sound';
 import {
   RAG_RELATION_LABELS,
   RAG_RELATION_ORDER,
@@ -27,6 +29,56 @@ const SOURCE_LABELS: Record<string, string> = {
 
 const POPOVER_WIDTH = 286;
 
+function RagRelationPillSwitch({
+  activeRelation,
+  disabled,
+  reducedMotion,
+  onSelect,
+}: {
+  activeRelation: RagRelation;
+  disabled: boolean;
+  reducedMotion: boolean;
+  onSelect: (relation: RagRelation) => void;
+}) {
+  const capsule = useSlidingCapsule(activeRelation);
+  return (
+    <div
+      ref={capsule.trackRef}
+      className="tg-rag-rel-pills"
+      data-slider-ready={capsule.ready ? 'true' : 'false'}
+    >
+      <SlidingCapsuleThumb
+        geometry={capsule.geometry}
+        animate={capsule.animate}
+        reducedMotion={reducedMotion}
+        className="tg-rag-rel-pill-bg"
+      />
+      {RAG_RELATION_ORDER.map((relKey) => {
+        const selected = activeRelation === relKey;
+        return (
+          <button
+            key={relKey}
+            ref={(el) => capsule.setItemRef(relKey, el)}
+            type="button"
+            className={`tg-rag-rel-pill${selected ? ' is-active' : ''}`}
+            aria-pressed={selected}
+            disabled={disabled}
+            onClick={() => {
+              if (selected || disabled) return;
+              playUiSound('pill');
+              onSelect(relKey);
+            }}
+          >
+            <span className="tg-rag-rel-pill-text">
+              {RAG_RELATION_LABELS[relKey]}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /**
  * 卡片右上角 📎 旁路历史参考徽标与中性对照浮层（Spec §4.2 Scene #6 + Spec S2）：
  * - 通过 Portal 挂载到顶层视口并按锚点自动防裁切定位，绝不被下方 ReactFlow 卡片遮挡；
@@ -36,7 +88,6 @@ const POPOVER_WIDTH = 286;
  * - 明确区分「忽略」（生成困难负样本）与「引入当前思考」，未点引入前永不进入主模型上下文。
  */
 export function SidecarReferencePopover({
-  nodeId,
   hints,
   pinnedRefIds,
   pinnedRelations,
@@ -237,55 +288,25 @@ export function SidecarReferencePopover({
                                 ? `已纠偏（原判：${RAG_RELATION_LABELS[hint.relation]}）`
                                 : '关系判断（可一键切换纠偏）'}
                             </span>
-                            <div className="tg-rag-rel-pills">
-                              {RAG_RELATION_ORDER.map((relKey) => {
-                                const selected = activeRelation === relKey;
+                            <RagRelationPillSwitch
+                              activeRelation={activeRelation}
+                              disabled={switchingKey !== null}
+                              reducedMotion={reducedMotion}
+                              onSelect={(relKey) => {
                                 const busyKey = `${hint.ref_id}:${relKey}`;
-                                return (
-                                  <button
-                                    key={relKey}
-                                    type="button"
-                                    className={`tg-rag-rel-pill${selected ? ' is-active' : ''}`}
-                                    aria-pressed={selected}
-                                    disabled={switchingKey !== null}
-                                    onClick={() => {
-                                      if (selected) return;
-                                      setLocalRelations((prev) => ({ ...prev, [hint.ref_id]: relKey }));
-                                      setSwitchingKey(busyKey);
-                                      void onPin(hint, relKey)
-                                        .catch(() => {
-                                          setLocalRelations((prev) => {
-                                            const next = { ...prev };
-                                            delete next[hint.ref_id];
-                                            return next;
-                                          });
-                                        })
-                                        .finally(() => setSwitchingKey(null));
-                                    }}
-                                  >
-                                    {selected ? (
-                                      <motion.span
-                                        layoutId={
-                                          reducedMotion
-                                            ? undefined
-                                            : `tg-rag-rel-pill-${nodeId}-${hint.ref_id}`
-                                        }
-                                        className="tg-rag-rel-pill-bg"
-                                        transition={
-                                          reducedMotion
-                                            ? { duration: 0 }
-                                            : { type: 'spring', stiffness: 460, damping: 34 }
-                                        }
-                                        aria-hidden="true"
-                                      />
-                                    ) : null}
-                                    <span className="tg-rag-rel-pill-text">
-                                      {RAG_RELATION_LABELS[relKey]}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
+                                setLocalRelations((prev) => ({ ...prev, [hint.ref_id]: relKey }));
+                                setSwitchingKey(busyKey);
+                                void onPin(hint, relKey)
+                                  .catch(() => {
+                                    setLocalRelations((prev) => {
+                                      const next = { ...prev };
+                                      delete next[hint.ref_id];
+                                      return next;
+                                    });
+                                  })
+                                  .finally(() => setSwitchingKey(null));
+                              }}
+                            />
                           </div>
                         ) : null}
 

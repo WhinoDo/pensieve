@@ -551,3 +551,33 @@ export function playWheelHoverSound(sectorIndex: number, isDanger = false): void
     // 忽略音频调度异常。
   }
 }
+
+/** 光点触碰思考图谱连线进入滑索穿梭时的清脆上扬双木音。 */
+export function playDotRailSnapSound(): void {
+  if (!isSoundEnabled()) return;
+  if (!checkSoundCooldown('dot_rail_snap', 55)) return;
+  const activeRig = ensureAudioRig(true);
+  if (!activeRig) return;
+
+  try {
+    const t = activeRig.ctx.currentTime + 0.001;
+    scheduleWoodNote(activeRig, t, 523.25, 0.032, 0.17);
+    scheduleWoodNote(activeRig, t + 0.022, 698.46, 0.046, 0.21);
+  } catch {
+    // 忽略音频调度异常。
+  }
+}
+
+/** 光点沿连线穿梭抵达目标语义卡片时的温润落位木琴音。 */
+export function playDotArriveCardSound(): void {
+  if (!isSoundEnabled()) return;
+  if (!checkSoundCooldown('dot_arrive_card', 55)) return;
+  const activeRig = ensureAudioRig(true);
+  if (!activeRig) return;
+
+  try {
+    scheduleWoodNote(activeRig, activeRig.ctx.currentTime + 0.001, 587.33, 0.056, 0.2);
+  } catch {
+    // 忽略音频调度异常。
+  }
+}
