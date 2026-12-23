@@ -9,7 +9,14 @@ const { startLocalService, proxyLocalRequest } = require('./local-service');
 const { startCaptureBridge } = require('./capture-bridge');
 const { validateModelConfig, loadModelConfig, saveModelConfig, testModelConnection } = require('./model-settings');
 const { restoreWindowBounds, normalizeLastDiaryPath } = require('./workspace-state');
-const { DEFAULT_RELEASE_PAGE, isOfflineEnv, compareVersions, checkForUpdates } = require('./update-checker');
+const {
+  DEFAULT_RELEASE_PAGE,
+  UPDATE_MIRROR_CONFIG_NAME,
+  isOfflineEnv,
+  loadUpdateMirrorConfig,
+  compareVersions,
+  checkForUpdates,
+} = require('./update-checker');
 const {
   CURRENT_SHELL_ABI,
   resolveActiveResources,
@@ -556,6 +563,18 @@ async function performApplyUpdate() {
   }
 }
 
+function updateMirrorConfigPath() {
+  if (app.isPackaged && typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    return path.join(process.resourcesPath, UPDATE_MIRROR_CONFIG_NAME);
+  }
+  return path.join(__dirname, 'resources', UPDATE_MIRROR_CONFIG_NAME);
+}
+
+function defaultReleasePageUrl() {
+  const cfg = loadUpdateMirrorConfig({ env: process.env, configPath: updateMirrorConfigPath() });
+  return cfg.releasePageUrl || DEFAULT_RELEASE_PAGE;
+}
+
 async function runUpdateCheck({ interactive = false, source = 'menu' } = {}) {
   if (updateCheckBusy || updateApplyBusy || quitting) return getPublicUpdateState();
   if (!interactive && (SMOKE || process.env.PENSIEVE_DISABLE_UPDATE_CHECK === '1' || isOfflineEnv(process.env))) {
@@ -574,6 +593,7 @@ async function runUpdateCheck({ interactive = false, source = 'menu' } = {}) {
       platform: process.platform,
       arch: process.arch || 'x64',
       env: process.env,
+      mirrorConfigPath: updateMirrorConfigPath(),
     });
     if (quitting) return getPublicUpdateState();
     const owner = parentForDialog();
@@ -662,17 +682,18 @@ async function runUpdateCheck({ interactive = false, source = 'menu' } = {}) {
     const errMsg = error && error.message ? error.message : '网络请求失败';
     setUpdateSummary({ phase: 'error', message: errMsg });
     if (interactive && showNativeDialogs && !quitting && typeof dialog.showMessageBox === 'function') {
+      const fallbackPage = defaultReleasePageUrl();
       const { response } = await dialog.showMessageBox(parentForDialog(), {
         type: 'warning',
         title: 'Pensieve · 检查更新失败',
         message: '暂时无法连接更新服务器',
-        detail: `${errMsg}。请检查网络后重试，或直接打开 GitHub Releases 查看。`,
-        buttons: ['打开 GitHub Releases', '关闭'],
+        detail: `${errMsg}。请检查网络后重试，或直接打开发布页下载最新安装包。`,
+        buttons: ['打开发布页', '关闭'],
         defaultId: 1,
         cancelId: 1,
         noLink: true,
       });
-      if (response === 0) await openExternal(DEFAULT_RELEASE_PAGE);
+      if (response === 0) await openExternal(fallbackPage);
     }
   } finally {
     updateCheckBusy = false;

@@ -14,10 +14,52 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "clients" / "desktop"
+UPDATE_MIRROR_CONFIG_NAME = "update-mirror.json"
+
+
+def normalize_update_mirror_url(raw: str | None) -> str:
+    value = (raw or "").strip()
+    if not value or value.lower() in {"none", "off", "false", "0", "disabled"}:
+        return ""
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(f"PENSIEVE_UPDATE_MIRROR_URL must be a clean https:// URL without credentials/query: {raw!r}")
+    pathname = parsed.path.rstrip("/")
+    if pathname.endswith("/latest.json"):
+        pathname = pathname[: -len("/latest.json")]
+    return f"{parsed.scheme}://{parsed.netloc}{pathname}"
+
+
+def normalize_release_page_url(raw: str | None) -> str:
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"PENSIEVE_UPDATE_RELEASE_PAGE_URL must be a clean https:// URL without credentials: {raw!r}")
+    return value
+
+
+def write_update_mirror_config(resources_dir: Path, env: dict[str, str] | None = None) -> Path:
+    """Write optional build-time update mirror configuration into staged desktop resources (gitignored)."""
+    environ = os.environ if env is None else env
+    mirror_base = normalize_update_mirror_url(environ.get("PENSIEVE_UPDATE_MIRROR_URL", ""))
+    release_page = normalize_release_page_url(environ.get("PENSIEVE_UPDATE_RELEASE_PAGE_URL", ""))
+    payload = {
+        "mirrorBaseUrl": mirror_base,
+        "releasePageUrl": release_page,
+    }
+    resources_dir.mkdir(parents=True, exist_ok=True)
+    out = resources_dir / UPDATE_MIRROR_CONFIG_NAME
+    tmp = resources_dir / f".{UPDATE_MIRROR_CONFIG_NAME}.tmp-{os.getpid()}"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out)
+    return out
 
 
 def validate_target(target_platform: str | None, target_arch: str | None) -> tuple[str, str]:
@@ -201,6 +243,7 @@ def build_resources(npm: str, node: str, target_platform: str, target_arch: str)
                 raise
             if previous.exists():
                 shutil.rmtree(previous)
+    write_update_mirror_config(resources)
     print(f"Desktop resources ready: {resources} (reused: {', '.join(sorted(reusable)) or 'none'})", flush=True)
 
 

@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const {
   HOT_UPDATE_MANIFEST_NAME,
   CURRENT_SHELL_ABI,
@@ -12,6 +14,8 @@ const {
 const DEFAULT_REPO = 'WhinoDo/pensieve';
 const DEFAULT_API_URL = `https://api.github.com/repos/${DEFAULT_REPO}/releases/latest`;
 const DEFAULT_RELEASE_PAGE = `https://github.com/${DEFAULT_REPO}/releases/latest`;
+const UPDATE_MIRROR_CONFIG_NAME = 'update-mirror.json';
+const DOWNLOAD_MANIFEST_SCHEMA = 'pensieve-download-manifest/1';
 const MAX_RELEASE_JSON_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 8000;
 
@@ -24,6 +28,84 @@ const TRUSTED_ASSET_HOSTS = new Set([
 function isOfflineEnv(env = process.env) {
   const raw = String(env.PENSIEVE_OFFLINE || '').trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+function isDisabledMirrorToken(raw) {
+  const lower = String(raw || '').trim().toLowerCase();
+  return lower === 'none' || lower === 'off' || lower === 'false' || lower === '0' || lower === 'disabled';
+}
+
+function normalizeMirrorBaseUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || isDisabledMirrorToken(trimmed)) return '';
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return '';
+    let pathname = url.pathname.replace(/\/+$/, '');
+    if (pathname.endsWith('/latest.json')) {
+      pathname = pathname.slice(0, -'/latest.json'.length);
+    }
+    return `${url.origin}${pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeHttpsPageUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+function defaultMirrorConfigPaths() {
+  const candidates = [];
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, UPDATE_MIRROR_CONFIG_NAME));
+  }
+  return candidates;
+}
+
+function loadUpdateMirrorConfig({ env = process.env, configPath, mirrorBaseUrl, mirrorReleasePageUrl } = {}) {
+  if (mirrorBaseUrl !== undefined) {
+    return {
+      mirrorBaseUrl: normalizeMirrorBaseUrl(mirrorBaseUrl),
+      releasePageUrl: normalizeHttpsPageUrl(mirrorReleasePageUrl || ''),
+    };
+  }
+  const envMirrorRaw = String(env.PENSIEVE_UPDATE_MIRROR_URL || '').trim();
+  const envReleasePage = normalizeHttpsPageUrl(env.PENSIEVE_UPDATE_RELEASE_PAGE_URL || '');
+  if (envMirrorRaw) {
+    if (isDisabledMirrorToken(envMirrorRaw)) {
+      return { mirrorBaseUrl: '', releasePageUrl: '' };
+    }
+    return {
+      mirrorBaseUrl: normalizeMirrorBaseUrl(envMirrorRaw),
+      releasePageUrl: envReleasePage,
+    };
+  }
+
+  const pathsToCheck = configPath === null
+    ? []
+    : (typeof configPath === 'string' && configPath ? [configPath] : defaultMirrorConfigPaths());
+  for (const filePath of pathsToCheck) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const base = normalizeMirrorBaseUrl(raw.mirrorBaseUrl || '');
+      const page = envReleasePage || normalizeHttpsPageUrl(raw.releasePageUrl || '');
+      if (base) return { mirrorBaseUrl: base, releasePageUrl: page };
+    } catch {
+      // Malformed or unreadable optional mirror config falls back cleanly to GitHub Releases.
+    }
+  }
+  return { mirrorBaseUrl: '', releasePageUrl: envReleasePage };
 }
 
 function parseSemver(raw) {
@@ -52,37 +134,55 @@ function compareVersions(a, b) {
   return pa.prerelease > pb.prerelease ? 1 : -1;
 }
 
-function isTrustedReleasePageUrl(raw, repo = DEFAULT_REPO) {
+function isTrustedReleasePageUrl(raw, repo = DEFAULT_REPO, { trustedReleasePageUrl = '' } = {}) {
   try {
     const url = new URL(String(raw || '').trim());
     if (url.protocol !== 'https:' || url.username || url.password) return false;
-    if (url.hostname.toLowerCase() !== 'github.com') return false;
-    return url.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases`);
+    if (url.hostname.toLowerCase() === 'github.com') {
+      return url.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases`);
+    }
+    const cleanTrusted = normalizeHttpsPageUrl(trustedReleasePageUrl);
+    if (cleanTrusted) {
+      const trustedUrl = new URL(cleanTrusted);
+      return url.origin === trustedUrl.origin;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
-function isTrustedDownloadUrl(raw, repo = DEFAULT_REPO) {
+function isTrustedDownloadUrl(raw, repo = DEFAULT_REPO, { mirrorBaseUrl = '' } = {}) {
   try {
     const url = new URL(String(raw || '').trim());
     if (url.protocol !== 'https:' || url.username || url.password) return false;
     const host = url.hostname.toLowerCase();
-    if (!TRUSTED_ASSET_HOSTS.has(host)) return false;
-    if (host === 'github.com') {
-      return url.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases/download/`);
+    if (TRUSTED_ASSET_HOSTS.has(host)) {
+      if (host === 'github.com') {
+        return url.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases/download/`);
+      }
+      return true;
     }
-    return true;
+    const cleanMirror = normalizeMirrorBaseUrl(mirrorBaseUrl);
+    if (cleanMirror) {
+      const mirrorUrl = new URL(cleanMirror);
+      if (url.origin !== mirrorUrl.origin) return false;
+      const basePath = mirrorUrl.pathname.replace(/\/+$/, '');
+      const expectedPrefix = `${basePath}/releases/`;
+      if (!url.pathname.startsWith(expectedPrefix) || url.pathname.includes('..')) return false;
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
-function selectDownloadAsset(assets, { platform = process.platform, arch = process.arch || 'x64', repo = DEFAULT_REPO } = {}) {
+function selectDownloadAsset(assets, { platform = process.platform, arch = process.arch || 'x64', repo = DEFAULT_REPO, mirrorBaseUrl = '' } = {}) {
   if (!Array.isArray(assets)) return null;
   const valid = assets
     .filter(item => item && typeof item.name === 'string' && typeof item.browser_download_url === 'string')
-    .filter(item => isTrustedDownloadUrl(item.browser_download_url, repo));
+    .filter(item => isTrustedDownloadUrl(item.browser_download_url, repo, { mirrorBaseUrl }));
   if (!valid.length) return null;
 
   const lowerName = item => item.name.toLowerCase();
@@ -154,21 +254,29 @@ async function resolveHotUpdateOption(payload, {
   platform,
   arch,
   repo,
+  mirrorBaseUrl = '',
+  mirrorReleaseBaseUrl = '',
   env,
   trustedPublicKeys,
   publicKeyFile,
   fetchImpl,
   timeoutMs,
 }) {
-  if (!Array.isArray(payload.assets)) {
-    return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: 'no-manifest-asset' };
+  const isTrusted = url => isTrustedDownloadUrl(url, repo, { mirrorBaseUrl });
+  let manifestUrl = '';
+  if (Array.isArray(payload.assets)) {
+    const manifestAsset = payload.assets.find(
+      item => item && item.name === HOT_UPDATE_MANIFEST_NAME &&
+        typeof item.browser_download_url === 'string' &&
+        isTrusted(item.browser_download_url),
+    );
+    if (manifestAsset) manifestUrl = manifestAsset.browser_download_url;
   }
-  const manifestAsset = payload.assets.find(
-    item => item && item.name === HOT_UPDATE_MANIFEST_NAME &&
-      typeof item.browser_download_url === 'string' &&
-      isTrustedDownloadUrl(item.browser_download_url, repo),
-  );
-  if (!manifestAsset) {
+  if (!manifestUrl && mirrorReleaseBaseUrl) {
+    const candidate = `${mirrorReleaseBaseUrl}/${HOT_UPDATE_MANIFEST_NAME}`;
+    if (isTrusted(candidate)) manifestUrl = candidate;
+  }
+  if (!manifestUrl) {
     return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: 'no-manifest-asset' };
   }
 
@@ -180,7 +288,7 @@ async function resolveHotUpdateOption(payload, {
   }
 
   try {
-    const manifestResp = await fetchImpl(manifestAsset.browser_download_url, {
+    const manifestResp = await fetchImpl(manifestUrl, {
       method: 'GET',
       redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs),
@@ -198,7 +306,19 @@ async function resolveHotUpdateOption(payload, {
     if (!verified.valid) {
       return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: verified.reason };
     }
-    const selection = selectHotUpdateBundle(verified.manifest, payload.assets, {
+    const effectiveAssets = Array.isArray(payload.assets) ? [...payload.assets] : [];
+    if (mirrorReleaseBaseUrl && verified.manifest && verified.manifest.bundles) {
+      const existingNames = new Set(effectiveAssets.map(item => item && item.name).filter(Boolean));
+      for (const bundle of Object.values(verified.manifest.bundles)) {
+        if (!bundle || typeof bundle.assetName !== 'string' || existingNames.has(bundle.assetName)) continue;
+        const candidateUrl = `${mirrorReleaseBaseUrl}/${encodeURIComponent(bundle.assetName)}`;
+        if (isTrusted(candidateUrl)) {
+          effectiveAssets.push({ name: bundle.assetName, browser_download_url: candidateUrl });
+          existingNames.add(bundle.assetName);
+        }
+      }
+    }
+    const selection = selectHotUpdateBundle(verified.manifest, effectiveAssets, {
       expectedVersion: latestVersion,
       shellVersion: shellVersion || currentVersion,
       shellAbi,
@@ -206,7 +326,7 @@ async function resolveHotUpdateOption(payload, {
       effectiveBackendVersion: effectiveBackendVersion || shellVersion || currentVersion,
       platform,
       arch,
-      isTrustedUrl: url => isTrustedDownloadUrl(url, repo),
+      isTrustedUrl: isTrusted,
     });
     if (!selection.eligible) {
       return { updateMode: 'installer', hotUpdate: null, hotUpdateFallbackReason: selection.reason };
@@ -228,6 +348,123 @@ async function resolveHotUpdateOption(payload, {
   }
 }
 
+function selectMirrorPlatformAsset(platforms, { platform, arch, repo, mirrorBaseUrl }) {
+  if (!platforms || typeof platforms !== 'object') return null;
+  let key = null;
+  if (platform === 'darwin') key = arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
+  else if (platform === 'win32') key = 'win-x64';
+  if (!key) return null;
+  const entry = platforms[key];
+  if (!entry || typeof entry !== 'object') return null;
+  const candidates = [
+    { name: entry.filename, url: entry.url },
+    { name: entry.filename, url: entry.fallback_url },
+    { name: entry.zip_filename, url: entry.zip_url },
+    { name: entry.zip_filename, url: entry.zip_fallback_url },
+  ];
+  for (const item of candidates) {
+    if (typeof item.name === 'string' && item.name && typeof item.url === 'string' && isTrustedDownloadUrl(item.url, repo, { mirrorBaseUrl })) {
+      return { name: item.name, url: item.url };
+    }
+  }
+  return null;
+}
+
+async function checkMirrorUpdates({
+  mirrorBaseUrl,
+  mirrorReleasePageUrl = '',
+  current,
+  shellVersion,
+  shellAbi,
+  effectiveBackendVersion,
+  platform,
+  arch,
+  repo,
+  env,
+  trustedPublicKeys,
+  publicKeyFile,
+  fetchImpl,
+  timeoutMs,
+}) {
+  const manifestUrl = `${mirrorBaseUrl}/latest.json`;
+  const response = await fetchImpl(manifestUrl, {
+    method: 'GET',
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      accept: 'application/json',
+      'user-agent': `Pensieve-Desktop/${current.normalized}`,
+    },
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`镜像更新服务器返回 HTTP ${response.status}`);
+  }
+  const manifest = await readBoundedJson(response);
+  if (!manifest || typeof manifest !== 'object' || manifest.schema !== DOWNLOAD_MANIFEST_SCHEMA) {
+    throw new Error('镜像更新清单格式无效');
+  }
+  const tagName = String(manifest.tag || (manifest.version ? `v${manifest.version}` : '')).trim();
+  const latest = parseSemver(manifest.version || tagName);
+  if (!latest) throw new Error('镜像发布版本号格式无效');
+
+  const resolvedTag = tagName || `v${latest.normalized}`;
+  const trustedPage = normalizeHttpsPageUrl(mirrorReleasePageUrl);
+  const releaseUrl = isTrustedReleasePageUrl(manifest.release_page_url, repo, { trustedReleasePageUrl: trustedPage })
+    ? manifest.release_page_url
+    : (trustedPage || DEFAULT_RELEASE_PAGE);
+
+  const cmp = compareVersions(latest.normalized, current.normalized);
+  if (cmp === null || cmp <= 0) {
+    return {
+      status: 'up-to-date',
+      currentVersion: current.normalized,
+      latestVersion: latest.normalized,
+      tagName: resolvedTag,
+      releaseUrl,
+      source: 'mirror',
+    };
+  }
+
+  const asset = selectMirrorPlatformAsset(manifest.platforms, { platform, arch, repo, mirrorBaseUrl });
+  const mirrorReleaseBaseUrl = `${mirrorBaseUrl}/releases/${encodeURIComponent(resolvedTag)}`;
+  const hotOption = await resolveHotUpdateOption(
+    { assets: [] },
+    {
+      latestVersion: latest.normalized,
+      currentVersion: current.normalized,
+      shellVersion: shellVersion ? (parseSemver(shellVersion)?.normalized || current.normalized) : current.normalized,
+      shellAbi,
+      effectiveBackendVersion: effectiveBackendVersion ? (parseSemver(effectiveBackendVersion)?.normalized || current.normalized) : undefined,
+      platform,
+      arch,
+      repo,
+      mirrorBaseUrl,
+      mirrorReleaseBaseUrl,
+      env,
+      trustedPublicKeys,
+      publicKeyFile,
+      fetchImpl,
+      timeoutMs,
+    },
+  );
+
+  return {
+    status: 'available',
+    currentVersion: current.normalized,
+    latestVersion: latest.normalized,
+    tagName: resolvedTag,
+    releaseUrl,
+    downloadUrl: asset ? asset.url : null,
+    assetName: asset ? asset.name : null,
+    notes: summarizeReleaseNotes(manifest.notes || ''),
+    updateMode: hotOption.updateMode,
+    hotUpdate: hotOption.hotUpdate,
+    hotUpdateFallbackReason: hotOption.hotUpdateFallbackReason,
+    source: 'mirror',
+  };
+}
+
 async function checkForUpdates({
   currentVersion,
   shellVersion,
@@ -241,14 +478,43 @@ async function checkForUpdates({
   fetchImpl = globalThis.fetch,
   apiUrl = DEFAULT_API_URL,
   repo = DEFAULT_REPO,
+  mirrorBaseUrl,
+  mirrorReleasePageUrl,
+  mirrorConfigPath,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
   const current = parseSemver(currentVersion);
   if (!current) throw new Error('无法解析当前应用版本号');
+  const mirrorConfig = loadUpdateMirrorConfig({ env, configPath: mirrorConfigPath, mirrorBaseUrl, mirrorReleasePageUrl });
+  const fallbackReleasePage = mirrorConfig.releasePageUrl || DEFAULT_RELEASE_PAGE;
   if (isOfflineEnv(env)) {
-    return { status: 'offline', currentVersion: current.normalized, releaseUrl: DEFAULT_RELEASE_PAGE };
+    return { status: 'offline', currentVersion: current.normalized, releaseUrl: fallbackReleasePage };
   }
   if (typeof fetchImpl !== 'function') throw new Error('当前环境不支持网络请求');
+
+  let mirrorError = null;
+  if (mirrorConfig.mirrorBaseUrl) {
+    try {
+      return await checkMirrorUpdates({
+        mirrorBaseUrl: mirrorConfig.mirrorBaseUrl,
+        mirrorReleasePageUrl: mirrorConfig.releasePageUrl,
+        current,
+        shellVersion,
+        shellAbi,
+        effectiveBackendVersion,
+        platform,
+        arch,
+        repo,
+        env,
+        trustedPublicKeys,
+        publicKeyFile,
+        fetchImpl,
+        timeoutMs,
+      });
+    } catch (error) {
+      mirrorError = error;
+    }
+  }
 
   const response = await fetchImpl(apiUrl, {
     method: 'GET',
@@ -262,21 +528,24 @@ async function checkForUpdates({
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     if (response.status === 404) {
-      return { status: 'up-to-date', currentVersion: current.normalized, latestVersion: current.normalized, tagName: `v${current.normalized}`, releaseUrl: DEFAULT_RELEASE_PAGE };
+      if (mirrorError) throw mirrorError;
+      return { status: 'up-to-date', currentVersion: current.normalized, latestVersion: current.normalized, tagName: `v${current.normalized}`, releaseUrl: fallbackReleasePage };
     }
     throw new Error(`更新服务器返回 HTTP ${response.status}`);
   }
 
   const payload = await readBoundedJson(response);
   if (!payload || typeof payload !== 'object' || payload.draft === true || payload.prerelease === true) {
-    return { status: 'up-to-date', currentVersion: current.normalized, latestVersion: current.normalized, tagName: `v${current.normalized}`, releaseUrl: DEFAULT_RELEASE_PAGE };
+    return { status: 'up-to-date', currentVersion: current.normalized, latestVersion: current.normalized, tagName: `v${current.normalized}`, releaseUrl: fallbackReleasePage };
   }
 
   const tagName = String(payload.tag_name || '').trim();
   const latest = parseSemver(tagName);
   if (!latest) throw new Error('发布版本号格式无效');
 
-  const releaseUrl = isTrustedReleasePageUrl(payload.html_url, repo) ? payload.html_url : DEFAULT_RELEASE_PAGE;
+  const releaseUrl = isTrustedReleasePageUrl(payload.html_url, repo, { trustedReleasePageUrl: mirrorConfig.releasePageUrl })
+    ? payload.html_url
+    : fallbackReleasePage;
   const cmp = compareVersions(latest.normalized, current.normalized);
   if (cmp === null || cmp <= 0) {
     return {
@@ -324,7 +593,12 @@ module.exports = {
   DEFAULT_REPO,
   DEFAULT_API_URL,
   DEFAULT_RELEASE_PAGE,
+  UPDATE_MIRROR_CONFIG_NAME,
+  DOWNLOAD_MANIFEST_SCHEMA,
   isOfflineEnv,
+  normalizeMirrorBaseUrl,
+  normalizeHttpsPageUrl,
+  loadUpdateMirrorConfig,
   parseSemver,
   compareVersions,
   isTrustedReleasePageUrl,

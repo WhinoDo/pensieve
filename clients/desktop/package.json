@@ -80,6 +80,10 @@
       {
         "from": "build/icon.ico",
         "to": "icons/icon.ico"
+      },
+      {
+        "from": "resources/update-mirror.json",
+        "to": "update-mirror.json"
       }
     ],
     "win": {

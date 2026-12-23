@@ -581,16 +581,32 @@ async function main() {
     await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
     await page.getByRole('textbox', { name: '日记正文' }).fill('用于验证侧栏直接归档与删除的日期日记。');
     await page.getByRole('status').filter({ hasText: /^已保存到本机$/ }).waitFor();
+    const clickSidebarRowButton = async (region, rowName, buttonName) => {
+      const row = region.locator('li.desktop-record-item').filter({ has: page.getByRole('link', { name: rowName, exact: true }) }).first();
+      await row.waitFor();
+      await row.hover();
+      const btn = row.getByRole('button', { name: buttonName });
+      await btn.waitFor({ state: 'visible' });
+      // Wait for any in-flight archive/unarchive mutation (`disabled={busy}`) to settle before clicking.
+      await page.waitForFunction(
+        ({ label }) => {
+          const el = document.querySelector(`button[aria-label="${label}"]`);
+          return Boolean(el && !el.disabled);
+        },
+        { label: buttonName },
+      );
+      await btn.click();
+    };
     const recentsRegion = page.getByRole('region', { name: '最近记录' });
     await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
-    await recentsRegion.getByRole('button', { name: `归档日记 ${sidebarDate}` }).click({ force: true });
+    await clickSidebarRowButton(recentsRegion, sidebarDate, `归档日记 ${sidebarDate}`);
     await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor({ state: 'detached' });
     const archivedRegion = page.getByRole('region', { name: '已归档记录' });
     await archivedRegion.getByRole('button', { name: /^已归档/ }).click();
     await archivedRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
-    await archivedRegion.getByRole('button', { name: `取消归档日记 ${sidebarDate}` }).click({ force: true });
+    await clickSidebarRowButton(archivedRegion, sidebarDate, `取消归档日记 ${sidebarDate}`);
     await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor();
-    await recentsRegion.getByRole('button', { name: `清除日记 ${sidebarDate}` }).click({ force: true });
+    await clickSidebarRowButton(recentsRegion, sidebarDate, `清除日记 ${sidebarDate}`);
     await page.getByRole('dialog', { name: `处理日记 ${sidebarDate}？` }).getByRole('button', { name: '确认永久清除' }).click();
     await recentsRegion.getByRole('link', { name: sidebarDate, exact: true }).waitFor({ state: 'detached' });
     console.log('PASS deleted and archived diaries work directly from unified sidebar rows and MorePage');

@@ -119,6 +119,9 @@ jobs:
       - run: npm test --prefix clients/desktop
       - run: python -m pytest tests/test_desktop.py tests/test_desktop_build.py tests/test_imports.py tests/test_inbox.py tests/test_inbox_backup.py tests/test_inbox_extract.py
       - run: python tools/build_desktop.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist
+        env:
+          PENSIEVE_UPDATE_MIRROR_URL: ${{ secrets.PENSIEVE_UPDATE_MIRROR_URL }}
+          PENSIEVE_UPDATE_RELEASE_PAGE_URL: ${{ secrets.PENSIEVE_UPDATE_RELEASE_PAGE_URL }}
       - run: node clients/desktop/test/smoke.cjs
         env:
           PENSIEVE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/${{ matrix.appPath }}
