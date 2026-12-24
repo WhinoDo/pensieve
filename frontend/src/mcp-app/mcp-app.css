@@ -224,3 +224,17 @@ body,
   border: none;
   border-radius: 0;
 }
+
+/* 窄副栏环境下优先保留节点统计与右下角缩放倍数控制条，自动收起次级键盘提示避免拥挤 */
+@media (max-width: 680px) {
+  .mcp-canvas-host .tg-pane--fullscreen .tg-bottom-right-dock {
+    right: 10px;
+    bottom: 10px;
+    gap: 6px;
+    max-width: calc(100% - 20px);
+  }
+
+  .mcp-canvas-host .tg-footer-hint {
+    display: none;
+  }
+}

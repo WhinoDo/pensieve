@@ -196,12 +196,12 @@ test('local startup passes saved model values or disables both environment alias
       ? {
           PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '',
           LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '',
-          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '', PENSIEVE_DECISION_API_KEY: '',
           PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
         }
       : {
           PENSIEVE_LLM_BASE_URL: config.baseUrl, PENSIEVE_LLM_API_KEY: config.apiKey, PENSIEVE_LLM_MODEL: config.model,
-          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '', PENSIEVE_DECISION_API_KEY: '',
           PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
         });
   }
@@ -323,9 +323,10 @@ test('dual-port SGLang settings validate, persist, forward env, and probe /v1/de
   });
   assert.deepEqual(fromEnv, { ...normalized, source: 'environment' });
 
-  // 双端口连接测试同时探测 :30000 /chat/completions 与 :30001 /v1/decisions
+  // 双端口连接测试同时探测 :30000 /chat/completions 与 :30001 /v1/decisions，且未配置决策密钥时绝不把主模型 apiKey 发往决策端点
   let chatHit = false;
   let decisionHit = false;
+  let decisionAuthHeader = 'UNSET';
   const chatBase = await localServer(t, (_req, res) => {
     chatHit = true;
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -333,6 +334,7 @@ test('dual-port SGLang settings validate, persist, forward env, and probe /v1/de
   });
   const decisionBase = await localServer(t, async (req, res) => {
     assert.equal(req.url, '/v1/decisions');
+    decisionAuthHeader = req.headers.authorization;
     decisionHit = true;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ decisions: [{ name: 'ok', value: 'yes', label_mass: 0.99 }] }));
@@ -340,12 +342,23 @@ test('dual-port SGLang settings validate, persist, forward env, and probe /v1/de
   await testModelConnection({
     baseUrl: `${chatBase}/v1`,
     model: 'Qwen4-35B-A3B',
-    apiKey: 'EMPTY',
+    apiKey: 'sk-cloud-main-secret',
     decisionBaseUrl: decisionBase,
     decisionModel: 'Qwen/Qwen3-0.6B',
   });
   assert.equal(chatHit, true);
   assert.equal(decisionHit, true);
+  assert.equal(decisionAuthHeader, undefined);
+
+  await testModelConnection({
+    baseUrl: `${chatBase}/v1`,
+    model: 'Qwen4-35B-A3B',
+    apiKey: 'sk-cloud-main-secret',
+    decisionBaseUrl: decisionBase,
+    decisionModel: 'Qwen/Qwen3-0.6B',
+    decisionApiKey: 'sk-decision-only-key',
+  });
+  assert.equal(decisionAuthHeader, 'Bearer sk-decision-only-key');
 
   // 决策端点异常时拒绝并隐藏原始响应体
   const brokenDecision = await localServer(t, (_req, res) => {
@@ -362,6 +375,107 @@ test('dual-port SGLang settings validate, persist, forward env, and probe /v1/de
     }),
     error => redacted(error, /决策端点返回 HTTP 502/),
   );
+});
+
+test('decision gateway auth stays isolated from main apiKey and matches PENSIEVE_DECISION_API_KEY', async t => {
+  const file = await temporaryConfig(t);
+  const storage = fakeStorage();
+  const authedDecisionConfig = {
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    apiKey: 'sk-cloud-main-secret',
+    decisionBaseUrl: 'http://127.0.0.1:30001/',
+    decisionModel: 'Qwen/Qwen3-0.6B',
+    decisionApiKey: 'sk-decision-only-key',
+  };
+
+  // 独立决策密钥加密落盘、支持同址留空复用、换址自动清空且可由环境变量读取
+  await saveModelConfig(file, authedDecisionConfig, storage);
+  const rawSaved = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.ok(rawSaved.encryptedDecisionKey && !rawSaved.decisionApiKey);
+  assert.doesNotMatch(JSON.stringify(rawSaved), /sk-decision-only-key/);
+  const loaded = await loadModelConfig(file, storage, {});
+  assert.equal(loaded.decisionApiKey, 'sk-decision-only-key');
+  assert.equal(
+    validateModelConfig({ ...authedDecisionConfig, decisionApiKey: '' }, loaded).decisionApiKey,
+    'sk-decision-only-key',
+  );
+  assert.equal(
+    validateModelConfig(
+      { ...authedDecisionConfig, decisionBaseUrl: 'http://127.0.0.1:30002', decisionApiKey: '' },
+      loaded,
+    ).decisionApiKey,
+    undefined,
+  );
+  assert.throws(
+    () => validateModelConfig({ ...authedDecisionConfig, decisionApiKey: 'bad key with space' }),
+    /决策端点 API 密钥/,
+  );
+
+  const envFile = await temporaryConfig(t);
+  const loadedFromEnv = await loadModelConfig(envFile, storage, {
+    PENSIEVE_LLM_BASE_URL: 'http://127.0.0.1:30000/v1',
+    PENSIEVE_LLM_MODEL: 'Qwen4-35B-A3B',
+    PENSIEVE_LLM_API_KEY: 'EMPTY',
+    PENSIEVE_DECISION_BASE_URL: 'http://127.0.0.1:30001/',
+    PENSIEVE_DECISION_MODEL: 'Qwen/Qwen3-0.6B',
+    PENSIEVE_DECISION_API_KEY: 'sk-decision-env-key',
+  });
+  assert.equal(loadedFromEnv.decisionApiKey, 'sk-decision-env-key');
+
+  // testModelConnection 测试连接：未配 decisionApiKey 不泄露云端主 apiKey，显式配置时发 Bearer decisionApiKey
+  const seenRequests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    seenRequests.push({ url: String(url), headers: init?.headers || {} });
+    const isDecision = String(url).endsWith('/v1/decisions');
+    const body = isDecision
+      ? JSON.stringify({ decisions: [{ name: 'ok', value: 'yes', label_mass: 0.99 }] })
+      : JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] });
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+
+  await testModelConnection({
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    apiKey: 'sk-cloud-main-secret',
+    decisionBaseUrl: 'http://127.0.0.1:30001',
+    decisionModel: 'Qwen/Qwen3-0.6B',
+  });
+  assert.equal(seenRequests[0].headers.authorization, 'Bearer sk-cloud-main-secret');
+  assert.equal(seenRequests[1].url, 'http://127.0.0.1:30001/v1/decisions');
+  assert.equal(seenRequests[1].headers.authorization, undefined);
+
+  await testModelConnection(authedDecisionConfig);
+  assert.equal(seenRequests[2].headers.authorization, 'Bearer sk-cloud-main-secret');
+  assert.equal(seenRequests[3].url, 'http://127.0.0.1:30001/v1/decisions');
+  assert.equal(seenRequests[3].headers.authorization, 'Bearer sk-decision-only-key');
+
+  // main.js 启动本地后端时将 decisionApiKey 透传为 PENSIEVE_DECISION_API_KEY（未配置时为空字符串）
+  const mainFile = path.join(__dirname, '../main.js');
+  const mainSource = await fs.readFile(mainFile, 'utf8');
+  for (const cfg of [loaded, { ...loaded, decisionApiKey: undefined }]) {
+    let capturedModelEnv;
+    const electronStub = {
+      app: { requestSingleInstanceLock: () => false, quit() {}, getPath: () => '/synthetic-profile' },
+      protocol: { registerSchemesAsPrivileged() {} }, ipcMain: { handle() {}, on() {} }, safeStorage: {},
+    };
+    const getLocalServiceFn = vm.runInNewContext(`${mainSource}\ngetLocalService;`, {
+      __dirname: path.dirname(mainFile), process: { env: {}, platform: process.platform },
+      require: name => {
+        if (name === 'electron') return electronStub;
+        if (name === './model-settings') return { loadModelConfig: async () => cfg };
+        if (name === './capture-bridge') return { startCaptureBridge: async () => ({ url: 'http://127.0.0.1:45678', token: 'stub', stop: async () => {} }) };
+        if (name === './local-service') return { startLocalService: async options => {
+          capturedModelEnv = options.modelEnv;
+          return { stop: async () => {} };
+        } };
+        return name.startsWith('.') ? require(path.resolve(path.dirname(mainFile), name)) : require(name);
+      },
+    }, { filename: mainFile });
+    await getLocalServiceFn();
+    assert.equal(capturedModelEnv.PENSIEVE_DECISION_API_KEY, cfg.decisionApiKey || '');
+    assert.equal(capturedModelEnv.PENSIEVE_LLM_API_KEY, 'sk-cloud-main-secret');
+  }
 });
 
 test('optional third external deep LLM API encrypts key independently, rejects url-change reuse, and tests connectivity', async t => {
@@ -449,6 +563,7 @@ test('model settings UI exposes three CSP-safe runtime mode presets and curated 
   assert.match(html, /id="preset-hybrid"/);
   assert.match(html, /id="preset-cloud"/);
   assert.match(html, /id="provider-preset"/);
+  assert.match(html, /id="decision-api-key"/);
   assert.match(html, /id="deep-provider-preset"/);
   assert.match(html, /id="close-window"/);
   assert.match(html, /id="cancel"/);

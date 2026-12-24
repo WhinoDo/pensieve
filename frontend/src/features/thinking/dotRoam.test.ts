@@ -6,6 +6,7 @@ import {
   CARD_CORNER_RADIUS,
   clampPointInsideCard,
   computeFreeFlightEdgePanViewport,
+  computeRailTravelDurationMs,
   computeRoamArrivalViewport,
   createInitialDotRoamState,
   DOT_CONFINEMENT_INSET,
@@ -315,6 +316,11 @@ test('resolveRailTravelDirection 与 reducedMotion 零延迟直达', () => {
   assert.equal(resolveRailTravelDirection(edge, 0.5, { x: 320, y: 0 }, 'a'), 'forward');
   assert.equal(resolveRailTravelDirection(edge, 0.5, { x: 320, y: 0 }, 'b'), 'backward');
   assert.ok(Number.isFinite(evalCubicBezier(edge, 0.5).x));
+
+  assert.equal(computeRailTravelDurationMs(20, false), 340);
+  assert.equal(computeRailTravelDurationMs(200, false), 428);
+  assert.equal(computeRailTravelDurationMs(800, false), 640);
+  assert.equal(computeRailTravelDurationMs(200, true), 0);
 
   // reducedMotion 开启时触碰端口同帧完成滑入与抵达事件，不播放高速位移
   const start = createInitialDotRoamState(

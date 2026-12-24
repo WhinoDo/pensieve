@@ -1,4 +1,8 @@
-import { computeDistributedEdgeAnchors, type CardBorderSide } from './edgeAnchors.ts';
+import {
+  computeDistributedEdgeAnchors,
+  computeThinkingBezierCurve,
+  type CardBorderSide,
+} from './edgeAnchors.ts';
 import { CARD_HEIGHT, CARD_WIDTH, type SafeViewportPadding } from './layout.ts';
 import type {
   CardKind,
@@ -103,6 +107,7 @@ export type DotRoamStepEvent =
       targetNodeId: string;
       svgPath: string;
       targetKind: CardKind;
+      durationMs: number;
     }
   | {
       type: 'rail_arrive';
@@ -140,32 +145,6 @@ function clamp(val: number, min: number, max: number): number {
 
 function roundCoord(val: number): number {
   return Math.round(val * 10) / 10;
-}
-
-/** 与 @xyflow/system getBezierPath 完全一致的控制点偏移量公式，保证碰撞曲线与渲染连线逐像素重合。 */
-function calculateControlOffset(distance: number, curvature: number): number {
-  if (distance >= 0) return 0.5 * distance;
-  return curvature * 25 * Math.sqrt(-distance);
-}
-
-function computeControlPoint(
-  pos: PortDirection,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  curvature: number,
-): Point2D {
-  switch (pos) {
-    case 'left':
-      return { x: x1 - calculateControlOffset(x1 - x2, curvature), y: y1 };
-    case 'right':
-      return { x: x1 + calculateControlOffset(x2 - x1, curvature), y: y1 };
-    case 'top':
-      return { x: x1, y: y1 - calculateControlOffset(y1 - y2, curvature) };
-    case 'bottom':
-      return { x: x1, y: y1 + calculateControlOffset(y2 - y1, curvature) };
-  }
 }
 
 export function evalCubicBezier(
@@ -361,8 +340,18 @@ export function buildDotRoamScene(
     const p3 = distributed.target.point;
     const sourcePos = distributed.source.side;
     const targetPos = distributed.target.side;
-    const p1 = computeControlPoint(sourcePos, p0.x, p0.y, p3.x, p3.y, curvature);
-    const p2 = computeControlPoint(targetPos, p3.x, p3.y, p0.x, p0.y, curvature);
+    const computedCurve = computeThinkingBezierCurve({
+      sourceX: p0.x,
+      sourceY: p0.y,
+      sourceSide: sourcePos,
+      targetX: p3.x,
+      targetY: p3.y,
+      targetSide: targetPos,
+      curvature,
+      bowApex: distributed.bowApex,
+    });
+    const p1 = computedCurve.p1;
+    const p2 = computedCurve.p2;
     const curveBase = { p0, p1, p2, p3 };
 
     const samples: Point2D[] = [];
@@ -590,6 +579,12 @@ export function resolveRailTravelDirection(
   if (lastVisitedNodeId === edge.from) return 'forward';
   if (lastVisitedNodeId === edge.to) return 'backward';
   return 'forward';
+}
+
+/** 计算光点沿三次贝塞尔连线滑行的时长（较初版减慢一半：340~640ms，减少动效模式下为 0ms）。 */
+export function computeRailTravelDurationMs(remLen: number, reducedMotion = false): number {
+  if (reducedMotion) return 0;
+  return clamp(Math.round(300 + 0.64 * Math.max(0, remLen)), 340, 640);
 }
 
 /** 卡片内移动速率（固定世界尺度，确保无论画布缩放多少，单次轻按方向键均为约 6~11px 的细腻微步）。 */
@@ -915,7 +910,7 @@ export function stepDotRoamPhysics(
     const targetCard = scene.cardsById.get(targetNodeId);
     const remainingRatio = port.direction === 'forward' ? 1 - port.startT : port.startT;
     const remLen = edge.arcLength * Math.max(0.15, remainingRatio);
-    const durationMs = reducedMotion ? 0 : clamp(Math.round(150 + 0.32 * remLen), 170, 320);
+    const durationMs = computeRailTravelDurationMs(remLen, reducedMotion);
 
     events.push({
       type: 'rail_enter',
@@ -923,6 +918,7 @@ export function stepDotRoamPhysics(
       targetNodeId,
       svgPath: edge.svgPath,
       targetKind: edge.targetKind,
+      durationMs,
     });
 
     if (reducedMotion && targetCard) {

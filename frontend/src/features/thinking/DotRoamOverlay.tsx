@@ -461,7 +461,9 @@ export function DotRoamOverlay({
             safeInsetsRef.current,
           );
           if (arrivalVp) {
-            const pullDuration = reducedMotionRef.current ? 0 : 255;
+            const pullDuration = reducedMotionRef.current
+              ? 0
+              : Math.max(340, Math.round(ev.durationMs * 0.95));
             cameraPullUntilRef.current = now + pullDuration + 25;
             void setViewport(arrivalVp, { duration: pullDuration });
           }

@@ -5,8 +5,11 @@
 import { appBase, apiURL } from './base';
 import createClient from 'openapi-fetch';
 import type { components, paths } from './schema';
+import { extractApiErrorDetail } from './errorDetail';
 import { isObject } from '../types/guards';
 import { type DiarySummary, parseDiaryList } from '../types/diary';
+
+export { extractApiErrorDetail };
 
 export type LoginBody = components['schemas']['LoginBody'];
 
@@ -25,11 +28,7 @@ export const client = createClient<paths>({
 
 /** 提取 FastAPI 的 {detail} 错误文案。 */
 async function detailOf(response: Response, data: unknown): Promise<string> {
-  if (isObject(data) && 'detail' in data) {
-    const detail = data.detail;
-    if (typeof detail === 'string') return detail;
-  }
-  return `请求失败（${response.status}）`;
+  return extractApiErrorDetail(data) ?? `请求失败（${response.status}）`;
 }
 
 async function unwrap<T>(response: Response, error: unknown, data: unknown): Promise<T> {
@@ -92,13 +91,7 @@ async function rawJSON<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const detail = isObject(data) && 'detail' in data ? data.detail : null;
-    const message =
-      typeof detail === 'string'
-        ? detail
-        : isObject(detail) && typeof detail.message === 'string'
-          ? detail.message
-          : `请求失败（${res.status}）`;
+    const message = extractApiErrorDetail(data) ?? `请求失败（${res.status}）`;
     throw new Error(message);
   }
   return data as T;

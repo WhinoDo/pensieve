@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
 import json
+import math
 import re
 from typing import Any, Literal
 import uuid
@@ -43,9 +44,14 @@ MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 64
 MAX_IMPORT_NODES = 1200
+MAX_NODE_ID_CHARS = 64
 MAX_LABEL_CHARS = 240
 MAX_NOTE_CHARS = 8000
+MAX_AI_REVIEW_CHARS = 2000
 MAX_LATEX_CHARS = 600
+MAX_EDGE_ID_CHARS = 80
+MAX_EDGE_RELATION_CHARS = 40
+MAX_EVIDENCE_ID_CHARS = 128
 MAX_BODY_CHARS = 50_000
 
 NATIVE_SCHEMA_VERSION = 1
@@ -295,6 +301,10 @@ def _clean_latex(raw: str | None) -> str:
     return text[:MAX_LATEX_CHARS]
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def _make_node(
     node_id: str,
     kind: CardKind,
@@ -311,23 +321,23 @@ def _make_node(
     stage: str = "committed",
 ) -> dict[str, Any]:
     node: dict[str, Any] = {
-        "id": node_id[:64],
+        "id": node_id[:MAX_NODE_ID_CHARS],
         "kind": kind if kind in VALID_CARD_KINDS else "fact",
         "label": _truncate(label or "未命名节点", MAX_LABEL_CHARS),
-        "parent_id": parent_id[:64] if parent_id else None,
+        "parent_id": parent_id[:MAX_NODE_ID_CHARS] if parent_id else None,
         "origin": origin if origin in VALID_ORIGINS else "node_input",
         "stage": stage if stage in VALID_STAGES else "committed",
     }
     if note and note.strip():
         node["note"] = note.strip()[:MAX_NOTE_CHARS]
     if ai_review and ai_review.strip():
-        node["ai_review"] = ai_review.strip()[:2000]
+        node["ai_review"] = ai_review.strip()[:MAX_AI_REVIEW_CHARS]
     cleaned_latex = _clean_latex(latex)
     if cleaned_latex:
         node["latex"] = cleaned_latex
     if pinned:
         node["pinned"] = True
-    if x is not None and y is not None:
+    if x is not None and y is not None and _is_finite_number(x) and _is_finite_number(y):
         node["x"] = round(float(x), 2)
         node["y"] = round(float(y), 2)
     return node
@@ -343,10 +353,10 @@ def _make_edge(
 ) -> dict[str, Any]:
     eid = edge_id or f"e_{from_id}_{to_id}_{uuid.uuid4().hex[:4]}"
     return {
-        "id": eid[:80],
-        "from": from_id[:64],
-        "to": to_id[:64],
-        "relation": (relation or "衍生")[:40],
+        "id": eid[:MAX_EDGE_ID_CHARS],
+        "from": from_id[:MAX_NODE_ID_CHARS],
+        "to": to_id[:MAX_NODE_ID_CHARS],
+        "relation": (relation or "衍生")[:MAX_EDGE_RELATION_CHARS],
         "edge_kind": edge_kind if edge_kind in ("tree", "reference_link") else "tree",
     }
 
@@ -494,22 +504,33 @@ def import_native_json(raw_text: str, *, fallback_title: str = "导入思考画�
             ai_review=str(item.get("ai_review") or "") or None,
             latex=str(item.get("latex") or "") or None,
             pinned=bool(item.get("pinned")),
-            x=float(item["x"]) if isinstance(item.get("x"), (int, float)) else None,
-            y=float(item["y"]) if isinstance(item.get("y"), (int, float)) else None,
+            x=float(item["x"]) if _is_finite_number(item.get("x")) else None,
+            y=float(item["y"]) if _is_finite_number(item.get("y")) else None,
             origin=raw_origin,
             stage=raw_stage,
         )
         if isinstance(item.get("evidence"), dict):
             ev = item["evidence"]
             if (
-                isinstance(ev.get("start"), int)
-                and isinstance(ev.get("end"), int)
+                type(ev.get("start")) is int
+                and type(ev.get("end")) is int
                 and isinstance(ev.get("quote"), str)
                 and ev["start"] >= 0
                 and ev["end"] > ev["start"]
                 and ev["quote"]
             ):
-                node["evidence"] = dict(ev)
+                clean_ev: dict[str, Any] = {
+                    "start": ev["start"],
+                    "end": ev["end"],
+                    "quote": ev["quote"],
+                }
+                if ev.get("source_type") in ("diary_body", "node_note", "inbox_doc"):
+                    clean_ev["source_type"] = ev["source_type"]
+                if isinstance(ev.get("source_id"), str) and ev["source_id"].strip():
+                    clean_ev["source_id"] = ev["source_id"].strip()[:MAX_EVIDENCE_ID_CHARS]
+                if isinstance(ev.get("chunk_id"), str) and ev["chunk_id"].strip():
+                    clean_ev["chunk_id"] = ev["chunk_id"].strip()[:MAX_EVIDENCE_ID_CHARS]
+                node["evidence"] = clean_ev
         if isinstance(item.get("insert_skeleton"), str) and item["insert_skeleton"].strip():
             node["insert_skeleton"] = item["insert_skeleton"].strip()
         if isinstance(item.get("collapsed"), bool):
@@ -620,7 +641,7 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
             qtext = quote_match.group(1).strip()
             ai_match = re.match(r"^(?:💡\s*)?(?:AI\s*(?:评价|审视|点评)|评价)\s*[:：]\s*(.+)$", qtext, re.IGNORECASE)
             if ai_match:
-                last_node["ai_review"] = _truncate(ai_match.group(1), 2000)
+                last_node["ai_review"] = _truncate(ai_match.group(1), MAX_AI_REVIEW_CHARS)
             elif qtext:
                 existing_note = last_node.get("note") or ""
                 last_node["note"] = _truncate(
@@ -855,8 +876,8 @@ def import_canvas(raw_text: str, *, fallback_title: str = "导入 Canvas 白板"
         note = "\n".join(lines[1:]) if len(lines) > 1 else None
         kind, clean_label = _parse_kind_from_text(head, default=default_kind)
 
-        x = float(item["x"]) if isinstance(item.get("x"), (int, float)) else None
-        y = float(item["y"]) if isinstance(item.get("y"), (int, float)) else None
+        x = float(item["x"]) if _is_finite_number(item.get("x")) else None
+        y = float(item["y"]) if _is_finite_number(item.get("y")) else None
         node = _make_node(
             nid,
             kind,
@@ -1380,6 +1401,7 @@ def export_mermaid(
         f"flowchart {direction}",
         "  classDef issue fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b",
         "  classDef conclusion fill:#d1fae5,stroke:#059669,stroke-width:2px,color:#064e3b",
+        "  classDef formula fill:#f0fdfa,stroke:#0f766e,stroke-width:1.5px,color:#134e4a",
         "  classDef fact fill:#f1f5f9,stroke:#64748b,stroke-width:1px,color:#0f172a",
         "  classDef action fill:#ede9fe,stroke:#7c3aed,stroke-width:1.5px,color:#2e1065",
         "  classDef option fill:#cffafe,stroke:#0891b2,stroke-width:1.5px,color:#164e63",
@@ -1464,16 +1486,91 @@ def _wrap_svg_text_lines(text: str, max_units: float = 26.0, max_lines: int = 2)
     return lines
 
 
+_SVG_KIND_ORDER: dict[str, int] = {
+    "issue": 0,
+    "conclusion": 1,
+    "fact": 2,
+    "option": 3,
+    "pro": 4,
+    "con": 5,
+    "formula": 6,
+    "action": 7,
+    "source": 8,
+    "ghost_question": 9,
+}
+
+
 def _compute_svg_positions(
     nodes: list[dict[str, Any]],
     *,
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
+    preserve_order: bool = False,
 ) -> dict[str, tuple[float, float]]:
-    if layout_mode == "vertical":
-        fallback = _compute_fallback_positions(nodes)
-        return {nid: (float(x), float(y)) for nid, (x, y) in fallback.items()}
-
     roots, children_map = _build_children_index(nodes)
+    if not preserve_order:
+        for pid, kids in children_map.items():
+            children_map[pid] = sorted(
+                kids,
+                key=lambda item: _SVG_KIND_ORDER.get(str(item.get("kind") or "fact"), 5),
+            )
+    else:
+        for pid, kids in children_map.items():
+            children_map[pid] = sorted(
+                kids,
+                key=lambda item: 1 if item.get("kind") == "ghost_question" else 0,
+            )
+
+    if layout_mode == "vertical":
+        raw_x: dict[str, float] = {}
+        depth_by_id: dict[str, int] = {}
+        max_fan_by_depth: dict[int, float] = {}
+        cursor_x = 0.0
+        col_gap = 310.0
+
+        def _place_vx(node: dict[str, Any], depth: int) -> float:
+            nonlocal cursor_x
+            nid = str(node["id"])
+            depth_by_id[nid] = depth
+            children = children_map.get(nid, [])
+            has_coords = isinstance(node.get("x"), (int, float)) and isinstance(node.get("y"), (int, float))
+            if not children:
+                if has_coords:
+                    raw_x[nid] = float(node["x"])
+                    cursor_x += col_gap
+                    return raw_x[nid]
+                x_val = cursor_x
+                cursor_x += col_gap
+                raw_x[nid] = x_val
+                return x_val
+            child_xs = [_place_vx(child, depth + 1) for child in children]
+            if len(child_xs) >= 3:
+                span = max(child_xs) - min(child_xs)
+                if span > max_fan_by_depth.get(depth, 0.0):
+                    max_fan_by_depth[depth] = span
+            center_x = sum(child_xs) / len(child_xs)
+            raw_x[nid] = float(node["x"]) if has_coords else center_x
+            return raw_x[nid]
+
+        for root in roots:
+            _place_vx(root, 0)
+
+        max_depth = max(depth_by_id.values(), default=0)
+        level_y: dict[int, float] = {}
+        acc_y = 0.0
+        for lvl in range(max_depth + 1):
+            level_y[lvl] = acc_y
+            fan = max_fan_by_depth.get(lvl, 0.0)
+            extra_gap = min(48.0, round((fan - 360.0) * 0.045)) if fan > 360.0 else 0.0
+            acc_y += float(SVG_CARD_HEIGHT) + 64.0 + extra_gap
+
+        out_v: dict[str, tuple[float, float]] = {}
+        for node in nodes:
+            nid = str(node["id"])
+            if isinstance(node.get("x"), (int, float)) and isinstance(node.get("y"), (int, float)):
+                out_v[nid] = (float(node["x"]), float(node["y"]))
+            else:
+                out_v[nid] = (raw_x.get(nid, 0.0), level_y.get(depth_by_id.get(nid, 0), 0.0))
+        return out_v
     positions: dict[str, tuple[float, float]] = {}
     col_gap = 330
     row_gap = 128
@@ -1555,7 +1652,59 @@ def render_board_svg(
         if from_pos is None or to_pos is None:
             continue
         is_ref = edge.get("edge_kind") == "reference_link"
-        if layout_mode == "horizontal":
+        if is_ref and layout_mode == "vertical":
+            dx_center = to_pos[0] - from_pos[0]
+            if to_pos[1] >= from_pos[1] + SVG_CARD_HEIGHT + 12:
+                x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                y1 = from_pos[1] + SVG_CARD_HEIGHT + offset_y
+                x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                y2 = to_pos[1] + offset_y
+                cx1, cy1 = x1, (y1 + y2) / 2
+                cx2, cy2 = x2, (y1 + y2) / 2
+            elif from_pos[1] >= to_pos[1] + SVG_CARD_HEIGHT + 12:
+                x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                y1 = from_pos[1] + offset_y
+                x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                y2 = to_pos[1] + SVG_CARD_HEIGHT + offset_y
+                cx1, cy1 = x1, (y1 + y2) / 2
+                cx2, cy2 = x2, (y1 + y2) / 2
+            else:
+                c_left = from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else to_pos[0] + SVG_CARD_WIDTH
+                c_right = to_pos[0] if dx_center >= 0 else from_pos[0]
+                b_top = min(from_pos[1], to_pos[1])
+                b_bot = max(from_pos[1] + SVG_CARD_HEIGHT, to_pos[1] + SVG_CARD_HEIGHT)
+                blocked = False
+                max_obs_bot = b_bot
+                for other_id, opos in positions.items():
+                    if other_id in (src, dst) or other_id not in allowed_ids:
+                        continue
+                    if (
+                        opos[0] + SVG_CARD_WIDTH > c_left + 2
+                        and opos[0] < c_right - 2
+                        and opos[1] + SVG_CARD_HEIGHT > b_top + 4
+                        and opos[1] < b_bot - 4
+                    ):
+                        blocked = True
+                        max_obs_bot = max(max_obs_bot, opos[1] + SVG_CARD_HEIGHT)
+                if not blocked:
+                    x1 = (from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else from_pos[0]) + offset_x
+                    y1 = from_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
+                    x2 = (to_pos[0] if dx_center >= 0 else to_pos[0] + SVG_CARD_WIDTH) + offset_x
+                    y2 = to_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
+                    cx1, cy1 = (x1 + x2) / 2, y1
+                    cx2, cy2 = (x1 + x2) / 2, y2
+                else:
+                    x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                    y1 = from_pos[1] + SVG_CARD_HEIGHT + offset_y
+                    x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
+                    y2 = to_pos[1] + SVG_CARD_HEIGHT + offset_y
+                    clearance = min(48.0, max(24.0, 18.0 + abs(dx_center) * 0.025))
+                    apex_y = max_obs_bot + offset_y + clearance
+                    avg_y = 0.5 * (y1 + y2)
+                    ctrl_y = (4.0 * apex_y - avg_y) / 3.0
+                    cx1, cy1 = x1, ctrl_y
+                    cx2, cy2 = x2, ctrl_y
+        elif layout_mode == "horizontal":
             x1 = from_pos[0] + SVG_CARD_WIDTH + offset_x
             y1 = from_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
             x2 = to_pos[0] + offset_x
@@ -1570,8 +1719,8 @@ def render_board_svg(
             cx1, cy1 = x1, (y1 + y2) / 2
             cx2, cy2 = x2, (y1 + y2) / 2
         stroke = "#0284c7" if is_ref else edge_stroke
-        stroke_w = "1.5" if is_ref else "1.75"
-        dash = ' stroke-dasharray="5 4"' if is_ref else ""
+        stroke_w = "1.35" if is_ref else "1.75"
+        dash = ' stroke-dasharray="4 5" stroke-opacity="0.45"' if is_ref else ""
         edge_markup.append(
             f'<path d="M {x1:.1f} {y1:.1f} C {cx1:.1f} {cy1:.1f}, {cx2:.1f} {cy2:.1f}, {x2:.1f} {y2:.1f}" '
             f'fill="none" stroke="{stroke}" stroke-width="{stroke_w}"{dash} stroke-linecap="round" />'

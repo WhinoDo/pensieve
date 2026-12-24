@@ -6,7 +6,7 @@ import {
   type Edge,
   type EdgeProps,
 } from '@xyflow/react';
-import type { CardBorderSide } from './edgeAnchors';
+import { computeThinkingBezierCurve, type CardBorderSide } from './edgeAnchors';
 import type { CardKind, EdgeKind, LayoutMode } from './types';
 
 export interface ThinkingEdgeData extends Record<string, unknown> {
@@ -26,6 +26,7 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   targetOffsetY?: number;
   sourceSide?: CardBorderSide;
   targetSide?: CardBorderSide;
+  bowApex?: number;
   bornAt?: number;
   reducedMotion: boolean;
   active: boolean;
@@ -108,15 +109,44 @@ function ThinkingEdgeComponent({
       : fallbackPositions.targetPosition,
   };
 
-  const [edgePath, labelX, labelY] = getBezierPath({
-    sourceX: effSourceX,
-    sourceY: effSourceY,
-    sourcePosition: effectivePositions.sourcePosition,
-    targetX: effTargetX,
-    targetY: effTargetY,
-    targetPosition: effectivePositions.targetPosition,
-    curvature: layoutMode === 'radial' ? 0.28 : layoutMode === 'horizontal' ? 0.34 : 0.36,
-  });
+  const curvature = layoutMode === 'radial' ? 0.28 : layoutMode === 'horizontal' ? 0.34 : 0.36;
+  const POSITION_TO_SIDE: Record<Position, CardBorderSide> = {
+    [Position.Top]: 'top',
+    [Position.Bottom]: 'bottom',
+    [Position.Left]: 'left',
+    [Position.Right]: 'right',
+  };
+  const resolvedSourceSide = data?.sourceSide ?? POSITION_TO_SIDE[fallbackPositions.sourcePosition];
+  const resolvedTargetSide = data?.targetSide ?? POSITION_TO_SIDE[fallbackPositions.targetPosition];
+
+  let edgePath: string;
+  let labelX: number;
+  let labelY: number;
+  if (typeof data?.bowApex === 'number' && resolvedSourceSide === resolvedTargetSide) {
+    const bowed = computeThinkingBezierCurve({
+      sourceX: effSourceX,
+      sourceY: effSourceY,
+      sourceSide: resolvedSourceSide,
+      targetX: effTargetX,
+      targetY: effTargetY,
+      targetSide: resolvedTargetSide,
+      curvature,
+      bowApex: data.bowApex,
+    });
+    edgePath = bowed.svgPath;
+    labelX = bowed.labelX;
+    labelY = bowed.labelY;
+  } else {
+    [edgePath, labelX, labelY] = getBezierPath({
+      sourceX: effSourceX,
+      sourceY: effSourceY,
+      sourcePosition: effectivePositions.sourcePosition,
+      targetX: effTargetX,
+      targetY: effTargetY,
+      targetPosition: effectivePositions.targetPosition,
+      curvature,
+    });
+  }
 
   // 连线先导生长动效（Spec §4.2 Scene #2）：
   // 临时施加 pathLength="1" 让 stroke-dashoffset: 1 → 0 即使在子节点 rAF 弹簧拉长期间也零虚线断层，
@@ -211,7 +241,7 @@ function ThinkingEdgeComponent({
           </circle>
         </g>
       ) : null}
-      {relation && !isFoldingOut && (isRefLink || isHighlighted) ? (
+      {relation && !isFoldingOut && isHighlighted ? (
         <EdgeLabelRenderer>
           <div
             className={`tg-edge-label${isHighlighted ? ' tg-edge-label--active' : ''}${isPreviewDimmed ? ' tg-edge-label--dimmed' : ''}${freshGlow && !reducedMotion && active ? ' tg-edge-label--fresh' : ''}`}

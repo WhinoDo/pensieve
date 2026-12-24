@@ -15,10 +15,21 @@ on:
       - ".github/workflows/desktop.yml"
       - "clients/desktop/**"
       - "tools/build_desktop.py"
+      - "tools/build_plugins.py"
       - "tools/desktop_entry.py"
+      - "tools/pensieve_agent.py"
+      - "tools/pensieve_lite_store.py"
+      - "plugins/**"
+      - "tests/test_architecture_review*.py"
+      - "tests/test_backup_restore.py"
       - "tests/test_desktop*.py"
       - "tests/test_inbox*.py"
       - "tests/test_imports.py"
+      - "tests/test_memory_cascade.py"
+      - "tests/test_mobile_sync_*.py"
+      - "tests/test_pensieve_mcp_cli.py"
+      - "tests/test_schema_compatibility.py"
+      - "tests/test_t14_*.py"
       - "tests/fixtures/imports/**"
       - "server/**"
       - "frontend/**"
@@ -117,7 +128,7 @@ jobs:
       - run: python -m pip install -r requirements.txt -r clients/desktop/requirements-build.txt
       - run: npm ci --prefix clients/desktop
       - run: npm test --prefix clients/desktop
-      - run: python -m pytest tests/test_desktop.py tests/test_desktop_build.py tests/test_imports.py tests/test_inbox.py tests/test_inbox_backup.py tests/test_inbox_extract.py
+      - run: python -m pytest tests/test_desktop.py tests/test_desktop_build.py tests/test_imports.py tests/test_inbox.py tests/test_inbox_backup.py tests/test_inbox_extract.py tests/test_architecture_review_fixes.py tests/test_architecture_review_round3.py tests/test_architecture_review_round4.py tests/test_memory_cascade.py tests/test_backup_restore.py tests/test_schema_compatibility.py tests/test_t14_existing_layout_upgrade.py tests/test_mobile_sync_write_coverage.py
       - run: python tools/build_desktop.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist
         env:
           PENSIEVE_UPDATE_MIRROR_URL: ${{ secrets.PENSIEVE_UPDATE_MIRROR_URL }}

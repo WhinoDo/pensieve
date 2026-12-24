@@ -4,6 +4,7 @@
  */
 
 import { apiURL } from '../../api/base';
+import { extractApiErrorDetail } from '../../api/client';
 import { isObject } from '../../types/guards';
 import type { components } from '../../api/schema';
 
@@ -80,7 +81,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: 'same-origin',
     // 合并而非覆盖：...init 之后写 headers，调用方传 headers 会整体顶掉默认的
     // Content-Type，带 body 的 POST 就会缺类型头被服务端拒。
-    headers: { 'Content-Type': 'application/json', ...new Headers(init?.headers) },
+    headers: { 'Content-Type': 'application/json', ...Object.fromEntries(new Headers(init?.headers).entries()) },
     signal,
   }).catch(() => {
     // 区分超时（TimeoutError）、调用方主动取消与真实网络失败，并抛真正的 Error
@@ -111,7 +112,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       };
       throw err;
     }
-    const message = typeof detail === 'string' ? detail : `请求失败（${response.status}）`;
+    const message = extractApiErrorDetail(data) ?? `请求失败（${response.status}）`;
     const err: SubmitError = { status: response.status, message };
     throw err;
   }

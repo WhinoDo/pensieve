@@ -68,13 +68,13 @@ export interface AutoForestLayout {
 const KIND_ORDER: Record<CardKind, number> = {
   issue: 0,
   conclusion: 1,
-  formula: 2,
-  source: 3,
-  fact: 4,
-  action: 5,
-  option: 6,
-  pro: 7,
-  con: 8,
+  fact: 2,
+  option: 3,
+  pro: 4,
+  con: 5,
+  formula: 6,
+  action: 7,
+  source: 8,
   ghost_question: 9,
 };
 
@@ -241,7 +241,7 @@ function buildForestTrees(
         return (nodeIndexById.get(a.id) ?? 0) - (nodeIndexById.get(b.id) ?? 0);
       });
     }
-    return [...list].sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
+    return [...list].sort((a, b) => (KIND_ORDER[a.kind] ?? 99) - (KIND_ORDER[b.kind] ?? 99));
   };
 
   const toDatum = (node: ThinkingNode): TreeDatum => {
@@ -269,21 +269,37 @@ function projectVerticalTree(
     .separation((a, b) => (a.parent === b.parent ? 1.02 : 1.18));
   const positioned = layout(h);
 
-  // 每棵独立主题树单独统计各层真实渲染高度，防止右侧新树高卡撑开左侧旧树层距，也防止仅底层为默认高度时漏算层级偏移
+  // 每棵独立主题树单独统计各层真实渲染高度与单父节点最大横向扇出跨度：
+  // 1~2 窄分支保持 52px 紧凑层距；3+ 宽分支按扇出跨度温和补充垂直呼吸空间（上限 +48px），消除扁平“水平蜘蛛腿”贴顶感
   let maxLevel = 0;
   const maxHeightByLevel = new Map<number, number>();
+  const maxFanSpanByLevel = new Map<number, number>();
   positioned.each((d: HierarchyPointNode<TreeDatum>) => {
     if (d.depth > maxLevel) maxLevel = d.depth;
     const nodeH = clampMeasuredHeight(measuredSizes?.[d.data.id]);
     const prev = maxHeightByLevel.get(d.depth) ?? 0;
     if (nodeH > prev) maxHeightByLevel.set(d.depth, nodeH);
+    if (d.children && d.children.length >= 3) {
+      let minChildX = Number.POSITIVE_INFINITY;
+      let maxChildX = Number.NEGATIVE_INFINITY;
+      for (const child of d.children) {
+        if (child.x < minChildX) minChildX = child.x;
+        if (child.x > maxChildX) maxChildX = child.x;
+      }
+      const span = maxChildX - minChildX;
+      const prevSpan = maxFanSpanByLevel.get(d.depth) ?? 0;
+      if (span > prevSpan) maxFanSpanByLevel.set(d.depth, span);
+    }
   });
 
   const levelTopY = new Map<number, number>();
   let accY = 0;
   for (let lvl = 0; lvl <= maxLevel; lvl += 1) {
     levelTopY.set(lvl, accY);
-    accY += (maxHeightByLevel.get(lvl) ?? CARD_HEIGHT) + VERTICAL_V_GAP;
+    const fanSpan = maxFanSpanByLevel.get(lvl) ?? 0;
+    const extraFanGap =
+      fanSpan > 360 ? Math.min(48, Math.round((fanSpan - 360) * 0.045)) : 0;
+    accY += (maxHeightByLevel.get(lvl) ?? CARD_HEIGHT) + VERTICAL_V_GAP + extraFanGap;
   }
 
   const coords = new Map<string, Point2D>();

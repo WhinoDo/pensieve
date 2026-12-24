@@ -9,7 +9,7 @@ test('写作、真实 Pi 处理、答题确认与导出完整闭环', async ({ p
   await editor.fill(sample('2026-09-10'));
   await page.getByRole('button', { name: '完成记录', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '整理完成，可以去答题确认结果' })).toBeVisible({ timeout: 20000 });
-  await page.getByRole('link', { name: '核对', exact: true }).click();
+  await page.getByRole('link', { name: '去答题确认', exact: true }).click();
   await page.getByRole('button', { name: '全部准确', exact: true }).click();
   await expect(page.getByText('待确认队列已清空')).toBeVisible();
   const data = await page.request.get('/api/items');
@@ -142,8 +142,8 @@ test('子路径导航与保存使用同一挂载前缀', async ({ page }) => {
   const saved = page.waitForResponse(r => r.url().includes('/pensieve/api/diaries/') && r.request().method() === 'PUT');
   await page.getByRole('textbox', { name: '日记正文' }).fill(sample('2026-09-16'));
   expect((await saved).ok()).toBe(true);
-  await page.getByRole('link', { name: '核对', exact: true }).click();
-  await expect(page).toHaveURL(/\/pensieve\/answer$/);
+  await page.getByRole('link', { name: '资料库', exact: true }).click();
+  await expect(page).toHaveURL(/\/pensieve\/inbox$/);
 });
 
 test('完成记录遇到空内容立即解释原因，输入正文后可完成整理', async ({ page }) => {
@@ -335,7 +335,7 @@ test('核对页聚焦次级按钮按回车不误确认，批量确认与撤回�
   await page.getByRole('button', { name: '完成记录', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '整理完成，可以去答题确认结果' })).toBeVisible({ timeout: 20000 });
 
-  await page.getByRole('link', { name: '核对', exact: true }).click();
+  await page.getByRole('link', { name: '去答题确认', exact: true }).click();
   // 先跳过汇总追问，进入单条候选聚焦流（等待旧问题卡退场动画结束）
   await page.getByRole('button', { name: '暂时跳过', exact: true }).click();
   await expect(page.getByRole('button', { name: '暂时跳过', exact: true })).toHaveCount(0);
@@ -364,7 +364,7 @@ test('核对页聚焦次级按钮按回车不误确认，批量确认与撤回�
   await page.getByRole('textbox', { name: '日记正文' }).fill(sample('2026-09-20'));
   await page.getByRole('button', { name: '完成记录', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '整理完成，可以去答题确认结果' })).toBeVisible({ timeout: 20000 });
-  await page.getByRole('link', { name: '核对', exact: true }).click();
+  await page.getByRole('link', { name: '去答题确认', exact: true }).click();
   await page.getByRole('button', { name: '暂时跳过', exact: true }).click();
   await expect(page.getByRole('button', { name: '暂时跳过', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '全部准确', exact: true }).click();

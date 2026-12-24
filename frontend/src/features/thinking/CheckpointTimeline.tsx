@@ -14,7 +14,7 @@ import {
 } from './checkpointBranches';
 import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
-import { CARD_META, EFFORT_LABELS, type CheckpointRecord } from './types';
+import { EFFORT_LABELS, getCardMeta, type CheckpointRecord } from './types';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { playCheckpointTickSound } from '../../ui/sound';
@@ -121,7 +121,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `add-${node.id}`,
       prefix: '+',
-      text: `${CARD_META[node.kind].icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardMeta(node.kind).icon} ${node.label.slice(0, 24)}`,
       tone: 'added',
     });
   }
@@ -129,7 +129,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `upd-${node.id}`,
       prefix: '改',
-      text: `${CARD_META[node.kind].icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardMeta(node.kind).icon} ${node.label.slice(0, 24)}`,
       tone: 'updated',
     });
   }

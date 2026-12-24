@@ -4,6 +4,7 @@ import {
   BORDER_CORNER_MARGIN_X,
   BORDER_CORNER_MARGIN_Y,
   computeDistributedEdgeAnchors,
+  computeThinkingBezierCurve,
   enforceMinSpacing1D,
   MIN_PORT_SPACING_X,
   MIN_PORT_SPACING_Y,
@@ -158,4 +159,54 @@ test('放射布局短边超载保护：右侧射出 5 条连线时自动向顶/�
   for (let i = 0; i < bySide.right.length - 1; i += 1) {
     assert.ok(bySide.right[i + 1]! - bySide.right[i]! >= MIN_PORT_SPACING_Y - 0.11);
   }
+});
+
+test('纵向布局跨分支 reference_link：相邻同层走侧边短连，跨中间卡同层走底部外拱绕开所有中间卡片', () => {
+  const nodes: ThinkingNode[] = [
+    node('root', null, 'issue'),
+    node('src1', 'root', 'source'),
+    node('src2', 'root', 'source'),
+    node('opt1', 'root', 'option'),
+    node('opt2', 'root', 'option'),
+  ];
+  const edges: ThinkingEdge[] = [
+    { id: 'ref_adj', from: 'src2', to: 'opt1', relation: '基线对照', edge_kind: 'reference_link' },
+    { id: 'ref_span', from: 'src1', to: 'opt2', relation: '架构依据', edge_kind: 'reference_link' },
+  ];
+  const positions: Record<string, Point2D> = {
+    root: { x: 420, y: 0 },
+    src1: { x: 0, y: 160 },
+    src2: { x: 280, y: 160 },
+    opt1: { x: 560, y: 160 },
+    opt2: { x: 840, y: 160 },
+  };
+  const sizes = {
+    opt1: { width: CARD_WIDTH, height: 140 },
+  };
+
+  const map = computeDistributedEdgeAnchors(nodes, edges, positions, sizes, 'vertical');
+
+  // 相邻同层卡片无阻挡：直接 right -> left 侧边短连
+  const adj = map.get('ref_adj')!;
+  assert.equal(adj.source.side, 'right');
+  assert.equal(adj.target.side, 'left');
+  assert.equal(adj.bowApex, undefined);
+
+  // 跨中间卡片同层引用：改为 bottom -> bottom，且中点严格低于中间最高卡（160 + 140 = 300）
+  const span = map.get('ref_span')!;
+  assert.equal(span.source.side, 'bottom');
+  assert.equal(span.target.side, 'bottom');
+  assert.ok(typeof span.bowApex === 'number' && span.bowApex >= 300 + 24);
+
+  const curve = computeThinkingBezierCurve({
+    sourceX: span.source.point.x,
+    sourceY: span.source.point.y,
+    sourceSide: span.source.side,
+    targetX: span.target.point.x,
+    targetY: span.target.point.y,
+    targetSide: span.target.side,
+    curvature: 0.36,
+    bowApex: span.bowApex,
+  });
+  assert.equal(curve.labelY, span.bowApex);
 });

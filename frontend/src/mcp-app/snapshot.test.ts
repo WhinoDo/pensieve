@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { extractSnapshot, resolveSnapshotTransition } from './snapshot.ts';
+
+test('V04: extractSnapshot supports GenerateCardsResponse / DivergeCardResponse nodes+edges and board_id/ckpt_id fallbacks', () => {
+  const generated = extractSnapshot({
+    ok: true,
+    board_id: 'board_gen_1',
+    persisted: true,
+    ckpt_id: 'ckpt_99',
+    nodes: [{ id: 'n1', kind: 'issue', label: '核心问题', parent_id: null }],
+    edges: [],
+  });
+  assert.ok(generated);
+  assert.equal(generated.board_id, 'board_gen_1');
+  assert.equal(generated.checkpoint_id, 'ckpt_99');
+  assert.equal(generated.ephemeral, undefined);
+  assert.equal(generated.graph?.nodes.length, 1);
+  assert.deepEqual(generated.graph?.edges, []);
+
+  // 未持久化临时推演草图标记 ephemeral，防止覆盖当前打开的其它画板
+  const ephemeral = extractSnapshot({
+    ok: true,
+    board_id: null,
+    persisted: false,
+    ckpt_id: null,
+    nodes: [{ id: 'n_tmp', kind: 'fact', label: '临时卡', parent_id: null }],
+    edges: [],
+  });
+  assert.ok(ephemeral);
+  assert.equal(ephemeral.ephemeral, true);
+  assert.equal(ephemeral.board_id, undefined);
+  assert.equal(ephemeral.graph?.nodes.length, 1);
+});
+
+test('V04: extractSnapshot ignores upsert_board mode append/replace and prefers canonical graph when present', () => {
+  const upsertedWithoutGraph = extractSnapshot({
+    ok: true,
+    created: true,
+    mode: 'append',
+    board: { board_id: 'board_B', title: '新画板 B', body: '正文 B' },
+  });
+  assert.ok(upsertedWithoutGraph);
+  assert.equal(upsertedWithoutGraph.mode, undefined);
+  assert.equal(upsertedWithoutGraph.board?.board_id, 'board_B');
+  assert.equal(upsertedWithoutGraph.graph, undefined);
+
+  const transition = resolveSnapshotTransition('board_A', upsertedWithoutGraph);
+  assert.deepEqual(transition, { kind: 'switch_and_load', boardId: 'board_B' });
+
+  // 若同一画板收到无 graph 的元数据更新，不清空当前画板
+  assert.deepEqual(resolveSnapshotTransition('board_B', upsertedWithoutGraph), { kind: 'apply_resolved' });
+
+  // 若切换画板且已携带 graph，直接应用新图谱
+  const upsertedWithGraph = extractSnapshot({
+    ok: true,
+    mode: 'desktop',
+    board: { board_id: 'board_C', title: '新画板 C' },
+    graph: { nodes: [{ id: 'c1', kind: 'issue', label: 'C 节点', parent_id: null }], edges: [] },
+    checkpoint_id: 'ckpt_c1',
+  });
+  assert.ok(upsertedWithGraph);
+  assert.equal(upsertedWithGraph.mode, 'desktop');
+  assert.equal(upsertedWithGraph.checkpoint_id, 'ckpt_c1');
+  assert.deepEqual(resolveSnapshotTransition('board_A', upsertedWithGraph), { kind: 'apply_resolved' });
+});

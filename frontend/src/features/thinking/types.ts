@@ -304,6 +304,7 @@ export interface DoneEventPayload {
   seq: number;
   skipped: boolean;
   ops_count: number;
+  completion_reason?: string;
   ckpt_id?: string | null;
   tok_per_sec?: number;
   generator_model?: string | null;
@@ -661,10 +662,13 @@ export interface VerifiedUtf16Span {
   quote: string;
 }
 
-export const CARD_META: Record<
-  CardKind,
-  { icon: string; badge: string; accentVar: string }
-> = {
+export interface CardMeta {
+  icon: string;
+  badge: string;
+  accentVar: string;
+}
+
+export const CARD_META: Record<CardKind, CardMeta> = {
   issue: { icon: '🎯', badge: '核心议题', accentVar: 'var(--tg-issue)' },
   conclusion: { icon: '💡', badge: '判断结论', accentVar: 'var(--tg-conclusion)' },
   formula: { icon: '∑', badge: '数学公式', accentVar: 'var(--tg-formula)' },
@@ -676,6 +680,14 @@ export const CARD_META: Record<
   con: { icon: '⚠️', badge: '潜在顾虑', accentVar: 'var(--tg-con)' },
   ghost_question: { icon: '💭', badge: '待思考盲点', accentVar: 'var(--tg-ghost)' },
 };
+
+/** 安全读取卡片元信息；历史脏数据或未知 kind 一律回退至 fact，防止运行时 TypeError 白屏。 */
+export function getCardMeta(kind: unknown): CardMeta {
+  if (typeof kind === 'string' && Object.hasOwn(CARD_META, kind)) {
+    return CARD_META[kind as CardKind];
+  }
+  return CARD_META.fact;
+}
 
 export const DIVERGE_MODE_LABELS: Record<DivergeMode, { label: string; hint: string }> = {
   drill_down: { label: '深挖细化', hint: '拆解核心机制与文献细节' },
@@ -1860,6 +1872,17 @@ export interface TourStepState {
   focusNodeIds: string[];
   narration: string;
   fallback?: boolean;
+}
+
+export const CARD_CHAT_MAX_HISTORY_TURNS = 20;
+export const CARD_CHAT_MAX_TURN_CHARS = 8000;
+export const CARD_CHAT_MAX_QUESTION_CHARS = 4000;
+
+/** 按 Unicode code point 截断文本，与 Python `len(str)` 上限精确对齐且不拆分代理对。 */
+export function truncateCodePoints(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const chars = Array.from(text);
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('');
 }
 
 export interface CardChatTurn {

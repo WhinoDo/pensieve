@@ -27,11 +27,20 @@ function validateModelConfig(value, previous = {}) {
   const result = { baseUrl, model, apiKey };
   const rawDecisionUrl = typeof value.decisionBaseUrl === 'string' ? value.decisionBaseUrl.trim() : '';
   if (rawDecisionUrl) {
-    result.decisionBaseUrl = validateEndpointUrl(rawDecisionUrl, '决策端点地址').replace(/\/v1$/i, '');
+    const decisionBaseUrl = validateEndpointUrl(rawDecisionUrl, '决策端点地址').replace(/\/v1$/i, '');
     const rawDecisionModel = typeof value.decisionModel === 'string' ? value.decisionModel.trim() : '';
     const decisionModel = rawDecisionModel || 'Qwen/Qwen3-0.6B';
     if (decisionModel.length > 256 || /[\x00-\x1f\x7f]/.test(decisionModel)) throw new Error('请输入有效的决策模型名称');
+    const enteredDecisionKey = typeof value.decisionApiKey === 'string' ? value.decisionApiKey.trim() : '';
+    if (enteredDecisionKey && (enteredDecisionKey.length > 4096 || /[\x00-\x20\x7f]/.test(enteredDecisionKey))) {
+      throw new Error('请输入有效的决策端点 API 密钥');
+    }
+    // 决策端点默认可无鉴权（如本地 SGLang :30001）；更改决策端点地址时绝不把旧端点密钥带到新地址。
+    const decisionApiKey = enteredDecisionKey
+      || (previous.decisionApiKey && decisionBaseUrl === previous.decisionBaseUrl ? previous.decisionApiKey : '');
+    result.decisionBaseUrl = decisionBaseUrl;
     result.decisionModel = decisionModel;
+    if (decisionApiKey) result.decisionApiKey = decisionApiKey;
   }
   const rawDeepUrl = typeof value.deepBaseUrl === 'string' ? value.deepBaseUrl.trim() : '';
   if (rawDeepUrl) {
@@ -60,6 +69,7 @@ async function loadModelConfig(file, safeStorage, env = process.env) {
     if (error.code !== 'ENOENT') throw new Error('模型设置无法读取，请重新填写并保存');
     const decisionBaseUrl = (env.PENSIEVE_DECISION_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
     const decisionModel = (env.PENSIEVE_DECISION_MODEL || '').trim();
+    const decisionApiKey = (env.PENSIEVE_DECISION_API_KEY || '').trim();
     const deepBaseUrl = (env.PENSIEVE_DEEP_LLM_BASE_URL || '').trim().replace(/\/+$/, '');
     const deepModel = (env.PENSIEVE_DEEP_LLM_MODEL || '').trim();
     const deepApiKey = (env.PENSIEVE_DEEP_LLM_API_KEY || '').trim();
@@ -67,7 +77,13 @@ async function loadModelConfig(file, safeStorage, env = process.env) {
       baseUrl: (env.PENSIEVE_LLM_BASE_URL || env.LLM_BASE_URL || '').trim().replace(/\/+$/, ''),
       model: env.PENSIEVE_LLM_MODEL || env.LLM_MODEL || 'glm-5.3-flash',
       apiKey: env.PENSIEVE_LLM_API_KEY || env.LLM_API_KEY || '',
-      ...(decisionBaseUrl ? { decisionBaseUrl, decisionModel: decisionModel || 'Qwen/Qwen3-0.6B' } : {}),
+      ...(decisionBaseUrl
+        ? {
+            decisionBaseUrl,
+            decisionModel: decisionModel || 'Qwen/Qwen3-0.6B',
+            ...(decisionApiKey ? { decisionApiKey } : {}),
+          }
+        : {}),
       ...(deepBaseUrl ? { deepBaseUrl, deepModel, deepApiKey } : {}),
       source: 'environment',
     };
@@ -75,6 +91,12 @@ async function loadModelConfig(file, safeStorage, env = process.env) {
   try {
     if (!stored || typeof stored.encryptedKey !== 'string') throw new Error();
     const decrypted = await safeStorage.decryptStringAsync(Buffer.from(stored.encryptedKey, 'base64'));
+    let decryptedDecisionKey = '';
+    if (stored.decisionBaseUrl && stored.encryptedDecisionKey !== undefined) {
+      if (typeof stored.encryptedDecisionKey !== 'string') throw new Error();
+      const decisionRes = await safeStorage.decryptStringAsync(Buffer.from(stored.encryptedDecisionKey, 'base64'));
+      decryptedDecisionKey = decisionRes.result;
+    }
     let decryptedDeepKey = '';
     if (stored.deepBaseUrl) {
       if (typeof stored.encryptedDeepKey !== 'string') throw new Error();
@@ -88,6 +110,7 @@ async function loadModelConfig(file, safeStorage, env = process.env) {
         apiKey: decrypted.result,
         decisionBaseUrl: stored.decisionBaseUrl,
         decisionModel: stored.decisionModel,
+        decisionApiKey: decryptedDecisionKey,
         deepBaseUrl: stored.deepBaseUrl,
         deepModel: stored.deepModel,
         deepApiKey: decryptedDeepKey,
@@ -101,9 +124,13 @@ async function saveModelConfig(file, value, safeStorage) {
   const config = validateModelConfig(value);
   if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('系统加密存储暂不可用，密钥未保存');
   let encrypted;
+  let encryptedDecision = null;
   let encryptedDeep = null;
   try {
     encrypted = await safeStorage.encryptStringAsync(config.apiKey);
+    if (config.decisionBaseUrl && config.decisionApiKey) {
+      encryptedDecision = await safeStorage.encryptStringAsync(config.decisionApiKey);
+    }
     if (config.deepBaseUrl && config.deepApiKey) {
       encryptedDeep = await safeStorage.encryptStringAsync(config.deepApiKey);
     }
@@ -115,7 +142,13 @@ async function saveModelConfig(file, value, safeStorage) {
     baseUrl: config.baseUrl,
     model: config.model,
     encryptedKey: encrypted.toString('base64'),
-    ...(config.decisionBaseUrl ? { decisionBaseUrl: config.decisionBaseUrl, decisionModel: config.decisionModel } : {}),
+    ...(config.decisionBaseUrl
+      ? {
+          decisionBaseUrl: config.decisionBaseUrl,
+          decisionModel: config.decisionModel,
+          ...(encryptedDecision ? { encryptedDecisionKey: encryptedDecision.toString('base64') } : {}),
+        }
+      : {}),
     ...(config.deepBaseUrl && encryptedDeep
       ? { deepBaseUrl: config.deepBaseUrl, deepModel: config.deepModel, encryptedDeepKey: encryptedDeep.toString('base64') }
       : {}),
@@ -143,11 +176,12 @@ async function readBoundedJson(response, errorMessage) {
   finally { await reader?.cancel().catch(() => {}); }
 }
 
-async function testDecisionConnection({ decisionBaseUrl, decisionModel, apiKey }) {
+async function testDecisionConnection({ decisionBaseUrl, decisionModel, decisionApiKey }) {
   let response;
   try {
     const headers = { 'content-type': 'application/json' };
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    // 与后端 DecisionGateClient（PENSIEVE_DECISION_API_KEY）保持严格一致：仅在显式配置决策端点密钥时发送 Bearer，绝不外泄主模型密钥。
+    if (decisionApiKey) headers.authorization = `Bearer ${decisionApiKey}`;
     response = await fetch(`${decisionBaseUrl}/v1/decisions`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
       headers,

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 const FIELD_LABELS: Record<string, string> = {
   statement: '事实',
   title: '事件',
+  description: '描述',
   topic: '偏好主题',
   preferred: '偏好内容',
   scope: '适用情境',

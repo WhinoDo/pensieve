@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
-import { archiveDiary, fetchServiceMeta, withdrawDiary, type ServiceMetaInfo } from '../../api/client';
+import {
+  archiveDiary,
+  extractApiErrorDetail,
+  fetchServiceMeta,
+  purgeDiary,
+  withdrawDiary,
+  type ServiceMetaInfo,
+} from '../../api/client';
 import { isObject } from '../../types/guards';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
@@ -103,7 +110,7 @@ async function request<T>(url: string, body?: unknown): Promise<T> {
   if (!res.ok) {
     const detail = await res
       .json()
-      .then((d) => (isObject(d) && typeof d.detail === 'string' ? d.detail : null))
+      .then((d: unknown) => extractApiErrorDetail(d))
       .catch(() => null);
     throw new Error(detail ?? `操作失败（${res.status}），请重试`);
   }
@@ -853,11 +860,7 @@ export function MorePage({
               if (!deleting) return;
               const target = deleting;
               void run(async () => {
-                await request(`/api/diaries/${target.id}/purge`, {
-                  scope: 'all',
-                  confirm: true,
-                  expected_version: target.version,
-                });
+                await purgeDiary(target.id, target.version, 'all');
                 purgeDiaryClientCache(target.diary_date);
                 onDiariesChanged?.();
                 setDeleting(null);

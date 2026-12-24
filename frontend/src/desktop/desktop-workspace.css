@@ -379,20 +379,6 @@ body:has(.desktop-workspace)::after { display: none; }
   width: 100%;
   min-width: 0;
 }
-.desktop-nav-badge {
-  margin-left: auto;
-  padding: 0 6px;
-  min-width: 18px;
-  height: 17px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent-text);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 17px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
 .desktop-nav svg, .desktop-diary-link svg { width: 15px; height: 15px; flex: 0 0 auto; }
 .desktop-sidebar-lists {
   flex: 1;
@@ -751,43 +737,6 @@ body:has(.desktop-workspace)::after { display: none; }
   .desktop-panel-toggle-icon :is(.desktop-panel-icon-pane, .desktop-panel-icon-divider, .desktop-panel-icon-arrow) {
     transition: none;
   }
-}
-.desktop-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding-right: 4px;
-}
-.desktop-section-head .desktop-section-label {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.desktop-workspace button.desktop-today-shortcut {
-  flex: 0 0 auto;
-  min-width: 0;
-  min-height: 20px;
-  height: 20px;
-  padding: 0 6px;
-  border: 1px solid var(--glass-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink-tertiary);
-  font-size: 10px;
-  font-weight: 550;
-  line-height: 1;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-.desktop-workspace button.desktop-today-shortcut:hover {
-  background: var(--desktop-hover);
-  color: var(--ink);
-  border-color: var(--desktop-edge);
-}
-.desktop-workspace button.desktop-today-shortcut.is-active {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .desktop-sidebar-footer { padding: 8px 8px 0; margin-top: 8px; border-top: 1px solid var(--glass-border); font-size: 11px; color: var(--ink-secondary); display: flex; flex-direction: column; gap: 4px; }
 .desktop-workspace button.desktop-sidebar-action--engine {

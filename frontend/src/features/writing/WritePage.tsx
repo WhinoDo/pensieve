@@ -53,9 +53,13 @@ import {
 import { useThinkingSession } from '../thinking/useThinkingSession';
 import {
   buildEditorBackdropSegments,
+  CARD_CHAT_MAX_HISTORY_TURNS,
+  CARD_CHAT_MAX_QUESTION_CHARS,
+  CARD_CHAT_MAX_TURN_CHARS,
   computeDeleteNodeImpact,
   resolveGhostInputSlots,
   resolveGhostPromptInBody,
+  truncateCodePoints,
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   verifyCodePointEvidenceFromPoints,
@@ -1095,7 +1099,7 @@ function Editor({
     (question: string, engineTier: EngineTier) => {
       if (!qaNode) return;
       const targetId = qaNode.id;
-      const cleanQuestion = question.trim();
+      const cleanQuestion = truncateCodePoints(question.trim(), CARD_CHAT_MAX_QUESTION_CHARS).trim();
       if (!cleanQuestion) return;
 
       qaAbortRef.current?.abort();
@@ -1106,7 +1110,12 @@ function Editor({
 
       const existingHistory = (qaMessagesByNode[targetId] ?? [])
         .filter((m) => !m.error && m.content.trim().length > 0)
-        .map((m) => ({ role: m.role, content: m.content }));
+        .slice(-CARD_CHAT_MAX_HISTORY_TURNS)
+        .map((m) => ({
+          role: m.role,
+          content: truncateCodePoints(m.content.trim(), CARD_CHAT_MAX_TURN_CHARS),
+        }))
+        .filter((m) => m.content.length > 0);
 
       const userMsgId = `q_${nextSeq}_u`;
       const assistantMsgId = `q_${nextSeq}_a`;
@@ -1167,6 +1176,7 @@ function Editor({
               collapsed: n.collapsed,
               note: n.note,
               ai_review: n.ai_review,
+              latex: n.latex,
               ref_doc_ids: n.ref_doc_ids,
               personal_eligible: n.personal_eligible,
             })),

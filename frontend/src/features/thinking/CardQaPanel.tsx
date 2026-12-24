@@ -8,7 +8,9 @@ import {
 } from 'react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import {
-  CARD_META,
+  CARD_CHAT_MAX_QUESTION_CHARS,
+  getCardMeta,
+  truncateCodePoints,
   type CardChatMessage,
   type EngineTier,
   type ThinkingCapabilities,
@@ -103,7 +105,7 @@ export function CardQaPanel({
   const handleSubmit = useCallback(
     (overrideText?: string) => {
       if (streaming) return;
-      const clean = (overrideText ?? draft).trim();
+      const clean = truncateCodePoints((overrideText ?? draft).trim(), CARD_CHAT_MAX_QUESTION_CHARS).trim();
       if (!clean) return;
       const tier: EngineTier = useDeepApi ? 'deep_api' : 'local';
       onSendQuestion(clean, tier);
@@ -114,7 +116,7 @@ export function CardQaPanel({
     [draft, streaming, useDeepApi, onSendQuestion],
   );
 
-  const meta = node ? CARD_META[node.kind] : null;
+  const meta = node ? getCardMeta(node.kind) : null;
   const isCloudPrimary =
     capabilities.runtime_mode === 'cloud_api' || capabilities.primary_is_local === false;
 
@@ -264,6 +266,7 @@ export function CardQaPanel({
               ref={inputRef}
               className="tg-qa-input"
               rows={2}
+              maxLength={CARD_CHAT_MAX_QUESTION_CHARS}
               value={draft}
               placeholder="围绕这张卡片向 AI 提问（Enter 发送，Shift+Enter 换行）…"
               aria-label="围绕选中卡片输入问题"

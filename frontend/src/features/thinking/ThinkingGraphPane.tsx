@@ -3,11 +3,11 @@ import './thinking-graph.css';
 import {
   Background,
   BackgroundVariant,
-  Position,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
   useUpdateNodeInternals,
+  useViewportStore,
   type EdgeTypes,
   type FitViewOptions,
   type NodeTypes,
@@ -18,6 +18,7 @@ import {
 } from '@xyflow/react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -63,7 +64,18 @@ import {
   type WheelTriggerMode,
 } from './NodeActionWheel';
 import { DotRoamOverlay } from './DotRoamOverlay';
-import { computeDistributedEdgeAnchors } from './edgeAnchors';
+import { EdgePortalOverlay } from './EdgePortalOverlay';
+import { ZoomControlBar } from './ZoomControlBar';
+import {
+  computeDistributedEdgeAnchors,
+  type DistributedEdgeAnchors,
+} from './edgeAnchors';
+import {
+  CANVAS_MAX_ZOOM,
+  CANVAS_MIN_ZOOM,
+  createZoomControlBus,
+  type ZoomControlBus,
+} from './zoomControl';
 import {
   collectFormulaChildPairs,
   evaluateGraphFormulaEquivalences,
@@ -81,7 +93,7 @@ import {
   type ThinkingFlowEdge,
 } from './ThinkingEdge';
 import {
-  CARD_META,
+  getCardMeta,
   computeDeleteNodeImpact,
   countSolidDescendants,
   EFFORT_LABELS,
@@ -332,9 +344,55 @@ interface InnerCanvasProps {
   dotRoamActive: boolean;
   dotRoamPaused: boolean;
   dotRoamGraph: ThinkingGraphState;
+  edgeAnchorMap: ReadonlyMap<string, DistributedEdgeAnchors>;
+  edgePortalDisabled: boolean;
+  viewportMoving: boolean;
   selectedNodeId: string | null;
   onDotRoamArriveNode: (nodeId: string) => void;
+  onPortalJumpToNode: (node: ThinkingNode) => void;
+  onPeekNodeChange: (nodeId: string | null) => void;
+  zoomBus: ZoomControlBus;
+  onRequestFitView: () => void;
 }
+
+const FlowZoomBridge = memo(function FlowZoomBridge({
+  bus,
+  onRequestFitView,
+  onTourUserPan,
+  reducedMotion,
+}: {
+  bus: ZoomControlBus;
+  onRequestFitView: () => void;
+  onTourUserPan?: () => void;
+  reducedMotion: boolean;
+}) {
+  const zoom = useViewportStore((state) => state.transform[2]);
+  const { zoomTo } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
+
+  useEffect(() => {
+    bus.setZoom(zoom);
+  }, [bus, zoom]);
+
+  useEffect(() => {
+    bus.bindActions({
+      zoomTo: (zoomLevel, options) => {
+        onTourUserPan?.();
+        void zoomTo(zoomLevel, {
+          duration: options?.immediate || reducedMotion ? 0 : 180,
+        });
+      },
+      fitView: () => {
+        onTourUserPan?.();
+        onRequestFitView();
+      },
+    });
+    return () => {
+      bus.bindActions(null);
+    };
+  }, [bus, zoomTo, onRequestFitView, onTourUserPan, reducedMotion]);
+
+  return null;
+});
 
 function FlowViewport({
   canvasWrapRef,
@@ -367,8 +425,15 @@ function FlowViewport({
   dotRoamActive,
   dotRoamPaused,
   dotRoamGraph,
+  edgeAnchorMap,
+  edgePortalDisabled,
+  viewportMoving,
   selectedNodeId,
   onDotRoamArriveNode,
+  onPortalJumpToNode,
+  onPeekNodeChange,
+  zoomBus,
+  onRequestFitView,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -718,11 +783,17 @@ function FlowViewport({
       zoomOnPinch
       zoomOnScroll
       zoomOnDoubleClick={false}
-      minZoom={0.12}
-      maxZoom={1.75}
+      minZoom={CANVAS_MIN_ZOOM}
+      maxZoom={CANVAS_MAX_ZOOM}
       fitViewOptions={initialFitOptions}
       proOptions={{ hideAttribution: true }}
     >
+      <FlowZoomBridge
+        bus={zoomBus}
+        onRequestFitView={onRequestFitView}
+        onTourUserPan={onTourUserPan}
+        reducedMotion={reducedMotion}
+      />
       <Background
         variant={BackgroundVariant.Dots}
         gap={20}
@@ -744,6 +815,25 @@ function FlowViewport({
           canvasWrapRef={canvasWrapRef}
           safeViewportInsets={safeViewportInsets}
           onArriveNode={onDotRoamArriveNode}
+        />
+      ) : null}
+      {flowNodes.length > 1 ? (
+        <EdgePortalOverlay
+          graph={dotRoamGraph}
+          flowNodes={flowNodes}
+          targetPositions={targetPositions}
+          measuredSizes={measuredSizes}
+          edgeAnchorMap={edgeAnchorMap}
+          layoutMode={layoutMode}
+          activeNodeId={selectedNodeId ?? focusedNodeId}
+          canvasWrapRef={canvasWrapRef}
+          safeViewportInsets={safeViewportInsets}
+          disabled={edgePortalDisabled}
+          viewportMoving={viewportMoving}
+          reducedMotion={reducedMotion}
+          windowActive={windowActive}
+          onJumpToNode={onPortalJumpToNode}
+          onPeekNodeChange={onPeekNodeChange}
         />
       ) : null}
     </ReactFlow>
@@ -868,6 +958,13 @@ export function ThinkingGraphPane({
   const [manualRefocusNonce, setManualRefocusNonce] = useState(0);
   const [localFitNonce, setLocalFitNonce] = useState(0);
   const [arrangeNonce, setArrangeNonce] = useState(0);
+  const zoomBus = useMemo(
+    () => createZoomControlBus(1.0, CANVAS_MIN_ZOOM, CANVAS_MAX_ZOOM),
+    [],
+  );
+  const handleRequestFitView = useCallback(() => {
+    setLocalFitNonce((v) => v + 1);
+  }, []);
   const handleAutoArrange = useCallback(() => {
     if (graph.nodes.length === 0) return;
     playUiSound('pill');
@@ -877,6 +974,7 @@ export function ThinkingGraphPane({
   }, [graph.nodes.length, onResetAllPins]);
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
   const [dotRoamActive, setDotRoamActive] = useState(false);
+  const [peekNodeId, setPeekNodeId] = useState<string | null>(null);
   const [wheelRequest, setWheelRequest] = useState<WheelOpenRequest | null>(null);
   const [wheelTargetId, setWheelTargetId] = useState<string | null>(null);
   const [wheelPreview, setWheelPreview] = useState<WheelPreviewSelection | null>(null);
@@ -1299,13 +1397,6 @@ export function ThinkingGraphPane({
     return seeded;
   }, [graph.nodes, rawText]);
 
-  const handleAttachNodeReference = useCallback(
-    (node: ThinkingNode) => {
-      onAttachReference?.(node);
-    },
-    [onAttachReference],
-  );
-
   const handleQuickAddChildAtPort = useCallback(
     (parentNode: ThinkingNode, anchorPt: Point2D) => {
       if (!onAddManualNode) return;
@@ -1419,34 +1510,26 @@ export function ThinkingGraphPane({
     [onToggleCollapse, focusCardDom],
   );
 
-  const radialOrientationByNode = useMemo<
-    ReadonlyMap<string, { portSide: OutgoingPortSide; toolbarPosition: Position }>
-  >(() => {
-    const map = new Map<string, { portSide: OutgoingPortSide; toolbarPosition: Position }>();
+  const radialOrientationByNode = useMemo<ReadonlyMap<string, OutgoingPortSide>>(() => {
+    const map = new Map<string, OutgoingPortSide>();
     if (layoutMode !== 'radial') return map;
     for (const node of visibleGraph.nodes) {
       if (!node.parent_id) {
-        map.set(node.id, { portSide: 'right', toolbarPosition: Position.Top });
+        map.set(node.id, 'right');
         continue;
       }
       const curPos = targetPositions[node.id];
       const parPos = targetPositions[node.parent_id];
       if (!curPos || !parPos) {
-        map.set(node.id, { portSide: 'bottom', toolbarPosition: Position.Bottom });
+        map.set(node.id, 'bottom');
         continue;
       }
       const dx = curPos.x - parPos.x;
       const dy = curPos.y - parPos.y;
       if (Math.abs(dx) > Math.abs(dy)) {
-        map.set(node.id, {
-          portSide: dx >= 0 ? 'right' : 'left',
-          toolbarPosition: Position.Top,
-        });
+        map.set(node.id, dx >= 0 ? 'right' : 'left');
       } else {
-        map.set(node.id, {
-          portSide: dy < 0 ? 'top' : 'bottom',
-          toolbarPosition: dy < 0 ? Position.Top : Position.Bottom,
-        });
+        map.set(node.id, dy < 0 ? 'top' : 'bottom');
       }
     }
     return map;
@@ -1561,6 +1644,19 @@ export function ThinkingGraphPane({
       focusCardDom(targetNode.id);
     },
     [postCollapseProjection.graph.nodes, onSelectNode, onHoverNode, focusCardDom],
+  );
+
+  const handlePortalJumpToNode = useCallback(
+    (targetNode: ThinkingNode) => {
+      onTourUserPan?.();
+      onSelectNode(targetNode);
+      onHoverNode(targetNode.id);
+      pendingFocusDomIdRef.current = targetNode.id;
+      requestAnimationFrame(() => {
+        focusCardDom(targetNode.id);
+      });
+    },
+    [onTourUserPan, onSelectNode, onHoverNode, focusCardDom],
   );
 
   // 思维导图空间键盘流向导航：方向键按布局方向游走、Tab 新建子卡、⌘/Ctrl+Enter 新建同级、Shift+Enter 快发散、Enter 深挖/采纳、Space 折叠/展开
@@ -1717,7 +1813,7 @@ export function ThinkingGraphPane({
       }
 
       const activePortSide: OutgoingPortSide =
-        radialOrientationByNode.get(activeNode.id)?.portSide ??
+        radialOrientationByNode.get(activeNode.id) ??
         (layoutMode === 'horizontal' ? 'right' : 'bottom');
 
       // 0) Alt + 逆流方向键（按当前节点出流端口的反向键，覆盖横向/纵向/放射四扇区）：快速折叠当前子树，若自身无展开子树则回退并收拢父节点
@@ -2026,23 +2122,14 @@ export function ThinkingGraphPane({
   const nodeDataMap = useMemo<ReadonlyMap<string, ThinkingCardNodeData>>(() => {
     const prevMap = prevNodeDataRef.current;
     const nextMap = new Map<string, ThinkingCardNodeData>();
-    const attachHandler = onAttachReference ? handleAttachNodeReference : undefined;
     const quickAddHandler = onAddManualNode ? handleQuickAddChildAtPort : undefined;
     const collapseHandler = onToggleCollapse ? handleToggleCollapseWithFocus : undefined;
     const deleteHandler = onDeleteNode ? handleDeleteNodeWithFocus : undefined;
 
     for (const node of visibleGraph.nodes) {
-      const radialOrient = radialOrientationByNode.get(node.id);
       const portSide: OutgoingPortSide =
-        radialOrient?.portSide ?? (layoutMode === 'horizontal' ? 'right' : 'bottom');
-      const toolbarPosition: Position =
-        radialOrient?.toolbarPosition ??
-        (layoutMode === 'horizontal' || node.parent_id === null
-          ? Position.Top
-          : Position.Bottom);
-      const showToolbar = selectedNodeId
-        ? selectedNodeId === node.id
-        : focusedNodeId === node.id;
+        radialOrientationByNode.get(node.id) ??
+        (layoutMode === 'horizontal' ? 'right' : 'bottom');
       const candidateData: ThinkingCardNodeData = {
         node,
         layoutMode,
@@ -2050,8 +2137,6 @@ export function ThinkingGraphPane({
         isHovered: hoveredNodeId === node.id,
         isSelected: selectedNodeId === node.id,
         isFocused: focusedNodeId === node.id,
-        showToolbar,
-        toolbarPosition,
         portSide,
         isExpanded: expandedNodeIds.has(node.id),
         isFoldingOut: foldingAncestorByNode.has(node.id),
@@ -2067,6 +2152,7 @@ export function ThinkingGraphPane({
         isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
         isGhostSeeded: seededGhostNodeIds.has(node.id),
         isTourFocus: Boolean(tourHighlightedNodeIds?.has(node.id)),
+        isPeekTarget: peekNodeId === node.id,
         hasVerifiedEvidence: verifiedNodeIds.has(node.id),
         formulaEquivalence: formulaEquivalenceMap[node.id],
         hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
@@ -2082,9 +2168,6 @@ export function ThinkingGraphPane({
         onUnlockPin,
         onAcceptGhost,
         onFocusDiverge,
-        onQuickDiverge,
-        onAttachReference: attachHandler,
-        onAskNode,
         onOpenReference,
         onToggleCollapse: collapseHandler,
         onQuickAddChild: quickAddHandler,
@@ -2092,8 +2175,6 @@ export function ThinkingGraphPane({
         onStartWheelHold: handleStartWheelHold,
         onAdoptCandidate,
         onCandidateAction,
-        onPreferOption,
-        onInsertNodeToBody,
         canPreferOption: Boolean(onPreferOption),
         canInsertToBody: Boolean(onInsertNodeToBody),
         onDismissCandidate,
@@ -2146,11 +2227,8 @@ export function ThinkingGraphPane({
     onUnlockPin,
     onAcceptGhost,
     onFocusDiverge,
-    onQuickDiverge,
-    onAttachReference,
-    onAskNode,
     tourHighlightedNodeIds,
-    handleAttachNodeReference,
+    peekNodeId,
     onOpenReference,
     onToggleCollapse,
     handleToggleCollapseWithFocus,
@@ -2273,6 +2351,7 @@ export function ThinkingGraphPane({
           targetOffsetY: distributed?.target.offsetY,
           sourceSide: distributed?.source.side,
           targetSide: distributed?.target.side,
+          bowApex: distributed?.bowApex,
           isHighlighted:
             hoveredNodeId === edge.from ||
             hoveredNodeId === edge.to ||
@@ -2446,6 +2525,7 @@ export function ThinkingGraphPane({
           id: 'inspect_pin',
           label: '解锁排版',
           shortHint: '解锁',
+          effectDesc: '解除手动坐标锁定，让当前卡片恢复随图谱自动重排',
           icon: '🔓',
           colorVar: '--tg-action',
         }
@@ -2453,6 +2533,7 @@ export function ThinkingGraphPane({
           id: 'inspect_pin',
           label: '锁定位置',
           shortHint: '锁定',
+          effectDesc: '将当前卡片锚定在此坐标，后续新增节点重排时保持不动',
           icon: '📌',
           colorVar: '--tg-action',
         };
@@ -2462,6 +2543,7 @@ export function ThinkingGraphPane({
             id: 'inspect_collapse',
             label: '展开子树',
             shortHint: '展开',
+            effectDesc: '展开当前卡片下已折叠隐藏的全部子孙分支',
             icon: '▸',
             colorVar: '--tg-action',
           }
@@ -2469,6 +2551,7 @@ export function ThinkingGraphPane({
             id: 'inspect_collapse',
             label: '折叠子树',
             shortHint: '折叠',
+            effectDesc: '暂时收起下游子孙卡片，在当前卡右上角保留折叠计数徽标',
             icon: '▾',
             colorVar: '--tg-action',
           }
@@ -2478,6 +2561,7 @@ export function ThinkingGraphPane({
           id: 'inspect_open_ref',
           label: '查看原文',
           shortHint: '原文',
+          effectDesc: '打开侧边文献原文阅读器，定位到高亮出处并可划词深挖',
           icon: '📖',
           colorVar: '--tg-source',
         }
@@ -2488,6 +2572,7 @@ export function ThinkingGraphPane({
             id: 'inspect_insert_body',
             label: '写入正文',
             shortHint: '入正文',
+            effectDesc: '将此行动卡片按待办项格式插入正文草稿（支持一键撤销）',
             icon: '📝',
             colorVar: '--tg-action',
           }
@@ -2499,6 +2584,9 @@ export function ThinkingGraphPane({
             id: 'inspect_prefer_option',
             label: isTargetOptionPreferred ? '取消倾向' : '设为倾向',
             shortHint: isTargetOptionPreferred ? '取消倾向' : '设倾向',
+            effectDesc: isTargetOptionPreferred
+              ? '取消此方案在当前议题中的主选倾向标记'
+              : '将此方案标为当前议题的主选倾向，同步进入方案权衡对比',
             icon: '★',
             colorVar: '--tg-option',
           }
@@ -2509,6 +2597,7 @@ export function ThinkingGraphPane({
             id: 'inspect_weigh_issue',
             label: '拍板权衡',
             shortHint: '拍板',
+            effectDesc: '打开四档软概率拍板条，记录你对该议题各备选方案的倾向把握度',
             icon: '⚖️',
             colorVar: '--tg-pro',
           }
@@ -2529,6 +2618,7 @@ export function ThinkingGraphPane({
         id: 'inspect',
         label: insertBodySub.label,
         shortHint: insertBodySub.shortHint,
+        effectDesc: insertBodySub.effectDesc,
         icon: insertBodySub.icon,
         angleDeg: -162,
         colorVar: insertBodySub.colorVar,
@@ -2540,6 +2630,7 @@ export function ThinkingGraphPane({
         id: 'inspect',
         label: preferOptionSub.label,
         shortHint: preferOptionSub.shortHint,
+        effectDesc: preferOptionSub.effectDesc,
         icon: preferOptionSub.icon,
         angleDeg: -162,
         colorVar: preferOptionSub.colorVar,
@@ -2551,6 +2642,7 @@ export function ThinkingGraphPane({
         id: 'inspect',
         label: weighIssueSub.label,
         shortHint: weighIssueSub.shortHint,
+        effectDesc: weighIssueSub.effectDesc,
         icon: weighIssueSub.icon,
         angleDeg: -162,
         colorVar: weighIssueSub.colorVar,
@@ -2566,6 +2658,7 @@ export function ThinkingGraphPane({
         id: 'inspect',
         label: '查看原文',
         shortHint: '原文',
+        effectDesc: '打开侧边文献原文阅读器，定位到高亮出处并可划词深挖',
         icon: '📖',
         angleDeg: -162,
         colorVar: '--tg-action',
@@ -2578,6 +2671,7 @@ export function ThinkingGraphPane({
             id: 'inspect',
             label: '展开子树',
             shortHint: '展开',
+            effectDesc: '展开当前卡片下已折叠隐藏的全部子孙分支',
             icon: '▸',
             angleDeg: -162,
             colorVar: '--tg-action',
@@ -2588,6 +2682,7 @@ export function ThinkingGraphPane({
             id: 'inspect',
             label: '折叠子树',
             shortHint: '折叠',
+            effectDesc: '暂时收起下游子孙卡片，在当前卡右上角保留折叠计数徽标',
             icon: '▾',
             angleDeg: -162,
             colorVar: '--tg-action',
@@ -2600,6 +2695,7 @@ export function ThinkingGraphPane({
             id: 'inspect',
             label: '解锁排版',
             shortHint: '解锁',
+            effectDesc: '解除手动坐标锁定，让当前卡片恢复随图谱自动重排',
             icon: '🔓',
             angleDeg: -162,
             colorVar: '--tg-action',
@@ -2610,6 +2706,7 @@ export function ThinkingGraphPane({
             id: 'inspect',
             label: '锁定位置',
             shortHint: '锁定',
+            effectDesc: '将当前卡片锚定在此坐标，后续新增节点重排时保持不动',
             icon: '📌',
             angleDeg: -162,
             colorVar: '--tg-action',
@@ -2619,15 +2716,32 @@ export function ThinkingGraphPane({
     }
 
     const divergeChildren: WheelSubActionDescriptor[] | undefined =
-      onQuickDiverge || onFocusDiverge
-        ? resolveWheelDivergePresets(target?.kind).map((preset) => ({
-            id: preset.id,
-            label: preset.label,
-            shortHint: preset.shortHint,
-            icon: preset.icon,
-            colorVar: preset.colorVar,
-            disabled: !onQuickDiverge && !onFocusDiverge,
-          }))
+      onQuickDiverge || onFocusDiverge || onAskNode
+        ? [
+            ...(onQuickDiverge || onFocusDiverge
+              ? resolveWheelDivergePresets(target?.kind).map((preset) => ({
+                  id: preset.id,
+                  label: preset.label,
+                  shortHint: preset.shortHint,
+                  effectDesc: preset.effectDesc,
+                  icon: preset.icon,
+                  colorVar: preset.colorVar,
+                  disabled: !onQuickDiverge && !onFocusDiverge,
+                }))
+              : []),
+            ...(onAskNode
+              ? [
+                  {
+                    id: 'diverge_ask' as const,
+                    label: '卡片提问',
+                    shortHint: '提问',
+                    effectDesc: '打开纯对话面板，结合全文脉络围绕此卡向 AI 提问（不改任何卡片）',
+                    icon: '💬',
+                    colorVar: '--tg-fact',
+                  },
+                ]
+              : []),
+          ]
         : undefined;
 
     const referenceChildren: WheelSubActionDescriptor[] | undefined =
@@ -2637,6 +2751,7 @@ export function ThinkingGraphPane({
               id: 'ref_attach',
               label: '新增挂载',
               shortHint: '挂载',
+              effectDesc: '为当前卡片额外关联一份本地文件、文本摘录或资料库文档',
               icon: '📎',
               colorVar: '--tg-source',
             },
@@ -2644,6 +2759,7 @@ export function ThinkingGraphPane({
               id: 'ref_open',
               label: '阅读文献',
               shortHint: '阅读',
+              effectDesc: '打开侧边文献原文阅读器，查看高亮出处并可划词新建子源节点',
               icon: '📖',
               colorVar: '--tg-action',
             },
@@ -2655,6 +2771,7 @@ export function ThinkingGraphPane({
           id: preset.id,
           label: preset.label,
           shortHint: preset.shortHint,
+          effectDesc: preset.effectDesc,
           icon: preset.icon,
           colorVar: preset.colorVar,
         }))
@@ -2668,6 +2785,7 @@ export function ThinkingGraphPane({
               label: '仅删此卡',
               caption: '子卡上移',
               shortHint: '仅删此卡',
+              effectDesc: `仅移除当前卡片，其下游 ${solidDescCount} 张子卡自动上移衔接至原父节点（可撤销）`,
               icon: '↑',
               colorVar: '--tg-con',
             },
@@ -2676,6 +2794,7 @@ export function ThinkingGraphPane({
               label: '删整分支',
               caption: `含 ${solidDescCount} 子`,
               shortHint: `删含${solidDescCount}子`,
+              effectDesc: `连同当前卡片与下游全部 ${solidDescCount} 张子卡整支删除（支持底部一键撤销）`,
               icon: '✕',
               colorVar: '--tg-danger',
             },
@@ -2687,10 +2806,11 @@ export function ThinkingGraphPane({
         id: 'diverge',
         label: 'AI 发散',
         shortHint: '发散',
+        effectDesc: '打开局部聚焦舱输入追问并生成候选子卡；向外滑选可直接一键发散或提问',
         icon: '✦',
         angleDeg: -90,
         colorVar: '--tg-issue',
-        disabled: !onFocusDiverge && !onQuickDiverge,
+        disabled: !onFocusDiverge && !onQuickDiverge && !onAskNode,
         innerBehavior: divergeChildren ? 'default_or_sub' : 'direct',
         children: divergeChildren,
       },
@@ -2698,6 +2818,9 @@ export function ThinkingGraphPane({
         id: 'reference',
         label: '挂载文献',
         shortHint: '文献',
+        effectDesc: canOpenRef
+          ? '为当前卡片挂载新文献；向外滑选可直接阅读已挂载原文'
+          : '上传本地文档、粘贴文本或关联资料库文件，作为当前分支开卷深挖依据',
         icon: '📎',
         angleDeg: -18,
         colorVar: '--tg-source',
@@ -2709,6 +2832,7 @@ export function ThinkingGraphPane({
         id: 'add_node',
         label: '添加节点',
         shortHint: '新增',
+        effectDesc: '在当前卡片下方手动新建一张子卡片；向外滑选可预设具体卡片类型',
         icon: '✎',
         angleDeg: 54,
         colorVar: '--tg-option',
@@ -2720,6 +2844,10 @@ export function ThinkingGraphPane({
         id: 'delete_node',
         label: solidDescCount > 0 ? '删除…' : '删除节点',
         shortHint: solidDescCount > 0 ? '选删法' : '删除',
+        effectDesc:
+          solidDescCount > 0
+            ? `该节点下有 ${solidDescCount} 张子卡，请向外滑选「仅删此卡」或「删整分支」防误删`
+            : '删除当前卡片，不改动原文正文（支持底部横幅一键撤销）',
         icon: '🗑',
         angleDeg: 126,
         colorVar: '--tg-danger',
@@ -2739,6 +2867,7 @@ export function ThinkingGraphPane({
     weighedOptionNodeIds,
     onFocusDiverge,
     onQuickDiverge,
+    onAskNode,
     onAttachReference,
     onAddManualNode,
     onPreferOption,
@@ -2790,6 +2919,10 @@ export function ThinkingGraphPane({
       };
 
       if (actionId === 'diverge') {
+        if (subActionId === 'diverge_ask' && onAskNode) {
+          onAskNode(latestNode);
+          return;
+        }
         if (subActionId) {
           const matchedPreset = resolveWheelDivergePresets(latestNode.kind).find(
             (p) => p.id === subActionId,
@@ -2811,7 +2944,11 @@ export function ThinkingGraphPane({
             return;
           }
         }
-        onFocusDiverge?.(latestNode);
+        if (onFocusDiverge) {
+          onFocusDiverge(latestNode);
+        } else {
+          onAskNode?.(latestNode);
+        }
         return;
       }
 
@@ -2922,6 +3059,7 @@ export function ThinkingGraphPane({
       targetPositions,
       onFocusDiverge,
       onQuickDiverge,
+      onAskNode,
       onAttachReference,
       onPreferOption,
       onWeighIssue,
@@ -3385,13 +3523,29 @@ export function ThinkingGraphPane({
                 tourFocusRequest={tourFocusRequest}
                 onTourUserPan={onTourUserPan}
                 dotRoamActive={dotRoamActive}
-                dotRoamPaused={Boolean(wheelTargetId || manualNodeDraft)}
+                dotRoamPaused={Boolean(wheelTargetId || manualNodeDraft || peekNodeId)}
                 dotRoamGraph={postCollapseProjection.graph}
+                edgeAnchorMap={edgeAnchorMap}
+                edgePortalDisabled={Boolean(tourActive || wheelTargetId || manualNodeDraft)}
+                viewportMoving={viewportMoving}
                 selectedNodeId={selectedNodeId}
                 onDotRoamArriveNode={handleDotRoamArriveNode}
+                onPortalJumpToNode={handlePortalJumpToNode}
+                onPeekNodeChange={setPeekNodeId}
+                zoomBus={zoomBus}
+                onRequestFitView={handleRequestFitView}
               />
             </ReactFlowProvider>
           )}
+
+          {!fullScreenStage && hasNodes ? (
+            <ZoomControlBar
+              bus={zoomBus}
+              minZoom={CANVAS_MIN_ZOOM}
+              maxZoom={CANVAS_MAX_ZOOM}
+              className="tg-zoom-control--embedded"
+            />
+          ) : null}
 
           {/* 回滚收拢残影：将被归档子树轻盈抽向顶部归档胶囊（纯装饰合成层，零遮挡交互） */}
           <AnimatePresence>
@@ -3411,7 +3565,7 @@ export function ThinkingGraphPane({
                       delay: idx * 0.03,
                     }}
                   >
-                    <span>{CARD_META[item.kind].icon}</span>
+                    <span>{getCardMeta(item.kind).icon}</span>
                     <span>{item.label.slice(0, 22)}</span>
                   </motion.div>
                 ))}
@@ -3421,42 +3575,90 @@ export function ThinkingGraphPane({
         </div>
 
         {hasNodes || sidecarHints.length > 0 || Boolean(footerExtraSlot) ? (
-          <footer className="tg-footer">
-            <div className="tg-footer-stats">
-              <span>{solidCount} 张推演卡</span>
-              {ghostCount > 0 ? <span>· {ghostCount} 项待追问</span> : null}
-              {pinnedCount > 0 ? (
-                <span title="双击锁定图标可恢复自动排版">
-                  · 已锚定 {pinnedCount} 张
-                </span>
+          fullScreenStage ? (
+            <div className="tg-bottom-right-dock">
+              <footer className="tg-footer">
+                <div className="tg-footer-stats">
+                  <span>{solidCount} 张推演卡</span>
+                  {ghostCount > 0 ? <span>· {ghostCount} 项待追问</span> : null}
+                  {pinnedCount > 0 ? (
+                    <span title="双击锁定图标可恢复自动排版">
+                      · 已锚定 {pinnedCount} 张
+                    </span>
+                  ) : null}
+                </div>
+                {footerExtraSlot ??
+                  (dotRoamActive ? (
+                    <div className="tg-footer-refs">
+                      <span className="tg-footer-hint tg-footer-hint--roam" role="status">
+                        ● 光点漫游：方向键卡内移动（Shift 加速）· 触碰边框连线端口自动穿梭 · Enter 操作卡片 · Esc 退出
+                      </span>
+                    </div>
+                  ) : sidecarHints.length > 0 ? (
+                    <div className="tg-footer-refs">
+                      <button
+                        type="button"
+                        className="tg-ref-counter"
+                        title="定位到挂载过往参考的卡片"
+                        onClick={handleFocusFirstHintNode}
+                      >
+                        📎 {sidecarHints.length} 条过往参考
+                      </button>
+                    </div>
+                  ) : selectedNodeId ? (
+                    <div className="tg-footer-refs">
+                      <span className="tg-footer-hint">
+                        方向键游走 · Tab 建子卡 · ⌘↵ 同级 · 双击深挖
+                      </span>
+                    </div>
+                  ) : null)}
+              </footer>
+              {hasNodes ? (
+                <ZoomControlBar
+                  bus={zoomBus}
+                  minZoom={CANVAS_MIN_ZOOM}
+                  maxZoom={CANVAS_MAX_ZOOM}
+                />
               ) : null}
             </div>
-            {footerExtraSlot ??
-              (dotRoamActive ? (
-                <div className="tg-footer-refs">
-                  <span className="tg-footer-hint tg-footer-hint--roam" role="status">
-                    ● 光点漫游：方向键卡内移动（Shift 加速）· 触碰边框连线端口自动穿梭 · Enter 操作卡片 · Esc 退出
+          ) : (
+            <footer className="tg-footer">
+              <div className="tg-footer-stats">
+                <span>{solidCount} 张推演卡</span>
+                {ghostCount > 0 ? <span>· {ghostCount} 项待追问</span> : null}
+                {pinnedCount > 0 ? (
+                  <span title="双击锁定图标可恢复自动排版">
+                    · 已锚定 {pinnedCount} 张
                   </span>
-                </div>
-              ) : sidecarHints.length > 0 ? (
-                <div className="tg-footer-refs">
-                  <button
-                    type="button"
-                    className="tg-ref-counter"
-                    title="定位到挂载过往参考的卡片"
-                    onClick={handleFocusFirstHintNode}
-                  >
-                    📎 {sidecarHints.length} 条过往参考
-                  </button>
-                </div>
-              ) : selectedNodeId ? (
-                <div className="tg-footer-refs">
-                  <span className="tg-footer-hint">
-                    方向键游走 · Tab 建子卡 · ⌘↵ 同级 · 双击深挖
-                  </span>
-                </div>
-              ) : null)}
-          </footer>
+                ) : null}
+              </div>
+              {footerExtraSlot ??
+                (dotRoamActive ? (
+                  <div className="tg-footer-refs">
+                    <span className="tg-footer-hint tg-footer-hint--roam" role="status">
+                      ● 光点漫游：方向键卡内移动（Shift 加速）· 触碰边框连线端口自动穿梭 · Enter 操作卡片 · Esc 退出
+                    </span>
+                  </div>
+                ) : sidecarHints.length > 0 ? (
+                  <div className="tg-footer-refs">
+                    <button
+                      type="button"
+                      className="tg-ref-counter"
+                      title="定位到挂载过往参考的卡片"
+                      onClick={handleFocusFirstHintNode}
+                    >
+                      📎 {sidecarHints.length} 条过往参考
+                    </button>
+                  </div>
+                ) : selectedNodeId ? (
+                  <div className="tg-footer-refs">
+                    <span className="tg-footer-hint">
+                      方向键游走 · Tab 建子卡 · ⌘↵ 同级 · 双击深挖
+                    </span>
+                  </div>
+                ) : null)}
+            </footer>
+          )
         ) : null}
 
         <svg

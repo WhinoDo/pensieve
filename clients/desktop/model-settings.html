@@ -805,6 +805,22 @@ select:focus-visible {
           <label>决策模型名称
             <input id="decision-model" type="text" placeholder="Qwen/Qwen3-0.6B" autocomplete="off" spellcheck="false" maxlength="256">
           </label>
+          <label>
+            <span class="key-label-row">
+              <span>决策端点 API 密钥（可选）</span>
+              <span id="decision-key-state" class="key-state-pill">可选</span>
+            </span>
+            <div class="key-input-wrap">
+              <input id="decision-api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096" placeholder="默认留空无鉴权（仅当决策端点开启鉴权时填写）">
+              <button id="toggle-decision-key" type="button" class="key-toggle-btn" aria-label="显示决策端点密钥" aria-pressed="false" title="显示密钥">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.1 12.3a1 1 0 0 1 0-.6C3.2 9.2 7 5 12 5s8.8 4.2 9.9 6.7a1 1 0 0 1 0 .6C20.8 14.8 17 19 12 19s-8.8-4.2-9.9-6.7"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+              </button>
+            </div>
+            <small>与主模型密钥完全隔离；留空不发送 Authorization 头，避免外泄云端主密钥。</small>
+          </label>
         </div>
       </details>
 

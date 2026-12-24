@@ -312,16 +312,6 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
                 <button
                   type="button"
                   className="ps-btn ps-btn--ghost ps-btn--sm"
-                  onClick={() => {
-                    closeModal(false);
-                    navigate(`/write?date=${todayIso()}`);
-                  }}
-                >
-                  今日日记
-                </button>
-                <button
-                  type="button"
-                  className="ps-btn ps-btn--ghost ps-btn--sm"
                   aria-label="关闭切换面板"
                   onClick={() => closeModal(true)}
                 >

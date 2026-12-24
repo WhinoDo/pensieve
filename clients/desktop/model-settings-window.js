@@ -21,6 +21,7 @@ const fields = {
   apiKey: document.getElementById('api-key'),
   decisionBaseUrl: document.getElementById('decision-base-url'),
   decisionModel: document.getElementById('decision-model'),
+  decisionApiKey: document.getElementById('decision-api-key'),
   deepBaseUrl: document.getElementById('deep-base-url'),
   deepModel: document.getElementById('deep-model'),
   deepApiKey: document.getElementById('deep-api-key'),
@@ -33,6 +34,7 @@ const status = document.getElementById('status');
 const statusBar = document.getElementById('status-bar');
 const statusPill = document.getElementById('status-pill');
 const apiKeyState = document.getElementById('api-key-state');
+const decisionKeyState = document.getElementById('decision-key-state');
 const deepKeyState = document.getElementById('deep-key-state');
 const restart = document.getElementById('restart');
 const modeBadgeText = document.getElementById('mode-badge-text');
@@ -43,7 +45,7 @@ const deepTag = document.getElementById('deep-tag');
 const presetButtons = [...document.querySelectorAll('.preset-btn')];
 
 const DEFAULT_PROVIDER_HINT = '支持 DeepSeek、阿里云百炼、火山方舟、智谱、Kimi、MiniMax、OpenAI、Gemini、Claude、OpenRouter、Ollama、LM Studio 等。';
-let storedKeyMeta = { hasKey: false, hasDeepKey: false, source: 'environment' };
+let storedKeyMeta = { hasKey: false, hasDecisionKey: false, hasDeepKey: false, source: 'environment' };
 
 function createSpinnerSvg() {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -111,6 +113,19 @@ function syncKeyStatePills() {
     } else {
       apiKeyState.textContent = '待填写';
       apiKeyState.dataset.tone = '';
+    }
+  }
+  if (decisionKeyState) {
+    const entered = fields.decisionApiKey ? fields.decisionApiKey.value.trim() : '';
+    if (entered) {
+      decisionKeyState.textContent = '新密钥待保存';
+      decisionKeyState.dataset.tone = 'pending';
+    } else if (storedKeyMeta.hasDecisionKey) {
+      decisionKeyState.textContent = storedKeyMeta.source === 'saved' ? '钥匙串已加密' : '环境变量已载入';
+      decisionKeyState.dataset.tone = 'saved';
+    } else {
+      decisionKeyState.textContent = fields.decisionBaseUrl.value.trim() ? '无鉴权' : '可选';
+      decisionKeyState.dataset.tone = '';
     }
   }
   if (deepKeyState) {
@@ -270,6 +285,7 @@ function applyProviderPreset(providerId, { focusKey = true } = {}) {
     fields.apiKey.placeholder = provider.keyPlaceholder || '本地 SGLang 可填 EMPTY';
     fields.decisionBaseUrl.value = provider.decisionBaseUrl || 'http://127.0.0.1:30001';
     fields.decisionModel.value = provider.decisionModel || 'Qwen/Qwen3-0.6B';
+    if (fields.decisionApiKey) fields.decisionApiKey.value = '';
     fields.deepBaseUrl.value = '';
     fields.deepModel.value = '';
     fields.deepApiKey.value = '';
@@ -284,6 +300,7 @@ function applyProviderPreset(providerId, { focusKey = true } = {}) {
   // 云端服务商或本机多模型代理网关：清空 :30001 门控走 1.2s 云端防抖，只留 API Key 给用户粘贴
   fields.decisionBaseUrl.value = '';
   fields.decisionModel.value = '';
+  if (fields.decisionApiKey) fields.decisionApiKey.value = '';
   fields.deepBaseUrl.value = '';
   fields.deepModel.value = '';
   fields.deepApiKey.value = '';
@@ -384,6 +401,7 @@ function applyPreset(preset) {
     fields.model.placeholder = 'deepseek-chat / gpt-4.1-mini / qwen-plus / gemini-2.5-flash';
     fields.decisionBaseUrl.value = '';
     fields.decisionModel.value = '';
+    if (fields.decisionApiKey) fields.decisionApiKey.value = '';
     fields.deepBaseUrl.value = '';
     fields.deepModel.value = '';
     fields.deepApiKey.value = '';
@@ -419,6 +437,7 @@ async function refresh() {
   if (!result.ok) { message(result.error, true, false, '读取失败'); return; }
   storedKeyMeta = {
     hasKey: Boolean(result.hasKey),
+    hasDecisionKey: Boolean(result.hasDecisionKey),
     hasDeepKey: Boolean(result.hasDeepKey),
     source: result.source || 'environment',
   };
@@ -428,6 +447,12 @@ async function refresh() {
   fields.apiKey.placeholder = result.hasKey ? '已有密钥，留空保留；更改地址需重新输入' : '输入 API 密钥（本地 SGLang 可填 EMPTY）';
   fields.decisionBaseUrl.value = result.decisionBaseUrl || '';
   fields.decisionModel.value = result.decisionModel || '';
+  if (fields.decisionApiKey) {
+    fields.decisionApiKey.value = '';
+    fields.decisionApiKey.placeholder = result.hasDecisionKey
+      ? '已有决策端点密钥，留空保留；更改地址将重置'
+      : '默认留空无鉴权（仅当决策端点开启鉴权时填写）';
+  }
   fields.deepBaseUrl.value = result.deepBaseUrl || '';
   fields.deepModel.value = result.deepModel || '';
   fields.deepApiKey.value = '';
@@ -472,7 +497,9 @@ fields.model.addEventListener('input', syncModelChipActive);
 fields.decisionBaseUrl.addEventListener('input', () => {
   syncAdvancedSections();
   highlightPreset(inferPreset(values()));
+  syncKeyStatePills();
 });
+if (fields.decisionApiKey) fields.decisionApiKey.addEventListener('input', syncKeyStatePills);
 fields.deepBaseUrl.addEventListener('input', () => {
   syncProviderSelectionFromUrls();
   syncAdvancedSections();
@@ -495,6 +522,7 @@ function wireKeyToggle(buttonId, inputEl, labelTarget) {
   });
 }
 wireKeyToggle('toggle-api-key', fields.apiKey, ' API 密钥');
+wireKeyToggle('toggle-decision-key', fields.decisionApiKey, '决策端点密钥');
 wireKeyToggle('toggle-deep-key', fields.deepApiKey, '广域大模型密钥');
 
 presetButtons.forEach(btn => {

@@ -301,7 +301,8 @@ async function main() {
     await page.locator('.desktop-titlebar').getByRole('button', { name: '收起侧栏' }).click();
     await page.locator('.desktop-titlebar').getByRole('button', { name: '展开侧栏' }).click();
     await editor.fill(`${pendingBody}\n立即离开日期。`);
-    await page.getByRole('link', { name: '核对', exact: true }).click();
+    assert.equal(await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '核对', exact: true }).count(), 0);
+    await page.getByRole('link', { name: '资料库', exact: true }).click();
     await page.getByRole('region', { name: '最近记录' }).getByRole('link', { name: date, exact: true }).click();
     await page.waitForURL(route);
     await page.waitForFunction(value => document.querySelector('#diary-body')?.value === value, `${pendingBody}\n立即离开日期。`);
@@ -327,8 +328,8 @@ async function main() {
     const boardLink = recentRegion.getByRole('link', { name: /系统架构思考画板/ });
     await boardLink.waitFor();
     // Navigate away to another tab and click 思考图谱: must restore last edited board without creating a second board.
-    await page.getByRole('link', { name: '核对', exact: true }).click();
-    await page.waitForURL('pensieve://app/answer');
+    await page.getByRole('link', { name: '资料库', exact: true }).click();
+    await page.waitForURL('pensieve://app/inbox');
     await page.getByRole('link', { name: '思考图谱', exact: true }).click();
     await page.waitForURL(createdBoardUrl);
     await page.waitForFunction(() => document.querySelector('#diary-body')?.value === '测试独立思考画板持久化。');

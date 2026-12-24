@@ -34,6 +34,18 @@ export interface DistributedEdgeAnchors {
   to: string;
   source: EdgeEndpointAnchor;
   target: EdgeEndpointAnchor;
+  /** 同侧绕行弧线（如跨多列同层卡片 bottom->bottom 或同列 right->right）的外拱顶点坐标，确保零穿卡 */
+  bowApex?: number;
+}
+
+export interface ThinkingBezierCurve {
+  p0: Point2D;
+  p1: Point2D;
+  p2: Point2D;
+  p3: Point2D;
+  svgPath: string;
+  labelX: number;
+  labelY: number;
 }
 
 /** 顶/底边框圆角安全退让边距，保证端口圆点与连线起点不落入 11px 圆角弧段。 */
@@ -55,6 +67,183 @@ function clamp(val: number, min: number, max: number): number {
 
 function roundCoord(val: number): number {
   return Math.round(val * 10) / 10;
+}
+
+function calculateBezierControlOffset(distance: number, curvature: number): number {
+  if (distance >= 0) return 0.5 * distance;
+  return curvature * 25 * Math.sqrt(-distance);
+}
+
+function computeSideControlPoint(
+  side: CardBorderSide,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  curvature: number,
+): Point2D {
+  switch (side) {
+    case 'left':
+      return { x: x1 - calculateBezierControlOffset(x1 - x2, curvature), y: y1 };
+    case 'right':
+      return { x: x1 + calculateBezierControlOffset(x2 - x1, curvature), y: y1 };
+    case 'top':
+      return { x: x1, y: y1 - calculateBezierControlOffset(y1 - y2, curvature) };
+    case 'bottom':
+      return { x: x1, y: y1 + calculateBezierControlOffset(y2 - y1, curvature) };
+  }
+}
+
+/**
+ * 统一计算思考图谱三次贝塞尔曲线与中点坐标（ThinkingEdge 与 dotRoam 共享）：
+ * - 常规父子边严格复刻 @xyflow/system getBezierPath 控制点公式；
+ * - 同侧外拱绕行引用边（bowApex 存在且 sourceSide === targetSide）令 t=0.5 精确穿过 bowApex，彻底避开中间同层卡片。
+ */
+export function computeThinkingBezierCurve(params: {
+  sourceX: number;
+  sourceY: number;
+  sourceSide: CardBorderSide;
+  targetX: number;
+  targetY: number;
+  targetSide: CardBorderSide;
+  curvature: number;
+  bowApex?: number;
+}): ThinkingBezierCurve {
+  const {
+    sourceX,
+    sourceY,
+    sourceSide,
+    targetX,
+    targetY,
+    targetSide,
+    curvature,
+    bowApex,
+  } = params;
+  const p0: Point2D = { x: sourceX, y: sourceY };
+  const p3: Point2D = { x: targetX, y: targetY };
+  let p1: Point2D;
+  let p2: Point2D;
+
+  if (
+    typeof bowApex === 'number' &&
+    Number.isFinite(bowApex) &&
+    sourceSide === targetSide
+  ) {
+    if (sourceSide === 'bottom' || sourceSide === 'top') {
+      const avgY = 0.5 * (sourceY + targetY);
+      const ctrlY = (4 * bowApex - avgY) / 3;
+      p1 = { x: sourceX, y: ctrlY };
+      p2 = { x: targetX, y: ctrlY };
+    } else {
+      const avgX = 0.5 * (sourceX + targetX);
+      const ctrlX = (4 * bowApex - avgX) / 3;
+      p1 = { x: ctrlX, y: sourceY };
+      p2 = { x: ctrlX, y: targetY };
+    }
+  } else {
+    p1 = computeSideControlPoint(sourceSide, sourceX, sourceY, targetX, targetY, curvature);
+    p2 = computeSideControlPoint(targetSide, targetX, targetY, sourceX, sourceY, curvature);
+  }
+
+  const labelX = roundCoord(0.125 * p0.x + 0.375 * p1.x + 0.375 * p2.x + 0.125 * p3.x);
+  const labelY = roundCoord(0.125 * p0.y + 0.375 * p1.y + 0.375 * p2.y + 0.125 * p3.y);
+  const svgPath = `M${roundCoord(p0.x)},${roundCoord(p0.y)} C${roundCoord(p1.x)},${roundCoord(p1.y)} ${roundCoord(p2.x)},${roundCoord(p2.y)} ${roundCoord(p3.x)},${roundCoord(p3.y)}`;
+  return { p0, p1, p2, p3, svgPath, labelX, labelY };
+}
+
+function resolveReferenceLinkRouting(
+  srcCard: CardRectBox,
+  dstCard: CardRectBox,
+  cardsById: ReadonlyMap<string, CardRectBox>,
+  layoutMode: 'vertical' | 'horizontal',
+): {
+  srcSide: CardBorderSide;
+  dstSide: CardBorderSide;
+  bowApex?: number;
+} {
+  const dx = dstCard.centerX - srcCard.centerX;
+  const dy = dstCard.centerY - srcCard.centerY;
+
+  if (layoutMode === 'vertical') {
+    if (dstCard.y >= srcCard.y + srcCard.height + 12) {
+      return { srcSide: 'bottom', dstSide: 'top' };
+    }
+    if (srcCard.y >= dstCard.y + dstCard.height + 12) {
+      return { srcSide: 'top', dstSide: 'bottom' };
+    }
+
+    const corridorLeft = dx >= 0 ? srcCard.x + srcCard.width : dstCard.x + dstCard.width;
+    const corridorRight = dx >= 0 ? dstCard.x : srcCard.x;
+    const bandTop = Math.min(srcCard.y, dstCard.y);
+    const bandBottom = Math.max(srcCard.y + srcCard.height, dstCard.y + dstCard.height);
+
+    let maxObstacleBottom = bandBottom;
+    let hasBlockingCard = false;
+    for (const other of cardsById.values()) {
+      if (other.id === srcCard.id || other.id === dstCard.id) continue;
+      const overlapsX = other.x + other.width > corridorLeft + 2 && other.x < corridorRight - 2;
+      const overlapsY = other.y + other.height > bandTop + 4 && other.y < bandBottom - 4;
+      if (overlapsX && overlapsY) {
+        hasBlockingCard = true;
+        if (other.y + other.height > maxObstacleBottom) {
+          maxObstacleBottom = other.y + other.height;
+        }
+      }
+    }
+
+    if (!hasBlockingCard) {
+      return dx >= 0
+        ? { srcSide: 'right', dstSide: 'left' }
+        : { srcSide: 'left', dstSide: 'right' };
+    }
+
+    const clearance = Math.min(48, Math.max(24, Math.round(18 + Math.abs(dx) * 0.025)));
+    return {
+      srcSide: 'bottom',
+      dstSide: 'bottom',
+      bowApex: roundCoord(maxObstacleBottom + clearance),
+    };
+  }
+
+  // horizontal 模式对称处理
+  if (dstCard.x >= srcCard.x + srcCard.width + 12) {
+    return { srcSide: 'right', dstSide: 'left' };
+  }
+  if (srcCard.x >= dstCard.x + dstCard.width + 12) {
+    return { srcSide: 'left', dstSide: 'right' };
+  }
+
+  const corridorTop = dy >= 0 ? srcCard.y + srcCard.height : dstCard.y + dstCard.height;
+  const corridorBottom = dy >= 0 ? dstCard.y : srcCard.y;
+  const bandLeft = Math.min(srcCard.x, dstCard.x);
+  const bandRight = Math.max(srcCard.x + srcCard.width, dstCard.x + dstCard.width);
+
+  let maxObstacleRight = bandRight;
+  let hasBlockingCard = false;
+  for (const other of cardsById.values()) {
+    if (other.id === srcCard.id || other.id === dstCard.id) continue;
+    const overlapsY = other.y + other.height > corridorTop + 2 && other.y < corridorBottom - 2;
+    const overlapsX = other.x + other.width > bandLeft + 4 && other.x < bandRight - 4;
+    if (overlapsX && overlapsY) {
+      hasBlockingCard = true;
+      if (other.x + other.width > maxObstacleRight) {
+        maxObstacleRight = other.x + other.width;
+      }
+    }
+  }
+
+  if (!hasBlockingCard) {
+    return dy >= 0
+      ? { srcSide: 'bottom', dstSide: 'top' }
+      : { srcSide: 'top', dstSide: 'bottom' };
+  }
+
+  const clearance = Math.min(48, Math.max(24, Math.round(18 + Math.abs(dy) * 0.025)));
+  return {
+    srcSide: 'right',
+    dstSide: 'right',
+    bowApex: roundCoord(maxObstacleRight + clearance),
+  };
 }
 
 /**
@@ -343,6 +532,8 @@ export function computeDistributedEdgeAnchors(
     return buckets;
   };
 
+  const bowApexByEdge = new Map<string, number>();
+
   for (const edge of activeEdges) {
     const srcCard = cardsById.get(edge.from)!;
     const dstCard = cardsById.get(edge.to)!;
@@ -371,6 +562,31 @@ export function computeDistributedEdgeAnchors(
         naturalCoord: dstHit.naturalCoord,
         sortKey:
           dstHit.side === 'top' || dstHit.side === 'bottom' ? dstOther.x : dstOther.y,
+      });
+    } else if (edge.edge_kind === 'reference_link') {
+      const refRoute = resolveReferenceLinkRouting(srcCard, dstCard, cardsById, layoutMode);
+      if (typeof refRoute.bowApex === 'number') {
+        bowApexByEdge.set(edge.id, refRoute.bowApex);
+      }
+      const srcIsHorizontalSide = refRoute.srcSide === 'top' || refRoute.srcSide === 'bottom';
+      const dstIsHorizontalSide = refRoute.dstSide === 'top' || refRoute.dstSide === 'bottom';
+      ensureBuckets(edge.from)[refRoute.srcSide].push({
+        edgeId: edge.id,
+        role: 'source',
+        cardId: edge.from,
+        otherCenter: srcOther,
+        side: refRoute.srcSide,
+        naturalCoord: srcIsHorizontalSide ? srcCard.centerX : srcCard.centerY,
+        sortKey: srcIsHorizontalSide ? srcOther.x : srcOther.y,
+      });
+      ensureBuckets(edge.to)[refRoute.dstSide].push({
+        edgeId: edge.id,
+        role: 'target',
+        cardId: edge.to,
+        otherCenter: dstOther,
+        side: refRoute.dstSide,
+        naturalCoord: dstIsHorizontalSide ? dstCard.centerX : dstCard.centerY,
+        sortKey: dstIsHorizontalSide ? dstOther.x : dstOther.y,
       });
     } else if (layoutMode === 'horizontal') {
       ensureBuckets(edge.from).right.push({
@@ -479,12 +695,14 @@ export function computeDistributedEdgeAnchors(
     const source = resolvedSource.get(edge.id);
     const target = resolvedTarget.get(edge.id);
     if (!source || !target) continue;
+    const bowApex = bowApexByEdge.get(edge.id);
     result.set(edge.id, {
       edgeId: edge.id,
       from: edge.from,
       to: edge.to,
       source,
       target,
+      ...(typeof bowApex === 'number' ? { bowApex } : {}),
     });
   }
   return result;

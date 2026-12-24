@@ -1792,11 +1792,16 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const cardTextBefore = (await optionCard.locator('.tg-card-label').textContent())?.trim() ?? '';
     const bodyBefore = await editor.inputValue();
 
-    // 选中卡片后从悬浮工具栏点击「提问」打开纯对话舱
+    // 选中卡片后不再弹出冗余悬浮工具栏，改为从操作轮盘「AI 发散 → 卡片提问」打开纯对话舱
     await optionCard.locator('.tg-card').click();
-    const askBtn = page.getByRole('button', { name: '围绕此卡片向 AI 提问' });
-    await expect(askBtn).toBeVisible({ timeout: 4000 });
-    await askBtn.click();
+    await expect(page.locator('.tg-node-toolbar')).toHaveCount(0);
+    await optionCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
+    const divergeSlice = page.locator('.tg-wheel-root.is-open [data-wheel-action="diverge"]');
+    await expect(divergeSlice).toBeVisible({ timeout: 4000 });
+    await divergeSlice.hover();
+    const askSubBtn = page.locator('.tg-wheel-root.is-open [data-wheel-sub-action="diverge_ask"]');
+    await expect(askSubBtn).toBeVisible({ timeout: 4000 });
+    await askSubBtn.click();
 
     const qaPanel = page.getByRole('region', { name: '卡片提问对话' });
     await expect(qaPanel).toBeVisible({ timeout: 4000 });
@@ -1917,5 +1922,195 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(roamDot).toHaveCount(0);
     await page.keyboard.press('ArrowUp');
     await expect(rootCard).toHaveAttribute('data-selected', 'true');
+  });
+
+  test('右下角缩放倍数控制条：步进放大缩小、快捷预设与滑块实时联动且不与底栏重叠', async ({
+    page,
+  }) => {
+    await page.goto('/write?date=2026-12-29');
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await expect(pane).toBeVisible();
+
+    // 1) 空画布时缩放条与底栏一并静默隐藏
+    await expect(pane.getByTestId('tg-zoom-control')).toHaveCount(0);
+
+    // 创建一个根节点使画布激活
+    await pane.locator('.tg-canvas-wrap').dblclick({ position: { x: 640, y: 320 } });
+    const rootDialog = page.getByRole('dialog', { name: '手动添加知识节点' });
+    await expect(rootDialog).toBeVisible();
+    await rootDialog.getByLabel('知识节点内容').fill('右下角缩放组件实测根节点');
+    await rootDialog.getByRole('button', { name: '添加节点' }).click();
+    await expect(rootDialog).toBeHidden();
+
+    const zoomBar = pane.getByTestId('tg-zoom-control');
+    const footer = pane.locator('.tg-footer');
+    await expect(zoomBar).toBeVisible({ timeout: 5000 });
+    await expect(footer).toBeVisible();
+
+    // 2) 校验位置在右下角且与左侧统计胶囊零重叠
+    const paneBox = await pane.boundingBox();
+    const zoomBox = await zoomBar.boundingBox();
+    const footerBox = await footer.boundingBox();
+    expect(paneBox).not.toBeNull();
+    expect(zoomBox).not.toBeNull();
+    expect(footerBox).not.toBeNull();
+    expect(paneBox!.x + paneBox!.width - (zoomBox!.x + zoomBox!.width)).toBeLessThanOrEqual(24);
+    expect(paneBox!.y + paneBox!.height - (zoomBox!.y + zoomBox!.height)).toBeLessThanOrEqual(24);
+    expect(footerBox!.x + footerBox!.width).toBeLessThanOrEqual(zoomBox!.x + 1);
+
+    const readoutBtn = zoomBar.locator('.tg-zoom-readout');
+    const zoomInBtn = zoomBar.getByRole('button', { name: '放大画布' });
+    const zoomOutBtn = zoomBar.getByRole('button', { name: '缩小画布' });
+
+    const parsePercent = async () =>
+      Number.parseInt(((await readoutBtn.textContent()) ?? '0').replace('%', ''), 10);
+
+    // 3) 展开预设菜单点击 100% 重置，再分别测试放大、缩小与快速双击不误触新建弹窗
+    await readoutBtn.click();
+    const popover = zoomBar.getByRole('dialog', { name: '选择缩放倍数' });
+    await expect(popover).toBeVisible();
+    await popover.getByRole('button', { name: '100%', exact: true }).click();
+    await expect(popover).toBeHidden();
+    await expect.poll(parsePercent, { timeout: 3000 }).toBe(100);
+
+    await zoomInBtn.click();
+    await expect.poll(parsePercent, { timeout: 3000 }).toBe(110);
+    await zoomOutBtn.click();
+    await expect.poll(parsePercent, { timeout: 3000 }).toBe(100);
+
+    // 连续快速双击缩放按钮不应冒泡触发画布双击新建节点对话框
+    await zoomInBtn.dblclick();
+    await expect(page.getByRole('dialog', { name: '手动添加知识节点' })).toHaveCount(0);
+
+    // 4) 预设选择 150% + 滑块即时拖动到 75% + Esc 仅关闭缩放弹层
+    await readoutBtn.click();
+    await expect(popover).toBeVisible();
+    await popover.getByRole('button', { name: '150%', exact: true }).click();
+    await expect.poll(parsePercent, { timeout: 3000 }).toBe(150);
+
+    await readoutBtn.click();
+    await expect(popover).toBeVisible();
+    const slider = popover.getByRole('slider', { name: '拖动调节缩放倍数' });
+    await slider.fill('75');
+    await expect.poll(parsePercent, { timeout: 3000 }).toBe(75);
+    await page.keyboard.press('Escape');
+    await expect(popover).toBeHidden();
+
+    // 5) 点击适配按钮可正常执行且缩放值落回可读范围
+    await zoomBar.getByRole('button', { name: '适配全部卡片视野' }).click();
+    await expect.poll(parsePercent, { timeout: 3000 }).toBeGreaterThanOrEqual(50);
+  });
+
+  test('出屏父卡连线传送门：自动沿入边显现、悬停展开祖先链与摘要、按住偷看回弹、点击直跳祖先', async ({
+    page,
+  }) => {
+    await page.goto('/write?date=2026-12-30');
+    const editor = page.getByRole('textbox', { name: '日记正文' });
+    await expect(editor).toBeVisible();
+
+    await page.route('**/api/thinking/stream', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number };
+      const sse = [
+        `event: gate\ndata: ${JSON.stringify({ seq: payload.seq, should_update: true, thinking_move: 'weighing', complexity: 3, label_mass: 0.95, need_rag: false, effort: 'low', gate_ms: 8, fallback: false })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'portal_root', kind: 'issue', label: '是否采用本地双模型推演架构', parent_id: null, origin: 'body', stage: 'committed', evidence: { start: 0, end: 13, quote: '是否采用本地双模型推演架构' } }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'portal_mid', kind: 'option', label: '0.6B 门控搭配 35B 主推演', parent_id: 'portal_root', origin: 'body', stage: 'committed', evidence: { start: 14, end: 29, quote: '0.6B 门控搭配 35B 主推演' } }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'portal_parent', kind: 'pro', label: '命中前缀缓存显著降低首字延迟', note: '已实测连续追问复用率超过 85%，首字节稳定低于 120ms', parent_id: 'portal_mid', origin: 'body', stage: 'committed', evidence: { start: 30, end: 44, quote: '命中前缀缓存显著降低首字延迟' } }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'portal_leaf', kind: 'fact', label: '需严格保持检查点前缀字节不变', parent_id: 'portal_parent', origin: 'body', stage: 'committed', evidence: { start: 45, end: 59, quote: '需严格保持检查点前缀字节不变' } }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_edge', id: 'e_p_1', from: 'portal_root', to: 'portal_mid', relation: '备选方案' }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_edge', id: 'e_p_2', from: 'portal_mid', to: 'portal_parent', relation: '支持论据' }, tok_per_sec: 160 })}\n\n`,
+        `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_edge', id: 'e_p_3', from: 'portal_parent', to: 'portal_leaf', relation: '前提约束' }, tok_per_sec: 160 })}\n\n`,
+        `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 7, tok_per_sec: 160 })}\n\n`,
+      ].join('');
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    });
+
+    await editor.fill(
+      '是否采用本地双模型推演架构\n0.6B 门控搭配 35B 主推演\n命中前缀缓存显著降低首字延迟\n需严格保持检查点前缀字节不变',
+    );
+
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    const rootCard = page.locator('.tg-card-shell[data-node-id="portal_root"]');
+    const parentCard = page.locator('.tg-card-shell[data-node-id="portal_parent"]');
+    const leafCard = page.locator('.tg-card-shell[data-node-id="portal_leaf"]');
+    await expect(leafCard).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(450);
+
+    // 1) 适配全图使父子卡同时可见时，选中叶子节点不应出现多余传送门
+    await pane.getByRole('button', { name: '适配全部卡片视野' }).first().click();
+    await page.waitForTimeout(450);
+    await leafCard.locator('.tg-card').click();
+    await expect(leafCard).toHaveAttribute('data-selected', 'true');
+    await expect(pane.getByTestId('tg-edge-portal-pill')).toHaveCount(0);
+
+    // 2) 切到 200% 高倍放大，并在空白画布区向上平移使父卡完全移出安全视口顶边、同时叶子卡清晰留在视野内
+    const zoomBar = pane.getByTestId('tg-zoom-control');
+    await zoomBar.locator('.tg-zoom-readout').click();
+    await zoomBar.getByRole('button', { name: '200%', exact: true }).click();
+    await page.waitForTimeout(260);
+
+    const parentBox0 = await parentCard.boundingBox();
+    const leafBox0 = await leafCard.boundingBox();
+    expect(parentBox0).not.toBeNull();
+    expect(leafBox0).not.toBeNull();
+    // 目标：把父卡底边推到顶栏之上（y <= 40），同时叶子卡落在视口中上部（约 y = 180..360）
+    const neededShiftUp = Math.max(0, Math.round(parentBox0!.y + parentBox0!.height - 20));
+    const dragX = 1240;
+    let remaining = neededShiftUp;
+    while (remaining > 0) {
+      const step = Math.min(360, remaining);
+      await page.mouse.move(dragX, 620);
+      await page.mouse.down();
+      await page.mouse.move(dragX, 620 - step, { steps: 8 });
+      await page.mouse.up();
+      remaining -= step;
+      await page.waitForTimeout(100);
+    }
+    await page.waitForTimeout(220);
+
+    // 确认出屏父卡传送门浮现在安全视口顶边，显示父卡标题、关系词与 3 层祖先深度
+    const portalPill = pane.getByTestId('tg-edge-portal-pill').first();
+    await expect(portalPill).toBeVisible({ timeout: 5000 });
+    await expect(portalPill).toHaveAttribute('data-portal-source-id', 'portal_parent');
+    await expect(portalPill).toHaveAttribute('data-portal-side', 'top');
+    await expect(portalPill).toContainText('命中前缀缓存');
+    await expect(portalPill).toContainText('前提约束');
+    await expect(portalPill).toContainText('3层');
+
+    // 3) 悬停传送门胶囊：展开完整 3 层祖先路径 + 父卡完整标题与备注摘要
+    await portalPill.hover();
+    const previewPopover = pane.getByTestId('tg-edge-portal-popover');
+    await expect(previewPopover).toBeVisible({ timeout: 3000 });
+    await expect(previewPopover).toContainText('是否采用本地双模型');
+    await expect(previewPopover).toContainText('0.6B 门控');
+    await expect(previewPopover).toContainText('命中前缀缓存显著降低首字延迟');
+    await expect(previewPopover).toContainText('首字节稳定低于 120ms');
+
+    // 4) 按住传送门胶囊（> 220ms）触发临时偷看：镜头移向父卡、父卡发光、显示偷看提示条；松手回弹回原视口且仍选中叶子卡
+    const viewportEl = pane.locator('.react-flow__viewport');
+    const transformBeforePeek = await viewportEl.evaluate((el) => el.style.transform);
+    const pillBox = await portalPill.boundingBox();
+    expect(pillBox).not.toBeNull();
+    await page.mouse.move(pillBox!.x + pillBox!.width / 2, pillBox!.y + pillBox!.height / 2);
+    await page.mouse.down();
+    await expect(pane.getByTestId('tg-edge-portal-peek-banner')).toBeVisible({ timeout: 3000 });
+    await expect(parentCard).toHaveAttribute('data-peek-target', 'true');
+    await expect
+      .poll(async () => viewportEl.evaluate((el) => el.style.transform), { timeout: 3000 })
+      .not.toBe(transformBeforePeek);
+
+    await page.mouse.up();
+    await expect(pane.getByTestId('tg-edge-portal-peek-banner')).toHaveCount(0, { timeout: 3000 });
+    await expect(leafCard).toHaveAttribute('data-selected', 'true');
+    await expect
+      .poll(async () => viewportEl.evaluate((el) => el.style.transform), { timeout: 3000 })
+      .toBe(transformBeforePeek);
+
+    // 5) 重新悬停胶囊后点击祖先链里的根节点：一步直跳并选中根节点
+    await page.mouse.move(1220, 420);
+    await portalPill.hover();
+    await expect(previewPopover).toBeVisible({ timeout: 3000 });
+    await previewPopover.locator('.tg-edge-portal-crumb').first().click();
+    await expect(rootCard).toHaveAttribute('data-selected', 'true', { timeout: 3000 });
+    await expect(pane.getByTestId('tg-edge-portal-pill')).toHaveCount(0);
   });
 });

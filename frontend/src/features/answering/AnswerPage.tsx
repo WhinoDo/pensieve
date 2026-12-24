@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
-import { isObject } from '../../types/guards';
+import { extractApiErrorDetail } from '../../api/client';
 import { errorMessage } from '../../ui/errors';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { PayloadEditor } from '../data/PayloadEditor';
@@ -88,6 +88,7 @@ const QUESTION_TYPE_LABELS: Record<string, string> = {
 
 const SETTLED_STATUS_LABELS: Record<string, { label: string; tone: string; rail: string }> = {
   approved: { label: '已确认', tone: 'ps-badge--pro', rail: 'var(--ps-pro)' },
+  rejected: { label: '已拒绝', tone: 'ps-badge--danger', rail: 'var(--ps-danger)' },
   superseded: { label: '已更正', tone: 'ps-badge--option', rail: 'var(--ps-option)' },
   revoked: { label: '已撤回', tone: 'ps-badge--danger', rail: 'var(--ps-danger)' },
   source_stale: { label: '来源已变化', tone: 'ps-badge--con', rail: 'var(--ps-con)' },
@@ -113,10 +114,7 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const data: unknown = await res.json().catch(() => null);
-    const detail =
-      isObject(data) && typeof data.detail === 'string'
-        ? data.detail
-        : `请求失败（${res.status}）`;
+    const detail = extractApiErrorDetail(data) ?? `请求失败（${res.status}）`;
     throw new Error(detail);
   }
   if (res.status === 204) return { ok: true } as T;

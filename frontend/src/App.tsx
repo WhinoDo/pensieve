@@ -38,7 +38,6 @@ const THEME_META: Record<Theme, { icon: string; label: string }> = {
 
 const WEB_NAV_ITEMS = [
   { to: '/write', label: '思考图谱' },
-  { to: '/answer', label: '核对' },
   { to: '/inbox', label: '资料库' },
   { to: '/more', label: '数据' },
 ] as const;

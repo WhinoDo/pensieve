@@ -9,7 +9,7 @@ import {
 } from 'react';
 import {
   buildEditorBackdropSegments,
-  CARD_META,
+  getCardMeta,
   type EditorSpotlightSpan,
   type GhostInputSlot,
   type ThinkingNode,
@@ -117,10 +117,10 @@ function summarizeCellCards(
   const entries = Array.from(byKind.entries());
   const icons = entries
     .slice(0, 2)
-    .map(([kind]) => CARD_META[kind as ThinkingNode['kind']]?.icon ?? '•')
+    .map(([kind]) => getCardMeta(kind).icon)
     .join('');
   const tooltip = entries
-    .map(([kind, n]) => `${CARD_META[kind as ThinkingNode['kind']]?.badge ?? kind} ${n}`)
+    .map(([kind, n]) => `${getCardMeta(kind).badge} ${n}`)
     .join(' · ');
   return { count, tooltip, icons };
 }

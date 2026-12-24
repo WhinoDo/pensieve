@@ -254,6 +254,7 @@ async function getLocalService() {
           PENSIEVE_LLM_MODEL: config.model,
           PENSIEVE_DECISION_BASE_URL: config.decisionBaseUrl || '',
           PENSIEVE_DECISION_MODEL: config.decisionBaseUrl ? (config.decisionModel || 'Qwen/Qwen3-0.6B') : '',
+          PENSIEVE_DECISION_API_KEY: config.decisionBaseUrl ? (config.decisionApiKey || '') : '',
           PENSIEVE_DEEP_LLM_BASE_URL: config.deepBaseUrl || '',
           PENSIEVE_DEEP_LLM_MODEL: config.deepBaseUrl ? (config.deepModel || '') : '',
           PENSIEVE_DEEP_LLM_API_KEY: config.deepBaseUrl ? (config.deepApiKey || '') : '',
@@ -263,7 +264,7 @@ async function getLocalService() {
         modelEnv = {
           PENSIEVE_LLM_BASE_URL: '', PENSIEVE_LLM_API_KEY: '', PENSIEVE_LLM_MODEL: '',
           LLM_BASE_URL: '', LLM_API_KEY: '', LLM_MODEL: '',
-          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '',
+          PENSIEVE_DECISION_BASE_URL: '', PENSIEVE_DECISION_MODEL: '', PENSIEVE_DECISION_API_KEY: '',
           PENSIEVE_DEEP_LLM_BASE_URL: '', PENSIEVE_DEEP_LLM_MODEL: '', PENSIEVE_DEEP_LLM_API_KEY: '',
         };
       }
@@ -786,7 +787,11 @@ ipcMain.handle('pensieve:get-model-config', async event => {
       model: config.model,
       hasKey: !!config.apiKey,
       ...(config.decisionBaseUrl
-        ? { decisionBaseUrl: config.decisionBaseUrl, decisionModel: config.decisionModel || 'Qwen/Qwen3-0.6B' }
+        ? {
+            decisionBaseUrl: config.decisionBaseUrl,
+            decisionModel: config.decisionModel || 'Qwen/Qwen3-0.6B',
+            hasDecisionKey: !!config.decisionApiKey,
+          }
         : {}),
       ...(config.deepBaseUrl
         ? { deepBaseUrl: config.deepBaseUrl, deepModel: config.deepModel, hasDeepKey: !!config.deepApiKey }

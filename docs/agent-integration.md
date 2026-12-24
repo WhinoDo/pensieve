@@ -43,6 +43,7 @@ python3 "/path/to/pensieve_agent.py" install-skill
 | `read` | `pensieve_get_context` | `context` | 获取运行状态、模型能力、今日日记、画板与收件箱摘要 |
 | `read` | `pensieve_read_board` | `read-board <board_id>` | 读取画板正文、最新图谱卡片与参考文献 |
 | `write` | `pensieve_upsert_board` | `upsert-board` | 新建画板，或追加/替换画板正文 |
+| `write` | `pensieve_attach_reference` | `attach-reference` | 沙箱提取本地 PDF/Office/文本并挂载为画板 `source` 文献源节点 |
 | `write` | `pensieve_add_inbox` | `add-inbox` | 一步去重入库资料收件箱（`context` / `sidecar` / `off`） |
 | `write` | `pensieve_append_diary` | `append-diary` | 安全追加日记草稿（保留既有采纳片段偏移） |
 | `ai`（落库需 `write`） | `pensieve_generate_cards` | `generate-cards` | 同步返回 IBIS 语义卡片、连线、证据切片与旁路提示 |
@@ -70,7 +71,7 @@ PENSIEVE_AGENT_TOKEN=psv_xxx python3 tools/pensieve_agent.py doctor
 
 Pensieve 提供基于 **MCP Apps 标准（SEP-1865，`@modelcontextprotocol/ext-apps`）** 的单文件离线右侧栏思考画板插件（`ui://pensieve/board.html`）：
 
-- **双模自动切换**：检测到运行中的 Pensieve 桌面端与 `PENSIEVE_AGENT_TOKEN` 时自动连接主库；未启动桌面端时自动回退至独立 SQLite 库（`~/.pensieve/plugin-boards.db` 或 `${PLUGIN_DATA}/plugin-boards.db`），开箱即用。
+- **双模自动切换与启动回流**：检测到运行中的 Pensieve 桌面端与 `PENSIEVE_AGENT_TOKEN` 时自动连接主库；未启动桌面端时自动回退至独立 SQLite 副库（`~/.pensieve/plugin-boards.db` 或 `${PLUGIN_DATA}/plugin-boards.db`），并在下次启动 Pensieve 桌面端时自动静默扫描、将新增思考画板、检查点图谱与暂存文献幂等合入主库。
 - **内置多格式导入导出**：支持 `.pensieve-board.json`、层级 `.md`、`.xmind`、Obsidian `.canvas`、`.opml`、Mermaid `.mmd`（导出）以及前端矢量 `.svg` / 高清 `.png`（导出）。
 - **构建与打包**：
 

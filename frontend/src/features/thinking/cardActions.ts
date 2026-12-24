@@ -39,6 +39,7 @@ export interface KindWheelDivergePreset {
   mode: DivergeMode;
   label: string;
   shortHint: string;
+  effectDesc: string;
   icon: string;
   colorVar: string;
 }
@@ -58,6 +59,7 @@ export interface KindWheelAddPreset {
   kind: CardKind;
   label: string;
   shortHint: string;
+  effectDesc: string;
   icon: string;
   colorVar: string;
 }
@@ -410,6 +412,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'broad_explore',
           label: '展开方案',
           shortHint: '探方案',
+          effectDesc: '围绕此议题生成 2–3 条方向互异的备选方案候选卡，供横向对比',
           icon: '🔀',
           colorVar: '--tg-option',
         },
@@ -418,6 +421,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '拆子议题',
           shortHint: '拆议题',
+          effectDesc: '将该议题拆解为关键子问题与必须先厘清的前置事实约束',
           icon: '↘',
           colorVar: '--tg-issue',
         },
@@ -426,6 +430,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '审视前提',
           shortHint: '查前提',
+          effectDesc: '排查该议题背后的隐含假设、伪问题风险与适用边界',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -438,6 +443,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '反向挑刺',
           shortHint: '挑刺',
+          effectDesc: '深挖该方案的短板、隐性成本与失效边界，生成顾虑/事实候选卡',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -446,6 +452,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '拆解落地',
           shortHint: '拆步骤',
+          effectDesc: '将该方案拆为可验证的最小闭环行动步骤，生成行动候选卡',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -454,6 +461,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '补齐利弊',
           shortHint: '补利弊',
+          effectDesc: '为该方案均衡补充支撑论据、核心机制与潜在顾虑',
           icon: '⚖️',
           colorVar: '--tg-pro',
         },
@@ -466,6 +474,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '找应对预案',
           shortHint: '找预案',
+          effectDesc: '针对此风险推导可落地的规避措施、兜底预案或缓解方案',
           icon: '🛡',
           colorVar: '--tg-action',
         },
@@ -474,6 +483,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '查触发边界',
           shortHint: '查边界',
+          effectDesc: '拆解该顾虑的具体触发条件、影响范围与底层根因',
           icon: '🔍',
           colorVar: '--tg-fact',
         },
@@ -482,6 +492,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '评估真实度',
           shortHint: '辨真伪',
+          effectDesc: '审视该顾虑是否被高估，并找出反例条件或可承受边界',
           icon: '⚡',
           colorVar: '--tg-pro',
         },
@@ -494,6 +505,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '找反例前提',
           shortHint: '找反例',
+          effectDesc: '检验该论据成立的隐含前提、反例场景与收益上限',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -502,6 +514,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '补充依据',
           shortHint: '补依据',
+          effectDesc: '为该论据补全底层机制、实证依据或衡量指标',
           icon: '📌',
           colorVar: '--tg-fact',
         },
@@ -510,6 +523,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '设计验证',
           shortHint: '验论据',
+          effectDesc: '设计最小对照实验步骤，快速验证该优势是否真实成立',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -522,6 +536,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '细化子步骤',
           shortHint: '拆步骤',
+          effectDesc: '将该行动细化为按序执行的最小子步骤与明确验收标准',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -530,6 +545,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '预判卡点',
           shortHint: '查卡点',
+          effectDesc: '预判执行阻力、潜在卡点与失败回退预案',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -538,6 +554,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '明确验收',
           shortHint: '定验收',
+          effectDesc: '梳理完成此行动的前置条件、资源依赖与量化验收指标',
           icon: '📌',
           colorVar: '--tg-fact',
         },
@@ -550,6 +567,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '提炼要点',
           shortHint: '提要点',
+          effectDesc: '依据挂载文献原文抽取核心论点、证据与技术机制（可溯源定位）',
           icon: '📚',
           colorVar: '--tg-source',
         },
@@ -558,6 +576,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '审视局限',
           shortHint: '审局限',
+          effectDesc: '剖析文献方法的假设局限、未覆盖场景与迁移风险',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -566,6 +585,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '迁移应用',
           shortHint: '转应用',
+          effectDesc: '把这篇文献的思路转化为当前课题可落地的实验或行动步骤',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -578,6 +598,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '审视盲区',
           shortHint: '审盲区',
+          effectDesc: '反向挑刺此判断，暴露隐含假设、逻辑漏洞与边界失效风险',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -586,6 +607,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '补齐依据',
           shortHint: '补依据',
+          effectDesc: '补全支撑该判断所需的实证论据、底层机制与关键约束指标',
           icon: '⚖️',
           colorVar: '--tg-pro',
         },
@@ -594,6 +616,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '验证行动',
           shortHint: '转验证',
+          effectDesc: '设计最小成本的验证或证伪行动步骤，检验判断是否站得住',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -606,6 +629,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '推导下步',
           shortHint: '推下步',
+          effectDesc: '向下拆解一步等效变形或推导公式子卡，并解释关键符号角色',
           icon: '↘',
           colorVar: '--tg-formula',
         },
@@ -614,6 +638,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '成立边界',
           shortHint: '查边界',
+          effectDesc: '核验公式的定义域、收敛条件、量纲隐患与数值溢出边界',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -622,6 +647,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'actionize',
           label: '算例验证',
           shortHint: '验算例',
+          effectDesc: '生成具体手算代入算例、边界测试或代码数值验证步骤',
           icon: '▸',
           colorVar: '--tg-action',
         },
@@ -636,6 +662,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'drill_down',
           label: '深挖细化',
           shortHint: '深挖',
+          effectDesc: '向下拆解该事实背后的底层机制、组成要素或文献技术细节',
           icon: '↘',
           colorVar: '--tg-fact',
         },
@@ -644,6 +671,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'broad_explore',
           label: '推演影响',
           shortHint: '推影响',
+          effectDesc: '推演该约束对后续方案选型的限制、取舍与衍生机会',
           icon: '🔀',
           colorVar: '--tg-option',
         },
@@ -652,6 +680,7 @@ export function resolveWheelDivergePresets(kind: CardKind | undefined): readonly
           mode: 'challenge',
           label: '核验边界',
           shortHint: '核边界',
+          effectDesc: '核查该事实的适用范围、时效边界与例外反例场景',
           icon: '⚡',
           colorVar: '--tg-con',
         },
@@ -671,9 +700,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'option',
         presets: [
-          { id: 'add_option', kind: 'option', label: '备选方案', shortHint: '方案', icon: '❖', colorVar: '--tg-option' },
-          { id: 'add_conclusion', kind: 'conclusion', label: '判断结论', shortHint: '判断', icon: '💡', colorVar: '--tg-conclusion' },
-          { id: 'add_issue', kind: 'issue', label: '子问题', shortHint: '子议题', icon: '🎯', colorVar: '--tg-issue' },
+          { id: 'add_option', kind: 'option', label: '备选方案', shortHint: '方案', effectDesc: '在此议题下手动新增一张「备选方案」子卡，供并排对比', icon: '❖', colorVar: '--tg-option' },
+          { id: 'add_conclusion', kind: 'conclusion', label: '判断结论', shortHint: '判断', effectDesc: '在此议题下手动记录你的个人「判断结论」子卡', icon: '💡', colorVar: '--tg-conclusion' },
+          { id: 'add_issue', kind: 'issue', label: '子问题', shortHint: '子议题', effectDesc: '将此议题细分为一个新的「核心议题」子问题节点', icon: '🎯', colorVar: '--tg-issue' },
         ],
       };
 
@@ -681,9 +710,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'con',
         presets: [
-          { id: 'add_con', kind: 'con', label: '潜在顾虑', shortHint: '盲区', icon: '⚠️', colorVar: '--tg-con' },
-          { id: 'add_pro', kind: 'pro', label: '支撑论据', shortHint: '论据', icon: '⚖️', colorVar: '--tg-pro' },
-          { id: 'add_action', kind: 'action', label: '验证动作', shortHint: '验证', icon: '▸', colorVar: '--tg-action' },
+          { id: 'add_con', kind: 'con', label: '潜在顾虑', shortHint: '盲区', effectDesc: '在此判断下手动补充一条「潜在顾虑」或风险边界', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_pro', kind: 'pro', label: '支撑论据', shortHint: '论据', effectDesc: '在此判断下手动补充一条「支撑论据」子卡', icon: '⚖️', colorVar: '--tg-pro' },
+          { id: 'add_action', kind: 'action', label: '验证动作', shortHint: '验证', effectDesc: '在此判断下新增一条用于检验结论的「行动计划」子卡', icon: '▸', colorVar: '--tg-action' },
         ],
       };
 
@@ -691,9 +720,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'pro',
         presets: [
-          { id: 'add_pro', kind: 'pro', label: '支撑论据', shortHint: '论据', icon: '⚖️', colorVar: '--tg-pro' },
-          { id: 'add_con', kind: 'con', label: '潜在顾虑', shortHint: '顾虑', icon: '⚠️', colorVar: '--tg-con' },
-          { id: 'add_action', kind: 'action', label: '落地行动', shortHint: '行动', icon: '▸', colorVar: '--tg-action' },
+          { id: 'add_pro', kind: 'pro', label: '支撑论据', shortHint: '论据', effectDesc: '为此方案手动添加一条「支撑论据」，同步计入权衡计数', icon: '⚖️', colorVar: '--tg-pro' },
+          { id: 'add_con', kind: 'con', label: '潜在顾虑', shortHint: '顾虑', effectDesc: '为此方案手动添加一条「潜在顾虑」，同步计入权衡计数', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_action', kind: 'action', label: '落地行动', shortHint: '行动', effectDesc: '为此方案新增一条具体落地的「行动计划」子卡', icon: '▸', colorVar: '--tg-action' },
         ],
       };
 
@@ -701,9 +730,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'action',
         presets: [
-          { id: 'add_action', kind: 'action', label: '应对行动', shortHint: '预案', icon: '▸', colorVar: '--tg-action' },
-          { id: 'add_option', kind: 'option', label: '替代方案', shortHint: '替代', icon: '❖', colorVar: '--tg-option' },
-          { id: 'add_fact', kind: 'fact', label: '边界事实', shortHint: '边界', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_action', kind: 'action', label: '应对行动', shortHint: '预案', effectDesc: '针对此顾虑手动添加一条规避或兜底「行动计划」', icon: '▸', colorVar: '--tg-action' },
+          { id: 'add_option', kind: 'option', label: '替代方案', shortHint: '替代', effectDesc: '在此顾虑下新增一条绕开风险的「备选方案」', icon: '❖', colorVar: '--tg-option' },
+          { id: 'add_fact', kind: 'fact', label: '边界事实', shortHint: '边界', effectDesc: '在此顾虑下补充一条触发条件或「事实约束」', icon: '◈', colorVar: '--tg-fact' },
         ],
       };
 
@@ -711,9 +740,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'fact',
         presets: [
-          { id: 'add_fact', kind: 'fact', label: '事实依据', shortHint: '依据', icon: '◈', colorVar: '--tg-fact' },
-          { id: 'add_con', kind: 'con', label: '限定条件', shortHint: '限定', icon: '⚠️', colorVar: '--tg-con' },
-          { id: 'add_action', kind: 'action', label: '验证动作', shortHint: '验证', icon: '▸', colorVar: '--tg-action' },
+          { id: 'add_fact', kind: 'fact', label: '事实依据', shortHint: '依据', effectDesc: '为此论据补充一条客观「事实约束」作为依据', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_con', kind: 'con', label: '限定条件', shortHint: '限定', effectDesc: '为此论据补充一条成立前提或「潜在顾虑」', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_action', kind: 'action', label: '验证动作', shortHint: '验证', effectDesc: '为此论据新增一条验证性的「行动计划」子卡', icon: '▸', colorVar: '--tg-action' },
         ],
       };
 
@@ -721,9 +750,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'action',
         presets: [
-          { id: 'add_action', kind: 'action', label: '执行子步骤', shortHint: '子步骤', icon: '▸', colorVar: '--tg-action' },
-          { id: 'add_con', kind: 'con', label: '执行卡点', shortHint: '卡点', icon: '⚠️', colorVar: '--tg-con' },
-          { id: 'add_fact', kind: 'fact', label: '验收标准', shortHint: '验收', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_action', kind: 'action', label: '执行子步骤', shortHint: '子步骤', effectDesc: '在此行动下手动拆出一条更细粒度的「行动计划」子步骤', icon: '▸', colorVar: '--tg-action' },
+          { id: 'add_con', kind: 'con', label: '执行卡点', shortHint: '卡点', effectDesc: '在此行动下记录一条执行阻力或「潜在顾虑」', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_fact', kind: 'fact', label: '验收标准', shortHint: '验收', effectDesc: '在此行动下补充一条客观「事实约束」作为验收标准', icon: '◈', colorVar: '--tg-fact' },
         ],
       };
 
@@ -731,9 +760,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'fact',
         presets: [
-          { id: 'add_fact', kind: 'fact', label: '文献摘录', shortHint: '摘录', icon: '◈', colorVar: '--tg-fact' },
-          { id: 'add_issue', kind: 'issue', label: '延伸问题', shortHint: '问题', icon: '🎯', colorVar: '--tg-issue' },
-          { id: 'add_option', kind: 'option', label: '借鉴路线', shortHint: '路线', icon: '❖', colorVar: '--tg-option' },
+          { id: 'add_fact', kind: 'fact', label: '文献摘录', shortHint: '摘录', effectDesc: '在文献源下手动记录一条关键「事实约束」摘录', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_issue', kind: 'issue', label: '延伸问题', shortHint: '问题', effectDesc: '由这篇文献延伸出一个新的「核心议题」节点', icon: '🎯', colorVar: '--tg-issue' },
+          { id: 'add_option', kind: 'option', label: '借鉴路线', shortHint: '路线', effectDesc: '基于这篇文献新增一条可借鉴的「备选方案」', icon: '❖', colorVar: '--tg-option' },
         ],
       };
 
@@ -741,9 +770,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'formula',
         presets: [
-          { id: 'add_formula', kind: 'formula', label: '推导公式', shortHint: '公式', icon: '∑', colorVar: '--tg-formula' },
-          { id: 'add_fact', kind: 'fact', label: '符号释义', shortHint: '释义', icon: '◈', colorVar: '--tg-fact' },
-          { id: 'add_con', kind: 'con', label: '成立边界', shortHint: '边界', icon: '⚠️', colorVar: '--tg-con' },
+          { id: 'add_formula', kind: 'formula', label: '推导公式', shortHint: '公式', effectDesc: '在此公式下新增一步「数学公式」推导子卡，自动做代数恒等校验', icon: '∑', colorVar: '--tg-formula' },
+          { id: 'add_fact', kind: 'fact', label: '符号释义', shortHint: '释义', effectDesc: '为此公式补充一条符号含义、量纲或前提「事实约束」', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_con', kind: 'con', label: '成立边界', shortHint: '边界', effectDesc: '为此公式记录一条适用限制、奇点或「潜在顾虑」', icon: '⚠️', colorVar: '--tg-con' },
         ],
       };
 
@@ -753,9 +782,9 @@ export function resolveWheelAddNodePresets(kind: CardKind | undefined): {
       return {
         defaultKind: 'fact',
         presets: [
-          { id: 'add_fact', kind: 'fact', label: '事实·知识', shortHint: '事实', icon: '◈', colorVar: '--tg-fact' },
-          { id: 'add_formula', kind: 'formula', label: '数学公式', shortHint: '公式', icon: '∑', colorVar: '--tg-formula' },
-          { id: 'add_option', kind: 'option', label: '衍生方案', shortHint: '方案', icon: '❖', colorVar: '--tg-option' },
+          { id: 'add_fact', kind: 'fact', label: '事实·知识', shortHint: '事实', effectDesc: '在当前卡片下手动补充一条「事实约束」子卡', icon: '◈', colorVar: '--tg-fact' },
+          { id: 'add_formula', kind: 'formula', label: '数学公式', shortHint: '公式', effectDesc: '在当前卡片下新增一张带 LaTeX 渲染与试算台的「数学公式」卡', icon: '∑', colorVar: '--tg-formula' },
+          { id: 'add_option', kind: 'option', label: '衍生方案', shortHint: '方案', effectDesc: '基于当前事实新增一条衍生「备选方案」子卡', icon: '❖', colorVar: '--tg-option' },
         ],
       };
   }

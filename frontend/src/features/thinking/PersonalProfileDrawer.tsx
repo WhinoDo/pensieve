@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
@@ -30,12 +31,44 @@ export interface PersonalProfileDrawerProps {
 }
 
 type DrawerTab = 'profile' | 'knowledge';
+type KbFilter = 'all' | KbMode;
 
-const KB_MODE_OPTIONS: { value: KbMode; label: string; title: string }[] = [
-  { value: 'context', label: '背景注入', title: '按段落检索命中后，自动注入当轮思考尾部辅助理解术语与业务关系' },
-  { value: 'sidecar', label: '仅旁路', title: '仅作为卡片右上角 📎 旁路参考提示，不自动进入主拆解模型' },
-  { value: 'off', label: '停用', title: '仅保留原文存档，不参与实时思考检索' },
+const KB_MODE_OPTIONS: ReadonlyArray<{ value: KbMode; label: string; title: string }> = [
+  {
+    value: 'context',
+    label: '背景注入',
+    title: '按段落检索命中后，自动注入当轮思考尾部辅助理解术语与业务关系',
+  },
+  {
+    value: 'sidecar',
+    label: '仅旁路',
+    title: '仅作为卡片右上角 📎 旁路参考提示，不自动进入主拆解模型',
+  },
+  {
+    value: 'off',
+    label: '停用',
+    title: '仅保留原文存档，不参与实时思考检索',
+  },
 ];
+
+function normalizeGlossaryEntries(entries: ReadonlyArray<GlossaryEntry>): GlossaryEntry[] {
+  return entries
+    .map((item) => ({ term: item.term.trim(), definition: item.definition.trim() }))
+    .filter((item) => item.term.length > 0);
+}
+
+function isGlossaryEqual(
+  a: ReadonlyArray<GlossaryEntry>,
+  b: ReadonlyArray<GlossaryEntry>,
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.term !== b[i]?.term || a[i]?.definition !== b[i]?.definition) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function KbModeCapsuleSwitch({
   value,
@@ -91,6 +124,44 @@ function KbModeCapsuleSwitch({
   );
 }
 
+function DrawerSwitchRow({
+  title,
+  description,
+  checked,
+  compact = false,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  compact?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label className={`tg-drawer-toggle${compact ? ' tg-drawer-toggle--compact' : ''}${checked ? ' is-checked' : ''}`}>
+      <span className="tg-drawer-toggle-copy">
+        <strong>{title}</strong>
+        <small>{description}</small>
+      </span>
+      <span className="tg-switch-control">
+        <input
+          type="checkbox"
+          role="switch"
+          aria-checked={checked}
+          checked={checked}
+          onChange={(event) => {
+            playUiSound('pill');
+            onChange(event.target.checked);
+          }}
+        />
+        <span className="tg-switch-track" aria-hidden="true">
+          <span className="tg-switch-thumb" />
+        </span>
+      </span>
+    </label>
+  );
+}
+
 export function PersonalProfileDrawer({
   open,
   onClose,
@@ -105,6 +176,7 @@ export function PersonalProfileDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const tabCapsule = useSlidingCapsule(tab);
 
   // 个人画像表单状态
   const [profileMeta, setProfileMeta] = useState<PersonalProfileRecord | null>(null);
@@ -113,10 +185,14 @@ export function PersonalProfileDrawer({
   const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
   const [splittingPrefs, setSplittingPrefs] = useState('');
   const [autoMergeMemories, setAutoMergeMemories] = useState(true);
+  const termInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const pendingFocusTermIndexRef = useRef<number | null>(null);
 
   // 知识库状态
   const [kbDocs, setKbDocs] = useState<KnowledgeDocumentItem[]>([]);
   const [kbCounts, setKbCounts] = useState<Record<KbMode, number>>({ context: 0, sidecar: 0, off: 0 });
+  const [kbFilter, setKbFilter] = useState<KbFilter>('all');
+  const [kbSearch, setKbSearch] = useState('');
   const [updatingDocId, setUpdatingDocId] = useState<string | null>(null);
   const [showQuickAdd, setShowQuickAdd] = useState(false);
   const [quickTitle, setQuickTitle] = useState('');
@@ -124,92 +200,175 @@ export function PersonalProfileDrawer({
   const [quickMode, setQuickMode] = useState<KbMode>('context');
   const [addingQuick, setAddingQuick] = useState(false);
 
-  const loadAll = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [profile, kb] = await Promise.all([
-        fetchPersonalProfile(signal),
-        fetchKnowledgeDocuments(signal),
-      ]);
-      if (signal?.aborted) return;
-      setProfileMeta(profile);
-      setEnabled(profile.configured ? profile.enabled : true);
-      setRoleContext(profile.role_context);
-      setGlossary(profile.glossary);
-      setSplittingPrefs(profile.splitting_prefs);
-      setAutoMergeMemories(profile.configured ? profile.auto_merge_memories : true);
-      setKbDocs(kb.documents);
-      setKbCounts(kb.counts);
-      onProfileSummaryChange?.({
-        profileEnabled: profile.configured && profile.enabled && Boolean(profile.compiled_preview),
-        contextKbCount: kb.counts.context,
-      });
-    } catch (cause: unknown) {
-      if (signal?.aborted) return;
-      setError(cause instanceof Error ? cause.message : '读取个人画像与知识库失败');
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [onProfileSummaryChange]);
+  const loadAll = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const [profile, kb] = await Promise.all([
+          fetchPersonalProfile(signal),
+          fetchKnowledgeDocuments(signal),
+        ]);
+        if (signal?.aborted) return;
+        setProfileMeta(profile);
+        setEnabled(profile.configured ? profile.enabled : true);
+        setRoleContext(profile.role_context);
+        setGlossary(profile.glossary);
+        setSplittingPrefs(profile.splitting_prefs);
+        setAutoMergeMemories(profile.configured ? profile.auto_merge_memories : true);
+        setKbDocs(kb.documents);
+        setKbCounts(kb.counts);
+        onProfileSummaryChange?.({
+          profileEnabled: profile.configured && profile.enabled && Boolean(profile.compiled_preview),
+          contextKbCount: kb.counts.context,
+        });
+      } catch (cause: unknown) {
+        if (signal?.aborted) return;
+        setError(cause instanceof Error ? cause.message : '读取个人画像与知识库失败');
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [onProfileSummaryChange],
+  );
 
   useEffect(() => {
     if (!open) return;
     setNotice(null);
+    setError(null);
     const controller = new AbortController();
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [open, loadAll]);
 
+  useEffect(() => {
+    const idx = pendingFocusTermIndexRef.current;
+    if (idx === null) return;
+    pendingFocusTermIndexRef.current = null;
+    requestAnimationFrame(() => {
+      termInputRefs.current[idx]?.focus();
+    });
+  }, [glossary.length]);
+
   useEscapeLayer(open, onClose);
 
-  const handleAddTerm = () => {
-    setGlossary((prev) => [...prev, { term: '', definition: '' }]);
-  };
+  const cleanedGlossary = useMemo(() => normalizeGlossaryEntries(glossary), [glossary]);
+
+  const isDirty = useMemo(() => {
+    if (!profileMeta) return false;
+    const baseEnabled = profileMeta.configured ? profileMeta.enabled : true;
+    const baseAutoMerge = profileMeta.configured ? profileMeta.auto_merge_memories : true;
+    const baseGlossary = normalizeGlossaryEntries(profileMeta.glossary);
+    return (
+      enabled !== baseEnabled ||
+      autoMergeMemories !== baseAutoMerge ||
+      roleContext.trim() !== profileMeta.role_context.trim() ||
+      splittingPrefs.trim() !== profileMeta.splitting_prefs.trim() ||
+      !isGlossaryEqual(cleanedGlossary, baseGlossary)
+    );
+  }, [profileMeta, enabled, autoMergeMemories, roleContext, splittingPrefs, cleanedGlossary]);
+
+  const activeKbDocIds = useMemo(() => new Set(activeKb.map((item) => item.doc_id)), [activeKb]);
+  const totalKbCount = kbDocs.length;
+
+  const filteredKbDocs = useMemo(() => {
+    const q = kbSearch.trim().toLocaleLowerCase();
+    return kbDocs.filter((doc) => {
+      if (kbFilter !== 'all' && doc.kb_mode !== kbFilter) return false;
+      if (!q) return true;
+      return `${doc.title} ${doc.preview}`.toLocaleLowerCase().includes(q);
+    });
+  }, [kbDocs, kbFilter, kbSearch]);
+
+  const handleAddTerm = useCallback(() => {
+    setNotice(null);
+    setGlossary((prev) => {
+      pendingFocusTermIndexRef.current = prev.length;
+      return [...prev, { term: '', definition: '' }];
+    });
+  }, []);
 
   const handleChangeTerm = (index: number, field: 'term' | 'definition', value: string) => {
+    setNotice(null);
     setGlossary((prev) =>
       prev.map((item, idx) => (idx === index ? { ...item, [field]: value } : item)),
     );
   };
 
   const handleRemoveTerm = (index: number) => {
+    setNotice(null);
     setGlossary((prev) => prev.filter((_, idx) => idx !== index));
   };
 
-  const handleSaveProfile = async (applyNow: boolean) => {
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const cleanedGlossary = glossary
-        .map((item) => ({ term: item.term.trim(), definition: item.definition.trim() }))
-        .filter((item) => item.term.length > 0);
-      const saved = await savePersonalProfileApi({
-        enabled,
-        role_context: roleContext,
-        glossary: cleanedGlossary,
-        splitting_prefs: splittingPrefs,
-        auto_merge_memories: autoMergeMemories,
-      });
-      setProfileMeta(saved);
-      setGlossary(saved.glossary);
-      onProfileSummaryChange?.({
-        profileEnabled: saved.enabled && Boolean(saved.compiled_preview),
-        contextKbCount: kbCounts.context,
-      });
-      if (applyNow && onApplyToCurrentDiary) {
+  const handleSaveProfile = useCallback(
+    async (applyNow: boolean) => {
+      if (saving) return;
+      // 已保存且未修改，仅用户主动触发“按当前画像重拆”时直接触发重拆，无需重复写库
+      if (applyNow && !isDirty && profileMeta?.configured && onApplyToCurrentDiary) {
         onApplyToCurrentDiary();
-        setNotice('已保存画像，正在按新视角重新拆解当前日记…');
-      } else {
-        setNotice('个人画像已保存；新会话自动生效（不破坏当前缓存）。');
+        setNotice('正在按当前画像重新拆解本篇内容…');
+        return;
       }
-    } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : '保存个人画像失败');
-    } finally {
-      setSaving(false);
-    }
-  };
+      setSaving(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const saved = await savePersonalProfileApi({
+          enabled,
+          role_context: roleContext,
+          glossary: cleanedGlossary,
+          splitting_prefs: splittingPrefs,
+          auto_merge_memories: autoMergeMemories,
+        });
+        setProfileMeta(saved);
+        setGlossary(saved.glossary);
+        onProfileSummaryChange?.({
+          profileEnabled: saved.enabled && Boolean(saved.compiled_preview),
+          contextKbCount: kbCounts.context,
+        });
+        if (applyNow && onApplyToCurrentDiary) {
+          onApplyToCurrentDiary();
+          setNotice('已保存并开始按新视角重拆本篇…');
+        } else {
+          setNotice('已保存 · 新会话自动生效');
+        }
+      } catch (cause: unknown) {
+        setError(cause instanceof Error ? cause.message : '保存个人画像失败');
+      } finally {
+        setSaving(false);
+      }
+    },
+    [
+      saving,
+      isDirty,
+      profileMeta,
+      onApplyToCurrentDiary,
+      enabled,
+      roleContext,
+      cleanedGlossary,
+      splittingPrefs,
+      autoMergeMemories,
+      onProfileSummaryChange,
+      kbCounts.context,
+    ],
+  );
+
+  // 抽屉内支持 Cmd/Ctrl+S 快捷保存个人画像，阻止穿透到画布打点
+  useEffect(() => {
+    if (!open || tab !== 'profile') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (isDirty && !saving) {
+          void handleSaveProfile(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, tab, isDirty, saving, handleSaveProfile]);
 
   const handleChangeDocMode = async (docId: string, nextMode: KbMode) => {
     setUpdatingDocId(docId);
@@ -249,11 +408,12 @@ export function PersonalProfileDrawer({
       setQuickTitle('');
       setQuickContent('');
       setShowQuickAdd(false);
+      setKbFilter('all');
       await loadAll();
       setNotice(
         res.added > 0
-          ? `已录入知识卡片「${res.document?.title ?? ''}」，下一轮思考自动生效。`
-          : '该内容已存在于资料库，已同步更新其知识库模式。',
+          ? `已录入「${res.document?.title ?? ''}」，下一轮思考生效`
+          : '资料库已存在相同内容，已同步更新模式',
       );
     } catch (cause: unknown) {
       setError(cause instanceof Error ? cause.message : '新增知识卡片失败');
@@ -262,7 +422,30 @@ export function PersonalProfileDrawer({
     }
   };
 
-  return (
+  const kbBadgeText =
+    totalKbCount > 0 ? `${kbCounts.context}/${totalKbCount}` : '0';
+
+  const footerStatusText = error
+    ? null
+    : notice
+      ? notice
+      : isDirty
+        ? '有未保存改动'
+        : profileMeta?.configured
+          ? enabled
+            ? '已保存 · 新会话自动生效'
+            : '已暂停注入'
+          : '填写后点击保存生效';
+
+  const footerStatusTone = notice
+    ? 'saved'
+    : isDirty
+      ? 'dirty'
+      : profileMeta?.configured && enabled
+        ? 'saved'
+        : 'muted';
+
+  const drawerNode = (
     <AnimatePresence>
       {open ? (
         <motion.div
@@ -278,9 +461,9 @@ export function PersonalProfileDrawer({
             aria-modal="true"
             aria-label="个人画像与知识库配置"
             className="tg-drawer"
-            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 28 }}
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 24 }}
             animate={{ opacity: 1, x: 0 }}
-            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 28 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, x: 24 }}
             transition={
               reducedMotion
                 ? { duration: 0.1 }
@@ -289,65 +472,96 @@ export function PersonalProfileDrawer({
             onClick={(event) => event.stopPropagation()}
           >
             <header className="tg-drawer-header">
-              <div>
+              <div className="tg-drawer-title-wrap">
                 <h3>个人画像 · 知识库</h3>
-                <p>让实时拆解听懂你的专业语境、常用术语与拆分角度</p>
+                <p>让实时拆解理解你的角色语境、常用术语与参考资料</p>
               </div>
               <button
                 type="button"
-                className="tg-icon-btn"
+                className="tg-drawer-close-btn"
                 aria-label="关闭画像与知识库抽屉"
+                title="关闭（Esc）"
                 onClick={onClose}
               >
                 ×
               </button>
             </header>
 
-            <div className="tg-drawer-tabs" role="tablist" aria-label="画像与知识库切换">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'profile'}
-                className={tab === 'profile' ? 'is-active' : ''}
-                onClick={() => setTab('profile')}
+            <div className="tg-drawer-nav-bar">
+              <div
+                ref={tabCapsule.trackRef}
+                className="tg-drawer-tabs"
+                role="tablist"
+                aria-label="画像与知识库切换"
+                data-slider-ready={tabCapsule.ready ? 'true' : 'false'}
               >
-                个人画像
-                {profileMeta?.enabled && profileMeta?.compiled_preview ? (
-                  <span className="tg-drawer-dot" aria-hidden="true" />
-                ) : null}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'knowledge'}
-                className={tab === 'knowledge' ? 'is-active' : ''}
-                onClick={() => setTab('knowledge')}
-              >
-                知识库（{kbCounts.context}）
-              </button>
+                <SlidingCapsuleThumb
+                  geometry={tabCapsule.geometry}
+                  animate={tabCapsule.animate}
+                  reducedMotion={reducedMotion}
+                  className="tg-drawer-tab-pill"
+                />
+                <button
+                  ref={(el) => tabCapsule.setItemRef('profile', el)}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'profile'}
+                  className={tab === 'profile' ? 'is-active' : ''}
+                  onClick={() => {
+                    if (tab !== 'profile') {
+                      playUiSound('pill');
+                      setTab('profile');
+                    }
+                  }}
+                >
+                  <span>个人画像</span>
+                  {profileMeta?.enabled && profileMeta?.compiled_preview ? (
+                    <span className="tg-drawer-dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+                <button
+                  ref={(el) => tabCapsule.setItemRef('knowledge', el)}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'knowledge'}
+                  className={tab === 'knowledge' ? 'is-active' : ''}
+                  onClick={() => {
+                    if (tab !== 'knowledge') {
+                      playUiSound('pill');
+                      setTab('knowledge');
+                    }
+                  }}
+                >
+                  <span>知识库</span>
+                  <span className="tg-drawer-tab-count" title="背景注入数 / 全部文档数">
+                    {kbBadgeText}
+                  </span>
+                </button>
+              </div>
             </div>
 
             {activeKb.length > 0 ? (
               <div className="tg-drawer-active-kb" role="status">
-                <strong>本轮已对齐背景知识：</strong>
-                <ul>
+                <span className="tg-drawer-active-kb-label">✦ 本轮已引用</span>
+                <div className="tg-drawer-active-kb-chips">
                   {activeKb.map((item) => (
-                    <li key={`${item.doc_id}-${item.heading}`}>
-                      <span>{item.title}</span>
-                      {item.heading && item.heading !== item.title ? (
-                        <small> · {item.heading}</small>
-                      ) : null}
-                    </li>
+                    <span
+                      key={`${item.doc_id}-${item.heading}`}
+                      className="tg-drawer-active-kb-chip"
+                      title={item.snippet}
+                    >
+                      {item.title}
+                      {item.heading && item.heading !== item.title ? ` · ${item.heading}` : ''}
+                    </span>
                   ))}
-                </ul>
+                </div>
               </div>
             ) : null}
 
             {error ? (
-              <p className="tg-drawer-error" role="alert">{error}</p>
-            ) : null}
-            {notice ? (
-              <p className="tg-drawer-notice" role="status">{notice}</p>
+              <p className="tg-drawer-error" role="alert">
+                {error}
+              </p>
             ) : null}
 
             <div className="tg-drawer-body">
@@ -355,106 +569,146 @@ export function PersonalProfileDrawer({
                 <p className="tg-drawer-muted">正在加载配置…</p>
               ) : tab === 'profile' ? (
                 <div className="tg-drawer-section">
-                  <label className="tg-drawer-toggle">
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={(event) => setEnabled(event.target.checked)}
-                    />
-                    <span>
-                      <strong>启用会话固定个人画像</strong>
-                      <small>锁定在提示词首部，整篇写作命中前缀缓存零额外延迟</small>
-                    </span>
-                  </label>
+                  <DrawerSwitchRow
+                    title="启用会话固定个人画像"
+                    description="锁定在提示词首部，整篇写作命中前缀缓存零额外延迟"
+                    checked={enabled}
+                    onChange={(next) => {
+                      setEnabled(next);
+                      setNotice(null);
+                    }}
+                  />
 
-                  <label className="tg-drawer-field">
-                    <span>角色与工作主线</span>
-                    <textarea
-                      rows={3}
-                      maxLength={600}
-                      value={roleContext}
-                      onChange={(event) => setRoleContext(event.target.value)}
-                      placeholder="例如：负责软件研发全链路（基本设计书 → 概要设计书 → 落地交付），日常重点探索借助 AI 工具提效。"
-                    />
-                  </label>
+                  {!enabled ? (
+                    <p className="tg-drawer-paused-hint" role="status">
+                      当前已暂停注入个人画像；下方内容仍会保留，重新开启后生效。
+                    </p>
+                  ) : null}
 
-                  <div className="tg-drawer-field">
-                    <div className="tg-drawer-field-head">
-                      <span>常用术语 / 缩写词表</span>
-                      <button
-                        type="button"
-                        className="tg-icon-btn"
-                        onClick={handleAddTerm}
-                      >
-                        + 添加术语
-                      </button>
-                    </div>
-                    {glossary.length === 0 ? (
-                      <p className="tg-drawer-muted">
-                        填入容易被模型误读的内部术语（如「基本设计书」「概要设计书」），拆解角度会更准。
-                      </p>
-                    ) : (
-                      <div className="tg-glossary-list">
-                        {glossary.map((item, idx) => (
-                          <div key={idx} className="tg-glossary-row">
-                            <input
-                              type="text"
-                              maxLength={60}
-                              placeholder="术语（如 基本设计书）"
-                              aria-label={`术语 ${idx + 1}`}
-                              value={item.term}
-                              onChange={(event) =>
-                                handleChangeTerm(idx, 'term', event.target.value)
-                              }
-                            />
-                            <input
-                              type="text"
-                              maxLength={200}
-                              placeholder="含义或上下文（如 外部规格与业务需求顶层设计）"
-                              aria-label={`术语含义 ${idx + 1}`}
-                              value={item.definition}
-                              onChange={(event) =>
-                                handleChangeTerm(idx, 'definition', event.target.value)
-                              }
-                            />
-                            <button
-                              type="button"
-                              className="tg-icon-btn"
-                              aria-label={`删除术语 ${item.term || idx + 1}`}
-                              onClick={() => handleRemoveTerm(idx)}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        ))}
+                  <div className={`tg-drawer-profile-fields${enabled ? '' : ' is-paused'}`}>
+                    <div className="tg-drawer-field">
+                      <div className="tg-drawer-field-head">
+                        <label htmlFor="tg-profile-role">角色与工作主线</label>
+                        <span className="tg-drawer-char-count">{roleContext.length}/600</span>
                       </div>
-                    )}
-                  </div>
+                      <textarea
+                        id="tg-profile-role"
+                        rows={3}
+                        maxLength={600}
+                        value={roleContext}
+                        onChange={(event) => {
+                          setRoleContext(event.target.value);
+                          setNotice(null);
+                        }}
+                        placeholder="例如：负责 AI 产品研发与架构落地，日常记录技术选型、需求评审、实验复盘与论文笔记，重点关注延迟、成本与用户体验取舍。"
+                      />
+                    </div>
 
-                  <label className="tg-drawer-field">
-                    <span>拆解角度与粒度偏好</span>
-                    <textarea
-                      rows={3}
-                      maxLength={600}
-                      value={splittingPrefs}
-                      onChange={(event) => setSplittingPrefs(event.target.value)}
-                      placeholder="例如：会议记录优先按「核心议题 → 关键转换环节 / 探索方向 → 待明确盲点」拆解，同类要点合在一张卡内，不强行拆出优缺点。"
-                    />
-                  </label>
+                    <div className="tg-drawer-field">
+                      <div className="tg-drawer-field-head">
+                        <span className="tg-drawer-field-title">
+                          常用术语 / 缩写词表
+                          {cleanedGlossary.length > 0 ? (
+                            <small className="tg-drawer-inline-count">{cleanedGlossary.length}</small>
+                          ) : null}
+                        </span>
+                        <button
+                          type="button"
+                          className="tg-drawer-btn tg-drawer-btn--ghost tg-drawer-btn--sm"
+                          onClick={() => handleAddTerm()}
+                        >
+                          + 添加术语
+                        </button>
+                      </div>
 
-                  <label className="tg-drawer-toggle">
-                    <input
-                      type="checkbox"
+                      {glossary.length === 0 ? (
+                        <div className="tg-glossary-empty">
+                          <p className="tg-drawer-muted">
+                            填入容易被模型误读的缩写、代号或特定语境词（如「FDE」「SLO」「灰度放量」），避免拆解时按字面意思理解跑偏。
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="tg-glossary-list">
+                          {glossary.map((item, idx) => (
+                            <div key={idx} className="tg-glossary-row">
+                              <input
+                                ref={(el) => {
+                                  termInputRefs.current[idx] = el;
+                                }}
+                                type="text"
+                                maxLength={60}
+                                placeholder="缩写或内部词（如 FDE）"
+                                aria-label={`术语 ${idx + 1}`}
+                                value={item.term}
+                                onChange={(event) =>
+                                  handleChangeTerm(idx, 'term', event.target.value)
+                                }
+                              />
+                              <input
+                                type="text"
+                                maxLength={200}
+                                placeholder="含义（如 驻场解决方案工程师，连接交付与产品迭代）"
+                                aria-label={`术语含义 ${idx + 1}`}
+                                value={item.definition}
+                                onChange={(event) =>
+                                  handleChangeTerm(idx, 'definition', event.target.value)
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.nativeEvent.isComposing) return;
+                                  if (event.key === 'Enter' && idx === glossary.length - 1 && item.term.trim()) {
+                                    event.preventDefault();
+                                    handleAddTerm();
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="tg-glossary-remove-btn"
+                                aria-label={`删除术语 ${item.term || idx + 1}`}
+                                title="删除此术语"
+                                onClick={() => handleRemoveTerm(idx)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="tg-drawer-field">
+                      <div className="tg-drawer-field-head">
+                        <label htmlFor="tg-profile-splitting">拆解角度与粒度偏好</label>
+                        <span className="tg-drawer-char-count">{splittingPrefs.length}/600</span>
+                      </div>
+                      <textarea
+                        id="tg-profile-splitting"
+                        rows={3}
+                        maxLength={600}
+                        value={splittingPrefs}
+                        onChange={(event) => {
+                          setSplittingPrefs(event.target.value);
+                          setNotice(null);
+                        }}
+                        placeholder="例如：技术复盘优先按「现象 → 根因假设 → 验证结论 → 下一步行动」拆解；方案对比才拆优缺点，日常笔记保持简洁不过度切碎。"
+                      />
+                    </div>
+
+                    <DrawerSwitchRow
+                      title="自动融合已确认的个人事实与偏好"
+                      description={
+                        profileMeta && profileMeta.confirmed_memories.length > 0
+                          ? `当前可融合 ${profileMeta.confirmed_memories.length} 条已确认长期记忆`
+                          : '暂无已确认长期记忆；确认后会自动并入上下文'
+                      }
                       checked={autoMergeMemories}
-                      onChange={(event) => setAutoMergeMemories(event.target.checked)}
+                      compact
+                      onChange={(next) => {
+                        setAutoMergeMemories(next);
+                        setNotice(null);
+                      }}
                     />
-                    <span>
-                      <strong>自动融合已确认的个人事实与偏好</strong>
-                      <small>
-                        当前可融合 {profileMeta?.confirmed_memories.length ?? 0} 条经核对确认的长期记忆
-                      </small>
-                    </span>
-                  </label>
+                  </div>
 
                   {profileMeta && profileMeta.confirmed_memories.length > 0 ? (
                     <details className="tg-drawer-details">
@@ -472,30 +726,24 @@ export function PersonalProfileDrawer({
 
                   {profileMeta?.compiled_preview ? (
                     <details className="tg-drawer-details">
-                      <summary>查看当前编译前缀预览（{profileMeta.compiled_preview.length} 字）</summary>
+                      <summary>查看编译后的前缀预览（{profileMeta.compiled_preview.length} 字）</summary>
                       <pre>{profileMeta.compiled_preview}</pre>
                     </details>
                   ) : null}
                 </div>
               ) : (
                 <div className="tg-drawer-section">
-                  <div className="tg-kb-summary-bar">
-                    <span>
-                      背景注入 <strong>{kbCounts.context}</strong> · 仅旁路 <strong>{kbCounts.sidecar}</strong> · 停用 <strong>{kbCounts.off}</strong>
-                    </span>
+                  <div className="tg-kb-toolbar">
+                    <button
+                      type="button"
+                      className={`tg-drawer-btn tg-drawer-btn--sm${showQuickAdd ? ' tg-drawer-btn--active' : ' tg-drawer-btn--soft'}`}
+                      onClick={() => setShowQuickAdd((v) => !v)}
+                    >
+                      {showQuickAdd ? '收起快捷录入' : '+ 快捷录入知识'}
+                    </button>
                     <Link to="/inbox" className="tg-drawer-link" onClick={onClose}>
                       批量导入文件 →
                     </Link>
-                  </div>
-
-                  <div className="tg-kb-quick-bar">
-                    <button
-                      type="button"
-                      className="tg-icon-btn"
-                      onClick={() => setShowQuickAdd((v) => !v)}
-                    >
-                      {showQuickAdd ? '收起快捷录入' : '+ 快捷录入背景知识'}
-                    </button>
                   </div>
 
                   {showQuickAdd ? (
@@ -503,13 +751,15 @@ export function PersonalProfileDrawer({
                       <input
                         type="text"
                         maxLength={300}
-                        placeholder="标题（例如：研发设计书流转规范）"
+                        placeholder="标题（例如：本地推理延迟预算与压测基线）"
+                        aria-label="知识卡片标题"
                         value={quickTitle}
                         onChange={(event) => setQuickTitle(event.target.value)}
                       />
                       <textarea
                         rows={4}
-                        placeholder="粘贴项目文档、工作流约定、领域知识或常用名词说明。系统会按段落切块，命中时自动辅助思考拆解。"
+                        placeholder="粘贴项目约定、架构边界、指标口径或常用资料。系统会按段落切块，写到相关话题时按所选模式自动召回。"
+                        aria-label="知识卡片内容"
                         value={quickContent}
                         onChange={(event) => setQuickContent(event.target.value)}
                       />
@@ -522,41 +772,110 @@ export function PersonalProfileDrawer({
                         />
                         <button
                           type="button"
-                          className="tg-drawer-primary"
+                          className="tg-drawer-primary tg-drawer-btn--sm"
                           disabled={addingQuick || !quickTitle.trim() || !quickContent.trim()}
                           onClick={() => void handleQuickAdd()}
                         >
-                          {addingQuick ? '保存中…' : '存入知识库'}
+                          {addingQuick ? '存入中…' : '存入知识库'}
                         </button>
                       </div>
                     </div>
                   ) : null}
 
-                  {kbDocs.length === 0 ? (
+                  <div className="tg-kb-filter-bar" role="group" aria-label="按召回模式筛选文档">
+                    {(
+                      [
+                        { key: 'all', label: '全部', count: totalKbCount },
+                        { key: 'context', label: '背景注入', count: kbCounts.context },
+                        { key: 'sidecar', label: '仅旁路', count: kbCounts.sidecar },
+                        { key: 'off', label: '停用', count: kbCounts.off },
+                      ] as const
+                    ).map((item) => {
+                      const active = kbFilter === item.key;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          className={`tg-kb-filter-chip${active ? ' is-active' : ''}`}
+                          aria-pressed={active}
+                          onClick={() => setKbFilter(item.key)}
+                        >
+                          <span>{item.label}</span>
+                          <small>{item.count}</small>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <p className="tg-kb-mode-legend">
+                    <strong>背景注入</strong>：命中后自动辅助拆解 · <strong>仅旁路</strong>：仅在卡片右上角提示 📎
+                  </p>
+
+                  {totalKbCount > 3 ? (
+                    <input
+                      type="search"
+                      className="tg-kb-search-input"
+                      aria-label="搜索知识库文档"
+                      placeholder="按标题或摘要筛选文档…"
+                      value={kbSearch}
+                      onChange={(event) => setKbSearch(event.target.value)}
+                    />
+                  ) : null}
+
+                  {notice && tab === 'knowledge' ? (
+                    <p className="tg-drawer-inline-notice" role="status">
+                      {notice}
+                    </p>
+                  ) : null}
+
+                  {totalKbCount === 0 ? (
                     <div className="tg-drawer-empty">
-                      <p>还没有导入背景知识文档。</p>
+                      <p>还没有导入背景知识文档</p>
                       <p>
-                        点击上方「快捷录入背景知识」，或前往 <Link to="/inbox" onClick={onClose}>资料收件箱</Link> 导入 Markdown / PDF / Word / 表格。
+                        点击上方「+ 快捷录入知识」，或前往{' '}
+                        <Link to="/inbox" onClick={onClose}>
+                          资料库
+                        </Link>{' '}
+                        批量导入 Markdown / PDF / Word / 表格。
                       </p>
+                    </div>
+                  ) : filteredKbDocs.length === 0 ? (
+                    <div className="tg-drawer-empty">
+                      <p>当前筛选条件下没有匹配的文档。</p>
                     </div>
                   ) : (
                     <ul className="tg-kb-doc-list">
-                      {kbDocs.map((doc) => (
-                        <li key={doc.id} className="tg-kb-doc-item">
-                          <div className="tg-kb-doc-head">
-                            <strong>{doc.title}</strong>
-                            <small>{doc.chunk_count} 段 · {doc.chars.toLocaleString()} 字</small>
-                          </div>
-                          <p className="tg-kb-doc-preview">{doc.preview}</p>
-                          <KbModeCapsuleSwitch
-                            value={doc.kb_mode}
-                            ariaLabel={`${doc.title} 的知识库模式`}
-                            disabled={updatingDocId === doc.id}
-                            reducedMotion={reducedMotion}
-                            onChange={(mode) => void handleChangeDocMode(doc.id, mode)}
-                          />
-                        </li>
-                      ))}
+                      {filteredKbDocs.map((doc) => {
+                        const isHitNow = activeKbDocIds.has(doc.id);
+                        return (
+                          <li
+                            key={doc.id}
+                            className={`tg-kb-doc-item${isHitNow ? ' is-hit' : ''}`}
+                          >
+                            <div className="tg-kb-doc-head">
+                              <div className="tg-kb-doc-title-row">
+                                <strong>{doc.title}</strong>
+                                {isHitNow ? (
+                                  <span className="tg-kb-hit-badge">本轮命中</span>
+                                ) : null}
+                              </div>
+                              <small>
+                                {doc.chunk_count} 段 · {doc.chars.toLocaleString()} 字
+                              </small>
+                            </div>
+                            <p className="tg-kb-doc-preview">{doc.preview}</p>
+                            <div className="tg-kb-doc-foot">
+                              <KbModeCapsuleSwitch
+                                value={doc.kb_mode}
+                                ariaLabel={`${doc.title} 的知识库模式`}
+                                disabled={updatingDocId === doc.id}
+                                reducedMotion={reducedMotion}
+                                onChange={(mode) => void handleChangeDocMode(doc.id, mode)}
+                              />
+                            </div>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
@@ -565,23 +884,39 @@ export function PersonalProfileDrawer({
 
             {tab === 'profile' ? (
               <footer className="tg-drawer-footer">
-                <button
-                  type="button"
-                  className="tg-icon-btn"
-                  disabled={saving}
-                  onClick={() => void handleSaveProfile(false)}
-                >
-                  {saving ? '保存中…' : '仅保存画像'}
-                </button>
-                <button
-                  type="button"
-                  className="tg-drawer-primary"
-                  disabled={saving || !hasDiaryText}
-                  title={hasDiaryText ? '保存画像并立即按新视角重新拆解本篇正文' : '写下正文后可立即重拆'}
-                  onClick={() => void handleSaveProfile(true)}
-                >
-                  保存并重拆本篇
-                </button>
+                <span className={`tg-drawer-status tg-drawer-status--${footerStatusTone}`} role="status">
+                  {footerStatusText ? (
+                    <>
+                      <i aria-hidden="true" />
+                      <span>{footerStatusText}</span>
+                    </>
+                  ) : null}
+                </span>
+                <div className="tg-drawer-footer-actions">
+                  <button
+                    type="button"
+                    className="tg-drawer-btn tg-drawer-btn--ghost"
+                    disabled={saving || !isDirty}
+                    onClick={() => void handleSaveProfile(false)}
+                  >
+                    {saving ? '保存中…' : '仅保存'}
+                  </button>
+                  <button
+                    type="button"
+                    className="tg-drawer-primary"
+                    disabled={saving || !hasDiaryText}
+                    title={
+                      hasDiaryText
+                        ? isDirty
+                          ? '保存画像并立即按新视角重新拆解本篇正文'
+                          : '按当前画像立即重新拆解本篇正文'
+                        : '写下正文后可立即重拆'
+                    }
+                    onClick={() => void handleSaveProfile(true)}
+                  >
+                    {isDirty || !profileMeta?.configured ? '保存并重拆本篇' : '按当前画像重拆'}
+                  </button>
+                </div>
               </footer>
             ) : null}
           </motion.aside>
@@ -589,4 +924,7 @@ export function PersonalProfileDrawer({
       ) : null}
     </AnimatePresence>
   );
+
+  if (typeof document === 'undefined') return drawerNode;
+  return createPortal(drawerNode, document.body);
 }

@@ -12,7 +12,7 @@ import {
   type BranchGraphEdge,
   type BranchGraphRow,
 } from './checkpointBranches';
-import { CARD_META, type CheckpointRecord } from './types';
+import { getCardMeta, type CheckpointRecord } from './types';
 
 export interface CheckpointBranchGraphProps {
   checkpoints: CheckpointRecord[];
@@ -294,7 +294,7 @@ export function CheckpointBranchGraph({
                 <div className="tg-archived-tags">
                   {activeRow.delta.addedNodes.slice(0, 3).map((node) => (
                     <span key={node.id} className="tg-archived-tag tg-archived-tag--added">
-                      <strong>+</strong> {CARD_META[node.kind].icon} {node.label.slice(0, 18)}
+                      <strong>+</strong> {getCardMeta(node.kind).icon} {node.label.slice(0, 18)}
                     </span>
                   ))}
                   {activeRow.delta.removedNodeCount > 0 ? (

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { apiURL, isApiAvailable } from '../api/base';
+import { isApiAvailable } from '../api/base';
 import { archiveDiary, listDiaries, purgeDiary, withdrawDiary } from '../api/client';
 import {
   createThinkingBoard,
@@ -37,7 +37,6 @@ type IconKind =
   | 'focus'
   | 'editor'
   | 'write'
-  | 'answer'
   | 'inbox'
   | 'more'
   | 'file'
@@ -81,7 +80,6 @@ function Icon({ kind }: { kind: IconKind }) {
     focus: 'M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5',
     editor: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M7 9h6 M7 13h10 M7 16h7',
     write: 'M6 6a2.5 2.5 0 1 0 0 .01 M18 6a2.5 2.5 0 1 0 0 .01 M12 18a2.5 2.5 0 1 0 0 .01 M8.2 7.4l7.6 0 M7.2 8.2l3.6 7.6 M16.8 8.2l-3.6 7.6',
-    answer: 'M9 12l2 2 4-4 M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z',
     inbox: 'M4 4h16l2 11v5H2v-5z M2 15h6l2 3h4l2-3h6 M12 6v7 M9 10l3 3 3-3',
     more: 'M4 7c0 1.66 3.58 3 8 3s8-1.34 8-3-3.58-3-8-3-8 1.34-8 3z M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7 M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3',
     file: 'M14 3H5v18h14V8z M14 3v5h5',
@@ -137,7 +135,6 @@ function hasPendingLocalDiaryDraft(diaryDate: string): boolean {
 
 const SIDEBAR_NAV = [
   { to: '/write', icon: 'write', label: '思考图谱' },
-  { to: '/answer', icon: 'answer', label: '核对' },
   { to: '/inbox', icon: 'inbox', label: '资料库' },
   { to: '/more', icon: 'more', label: '数据' },
 ] as const;
@@ -189,7 +186,6 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   } | null>(null);
   const tipAnchorRef = useRef<HTMLElement | null>(null);
   const tipTimerRef = useRef<number | null>(null);
-  const [pendingReviewCount, setPendingReviewCount] = useState(0);
   const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [retry, setRetry] = useState(0);
   const [active, setActive] = useState(() => !document.hidden && document.hasFocus());
@@ -711,26 +707,6 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
     return () => window.clearTimeout(timer);
   }, [confirmDeleteBoardId]);
 
-  // 静默拉取待核对数量用于侧栏柔色徽章，不阻塞任何主渲染
-  useEffect(() => {
-    if (!authenticated || !isApiAvailable()) return;
-    const controller = new AbortController();
-    void Promise.all([
-      fetch(apiURL('/api/questions/next'), { credentials: 'same-origin', signal: controller.signal })
-        .then(r => (r.ok ? (r.json() as Promise<{ remaining?: number }>) : null))
-        .catch(() => null),
-      fetch(apiURL('/api/candidates/pending'), { credentials: 'same-origin', signal: controller.signal })
-        .then(r => (r.ok ? (r.json() as Promise<{ candidates?: unknown[] }>) : null))
-        .catch(() => null),
-    ]).then(([qData, cData]) => {
-      if (controller.signal.aborted) return;
-      const qCount = typeof qData?.remaining === 'number' ? qData.remaining : 0;
-      const cCount = Array.isArray(cData?.candidates) ? cData.candidates.length : 0;
-      setPendingReviewCount(qCount + cCount);
-    });
-    return () => controller.abort();
-  }, [authenticated, location.pathname, diaryRevision]);
-
   useEffect(() => {
     if (!authenticated || !isApiAvailable()) return;
     const controller = new AbortController();
@@ -1007,7 +983,6 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
             const isWriteNav = item.to === '/write';
             const targetTo = isWriteNav ? writeNavTarget : item.to;
             const isActive = isWriteNav ? writing : location.pathname === item.to;
-            const badge = item.to === '/answer' && pendingReviewCount > 0 ? pendingReviewCount : 0;
             const navLinkClass = [isActive ? 'active' : '', isWriteNav ? 'desktop-nav-link--with-action' : ''].filter(Boolean).join(' ') || undefined;
             const navLink = (
               <NavLink key={isWriteNav ? undefined : item.to} to={targetTo} className={navLinkClass}>
@@ -1022,7 +997,6 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
                 <span className="desktop-nav-inner">
                   <Icon kind={item.icon} />
                   <span>{item.label}</span>
-                  {badge > 0 ? <span className="desktop-nav-badge">{badge > 99 ? '99+' : badge}</span> : null}
                 </span>
               </NavLink>
             );
@@ -1051,24 +1025,10 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         </nav>
         <div className="desktop-sidebar-lists">
           <section className="desktop-recents" aria-label="最近记录">
-            <div className="desktop-section-head">
-              <h2 className="desktop-section-label">
-                <span>最近记录</span>
-                {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
-              </h2>
-              <button
-                type="button"
-                className={`desktop-today-shortcut${writing && !activeBoardId && date === todayDate ? ' is-active' : ''}`}
-                aria-label="打开今日日记"
-                data-tip={`打开今日日记（${todayDate}）`}
-                onClick={() => {
-                  closeCompactSidebar();
-                  navigate(`/write?date=${encodeURIComponent(todayDate)}`);
-                }}
-              >
-                今日日记
-              </button>
-            </div>
+            <h2 className="desktop-section-label">
+              <span>最近记录</span>
+              {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
+            </h2>
             {listState === 'loading' && recentRecords.length === 0 && <p role="status">正在读取记录…</p>}
             {listState === 'error' && recentRecords.length === 0 && <p role="alert">记录列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
             {listState === 'ready' && activeRecords.length === 0 && (

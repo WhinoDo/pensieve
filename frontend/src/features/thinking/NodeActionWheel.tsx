@@ -8,7 +8,8 @@ import {
   type FormEvent,
   type RefObject,
 } from 'react';
-import { CARD_META, normalizeLatexInput, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
+import { AnimatePresence, motion } from 'motion/react';
+import { getCardMeta, normalizeLatexInput, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
 import { FormulaRenderer } from './FormulaRenderer.tsx';
 import { playUiSound, playWheelHoverSound } from '../../ui/sound.ts';
 import {
@@ -45,6 +46,7 @@ export type WheelSubActionId =
   | 'diverge_challenge'
   | 'diverge_action'
   | 'diverge_explore'
+  | 'diverge_ask'
   | 'add_fact'
   | 'add_conclusion'
   | 'add_formula'
@@ -69,6 +71,7 @@ export interface WheelSubActionDescriptor {
   label: string;
   caption?: string;
   shortHint: string;
+  effectDesc?: string;
   icon: string;
   colorVar: string;
   disabled?: boolean;
@@ -78,6 +81,7 @@ export interface WheelActionDescriptor {
   id: WheelActionId;
   label: string;
   shortHint: string;
+  effectDesc?: string;
   icon: string;
   angleDeg: number;
   colorVar: string;
@@ -124,6 +128,22 @@ const DISC_CLOSE_C = 48;
 const FOCUS_K = 520;
 const FOCUS_C = 40;
 const FOCUS_MASS = 0.88;
+
+interface WheelEffectPillItem {
+  uid: number;
+  pillKey: string;
+  icon: string;
+  title: string;
+  desc: string;
+  colorVar: string;
+  isDanger: boolean;
+}
+
+const MAX_EFFECT_STACK = 3;
+const EFFECT_STACK_SETTLE_MS = 950;
+const EFFECT_STACK_DEPTH_Y = [0, -11, -20] as const;
+const EFFECT_STACK_DEPTH_SCALE = [1, 0.945, 0.89] as const;
+const EFFECT_STACK_DEPTH_OPACITY = [1, 0.62, 0.3] as const;
 
 interface ScalarSpring {
   x: number;
@@ -206,11 +226,14 @@ export function NodeActionWheel({
   const subLayerRefs = useRef<(HTMLDivElement | null)[]>([]);
 
   const [isVisible, setIsVisible] = useState(false);
+  const [isWheelOpen, setIsWheelOpen] = useState(false);
   const [isStickyUI, setIsStickyUI] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [activeSubIndex, setActiveSubIndex] = useState(-1);
   const [expandedParentIndex, setExpandedParentIndex] = useState(-1);
   const [isRing2Locked, setIsRing2Locked] = useState(false);
+  const [effectPillStack, setEffectPillStack] = useState<WheelEffectPillItem[]>([]);
+  const effectPillUidRef = useRef(0);
 
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
@@ -556,6 +579,7 @@ export function NodeActionWheel({
       rt.committingSubIndex = committingSubIdx;
       rt.activeIndex = -1;
       rt.activeSubIndex = -1;
+      setIsWheelOpen(false);
       setIsStickyUI(false);
       setActiveIndex(-1);
       setActiveSubIndex(-1);
@@ -684,6 +708,7 @@ export function NodeActionWheel({
     setActiveSubIndex(-1);
     setIsRing2Locked(false);
     setIsVisible(true);
+    setIsWheelOpen(true);
     setIsStickyUI(request.mode === 'sticky');
 
     const initHit = computeTwoTierWheelHit(
@@ -1028,10 +1053,151 @@ export function NodeActionWheel({
   const hubHighlight = activeSubAction ?? activeAction;
   const isOuterInteractive = isVisible && isStickyUI && Boolean(activeAction?.children?.length);
 
+  const effectPill = useMemo(() => {
+    if (!isWheelOpen) return null;
+    if (activeSubAction && activeAction) {
+      return {
+        pillKey: `${activeAction.id}:${activeSubAction.id}`,
+        icon: activeSubAction.icon,
+        title: activeSubAction.label,
+        desc:
+          activeSubAction.effectDesc ??
+          activeAction.effectDesc ??
+          `执行「${activeSubAction.label}」`,
+        colorVar: activeSubAction.colorVar,
+        isDanger:
+          activeAction.id === 'delete_node' && activeSubAction.id === 'delete_branch',
+      };
+    }
+    if (activeAction) {
+      return {
+        pillKey: `${activeAction.id}:inner`,
+        icon: activeAction.icon,
+        title: activeAction.label,
+        desc: activeAction.effectDesc ?? `执行「${activeAction.label}」`,
+        colorVar: activeAction.colorVar,
+        isDanger: activeAction.id === 'delete_node',
+      };
+    }
+    return {
+      pillKey: 'hub:idle',
+      icon: '✦',
+      title: '操作轮盘',
+      desc: isStickyUI
+        ? '移向任意扇区预览具体效果，外环可展开进阶动作，点中心或按 Esc 取消'
+        : '滑向任意扇区预览具体效果，向外滑动可展开外环动作，回到中心松手取消',
+      colorVar: '--tg-issue',
+      isDanger: false,
+    };
+  }, [isWheelOpen, activeAction, activeSubAction, isStickyUI]);
+
+  useEffect(() => {
+    if (!effectPill) {
+      setEffectPillStack([]);
+      return;
+    }
+    setEffectPillStack((prev) => {
+      if (prev[0] && prev[0].pillKey === effectPill.pillKey) {
+        const updatedHead: WheelEffectPillItem = { ...prev[0], ...effectPill };
+        return [updatedHead, ...prev.slice(1)];
+      }
+      effectPillUidRef.current += 1;
+      const nextItem: WheelEffectPillItem = {
+        uid: effectPillUidRef.current,
+        ...effectPill,
+      };
+      const maxLen = reducedMotion ? 1 : MAX_EFFECT_STACK;
+      return [nextItem, ...prev].slice(0, maxLen);
+    });
+    if (reducedMotion) return;
+    const settleTimer = window.setTimeout(() => {
+      setEffectPillStack((prev) => (prev.length > 1 ? [prev[0]!] : prev));
+    }, EFFECT_STACK_SETTLE_MS);
+    return () => window.clearTimeout(settleTimer);
+  }, [effectPill, reducedMotion]);
+
   return (
-    <div
-      ref={rootRef}
-      className={`tg-wheel-root${isVisible ? ' is-open' : ''}${isStickyUI ? ' is-sticky' : ''}`}
+    <>
+      <div
+        className="tg-wheel-effect-stage"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        <div className="tg-wheel-effect-track">
+          <AnimatePresence initial={false}>
+            {effectPillStack.map((item, depth) => {
+              const targetY = EFFECT_STACK_DEPTH_Y[depth] ?? -20;
+              const targetScale = EFFECT_STACK_DEPTH_SCALE[depth] ?? 0.89;
+              const targetOpacity = EFFECT_STACK_DEPTH_OPACITY[depth] ?? 0.3;
+              const isFront = depth === 0;
+              return (
+                <motion.div
+                  key={item.uid}
+                  role={isFront ? 'status' : undefined}
+                  aria-hidden={isFront ? undefined : true}
+                  data-testid={isFront ? 'tg-wheel-effect-pill' : 'tg-wheel-effect-pill-stacked'}
+                  data-pill-key={item.pillKey}
+                  data-stack-depth={depth}
+                  className={`tg-wheel-effect-pill${item.isDanger ? ' is-danger' : ''}${isFront ? ' is-front' : ' is-stacked'}`}
+                  style={
+                    {
+                      '--pill-accent': `var(${item.colorVar})`,
+                      zIndex: 30 - depth * 10,
+                    } as CSSProperties
+                  }
+                  initial={
+                    reducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, y: 18, scale: 0.95 }
+                  }
+                  animate={
+                    reducedMotion
+                      ? { opacity: isFront ? 1 : 0 }
+                      : {
+                          opacity: targetOpacity,
+                          y: targetY,
+                          scale: targetScale,
+                        }
+                  }
+                  exit={
+                    reducedMotion
+                      ? { opacity: 0, transition: { duration: 0.1 } }
+                      : {
+                          opacity: 0,
+                          y: -30,
+                          scale: 0.84,
+                          transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+                        }
+                  }
+                  transition={
+                    reducedMotion
+                      ? { duration: 0.1 }
+                      : {
+                          opacity: { duration: 0.18, ease: 'easeOut' },
+                          y: { type: 'spring', stiffness: 460, damping: 32, mass: 0.82 },
+                          scale: { type: 'spring', stiffness: 460, damping: 32, mass: 0.82 },
+                        }
+                  }
+                >
+                  <span className="tg-wheel-effect-badge">
+                    <span className="tg-wheel-effect-dot" aria-hidden="true" />
+                    <span className="tg-wheel-effect-icon" aria-hidden="true">
+                      {item.icon}
+                    </span>
+                    <strong className="tg-wheel-effect-title">{item.title}</strong>
+                  </span>
+                  <span className="tg-wheel-effect-sep" aria-hidden="true" />
+                  <span className="tg-wheel-effect-desc">{item.desc}</span>
+                </motion.div>
+              );
+            })}
+          </AnimatePresence>
+        </div>
+      </div>
+
+      <div
+        ref={rootRef}
+        className={`tg-wheel-root${isVisible ? ' is-open' : ''}${isStickyUI ? ' is-sticky' : ''}`}
       role="menu"
       aria-label="节点操作轮盘"
       aria-hidden={!isVisible}
@@ -1220,7 +1386,8 @@ export function NodeActionWheel({
         }
         aria-hidden="true"
       />
-    </div>
+      </div>
+    </>
   );
 }
 
@@ -1289,7 +1456,7 @@ export function ManualNodePopover({
   const boxH = kind === 'formula' ? 276 : 178;
   const left = Math.max(12, Math.min(maxW - boxW - 12, draft.anchorX - boxW / 2));
   const top = Math.max(14, Math.min(maxH - boxH - 14, draft.anchorY - 36));
-  const parentMeta = draft.parentNode ? CARD_META[draft.parentNode.kind] : null;
+  const parentMeta = draft.parentNode ? getCardMeta(draft.parentNode.kind) : null;
   const kindOptions = draft.parentNode ? MANUAL_KIND_OPTIONS : ROOT_MANUAL_KIND_OPTIONS;
 
   const submitCurrent = (keepOpen: boolean) => {

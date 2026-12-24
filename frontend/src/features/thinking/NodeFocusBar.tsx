@@ -12,7 +12,7 @@ import { FormulaFieldEditor } from './FormulaFieldEditor';
 import { IbisWeighingStrip } from './IbisWeighingStrip';
 import { findWeighableIssueContext, isPersonalEligibleNode } from './routingSampling';
 import {
-  CARD_META,
+  getCardMeta,
   normalizeLatexInput,
   type CardKind,
   type DivergeMetaPayload,
@@ -569,9 +569,9 @@ export function NodeFocusBar({
     }
   };
 
-  const meta = CARD_META[focusedNode.kind];
+  const meta = getCardMeta(focusedNode.kind);
   const activeKind: CardKind = kindLocked ? focusedNode.kind : editKind;
-  const activeMeta = CARD_META[activeKind];
+  const activeMeta = getCardMeta(activeKind);
   const activeKindShortLabel =
     EDITABLE_CARD_KINDS.find((item) => item.kind === activeKind)?.label ?? activeMeta.badge;
   const parentPath = useMemo(() => ancestorPath.slice(0, -1), [ancestorPath]);
@@ -853,7 +853,7 @@ export function NodeFocusBar({
                   role="radio"
                   aria-checked={active}
                   className={`tg-focus-kind-chip${active ? ' is-active' : ''}`}
-                  style={active ? ({ '--chip-accent': CARD_META[opt.kind].accentVar } as CSSProperties) : undefined}
+                  style={active ? ({ '--chip-accent': getCardMeta(opt.kind).accentVar } as CSSProperties) : undefined}
                   onClick={() => {
                     setEditKind(opt.kind);
                     setKindPickerOpen(false);

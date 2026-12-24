@@ -25,24 +25,14 @@ import {
   type ThinkingTelemetry,
 } from '../features/thinking/types';
 
-interface BoardSummaryItem {
-  board_id: string;
-  title: string;
-  node_count: number;
-  updated_at?: string;
-}
-
-interface BoardSnapshotPayload {
-  mode?: 'desktop' | 'lite';
-  board?: {
-    board_id: string;
-    title: string;
-    body?: string;
-  };
-  boards?: BoardSummaryItem[];
-  graph?: ThinkingGraphState;
-  checkpoint_id?: string | null;
-}
+import {
+  extractSnapshot,
+  parseEnvelopeJson,
+  resolveSnapshotTransition,
+  type BoardSnapshotPayload,
+  type BoardSummaryItem,
+  type ToolCallEnvelope,
+} from './snapshot';
 
 interface ExportToolPayload {
   ok?: boolean;
@@ -50,12 +40,6 @@ interface ExportToolPayload {
   mime_type?: string;
   content_base64?: string;
   content_text?: string;
-}
-
-interface ToolCallEnvelope {
-  content?: Array<{ type: string; text?: string }>;
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
 }
 
 const IDLE_TELEMETRY: ThinkingTelemetry = {
@@ -81,57 +65,6 @@ const AUX_PANE_RESPONSE_SCHEMA = {
   },
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseGraph(raw: unknown): ThinkingGraphState {
-  if (!isRecord(raw)) return EMPTY_GRAPH;
-  const nodes = Array.isArray(raw.nodes) ? (raw.nodes as ThinkingNode[]) : [];
-  const edges = Array.isArray(raw.edges) ? (raw.edges as ThinkingGraphState['edges']) : [];
-  return { nodes, edges };
-}
-
-function parseBoardSummaries(raw: unknown): BoardSummaryItem[] {
-  if (!Array.isArray(raw)) return [];
-  const items: BoardSummaryItem[] = [];
-  for (const item of raw) {
-    if (!isRecord(item) || typeof item.board_id !== 'string') continue;
-    items.push({
-      board_id: item.board_id,
-      title: typeof item.title === 'string' ? item.title : '未命名思考画板',
-      node_count: typeof item.node_count === 'number' ? item.node_count : 0,
-      updated_at: typeof item.updated_at === 'string' ? item.updated_at : undefined,
-    });
-  }
-  return items;
-}
-
-function extractSnapshot(raw: unknown): BoardSnapshotPayload | null {
-  if (!isRecord(raw)) return null;
-  const payload: BoardSnapshotPayload = {};
-  if (raw.mode === 'desktop' || raw.mode === 'lite') {
-    payload.mode = raw.mode;
-  }
-  if (isRecord(raw.board) && typeof raw.board.board_id === 'string') {
-    payload.board = {
-      board_id: raw.board.board_id,
-      title: typeof raw.board.title === 'string' ? raw.board.title : '未命名思考画板',
-      body: typeof raw.board.body === 'string' ? raw.board.body : '',
-    };
-  }
-  if (Array.isArray(raw.boards)) {
-    payload.boards = parseBoardSummaries(raw.boards);
-  }
-  if (isRecord(raw.graph)) {
-    payload.graph = parseGraph(raw.graph);
-  }
-  if (typeof raw.checkpoint_id === 'string' || raw.checkpoint_id === null) {
-    payload.checkpoint_id = raw.checkpoint_id;
-  }
-  return payload;
-}
-
 function extractFirstSourcePath(node: ThinkingNode | null): string | null {
   if (!node) return null;
   const combined = `${node.note ?? ''}\n${node.label}`;
@@ -139,20 +72,6 @@ function extractFirstSourcePath(node: ThinkingNode | null): string | null {
     combined,
   );
   return match?.[1] ?? null;
-}
-
-function parseEnvelopeJson(result: ToolCallEnvelope): Record<string, unknown> | null {
-  if (result.structuredContent && isRecord(result.structuredContent)) {
-    return result.structuredContent;
-  }
-  const firstText = result.content?.find((block) => block.type === 'text' && typeof block.text === 'string')?.text;
-  if (!firstText) return null;
-  try {
-    const parsed: unknown = JSON.parse(firstText);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 export function McpThinkingApp() {
@@ -179,17 +98,29 @@ export function McpThinkingApp() {
 
   const graphRef = useRef<ThinkingGraphState>(graph);
   graphRef.current = graph;
+  const boardsRef = useRef<BoardSummaryItem[]>(boards);
+  boardsRef.current = boards;
   const activeBoardIdRef = useRef<string | null>(activeBoardId);
   activeBoardIdRef.current = activeBoardId;
   const activeTitleRef = useRef<string>(activeTitle);
   activeTitleRef.current = activeTitle;
   const activeBodyRef = useRef<string>(activeBody);
   activeBodyRef.current = activeBody;
+  const boardBodyLoadedRef = useRef<boolean>(false);
+  const persistSuspendedRef = useRef<boolean>(false);
+  const boardLoadSeqRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
   }, []);
 
   const callServerTool = useCallback(
@@ -210,20 +141,170 @@ export function McpThinkingApp() {
     [],
   );
 
-  const applySnapshot = useCallback((snap: BoardSnapshotPayload) => {
-    if (snap.mode) setRuntimeMode(snap.mode);
-    if (snap.boards) setBoards(snap.boards);
-    if (snap.board) {
-      activeBoardIdRef.current = snap.board.board_id;
-      setActiveBoardId(snap.board.board_id);
-      setActiveTitle(snap.board.title);
-      if (typeof snap.board.body === 'string') setActiveBody(snap.board.body);
-    }
-    if (snap.graph) {
-      setGraph(snap.graph);
-      setPinnedPositions(extractPinnedPositions(snap.graph));
-    }
-  }, []);
+  const applyResolvedSnapshot = useCallback(
+    (snap: BoardSnapshotPayload) => {
+      if (snap.mode) setRuntimeMode(snap.mode);
+      if (snap.boards) {
+        boardsRef.current = snap.boards;
+        setBoards(snap.boards);
+      }
+      const incomingBoardId = snap.board?.board_id ?? snap.board_id ?? null;
+      const prevBoardId = activeBoardIdRef.current;
+      const boardChanged = Boolean(incomingBoardId && incomingBoardId !== prevBoardId);
+
+      if (snap.ephemeral) {
+        boardLoadSeqRef.current += 1;
+        cancelPendingSave();
+        persistSuspendedRef.current = true;
+        activeBoardIdRef.current = null;
+        setActiveBoardId(null);
+        activeTitleRef.current = '临时推演草图（未保存）';
+        setActiveTitle('临时推演草图（未保存）');
+        activeBodyRef.current = '';
+        setActiveBody('');
+        boardBodyLoadedRef.current = false;
+        if (prevBoardId !== null) {
+          setSelectedNodeId(null);
+          setHoveredNodeId(null);
+          setCollapsedNodeIds(new Set());
+        }
+        if (snap.graph) {
+          graphRef.current = snap.graph;
+          setGraph(snap.graph);
+          setPinnedPositions(extractPinnedPositions(snap.graph));
+        }
+        return;
+      }
+
+      if (incomingBoardId) {
+        if (boardChanged) {
+          cancelPendingSave();
+          setSelectedNodeId(null);
+          setHoveredNodeId(null);
+          setCollapsedNodeIds(new Set());
+          activeBoardIdRef.current = incomingBoardId;
+          setActiveBoardId(incomingBoardId);
+          const nextTitle =
+            snap.board?.title ??
+            boardsRef.current.find((b) => b.board_id === incomingBoardId)?.title ??
+            '思考画板';
+          activeTitleRef.current = nextTitle;
+          setActiveTitle(nextTitle);
+          if (snap.board && typeof snap.board.body === 'string') {
+            activeBodyRef.current = snap.board.body;
+            setActiveBody(snap.board.body);
+            boardBodyLoadedRef.current = true;
+          } else {
+            activeBodyRef.current = '';
+            setActiveBody('');
+            boardBodyLoadedRef.current = false;
+          }
+        } else if (snap.board) {
+          activeTitleRef.current = snap.board.title;
+          setActiveTitle(snap.board.title);
+          if (typeof snap.board.body === 'string') {
+            activeBodyRef.current = snap.board.body;
+            setActiveBody(snap.board.body);
+            boardBodyLoadedRef.current = true;
+          }
+        }
+      }
+
+      if (snap.graph) {
+        boardLoadSeqRef.current += 1;
+        cancelPendingSave();
+        persistSuspendedRef.current = false;
+        graphRef.current = snap.graph;
+        setGraph(snap.graph);
+        setPinnedPositions(extractPinnedPositions(snap.graph));
+      }
+    },
+    [cancelPendingSave],
+  );
+
+  const loadBoardById = useCallback(
+    async (boardId: string, options?: { clearCurrent?: boolean }) => {
+      if (!boardId) return;
+      const loadSeq = ++boardLoadSeqRef.current;
+      cancelPendingSave();
+      persistSuspendedRef.current = true;
+      if (options?.clearCurrent) {
+        graphRef.current = EMPTY_GRAPH;
+        setGraph(EMPTY_GRAPH);
+        setPinnedPositions({});
+        setSelectedNodeId(null);
+        setHoveredNodeId(null);
+        setCollapsedNodeIds(new Set());
+      }
+      setBusy(true);
+      try {
+        const res = await callServerTool('pensieve_app_read_board', { board_id: boardId });
+        if (boardLoadSeqRef.current !== loadSeq) return;
+        const snap = extractSnapshot(res);
+        if (snap && snap.graph) {
+          applyResolvedSnapshot(snap);
+        } else {
+          if (snap) applyResolvedSnapshot({ ...snap, graph: EMPTY_GRAPH });
+          persistSuspendedRef.current = true;
+        }
+      } catch (err) {
+        if (boardLoadSeqRef.current === loadSeq) {
+          showToast(err instanceof Error ? err.message : '打开画板失败，已暂停自动保存');
+        }
+      } finally {
+        if (boardLoadSeqRef.current === loadSeq) {
+          setBusy(false);
+        }
+      }
+    },
+    [applyResolvedSnapshot, callServerTool, cancelPendingSave, showToast],
+  );
+
+  const applySnapshot = useCallback(
+    (snap: BoardSnapshotPayload) => {
+      const transition = resolveSnapshotTransition(activeBoardIdRef.current, snap);
+
+      // 切换到不同画板但快照不含 graph 时，严禁保留旧画板图谱，立即清空、暂停自动保存并主动加载目标画板。
+      if (transition.kind === 'switch_and_load') {
+        const incomingBoardId = transition.boardId;
+        if (snap.mode) setRuntimeMode(snap.mode);
+        if (snap.boards) {
+          boardsRef.current = snap.boards;
+          setBoards(snap.boards);
+        }
+        cancelPendingSave();
+        persistSuspendedRef.current = true;
+        activeBoardIdRef.current = incomingBoardId;
+        setActiveBoardId(incomingBoardId);
+        const nextTitle =
+          snap.board?.title ??
+          boardsRef.current.find((b) => b.board_id === incomingBoardId)?.title ??
+          '思考画板';
+        activeTitleRef.current = nextTitle;
+        setActiveTitle(nextTitle);
+        if (snap.board && typeof snap.board.body === 'string') {
+          activeBodyRef.current = snap.board.body;
+          setActiveBody(snap.board.body);
+          boardBodyLoadedRef.current = true;
+        } else {
+          activeBodyRef.current = '';
+          setActiveBody('');
+          boardBodyLoadedRef.current = false;
+        }
+        graphRef.current = EMPTY_GRAPH;
+        setGraph(EMPTY_GRAPH);
+        setPinnedPositions({});
+        setSelectedNodeId(null);
+        setHoveredNodeId(null);
+        setCollapsedNodeIds(new Set());
+        void loadBoardById(incomingBoardId);
+        return;
+      }
+
+      applyResolvedSnapshot(snap);
+    },
+    [applyResolvedSnapshot, cancelPendingSave, loadBoardById],
+  );
 
   const refreshBoardList = useCallback(async () => {
     try {
@@ -232,42 +313,51 @@ export function McpThinkingApp() {
       if (snap) {
         if (snap.mode) setRuntimeMode(snap.mode);
         if (snap.boards) {
+          boardsRef.current = snap.boards;
           setBoards(snap.boards);
+          const currentId = activeBoardIdRef.current;
+          if (currentId && activeTitleRef.current === '思考画板') {
+            const matched = snap.boards.find((b) => b.board_id === currentId);
+            if (matched) {
+              activeTitleRef.current = matched.title;
+              setActiveTitle(matched.title);
+            }
+          }
           // 首次打开且尚未收到 ontoolresult 时，优先自动加载最近有节点的画板。
-          if (!activeBoardIdRef.current && snap.boards.length > 0) {
+          if (!currentId && snap.boards.length > 0) {
             const preferred = snap.boards.find((b) => b.node_count > 0) ?? snap.boards[0]!;
-            const detailRes = await callServerTool('pensieve_app_read_board', {
-              board_id: preferred.board_id,
-            });
-            const detailSnap = extractSnapshot(detailRes);
-            if (detailSnap) applySnapshot(detailSnap);
+            await loadBoardById(preferred.board_id);
           }
         }
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '读取画板列表失败');
     }
-  }, [applySnapshot, callServerTool, showToast]);
+  }, [callServerTool, loadBoardById, showToast]);
 
   const schedulePersistGraph = useCallback(
     (nextGraph: ThinkingGraphState) => {
       const bid = activeBoardIdRef.current;
-      if (!bid) return;
-      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      if (!bid || persistSuspendedRef.current) return;
+      cancelPendingSave();
       // Antigravity 关闭面板时不发 teardown，必须防抖即时落盘。
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
-        void callServerTool('pensieve_app_save_graph', {
+        if (persistSuspendedRef.current || activeBoardIdRef.current !== bid) return;
+        const saveArgs: Record<string, unknown> = {
           board_id: bid,
           title: activeTitleRef.current,
-          body: activeBodyRef.current,
           graph: nextGraph,
-        }).catch((err: unknown) => {
+        };
+        if (boardBodyLoadedRef.current) {
+          saveArgs.body = activeBodyRef.current;
+        }
+        void callServerTool('pensieve_app_save_graph', saveArgs).catch((err: unknown) => {
           showToast(err instanceof Error ? err.message : '自动保存失败');
         });
       }, 320);
     },
-    [callServerTool, showToast],
+    [callServerTool, cancelPendingSave, showToast],
   );
 
   useEffect(() => {
@@ -335,19 +425,22 @@ export function McpThinkingApp() {
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
       if (!boardId) return;
-      setBusy(true);
-      try {
-        const res = await callServerTool('pensieve_app_read_board', { board_id: boardId });
-        const snap = extractSnapshot(res);
-        if (snap) applySnapshot(snap);
-        setSelectedNodeId(null);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '打开画板失败');
-      } finally {
-        setBusy(false);
+      const switching = boardId !== activeBoardIdRef.current;
+      if (switching) {
+        activeBoardIdRef.current = boardId;
+        setActiveBoardId(boardId);
+        const matched = boardsRef.current.find((b) => b.board_id === boardId);
+        if (matched) {
+          activeTitleRef.current = matched.title;
+          setActiveTitle(matched.title);
+        }
+        activeBodyRef.current = '';
+        setActiveBody('');
+        boardBodyLoadedRef.current = false;
       }
+      await loadBoardById(boardId, { clearCurrent: switching });
     },
-    [applySnapshot, callServerTool, showToast],
+    [loadBoardById],
   );
 
   const handleCreateBoard = useCallback(async () => {
@@ -426,12 +519,14 @@ export function McpThinkingApp() {
     async (input: ManualAddNodeInput) => {
       const nid = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const parentId = input.parentNodeId;
+      const cleanLatex = input.latex?.trim();
       const nextNode: ThinkingNode = {
         id: nid,
         kind: input.kind,
         label: input.label,
         parent_id: parentId,
         note: input.note,
+        ...(cleanLatex ? { latex: cleanLatex } : {}),
         origin: 'node_input',
         stage: 'committed',
       };

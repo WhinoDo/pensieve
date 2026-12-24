@@ -902,3 +902,31 @@ test('radial layout handles asymmetric multi-depth trees with tall AI-evaluation
     16,
   );
 });
+
+test('vertical semantic_kind orders facts/options/pros before formulas/sources and widens level gap on wide fanout', () => {
+  const wideGraph: ThinkingGraphState = {
+    nodes: [
+      { id: 'r', kind: 'issue', label: '核心议题', parent_id: null },
+      { id: 's', kind: 'source', label: '参考文献', parent_id: 'r' },
+      { id: 'm', kind: 'formula', label: '核心公式', parent_id: 'r', latex: 'E=mc^2' },
+      { id: 'p', kind: 'pro', label: '支撑论据', parent_id: 'r' },
+      { id: 'o1', kind: 'option', label: '方案 A', parent_id: 'r' },
+      { id: 'f', kind: 'fact', label: '客观前提', parent_id: 'r' },
+    ],
+    edges: [
+      { id: 'e1', from: 'r', to: 's', relation: '' },
+      { id: 'e2', from: 'r', to: 'm', relation: '' },
+      { id: 'e3', from: 'r', to: 'p', relation: '' },
+      { id: 'e4', from: 'r', to: 'o1', relation: '' },
+      { id: 'e5', from: 'r', to: 'f', relation: '' },
+    ],
+  };
+  const pos = computeTargetPositions(wideGraph, 'vertical', {});
+  // 左→右认知推演序：fact -> option -> pro -> formula -> source
+  assert.ok(pos['f']!.x < pos['o1']!.x);
+  assert.ok(pos['o1']!.x < pos['p']!.x);
+  assert.ok(pos['p']!.x < pos['m']!.x);
+  assert.ok(pos['m']!.x < pos['s']!.x);
+  // 5 分支宽扇出层距自动大于窄分支基准 52px
+  assert.ok(pos['o1']!.y > CARD_HEIGHT + 52);
+});

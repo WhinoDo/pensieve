@@ -3,15 +3,15 @@ import {
   CARD_WIDTH,
   computeAutoForestLayout,
   filterVisibleGraph,
-} from './layout';
+} from './layout.ts';
 import {
-  CARD_META,
+  getCardMeta,
   type CardKind,
   type LayoutMode,
   type PinnedPositionMap,
   type ThinkingGraphState,
   type ThinkingNode,
-} from './types';
+} from './types.ts';
 
 export type BoardExportFormat =
   | 'md'
@@ -270,8 +270,10 @@ export function buildGraphSvgMarkup({
     const pos = positions.get(node.id) ?? { x: 0, y: 0 };
     const x = pos.x + offsetX;
     const y = pos.y + offsetY;
-    const palette = SVG_KIND_COLORS[node.kind] ?? SVG_KIND_COLORS.fact;
-    const meta = CARD_META[node.kind];
+    const palette = Object.hasOwn(SVG_KIND_COLORS, node.kind)
+      ? SVG_KIND_COLORS[node.kind]
+      : SVG_KIND_COLORS.fact;
+    const meta = getCardMeta(node.kind);
     const badgeFill = dark ? palette.darkFill : palette.lightFill;
     const rawLatex = node.kind === 'formula' ? (node.latex ?? '').replace(/\s+/g, ' ').trim() : '';
     const dashAttr = node.stage === 'candidate' || node.kind === 'ghost_question' ? ' stroke-dasharray="5 4"' : '';
@@ -366,7 +368,7 @@ export function buildSelectedNodesContextText(
   const lines: string[] = [];
   if (boardTitle) lines.push(`# 来自 Pensieve 思考画板：${boardTitle}`);
   for (const node of nodes) {
-    const meta = CARD_META[node.kind];
+    const meta = getCardMeta(node.kind);
     lines.push(`- [${meta.badge}] ${node.label}`);
     if (node.latex && node.latex.trim()) {
       lines.push(`  $$\n  ${node.latex.trim()}\n  $$`);

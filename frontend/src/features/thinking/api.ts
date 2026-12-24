@@ -1,4 +1,5 @@
 import { apiURL } from '../../api/base';
+import { extractApiErrorDetail } from '../../api/client';
 import type {
   BatchReviewRoutingCasesPayload,
   BatchReviewRoutingCasesResponse,
@@ -41,6 +42,7 @@ import type {
   SynthesizeResponse,
   ThinkingCapabilities,
   ThinkingGraphState,
+  ThinkingTopology,
   TourDeltaPayload,
   TourDonePayload,
   TourMetaPayload,
@@ -60,6 +62,7 @@ export interface ThinkingStreamParams {
   pruned_locally?: boolean;
   mood?: string | null;
   energy?: string | null;
+  topology_override?: ThinkingTopology | null;
 }
 
 export interface ThinkingStreamHandlers {
@@ -370,11 +373,7 @@ export async function quickAddKnowledge(params: {
   if (!response.ok) {
     const detail = await response
       .json()
-      .then((d: unknown) =>
-        d && typeof d === 'object' && 'detail' in d && typeof (d as { detail: unknown }).detail === 'string'
-          ? (d as { detail: string }).detail
-          : null,
-      )
+      .then((d: unknown) => extractApiErrorDetail(d))
       .catch(() => null);
     throw new Error(detail ?? `保存知识卡片失败（HTTP ${response.status}）`);
   }
@@ -460,8 +459,8 @@ export async function extractReferenceBinaryFile(
   if (!response.ok) {
     let detail = `提取文件内容失败（HTTP ${response.status}）`;
     try {
-      const errJson = (await response.json()) as { detail?: string };
-      if (errJson.detail) detail = errJson.detail;
+      const extracted = extractApiErrorDetail(await response.json());
+      if (extracted) detail = extracted;
     } catch {
       // 保持默认错误文案
     }
@@ -508,8 +507,8 @@ export async function attachNodeReference(
   if (!response.ok) {
     let detail = `挂载参考文献失败（HTTP ${response.status}）`;
     try {
-      const errJson = (await response.json()) as { detail?: string };
-      if (errJson.detail) detail = errJson.detail;
+      const extracted = extractApiErrorDetail(await response.json());
+      if (extracted) detail = extracted;
     } catch {
       // 忽略非 JSON 错误体
     }
@@ -676,18 +675,8 @@ export async function synthesizeThinkingGraph(params: {
 async function extractRoutingApiError(response: Response, fallback: string): Promise<string> {
   try {
     const parsed: unknown = await response.json();
-    if (parsed && typeof parsed === 'object' && 'detail' in parsed) {
-      const detail = (parsed as { detail: unknown }).detail;
-      if (typeof detail === 'string' && detail.trim()) return detail;
-      if (
-        detail &&
-        typeof detail === 'object' &&
-        'message' in detail &&
-        typeof (detail as { message: unknown }).message === 'string'
-      ) {
-        return (detail as { message: string }).message;
-      }
-    }
+    const extracted = extractApiErrorDetail(parsed);
+    if (extracted) return extracted;
   } catch {
     // 保留默认中文兜底提示
   }
@@ -994,7 +983,7 @@ export async function importThinkingBoard(
 export async function exportThinkingBoardFile(
   boardId: string,
   options: {
-    format: 'json' | 'md' | 'xmind' | 'canvas' | 'opml' | 'mermaid';
+    format: 'json' | 'md' | 'xmind' | 'canvas' | 'opml' | 'mermaid' | 'svg';
     includeCandidates?: boolean;
     direction?: 'TD' | 'LR';
   },

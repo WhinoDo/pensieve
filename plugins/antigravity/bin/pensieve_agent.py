@@ -386,11 +386,43 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|fact|action|option|pro|con|source|ghost_question)、label、parent_id、note、ai_review",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、label、parent_id、note、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
             "required": ["ops"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_attach_reference",
+        "title": "挂载论文或参考文献源节点",
+        "description": "将本地 PDF/DOCX/XLSX/CSV/TSV/MD/TXT 文件（传 file_path）、已有收件箱 doc_id 或文本内容挂载到思考画板，沙箱提取原文并生成精确字符偏移分块与 source 文献源节点（支持侧边原文阅读器定位、划词深挖与卡片开卷追问）。不传 board_id 时自动新建思考画板。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "string", "description": "可选；目标思考画板 ID，不传则自动新建思考画板"},
+                "board_title": {"type": "string", "description": "可选；自动新建思考画板时的标题（最多 120 字）"},
+                "file_path": {"type": "string", "description": "可选；本机文献文件路径（支持 .pdf/.docx/.xlsx/.csv/.tsv/.md/.txt/.tex，上限 20MiB），由本地桥接器读取后上传"},
+                "doc_id": {"type": "string", "description": "可选；直接绑定资料收件箱中已有的文档 ID"},
+                "title": {"type": "string", "description": "可选；文献显示标题（最多 300 字）"},
+                "content": {"type": "string", "description": "可选；直接传入文献纯文本或 Markdown 正文"},
+                "filename": {"type": "string", "description": "可选；配合 content_base64 使用的文件名（如 paper.pdf）"},
+                "content_base64": {"type": "string", "description": "可选；二进制文献 Base64 编码内容"},
+                "kb_mode": {
+                    "type": "string",
+                    "enum": ["sidecar", "context", "off"],
+                    "description": "收件箱知识库模式，默认 sidecar（旁路隔离，避免外部文献污染个人数据集与全局常驻上下文）",
+                },
+                "source_path": {"type": "string", "description": "可选；来源标记或论文链接说明"},
+                "node_id": {"type": "string", "description": "可选；create_source_node=true 时指定新 source 节点 ID，false 时指定要绑定文献的已有节点 ID"},
+                "parent_node_id": {"type": "string", "description": "可选；将新生成的 source 文献源节点挂载到该父节点下方"},
+                "create_source_node": {"type": "boolean", "description": "是否在图谱中生成独立 source 文献源节点，默认 true"},
+                "anchor_quote": {"type": "string", "description": "可选；高亮锚定的原文精确摘录片段"},
+                "anchor_start": {"type": "integer", "minimum": 0, "description": "可选；摘录起始字符偏移"},
+                "anchor_end": {"type": "integer", "minimum": 1, "description": "可选；摘录结束字符偏移"},
+            },
             "additionalProperties": False,
         },
         "_meta": _UI_BOARD_META,
@@ -486,7 +518,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "persist_board_id": {"type": "string", "description": "可选；将生成的卡片图谱作为新检查点落库到此画板（需要 write 权限）"},
                 "topology_override": {
                     "type": "string",
-                    "description": "可选图谱拓扑覆盖（如 decision_matrix、action_plan、problem_diagnosis、free_reflection）",
+                    "enum": [
+                        "concept_hierarchy",
+                        "causal_derivation",
+                        "tradeoff_decision",
+                        "action_breakdown",
+                        "free_reflection",
+                    ],
+                    "description": "可选图谱拓扑覆盖（concept_hierarchy、causal_derivation、tradeoff_decision、action_breakdown、free_reflection）",
                 },
                 "mood": {"type": "string"},
                 "energy": {"type": "string"},
@@ -720,6 +759,61 @@ def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
     return {"mode": "lite", "boards": store.list_boards(), **created}
 
 
+_MAX_LOCAL_REFERENCE_BYTES = 20 * 1024 * 1024
+_MAX_LOCAL_REFERENCE_TEXT_CHARS = 1_000_000
+_LOCAL_TEXT_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".tex", ".rst", ".json"})
+
+
+def _hydrate_attach_reference_args(arguments: dict[str, Any]) -> dict[str, Any]:
+    """在本地桥接进程内读取 file_path 并转换为受控载荷，避免服务端开放任意路径读取，也避免大模型上下文拼装大段 Base64。"""
+    hydrated = dict(arguments)
+    raw_content = hydrated.get("content")
+    if isinstance(raw_content, str) and len(raw_content) > _MAX_LOCAL_REFERENCE_TEXT_CHARS:
+        raise BridgeError(
+            f"文献文本超过 {_MAX_LOCAL_REFERENCE_TEXT_CHARS:,} 字符上限（当前 {len(raw_content):,} 字符），请拆分后挂载"
+        )
+    raw_path = hydrated.pop("file_path", None)
+    if raw_path is None or not str(raw_path).strip():
+        return hydrated
+    file_p = Path(str(raw_path).strip()).expanduser()
+    if not file_p.exists() or not file_p.is_file():
+        raise BridgeError(f"未找到本地文献文件：{file_p}")
+    try:
+        size = file_p.stat().st_size
+    except OSError as exc:
+        raise BridgeError(f"无法读取文献文件状态：{exc}") from exc
+    if size <= 0:
+        raise BridgeError(f"文献文件为空：{file_p.name}")
+    if size > _MAX_LOCAL_REFERENCE_BYTES:
+        raise BridgeError(f"文献文件超过 20 MiB 上限：{file_p.name}")
+    try:
+        raw_bytes = file_p.read_bytes()
+    except OSError as exc:
+        raise BridgeError(f"读取文献文件失败：{exc}") from exc
+
+    hydrated.setdefault("filename", file_p.name)
+    hydrated.setdefault("source_path", file_p.name)
+    if not str(hydrated.get("title") or "").strip():
+        hydrated["title"] = file_p.stem or file_p.name
+
+    suffix = file_p.suffix.lower()
+    if suffix in _LOCAL_TEXT_EXTENSIONS and not hydrated.get("content"):
+        try:
+            decoded = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise BridgeError(f"文本文件不是有效的 UTF-8 编码：{file_p.name}") from exc
+        if "\0" in decoded or not decoded.strip():
+            raise BridgeError(f"文本文件为空或包含二进制控制字符：{file_p.name}")
+        if len(decoded) > _MAX_LOCAL_REFERENCE_TEXT_CHARS:
+            raise BridgeError(
+                f"文本文件超过 {_MAX_LOCAL_REFERENCE_TEXT_CHARS:,} 字符上限（当前 {len(decoded):,} 字符），请拆分后挂载：{file_p.name}"
+            )
+        hydrated["content"] = decoded
+    elif not hydrated.get("content_base64") and not hydrated.get("content"):
+        hydrated["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+    return hydrated
+
+
 def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise BridgeError("工具参数必须是 JSON 对象")
@@ -727,6 +821,32 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "pensieve_open_board":
         bid = str(arguments.get("board_id") or "").strip() or None
         return _open_or_read_board_unified(bid)
+    if name == "pensieve_attach_reference":
+        hydrated = _hydrate_attach_reference_args(arguments)
+        if _can_reach_desktop_api():
+            res = call_agent_api("POST", "/api/agent/v1/references/attach", hydrated)
+            res["mode"] = "desktop"
+            return res
+        store = _get_lite_store()
+        try:
+            return store.attach_reference(
+                board_id=str(hydrated.get("board_id") or "").strip() or None,
+                board_title=str(hydrated.get("board_title") or "").strip() or None,
+                title=str(hydrated.get("title") or "").strip() or None,
+                content=str(hydrated["content"]) if hydrated.get("content") is not None else None,
+                filename=str(hydrated.get("filename") or "").strip() or None,
+                content_base64=str(hydrated["content_base64"]) if hydrated.get("content_base64") is not None else None,
+                kb_mode=str(hydrated.get("kb_mode") or "sidecar").strip(),
+                source_path=str(hydrated.get("source_path") or "").strip() or None,
+                node_id=str(hydrated.get("node_id") or "").strip() or None,
+                parent_node_id=str(hydrated.get("parent_node_id") or "").strip() or None,
+                create_source_node=bool(hydrated.get("create_source_node", True)),
+                anchor_quote=str(hydrated.get("anchor_quote") or "").strip() or None,
+                anchor_start=hydrated.get("anchor_start") if type(hydrated.get("anchor_start")) is int else None,
+                anchor_end=hydrated.get("anchor_end") if type(hydrated.get("anchor_end")) is int else None,
+            )
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
     if name == "pensieve_push_cards":
         ops = arguments.get("ops") or []
         if not isinstance(ops, list):
@@ -862,15 +982,40 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             raise BridgeError("缺少必填参数 board_id")
         return call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
     if name == "pensieve_upsert_board":
-        return call_agent_api("POST", "/api/agent/v1/boards/upsert", arguments)
+        res = call_agent_api("POST", "/api/agent/v1/boards/upsert", arguments)
+        if isinstance(res, dict) and "graph" not in res:
+            board_obj = res.get("board") if isinstance(res.get("board"), dict) else None
+            bid = str(board_obj.get("board_id") or "").strip() if board_obj else ""
+            if bid and not res.get("created"):
+                try:
+                    detail = call_agent_api("GET", f"/api/agent/v1/boards/{quote(bid, safe='')}")
+                    res["graph"] = detail.get("graph") or {"nodes": [], "edges": []}
+                    res.setdefault("checkpoint_id", detail.get("active_ckpt_id"))
+                except BridgeError:
+                    res["graph"] = {"nodes": [], "edges": []}
+                    res.setdefault("checkpoint_id", None)
+            else:
+                res["graph"] = {"nodes": [], "edges": []}
+                res.setdefault("checkpoint_id", None)
+        return res
     if name == "pensieve_add_inbox":
         return call_agent_api("POST", "/api/agent/v1/inbox/add", arguments)
     if name == "pensieve_append_diary":
         return call_agent_api("POST", "/api/agent/v1/diaries/append", arguments)
     if name == "pensieve_generate_cards":
-        return call_agent_api("POST", "/api/agent/v1/thinking/generate-cards", arguments)
+        res = call_agent_api("POST", "/api/agent/v1/thinking/generate-cards", arguments)
+        if isinstance(res, dict):
+            res.setdefault("graph", {"nodes": list(res.get("nodes") or []), "edges": list(res.get("edges") or [])})
+            res.setdefault("checkpoint_id", res.get("ckpt_id"))
+            res.setdefault("mode", "desktop")
+        return res
     if name == "pensieve_diverge_card":
-        return call_agent_api("POST", "/api/agent/v1/thinking/diverge-card", arguments)
+        res = call_agent_api("POST", "/api/agent/v1/thinking/diverge-card", arguments)
+        if isinstance(res, dict):
+            res.setdefault("graph", {"nodes": list(res.get("nodes") or []), "edges": list(res.get("edges") or [])})
+            res.setdefault("checkpoint_id", res.get("ckpt_id"))
+            res.setdefault("mode", "desktop")
+        return res
     if name == "pensieve_summarize":
         return call_agent_api("POST", "/api/agent/v1/thinking/summarize", arguments)
     if name == "pensieve_capture_screenshot":
@@ -1023,26 +1168,54 @@ def _start_manifest_watcher(stop_event: threading.Event) -> threading.Thread | N
     return thread
 
 
+def _is_tool_result_error(result: Any) -> bool:
+    """仅根据结构化完成态字段判断工具结果是否为错误，绝不解析自然语言错误文案。"""
+    if not isinstance(result, dict):
+        return False
+    reason = result.get("completion_reason")
+    if isinstance(reason, str) and reason:
+        if reason in ("failed", "cancelled"):
+            return True
+        if reason in ("completed", "skipped"):
+            return result.get("ok") is False
+        return True
+    if isinstance(result.get("ok"), bool):
+        return not result["ok"]
+    return False
+
+
 def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """优先透传至后端统一 MCP 执行入口（新工具免升级安装端）；旧版后端或离线时平滑回退本地分发。"""
     if not isinstance(arguments, dict):
         raise BridgeError("工具参数必须是 JSON 对象")
+
+    effective_args = (
+        _hydrate_attach_reference_args(arguments)
+        if tool_name == "pensieve_attach_reference"
+        else arguments
+    )
 
     if _can_reach_desktop_api():
         try:
             remote = call_agent_api(
                 "POST",
                 "/api/agent/v1/mcp/call",
-                {"name": tool_name, "arguments": arguments},
+                {"name": tool_name, "arguments": effective_args},
             )
             content = remote.get("content")
             if isinstance(content, list):
+                structured = remote.get("structured_content")
+                is_error = (
+                    bool(remote.get("is_error"))
+                    or (remote.get("ok") is False)
+                    or _is_tool_result_error(structured)
+                )
                 payload: dict[str, Any] = {
                     "content": content,
-                    "isError": bool(remote.get("is_error")),
+                    "isError": is_error,
                 }
-                if remote.get("structured_content") is not None:
-                    payload["structuredContent"] = remote["structured_content"]
+                if structured is not None:
+                    payload["structuredContent"] = structured
                 return payload
         except BridgeError as exc:
             # 仅当旧版后端尚未提供 /api/agent/v1/mcp/call（404 且非 unknown_mcp_tool）时回退
@@ -1054,6 +1227,7 @@ def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[st
 
 
 def _build_mcp_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    is_error = _is_tool_result_error(result)
     if tool_name == "pensieve_capture_screenshot" and isinstance(result.get("image_base64"), str) and result["image_base64"]:
         mime_type = str(result.get("mime_type") or "image/png")
         image_b64 = result["image_base64"]
@@ -1071,7 +1245,7 @@ def _build_mcp_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, 
                 },
             ],
             "structuredContent": meta,
-            "isError": False,
+            "isError": is_error,
         }
     return {
         "content": [
@@ -1081,7 +1255,7 @@ def _build_mcp_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, 
             }
         ],
         "structuredContent": result,
-        "isError": False,
+        "isError": is_error,
     }
 
 
@@ -1306,6 +1480,20 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument("--kb-mode", choices=("context", "sidecar", "off"), default="context")
     ai.add_argument("--source-path")
 
+    ar = sub.add_parser("attach-reference", help="挂载本地 PDF/Office/文本文件为思考画板文献源节点")
+    ar.add_argument("--board-id", help="目标思考画板 ID（不传则自动新建）")
+    ar.add_argument("--board-title", help="自动新建思考画板时的标题")
+    ar.add_argument("--file", dest="file_path", help="本机文献路径（如 /tmp/paper.pdf）")
+    ar.add_argument("--doc-id", help="已有资料收件箱文档 ID")
+    ar.add_argument("--title", help="文献标题")
+    ar.add_argument("--content", help="文献纯文本正文；传 - 从 stdin 读取")
+    ar.add_argument("--kb-mode", choices=("sidecar", "context", "off"), default="sidecar")
+    ar.add_argument("--source-path", help="来源标记或链接说明")
+    ar.add_argument("--node-id", help="指定新 source 节点 ID 或目标已有节点 ID")
+    ar.add_argument("--parent-node-id", help="挂载到指定父节点下方")
+    ar.add_argument("--no-source-node", action="store_true", help="仅将文献附加到已有 node-id，不新建 source 节点")
+    ar.add_argument("--anchor-quote", help="锚定的原文精确摘录")
+
     ad = sub.add_parser("append-diary", help="向今日或指定日期日记草稿末尾追加内容")
     ad.add_argument("--content", required=True, help="追加段落；传 - 从 stdin 读取")
     ad.add_argument("--date", dest="diary_date", help="YYYY-MM-DD，默认今日")
@@ -1395,6 +1583,33 @@ def main(argv: list[str] | None = None) -> int:
             if args.source_path:
                 payload["source_path"] = args.source_path
             _print_json(_dispatch_tool("pensieve_add_inbox", payload))
+            return 0
+        if args.command == "attach-reference":
+            payload = {
+                "kb_mode": args.kb_mode,
+                "create_source_node": not bool(args.no_source_node),
+            }
+            if args.board_id:
+                payload["board_id"] = args.board_id
+            if args.board_title:
+                payload["board_title"] = args.board_title
+            if args.file_path:
+                payload["file_path"] = args.file_path
+            if args.doc_id:
+                payload["doc_id"] = args.doc_id
+            if args.title:
+                payload["title"] = args.title
+            if args.content is not None:
+                payload["content"] = _read_text_arg(args.content) or ""
+            if args.source_path:
+                payload["source_path"] = args.source_path
+            if args.node_id:
+                payload["node_id"] = args.node_id
+            if args.parent_node_id:
+                payload["parent_node_id"] = args.parent_node_id
+            if args.anchor_quote:
+                payload["anchor_quote"] = args.anchor_quote
+            _print_json(_dispatch_tool("pensieve_attach_reference", payload))
             return 0
         if args.command == "append-diary":
             payload = {
