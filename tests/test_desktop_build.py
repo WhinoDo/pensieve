@@ -527,6 +527,161 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     assert "super-secret-admin-key-12345" not in secret_dry.stdout
     assert "--admin-api-key <REDACTED>" in secret_dry.stdout
 
+    # 6) Colab 48GB+Triton 模拟档位 (colab-w7900d-sim)：在 80GB/96GB 大卡上自动折算 <=48GB 静态显存并禁用 NVIDIA 专属算子
+    colab_g4_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "96",
+        "PENSIEVE_AVAIL_RAM_GB": "120",
+        "PENSIEVE_MAIN_MODEL": "/content/models/Qwen4-35B-A3B-INT4",
+        "PENSIEVE_MAIN_SERVED_NAME": "Qwen4-35B-A3B",
+        "PENSIEVE_DECISION_MODEL": "/content/models/Qwen--Qwen3-0.6B",
+        "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
+        "PENSIEVE_SPEC_ALGO": "NEXTN",
+        "PENSIEVE_SPEC_STEPS": "4",
+        "PENSIEVE_SPEC_DRAFT_TOKENS": "6",
+        "PENSIEVE_PLE_OFFLOAD_BACKEND": "file",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    colab_g4_out = subprocess.run(
+        [bash_bin, str(primary_script), "--profile", "colab-w7900d-sim", "--dry-run"],
+        env=colab_g4_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert colab_g4_out.returncode == 0, colab_g4_out.stderr
+    assert "colab-w7900d-sim" in colab_g4_out.stdout
+    # 96GB 卡折算至 48GB：0.08 * 48 / 96 = 0.04；0.74 * 48 / 96 = 0.37
+    assert "--mem-fraction-static 0.04" in colab_g4_out.stdout
+    assert "--mem-fraction-static 0.37" in colab_g4_out.stdout
+    assert "--attention-backend triton" in colab_g4_out.stdout
+    assert "--disable-cuda-graph" in colab_g4_out.stdout
+    assert "--speculative-algorithm NEXTN" in colab_g4_out.stdout
+    assert "--speculative-num-steps 4" in colab_g4_out.stdout
+    assert "--speculative-num-draft-tokens 6" in colab_g4_out.stdout
+    assert "--ple-offload-backend file" in colab_g4_out.stdout
+    for forbidden_sim in ("flashinfer", "--qsa-indexer-dtype", "--no-ple-offload-embedding", "--enable-mis"):
+        assert forbidden_sim not in colab_g4_out.stdout, f"colab-w7900d-sim 不应包含 {forbidden_sim}"
+
+    # 7) Colab 48GB+Triton 同场对比 DaisyRose-27B（80GB A100 折算为 0.05 / 0.44 + triton + qwen3 parser，禁用 Qwen4 PLE/投机）
+    colab_daisy_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "80",
+        "PENSIEVE_AVAIL_RAM_GB": "80",
+        "PENSIEVE_MAIN_MODEL": "/content/models/RadixArk--DaisyRose-27B",
+        "PENSIEVE_MAIN_SERVED_NAME": "RadixArk/DaisyRose-27B",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    colab_daisy_out = subprocess.run(
+        [bash_bin, str(primary_script), "--profile", "colab-w7900d-sim", "--dry-run"],
+        env=colab_daisy_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert colab_daisy_out.returncode == 0, colab_daisy_out.stderr
+    assert "--mem-fraction-static 0.05" in colab_daisy_out.stdout
+    assert "--mem-fraction-static 0.44" in colab_daisy_out.stdout
+    assert "--attention-backend triton" in colab_daisy_out.stdout
+    assert "--disable-cuda-graph" in colab_daisy_out.stdout
+    assert "--reasoning-parser qwen3" in colab_daisy_out.stdout
+    assert "--speculative-algorithm" not in colab_daisy_out.stdout
+    assert "--ple-offload-backend" not in colab_daisy_out.stdout
+
+
+def test_colab_rehearsal_script_syntax_bundle_privacy_and_dry_runs(tmp_path):
+    """回归验证：scripts/colab_rehearsal.sh 语法正确、git archive 打包通过零隐私审计、各阶段 dry-run 参数脱敏且对齐。"""
+    import tarfile
+
+    bash_bin = _resolve_bash_bin()
+    rehearsal_script = Path(__file__).resolve().parents[1] / "scripts" / "colab_rehearsal.sh"
+    assert rehearsal_script.is_file()
+
+    syntax = subprocess.run([bash_bin, "-n", str(rehearsal_script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert syntax.returncode == 0, syntax.stderr
+
+    bundle_tar = tmp_path / "pensieve-colab.tar.gz"
+    bundle_res = subprocess.run(
+        [bash_bin, str(rehearsal_script), "bundle", "--output", str(bundle_tar)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert bundle_res.returncode == 0, bundle_res.stderr
+    assert bundle_tar.is_file()
+    with tarfile.open(bundle_tar, "r:gz") as tf:
+        names = tf.getnames()
+    assert "scripts/start_local_sglang.sh" in names
+    assert "scripts/colab_rehearsal.sh" in names
+    assert "seed/thinking_benchmark_replay.jsonl" in names
+    assert "data/seed/gateway_anchor_cases.jsonl" in names
+    for entry in names:
+        assert not entry.startswith(".local/")
+        assert entry != ".env"
+        assert not entry.endswith(".db")
+        assert not entry.endswith("hot-update-private.pem")
+
+    # exec-stage --dry-run 必须对 HF_TOKEN 等敏感环境变量脱敏
+    exec_dry = subprocess.run(
+        [
+            bash_bin,
+            str(rehearsal_script),
+            "exec-stage",
+            "-s",
+            "sim-g4",
+            "stage-models",
+            "--env",
+            "HF_TOKEN=hf_secret_token_999",
+            "--env",
+            "PENSIEVE_MAIN_REPO=Chungulus/Qwen4-35B-A3B-GPTQ-INT4-G128",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert exec_dry.returncode == 0, exec_dry.stderr
+    assert "hf_secret_token_999" not in exec_dry.stdout
+    assert "HF_TOKEN=<REDACTED>" in exec_dry.stdout
+
+    # vm-bench-3ab 与 vm-tune-3c dry-run 链路验证
+    bench_dry = subprocess.run(
+        [
+            bash_bin,
+            str(rehearsal_script),
+            "vm-bench-3ab",
+            "--main-repo",
+            "Chungulus/Qwen4-35B-A3B-GPTQ-INT4-G128",
+            "--sgl-eval-task",
+            "mmlu",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert bench_dry.returncode == 0, bench_dry.stderr
+    assert "colab-w7900d-sim" in bench_dry.stdout
+    assert "dry-run-admin-token" not in bench_dry.stdout
+
+    tune_dry = subprocess.run(
+        [bash_bin, str(rehearsal_script), "vm-tune-3c", "--steps", "40", "--dry-run"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert tune_dry.returncode == 0, tune_dry.stderr
+    assert "finetune_decision_gateway.py" in tune_dry.stdout
+    assert "--hot-reload" in tune_dry.stdout
+
 
 def test_desktop_and_web_icon_suite_formats_and_package_wiring():
     """回归验证：桌面端（macOS .icns / Windows .ico / 1024 PNG / SVG）与网页 Favicon 均为统一 Pensieve 图标格式，无旧项目 L 图标残留。"""

@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Pensieve 本地 SGLang 双模型一键启动脚本（ROCm W7900D 48GB / NVIDIA CUDA / 12GB 轻量档 / Mock）
 # 用法：
-#   ./scripts/start_local_sglang.sh                     # 自动探测 ROCm / CUDA（<=16GB 显存自动切 local-12g）并拉起 :30001 + :30000 + :8095
-#   ./scripts/start_local_sglang.sh --profile local-12g # 显式启用 12GB 显卡轻量档位（Qwen3-0.6B + Qwen3-4B-FP8）
-#   ./scripts/start_local_sglang.sh --dry-run           # 仅打印探测结果与实际启动命令，不拉起进程
-#   ./scripts/start_local_sglang.sh --mock              # 无 GPU 演示模式（内置 MockThinkingEngine）
+#   ./scripts/start_local_sglang.sh                             # 自动探测 ROCm / CUDA（<=16GB 显存自动切 local-12g）并拉起 :30001 + :30000 + :8095
+#   ./scripts/start_local_sglang.sh --profile local-12g         # 显式启用 12GB 显卡轻量档位（Qwen3-0.6B + Qwen3-4B-FP8）
+#   ./scripts/start_local_sglang.sh --profile colab-w7900d-sim  # Colab A100/G4 模拟 W7900D 48GB 显存上限 + Triton 执行路径
+#   ./scripts/start_local_sglang.sh --dry-run                   # 仅打印探测结果与实际启动命令，不拉起进程
+#   ./scripts/start_local_sglang.sh --mock                      # 无 GPU 演示模式（内置 MockThinkingEngine）
 # 常用环境变量：
 #   PENSIEVE_BIND_HOST=0.0.0.0                       # 监听地址（默认 127.0.0.1；跨机联调设 0.0.0.0）
 #   PENSIEVE_OFFLINE=1                               # 离线模式（默认 1；首次在线拉权重可设 0）
 #   PENSIEVE_MAIN_MODEL=...                          # 主模型 ID 或本地目录路径
 #   PENSIEVE_DECISION_MODEL=...                      # 决策模型 ID 或本地目录路径
-#   PENSIEVE_MAIN_SERVED_NAME=...                    # 可选：主模型对外名称（传本地路径时建议设为 Qwen/Qwen3-4B-FP8）
+#   PENSIEVE_MAIN_SERVED_NAME=...                    # 可选：主模型对外名称（传本地路径时建议设为 Qwen4-35B-A3B 或 Qwen/Qwen3-4B-FP8）
 #   PENSIEVE_DECISION_SERVED_NAME=...                # 可选：决策模型对外名称（传本地路径时建议设为 Qwen/Qwen3-0.6B）
+#   PENSIEVE_SPEC_ALGO=EAGLE|NEXTN|none              # 可选：ROCm / Colab 模拟档投机算法（可设 NEXTN 或 none 关闭对照）
+#   PENSIEVE_SPEC_STEPS=3                            # 可选：投机步数（配合 PENSIEVE_SPEC_DRAFT_TOKENS / PENSIEVE_SPEC_EAGLE_TOPK）
+#   PENSIEVE_PLE_OFFLOAD_BACKEND=file|pinned|none    # 可选：显式覆盖 Qwen4 PLE 嵌入表卸载后端
 #   SGLANG_TORCH_PROFILER_DIR=...                    # 可选：PyTorch Profiler 火焰图 Trace 输出目录（支持 /start_profile 抓包）
 #   PENSIEVE_SGLANG_ADMIN_API_KEY=...                # 可选：SGLang 1.0+ 管理接口密钥（启用 /start_profile 与 /update_weights_from_disk 必需）
 set -euo pipefail
@@ -34,7 +38,7 @@ while (( $# > 0 )); do
       ;;
     --profile)
       if (( $# < 2 )) || [[ -z "$2" ]]; then
-        echo "错误：--profile 需要指定档位名称（auto | local-12g | competition）" >&2
+        echo "错误：--profile 需要指定档位名称（auto | local-12g | competition | rocm-w7900d | colab-w7900d-sim）" >&2
         exit 2
       fi
       PROFILE="$2"
@@ -45,7 +49,7 @@ while (( $# > 0 )); do
       shift
       ;;
     -h|--help)
-      sed -n '2,16p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -55,14 +59,18 @@ while (( $# > 0 )); do
   esac
 done
 
+COLAB_W7900D_SIM=0
 case "$PROFILE" in
   auto|local-12g|competition) ;;
   rocm-w7900d)
     PROFILE="competition"
     export PENSIEVE_GPU_BACKEND="${PENSIEVE_GPU_BACKEND:-rocm}"
     ;;
+  colab-w7900d-sim)
+    COLAB_W7900D_SIM=1
+    ;;
   *)
-    echo "未知档位：${PROFILE}（可选：auto | local-12g | competition | rocm-w7900d）" >&2
+    echo "未知档位：${PROFILE}（可选：auto | local-12g | competition | rocm-w7900d | colab-w7900d-sim）" >&2
     exit 2
     ;;
 esac
@@ -169,7 +177,7 @@ DECISION_SERVED_NAME="${PENSIEVE_DECISION_SERVED_NAME:-$DECISION_MODEL}"
 MAIN_MODEL_LOWER="$(printf '%s' "$MAIN_MODEL" | tr '[:upper:]' '[:lower:]')"
 MAIN_SERVED_LOWER="$(printf '%s' "$MAIN_SERVED_NAME" | tr '[:upper:]' '[:lower:]')"
 IS_QWEN3_MAIN=0
-if [[ ( "$MAIN_MODEL_LOWER" == *qwen3* || "$MAIN_SERVED_LOWER" == *qwen3* ) && "$MAIN_MODEL_LOWER" != *qwen4* && "$MAIN_SERVED_LOWER" != *qwen4* ]]; then
+if [[ ( "$MAIN_MODEL_LOWER" == *qwen3* || "$MAIN_SERVED_LOWER" == *qwen3* || "$MAIN_MODEL_LOWER" == *daisyrose* || "$MAIN_SERVED_LOWER" == *daisyrose* ) && "$MAIN_MODEL_LOWER" != *qwen4* && "$MAIN_SERVED_LOWER" != *qwen4* ]]; then
   IS_QWEN3_MAIN=1
 fi
 
@@ -178,7 +186,9 @@ if (( LOCAL_12G_PROFILE == 1 || IS_QWEN3_MAIN == 1 )); then
   USE_QWEN3_COMPAT=1
 fi
 
-if (( LOCAL_12G_PROFILE == 1 )); then
+if (( COLAB_W7900D_SIM == 1 )); then
+  EFFECTIVE_PROFILE="colab-w7900d-sim"
+elif (( LOCAL_12G_PROFILE == 1 )); then
   EFFECTIVE_PROFILE="local-12g"
 elif (( IS_QWEN3_MAIN == 1 )); then
   EFFECTIVE_PROFILE="qwen3-compat"
@@ -189,6 +199,46 @@ elif [[ "$GPU_BACKEND" == "cuda" ]]; then
 else
   EFFECTIVE_PROFILE="cpu"
 fi
+
+SIM_TARGET_VRAM_GB="${PENSIEVE_SIM_TARGET_VRAM_GB:-48}"
+scale_sim_mem_fraction() {
+  local base_frac="$1"
+  local target_gb="$2"
+  local actual_gb="$3"
+  awk -v b="$base_frac" -v t="$target_gb" -v a="$actual_gb" 'BEGIN {
+    if (a > t && a > 0 && t > 0) {
+      f = b * t / a;
+      if (f < 0.03) f = 0.03;
+      if (f > b) f = b;
+      printf "%.2f", f;
+    } else {
+      printf "%s", b;
+    }
+  }'
+}
+
+append_w7900d_speculative_flags() {
+  local spec_algo="${PENSIEVE_SPEC_ALGO:-EAGLE}"
+  local spec_lower
+  spec_lower="$(printf '%s' "$spec_algo" | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$spec_lower" || "$spec_lower" == "none" || "$spec_lower" == "off" || "$spec_lower" == "disabled" || "$spec_lower" == "0" ]]; then
+    return
+  fi
+  MAIN_CMD+=(
+    --speculative-algorithm "$spec_algo"
+    --speculative-num-steps "${PENSIEVE_SPEC_STEPS:-3}"
+  )
+  local eagle_topk="${PENSIEVE_SPEC_EAGLE_TOPK:-1}"
+  local topk_lower
+  topk_lower="$(printf '%s' "$eagle_topk" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "$topk_lower" && "$topk_lower" != "none" && "$topk_lower" != "off" ]]; then
+    MAIN_CMD+=(--speculative-eagle-topk "$eagle_topk")
+  fi
+  MAIN_CMD+=(--speculative-num-draft-tokens "${PENSIEVE_SPEC_DRAFT_TOKENS:-4}")
+  if [[ -n "${PENSIEVE_SPEC_DRAFT_MODEL:-}" ]]; then
+    MAIN_CMD+=(--speculative-draft-model-path "$PENSIEVE_SPEC_DRAFT_MODEL")
+  fi
+}
 
 # 若系统无 /usr/local/cuda/bin/nvcc，自动探测 SGLang 虚拟环境内置的 nvidia/cu* (如 nvidia-cuda-nvcc)，供 SGLang JIT 算子使用
 detect_bundled_cuda_home() {
@@ -268,7 +318,10 @@ fi
 if (( USE_QWEN3_COMPAT == 1 )) && [[ -n "$QWEN3_SAMPLING_BACKEND" ]]; then
   DECISION_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
 fi
-if (( USE_QWEN3_COMPAT == 1 )); then
+if (( COLAB_W7900D_SIM == 1 )); then
+  SIM_DECISION_MEM="$(scale_sim_mem_fraction "0.08" "$SIM_TARGET_VRAM_GB" "$CUDA_VRAM_GB")"
+  DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-$SIM_DECISION_MEM}")
+elif (( USE_QWEN3_COMPAT == 1 )); then
   DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.15}")
 elif [[ "$GPU_BACKEND" == "rocm" ]]; then
   DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.08}")
@@ -276,7 +329,7 @@ else
   DECISION_CMD+=(--mem-fraction-static "${PENSIEVE_DECISION_MEM_FRACTION:-0.10}")
 fi
 
-# 2) 构造 :30000 主生成模型启动命令（按 12GB/Qwen3 平替、ROCm W7900D 48GB、大显存 CUDA 自动调优）
+# 2) 构造 :30000 主生成模型启动命令（按 Colab 48GB 模拟、12GB/Qwen3 平替、ROCm W7900D 48GB、大显存 CUDA 自动调优）
 MAIN_CMD=(
   "$SGLANG_PYTHON" -m sglang.launch_server
   --model-path "$MAIN_MODEL"
@@ -289,8 +342,32 @@ if [[ -n "${PENSIEVE_MAIN_SERVED_NAME:-}" ]]; then
   MAIN_CMD+=(--served-model-name "$PENSIEVE_MAIN_SERVED_NAME")
 fi
 
-if (( USE_QWEN3_COMPAT == 1 )); then
-  # 12GB 本地平替或 Qwen3 主模型：严禁附加 Qwen4 专属参数（qsa-indexer / NEXTN / EAGLE / PLE offload）
+if (( COLAB_W7900D_SIM == 1 )); then
+  # Colab 大显存实例模拟 W7900D (48GB + Triton)：按 48GB 上限自动折算静态显存比例，禁用 flashinfer / fp8_e4m3 / CUDA Graph
+  SIM_MAIN_MEM="$(scale_sim_mem_fraction "0.74" "$SIM_TARGET_VRAM_GB" "$CUDA_VRAM_GB")"
+  MAIN_CMD+=(--attention-backend "${PENSIEVE_ATTENTION_BACKEND:-triton}")
+  if [[ "${PENSIEVE_DISABLE_CUDA_GRAPH:-1}" == "1" ]]; then
+    MAIN_CMD+=(--disable-cuda-graph)
+  fi
+  if (( USE_QWEN3_COMPAT == 1 )); then
+    MAIN_CMD+=(
+      --reasoning-parser qwen3
+      --context-length "${PENSIEVE_MAIN_CONTEXT_LENGTH:-16384}"
+    )
+    if [[ -n "$QWEN3_SAMPLING_BACKEND" ]]; then
+      MAIN_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
+    fi
+  else
+    append_w7900d_speculative_flags
+    if [[ -n "${PENSIEVE_MAIN_CONTEXT_LENGTH:-}" ]]; then
+      MAIN_CMD+=(--context-length "$PENSIEVE_MAIN_CONTEXT_LENGTH")
+    elif [[ "$MAIN_MODEL" == *FP8* || "$MAIN_MODEL" == *fp8* ]]; then
+      MAIN_CMD+=(--context-length 16384)
+    fi
+  fi
+  MAIN_CMD+=(--mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-$SIM_MAIN_MEM}")
+elif (( USE_QWEN3_COMPAT == 1 )); then
+  # 12GB 本地平替或 Qwen3 / DaisyRose 主模型：严禁附加 Qwen4 专属参数（qsa-indexer / NEXTN / EAGLE / PLE offload）
   MAIN_CMD+=(
     --reasoning-parser qwen3
     --context-length "${PENSIEVE_MAIN_CONTEXT_LENGTH:-16384}"
@@ -303,14 +380,9 @@ if (( USE_QWEN3_COMPAT == 1 )); then
     MAIN_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
   fi
 elif [[ "$GPU_BACKEND" == "rocm" ]]; then
-  # AMD Radeon PRO W7900D (48GB)：去掉 --qsa-indexer-dtype 与 flashinfer，采用 EAGLE 投机解码
-  MAIN_CMD+=(
-    --speculative-algorithm EAGLE
-    --speculative-num-steps 3
-    --speculative-eagle-topk 1
-    --speculative-num-draft-tokens 4
-    --mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.74}"
-  )
+  # AMD Radeon PRO W7900D (48GB)：去掉 --qsa-indexer-dtype 与 flashinfer，采用可调优投机解码（默认 EAGLE 3/1/4）
+  append_w7900d_speculative_flags
+  MAIN_CMD+=(--mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.74}")
   if [[ -n "${PENSIEVE_MAIN_CONTEXT_LENGTH:-}" ]]; then
     MAIN_CMD+=(--context-length "$PENSIEVE_MAIN_CONTEXT_LENGTH")
   elif [[ "$MAIN_MODEL" == *FP8* || "$MAIN_MODEL" == *fp8* ]]; then
@@ -329,15 +401,22 @@ elif [[ "$GPU_BACKEND" == "cuda" ]]; then
   fi
 fi
 
-# Host RAM < 36GB 时仅对 Qwen4 启用 PLE 文件映射保护（常驻 ~8GB，避免 OOM）；Qwen3 / local-12g 严禁附加
+# Host RAM < 36GB（或显式指定 PENSIEVE_PLE_OFFLOAD_BACKEND）时仅对 Qwen4 启用 PLE 卸载保护；Qwen3 / local-12g 严禁附加
 SKIP_PLE_OFFLOAD=0
 if (( USE_QWEN3_COMPAT == 1 )); then
   SKIP_PLE_OFFLOAD=1
-elif [[ "$GPU_BACKEND" == "cuda" ]] && (( CUDA_VRAM_GB > 96 )); then
+elif (( COLAB_W7900D_SIM == 0 )) && [[ "$GPU_BACKEND" == "cuda" ]] && (( CUDA_VRAM_GB > 96 )); then
   SKIP_PLE_OFFLOAD=1
 fi
-if (( AVAIL_RAM_GB < 36 )) && [[ "$GPU_BACKEND" != "cpu" ]] && (( SKIP_PLE_OFFLOAD == 0 )); then
-  MAIN_CMD+=(--ple-offload-backend file)
+if [[ "$GPU_BACKEND" != "cpu" ]] && (( SKIP_PLE_OFFLOAD == 0 )); then
+  if [[ -n "${PENSIEVE_PLE_OFFLOAD_BACKEND:-}" ]]; then
+    _ple_lower="$(printf '%s' "$PENSIEVE_PLE_OFFLOAD_BACKEND" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$_ple_lower" != "none" && "$_ple_lower" != "off" && "$_ple_lower" != "disabled" && "$_ple_lower" != "0" ]]; then
+      MAIN_CMD+=(--ple-offload-backend "$PENSIEVE_PLE_OFFLOAD_BACKEND")
+    fi
+  elif (( AVAIL_RAM_GB < 36 )); then
+    MAIN_CMD+=(--ple-offload-backend file)
+  fi
 fi
 
 # 自动发现可选的本地 CPU INT8 ONNX 中文向量模型（0 显存占用，不存在时静默回退词法检索）
@@ -382,22 +461,23 @@ echo "  Pensieve 服务 : http://${BIND_HOST}:$APP_PORT"
 echo "============================================================"
 
 # 按当前 SGLang 版本提前探测支持的管理与可观测性参数，保证 --dry-run 与实际启动命令完全一致
+# 注意：sglang 1.0+ 的 --help 输出超过 200KB，在 set -o pipefail 下使用 grep -q 会触发 SIGPIPE (141) 误判，改用 bash 内置子串匹配
 if [[ "$MOCK_MODE" != "1" ]]; then
   _sglang_help="$("$SGLANG_PYTHON" -m sglang.launch_server --help 2>&1 || true)"
-  if (( USE_QWEN3_COMPAT == 1 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
-    if printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs-decode'; then
+  if (( USE_QWEN3_COMPAT == 1 && COLAB_W7900D_SIM == 0 )) && [[ "$GPU_BACKEND" == "cuda" ]]; then
+    if [[ "$_sglang_help" == *"--cuda-graph-max-bs-decode"* ]]; then
       DECISION_CMD+=(--cuda-graph-max-bs-decode 8)
       MAIN_CMD+=(--cuda-graph-max-bs-decode 8)
-    elif printf '%s' "$_sglang_help" | grep -q -- '--cuda-graph-max-bs '; then
+    elif [[ "$_sglang_help" == *"--cuda-graph-max-bs "* ]]; then
       DECISION_CMD+=(--cuda-graph-max-bs 8)
       MAIN_CMD+=(--cuda-graph-max-bs 8)
     fi
   fi
-  if printf '%s' "$_sglang_help" | grep -q -- '--enable-cache-report'; then
+  if [[ "$_sglang_help" == *"--enable-cache-report"* ]]; then
     MAIN_CMD+=(--enable-cache-report)
   fi
   if [[ -n "${PENSIEVE_SGLANG_ADMIN_API_KEY:-}" ]]; then
-    if [[ -z "$_sglang_help" ]] || printf '%s' "$_sglang_help" | grep -q -- '--admin-api-key' || [[ "$DRY_RUN" == "1" ]]; then
+    if [[ -z "$_sglang_help" || "$_sglang_help" == *"--admin-api-key"* || "$DRY_RUN" == "1" ]]; then
       DECISION_CMD+=(--admin-api-key "$PENSIEVE_SGLANG_ADMIN_API_KEY")
       MAIN_CMD+=(--admin-api-key "$PENSIEVE_SGLANG_ADMIN_API_KEY")
     fi
