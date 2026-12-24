@@ -8,10 +8,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from ..auth import COOKIE_NAME
+from ..auth import require_session
 from ..datasets.export import (
     EXPORT_FORMAT_DECISION_V2,
     EXPORT_FORMAT_PERSONAL,
@@ -29,16 +29,6 @@ from ..pensieve import PensieveModule
 router = APIRouter()
 
 ALLOWED_FORMATS = {EXPORT_FORMAT_PERSONAL, EXPORT_FORMAT_QA, EXPORT_FORMAT_DECISION_V2}
-
-
-def require_session(
-    request: Request,
-    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-) -> str:
-    database = request.app.state.db
-    if not pensieve_session or not database.get_session(pensieve_session):
-        raise HTTPException(status_code=401, detail="未登录")
-    return pensieve_session
 
 
 class ExportBody(BaseModel):
@@ -118,11 +108,7 @@ def get_export(
     file: str | None = None,
     _: str = Depends(require_session),
 ) -> Response:
-    database = request.app.state.db
-    with database._lock:
-        row = database._conn.execute(
-            "SELECT * FROM dataset_exports WHERE id=?", (export_id,)
-        ).fetchone()
+    row = request.app.state.db.get_dataset_export(export_id)
     if not row:
         raise HTTPException(status_code=404, detail="导出不存在")
     if row['recipe'].startswith('judgment-export/'):
@@ -161,11 +147,7 @@ def get_export(
 
 @router.get("/api/datasets/exports")
 def list_exports(request: Request, _: str = Depends(require_session)) -> dict[str, Any]:
-    database = request.app.state.db
-    with database._lock:
-        rows = database._conn.execute(
-            "SELECT id, format, status, created_at, manifest_json FROM dataset_exports ORDER BY created_at DESC LIMIT 50"
-        ).fetchall()
+    rows = request.app.state.db.list_dataset_exports(limit=50)
     # 列表只给摘要：manifest 的 items/split_item_refs/source_groups 是逐条明细，
     # 50 条导出会放大整个数据集几十倍；完整 manifest 走单条导出端点。
     bulky = ("items", "split_item_refs", "source_groups")

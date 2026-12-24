@@ -16,11 +16,11 @@ from datetime import date as date_type
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from ..auth import COOKIE_NAME
+from ..auth import require_session
 from ..jobs import LEASE_TTL as JOB_LEASE_TTL
 from ..pensieve import PensieveModule
 from ..questions import extract_json_array
@@ -664,16 +664,6 @@ def _run_diary_extract_job(database: Any, job: dict[str, Any]) -> None:
         _finish_retryable(database, job, identity, "provider_unavailable", RETRY_MESSAGE)
         return
     _execute_extract(database, lease=job, identity=identity, diary=diary)
-
-
-def require_session(
-    request: Request,
-    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-) -> str:
-    database = request.app.state.db
-    if not pensieve_session or not database.get_session(pensieve_session):
-        raise HTTPException(status_code=401, detail="未登录")
-    return pensieve_session
 
 
 def _validated_date(value: str) -> str:

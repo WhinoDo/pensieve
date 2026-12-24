@@ -13,12 +13,13 @@ import os
 from datetime import date as date_type
 from typing import Any, Literal, AsyncIterator
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from ..auth import COOKIE_NAME
+from ..auth import require_session
 from ..capture import CaptureError, processing_response, save_capture
+from ..db import read_sync_metadata_row
 from ..memory.adapter import SQLiteMemoryAdapter, memory_sync_handler
 from ..events import (
     EventBus,
@@ -76,11 +77,11 @@ def _attach_worker(app: Any, _container: Any) -> None:
     bus = EventBus()
     app.state.event_bus = bus
     worker = JobWorker(database, event_bus=bus)
-    worker.register("extract", extract_personal_handler(database))
+    worker.register("extract", extract_personal_handler(database), finalizes=True, enforce_max_attempts=True)
     # 旧 `/extract` 的键控任务：崩溃后过期租约可由已注册 worker 恢复；handler
     # 与路由共用同一执行函数与发布事务，不另造任务系统。
     from .diary import diary_extract_handler
-    worker.register("diary_extract", diary_extract_handler(database), finalizes=True)
+    worker.register("diary_extract", diary_extract_handler(database), finalizes=True, enforce_max_attempts=False)
     from ..judgments.processing import register_processing
     register_processing(worker, database)
     app.state.memory_adapter = SQLiteMemoryAdapter(database)
@@ -108,16 +109,6 @@ def _attach_worker(app: Any, _container: Any) -> None:
             unbind_sync()
 
     app.router.lifespan_context = lifespan
-
-
-def require_session(
-    request: Request,
-    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-) -> str:
-    database = request.app.state.db
-    if not pensieve_session or not database.get_session(pensieve_session):
-        raise HTTPException(status_code=401, detail="未登录")
-    return pensieve_session
 
 
 class AcceptedSpan(BaseModel):
@@ -152,6 +143,13 @@ class DiaryStateBody(BaseModel):
     mood: str | None = Field(default=None, max_length=40)
     energy: str | None = Field(default=None, max_length=40)
     archived: bool | None = Field(default=None)
+
+    @field_validator("mood", "energy")
+    @classmethod
+    def _strip_nul_chars(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            return value.replace("\0", "")
+        return value
 
 
 @router.get("/api/templates/diary")
@@ -450,8 +448,12 @@ def retry_job(job_id: str, request: Request, _: str = Depends(require_session)) 
             from .diary import ensure_diary_extract_retryable
 
             ensure_diary_extract_retryable(database, job)
-        database._conn.execute("UPDATE jobs SET attempts=0 WHERE id=?", (job_id,))
-        retried = database.requeue_job(job_id, error_code=None, error_detail=None)
+        retried = database.requeue_job(
+            job_id,
+            error_code=None,
+            error_detail=None,
+            reset_attempts=True,
+        )
         if not retried:
             raise HTTPException(409, "处理已结束或来源不可用，无法重试")
         return retried
@@ -492,11 +494,7 @@ def _read_committed_watermark(database: Any) -> tuple[str, int] | None:
     水位（``int(3.7)`` 截断成 3），让客户端拿着一个假水位去对账。
     """
     try:
-        with database._lock:
-            row = database._conn.execute(
-                "SELECT contract_version, server_id, owner_id, epoch, published_seq"
-                " FROM sync_metadata WHERE id=1"
-            ).fetchone()
+        row = read_sync_metadata_row(database)
     except Exception as exc:  # noqa: BLE001 - 读不到真实水位就结束流
         logger.warning("读取提交水位失败：%s", type(exc).__name__)
         return None
@@ -625,13 +623,12 @@ module = PensieveModule(
 
 # Single-user sessions currently belong to pensieve; never accept an owner from the body.
 def native_diary(database, diary_id):
-    with database._lock:
-        row = database._conn.execute("SELECT * FROM diaries WHERE id=? AND owner_id='pensieve'", (diary_id,)).fetchone()
+    row = database.get_owned_diary(diary_id, owner_id="pensieve")
     if not row:
         raise HTTPException(404, "日记不存在")
     if row['withdrawn']:
         raise HTTPException(410, "原文已撤回")
-    return dict(row)
+    return row
 
 
 @router.post('/api/diaries/{diary_id}/capture', response_model=CaptureResponse)
@@ -653,12 +650,13 @@ def diary_insights(diary_id: str, revision_id: str, request: Request,
         revision = database.get_revision(revision_id)
         if not revision or revision['diary_id'] != diary_id:
             raise HTTPException(404, '修订不存在')
-        row = database._conn.execute(
-            "SELECT * FROM processing_runs WHERE revision_id=? AND owner_id='pensieve' AND recipe_version=? ORDER BY created_at DESC LIMIT 1",
-            (revision_id, RECIPE)).fetchone()
-        if not row:
+        run = JudgmentRepository(database).latest_run_for_revision(
+            revision_id,
+            owner_id='pensieve',
+            recipe_version=RECIPE,
+        )
+        if not run:
             raise HTTPException(404, '此修订尚未开始原生处理')
-        run = dict(row)
         cases, unknowns = [], []
         if run['status'] == 'preview_ready':
             output = database.find_job('judgment_stage', f"{run['id']}:validate")
@@ -697,12 +695,11 @@ def retry_processing(run_id: str, request: Request, _: str = Depends(require_ses
             raise HTTPException(404, '处理不存在')
         if run['status'] != 'terminal_failed' or not database.source_is_current(run['revision_id']):
             raise HTTPException(409, '当前处理不能重试，请检查原文状态')
-        job = database._conn.execute("SELECT * FROM jobs WHERE run_id=? AND status='failed' ORDER BY created_at DESC LIMIT 1", (run_id,)).fetchone()
+        job = database.latest_failed_job_for_run(run_id)
         if not job:
             raise HTTPException(409, '没有可重试的阶段')
-        if job['step'] == 'extract' and database._conn.execute('SELECT count(*) FROM model_calls WHERE run_id=?', (run_id,)).fetchone()[0] >= 3:
+        if job['step'] == 'extract' and database.count_model_calls_for_run(run_id) >= 3:
             raise HTTPException(409, '本次记录已达到整理次数上限，请修改记录后再试')
-        database._conn.execute('UPDATE jobs SET attempts=0 WHERE id=?', (job['id'],))
-        if not database.requeue_job(job['id']):
+        if not database.requeue_job(job['id'], reset_attempts=True):
             raise HTTPException(409, '来源已改变')
         return processing_response(JudgmentRepository(database).get_run(run_id, owner_id='pensieve'))

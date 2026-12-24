@@ -20,6 +20,7 @@ from .auth import (
     peer_is_trusted_proxy,
     clear_session_cookie,
     client_key,
+    require_session,
     set_session_cookie,
     verify_password,
 )
@@ -36,11 +37,7 @@ logger = logging.getLogger(__name__)
 # 模式下也返回同一种顶层错误外壳（见 create_app 的 maintenance 中间件）。
 MOBILE_SYNC_PATH_PREFIX = "/api/mobile-sync"
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.environ.get("PENSIEVE_DATA_DIR", ROOT / "data"))
-DB_PATH = Path(os.environ.get("PENSIEVE_DB", DATA_DIR / "pensieve.db"))
-SEED_DIR = Path(os.environ.get("PENSIEVE_SEED_DIR", ROOT / "seed"))
-FRONTEND_DIST = Path(os.environ.get("PENSIEVE_FRONTEND_DIST", ROOT / "frontend" / "dist"))
+from .paths import DATA_DIR, DB_PATH, FRONTEND_DIST, ROOT, SEED_DIR
 
 
 class LoginBody(BaseModel):
@@ -124,11 +121,6 @@ def create_app(
     from .sync import retention as _retention
 
     _retention.startup_recovery(database)
-
-    def require_session(pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME)) -> str:
-        if not pensieve_session or not database.get_session(pensieve_session):
-            raise HTTPException(status_code=401, detail="未登录")
-        return pensieve_session
 
     @app.middleware("http")
     async def allow_health_cors(request: Request, call_next: Any) -> Any:

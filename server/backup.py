@@ -34,10 +34,16 @@ from .sync.schema import (
 # 及检查点/知识库元数据扩展列让完整备份升到 v13（派生向量缓存 knowledge_chunk_embeddings 属运行时表，不进备份）；
 # 迁移 22 的思考图谱路由与方案偏好表（thinking_routing_cases）让完整备份升到 v14；
 # 迁移 23 的独立思维导图画布表（thinking_boards）让完整备份升到 v15；
-# 迁移 24 的独立画布与日记状态归档列（archived_at）让完整备份升到 v16。
+# 迁移 24 的独立画布与日记状态归档列（archived_at）让完整备份升到 v16；
+# 迁移 27 的检查点冻结前缀引用列（prefix_pinned_rag_json）与离线副库持久化同步账本表
+# （lite_sync_ledger / lite_sync_doc_map）让完整备份升到 v17；
+# 迁移 28 的离线同步账本扩展列（observed/suppressed/version/digest）与未解析离线文献依赖表
+# （lite_sync_unresolved_refs）让完整备份升到 v18；
+# 迁移 29 的思考检查点逻辑顺序列（logical_seq）、离线同步图谱摘要列与持久化冲突表
+# （lite_sync_conflicts）让完整备份升到 v19。
 # v7 的表集与 v8 相同，差别只在 ``diary_drafts`` 的行形状：v7 包恢复时
 # 为 ``accepted_spans_json`` 显式补 NULL（旧来源未知），不给旧包伪造 span。
-VERSION = 16
+VERSION = 19
 V2_TABLES = ('diaries', 'diary_drafts', 'diary_revisions', 'revision_spans', 'candidates',
              'dataset_items', 'questions_v2', 'answers_v2', 'review_events', 'jobs',
              'memory_links', 'memory_index', 'dataset_exports', 'generation_runs')
@@ -80,7 +86,15 @@ V14_TABLES = V13_TABLES + ROUTING_DATASET_TABLES
 # 独立思维导图画布表（迁移 23）进入 v15；v16 仅为画布与日记状态增加 archived_at 列，表集不变。
 THINKING_BOARD_TABLES = ('thinking_boards',)
 V15_TABLES = V14_TABLES + THINKING_BOARD_TABLES
-TABLES = V15_TABLES
+# 离线副库持久化同步账本表（迁移 27）进入 v17；未解析离线文献依赖表（迁移 28）进入 v18；
+# 离线同步持久化冲突表（迁移 29）进入 v19。
+LITE_SYNC_TABLES = ('lite_sync_ledger', 'lite_sync_doc_map')
+LITE_SYNC_V18_TABLES = ('lite_sync_unresolved_refs',)
+LITE_SYNC_V19_TABLES = ('lite_sync_conflicts',)
+V17_TABLES = V15_TABLES + LITE_SYNC_TABLES
+V18_TABLES = V17_TABLES + LITE_SYNC_V18_TABLES
+V19_TABLES = V18_TABLES + LITE_SYNC_V19_TABLES
+TABLES = V19_TABLES
 # v7 之前没有的同步列：旧包按原 shape 校验后显式补“需 bootstrap”默认值，
 # 不给旧版本伪造历史（read_model_version=0 → 首次读请求重建基线）。
 SYNC_V7_DEFAULTS = {
@@ -106,9 +120,59 @@ V16_DEFAULTS = {
     'thinking_boards': {'archived_at': None},
     'diary_states': {'archived_at': None},
 }
+# v17 之前的检查点缺少独立冻结前缀引用列：恢复时补 NULL（沿用既有 pinned_rag_json 基线，不伪造历史）。
+V17_DEFAULTS = {
+    'thought_checkpoints': {'prefix_pinned_rag_json': None},
+}
+# v18 之前的离线同步账本缺少已观察边界、删除抑制集与版本摘要列：恢复时补安全默认值。
+V18_DEFAULTS = {
+    'lite_sync_ledger': {
+        'observed_ckpt_ids_json': '[]',
+        'observed_ref_ids_json': '[]',
+        'suppressed_ckpt_ids_json': '[]',
+        'suppressed_ref_ids_json': '[]',
+        'last_source_version': 0,
+        'last_source_digest': '',
+        'last_target_digest': '',
+    },
+}
+# v19 之前的检查点缺少 logical_seq，账本缺少图谱摘要列：恢复时补安全默认值。
+V19_DEFAULTS = {
+    'thought_checkpoints': {'logical_seq': 0},
+    'lite_sync_ledger': {
+        'last_source_graph_digest': '',
+        'last_target_graph_digest': '',
+    },
+}
 RUNTIME_TABLES = tuple(RUNTIME_SYNC_TABLES)
-# 派生语义向量缓存表：不属于同步表，不进入完整备份包，空库恢复前同步清空并按需懒重建。
-DERIVED_CACHE_TABLES = ('knowledge_chunk_embeddings',)
+# 派生语义向量与 Cascade 混合检索缓存表：不属于同步表，不进入完整备份包，
+# 空库恢复前按子表优先顺序清空并按需懒重建。
+DERIVED_CACHE_TABLES = (
+    'knowledge_chunk_embeddings',
+    'memory_cascade_vectors',
+    'memory_cascade_fts',
+    'memory_cascade_units',
+)
+# SQLite FTS5 自动生成的影子表：在完整备份白名单中放行，恢复时随 DELETE FROM "memory_cascade_fts" 自动清空，禁止直接 DELETE。
+DERIVED_CACHE_SHADOW_TABLES = (
+    'memory_cascade_fts_data',
+    'memory_cascade_fts_idx',
+    'memory_cascade_fts_content',
+    'memory_cascade_fts_docsize',
+    'memory_cascade_fts_config',
+)
+# 会话、本地 Agent 令牌与迁移历史：属系统控制表，不进入业务完整备份。
+SYSTEM_EXCLUDED_TABLES = ('sessions', 'agent_tokens', 'schema_migrations')
+# 统一的表分类定义：供完整备份、空库恢复与布局维护工具共享，禁止前缀通配放行未知表。
+REQUIRED_SCHEMA_TABLES = TABLES + RUNTIME_TABLES + DERIVED_CACHE_TABLES + SYSTEM_EXCLUDED_TABLES
+KNOWN_SCHEMA_TABLES = REQUIRED_SCHEMA_TABLES + DERIVED_CACHE_SHADOW_TABLES
+TABLE_CLASSIFICATIONS = {
+    'persistent_business': TABLES,
+    'runtime_sync': RUNTIME_TABLES,
+    'derived_cache': DERIVED_CACHE_TABLES,
+    'derived_cache_shadow': DERIVED_CACHE_SHADOW_TABLES,
+    'system_excluded': SYSTEM_EXCLUDED_TABLES,
+}
 
 
 def checksum(data):
@@ -134,6 +198,14 @@ def _rows(db, table):
     return [dict(row) for row in db._conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid')]
 
 
+def required_schema_tables() -> frozenset[str]:
+    return frozenset((*TABLES, *RUNTIME_TABLES, *DERIVED_CACHE_TABLES, *SYSTEM_EXCLUDED_TABLES))
+
+
+def known_schema_tables() -> frozenset[str]:
+    return frozenset((*TABLES, *RUNTIME_TABLES, *DERIVED_CACHE_TABLES, *DERIVED_CACHE_SHADOW_TABLES, *SYSTEM_EXCLUDED_TABLES))
+
+
 def full_backup(db):
     with db.transaction():
         tables = {r[0] for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
@@ -141,7 +213,7 @@ def full_backup(db):
         if missing:
             # 缺表若放行，_rows 会抛裸 sqlite3.OperationalError 而不是 SchemaError
             raise SchemaError('数据库缺少备份所需的表：' + ','.join(sorted(missing)))
-        if tables - set(TABLES) - set(RUNTIME_TABLES) - set(DERIVED_CACHE_TABLES) - {'sessions', 'agent_tokens', 'schema_migrations'}:
+        if tables - known_schema_tables():
             raise SchemaError('数据库包含未纳入完整备份的表，拒绝生成不完整备份')
         data = {'format': 'pensieve-personal-backup', 'version': VERSION, 'schema_version': VERSION,
                 'created_at': now_iso(), 'editorDraft': None}
@@ -151,12 +223,13 @@ def full_backup(db):
 
 
 def _validate_envelope(backup):
-    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}:
+    if not isinstance(backup, dict) or backup.get('format') != 'pensieve-personal-backup' or type(backup.get('version')) is not int or backup['version'] not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}:
         raise SchemaError('不支持的备份版本')
     version = backup['version']
     tables = {2: (*V2_TABLES, 'records'), 3: V3_TABLES, 4: V4_TABLES, 5: V5_TABLES,
               6: V6_TABLES, 7: V7_TABLES, 8: V7_TABLES, 9: V9_TABLES, 10: V10_TABLES,
-              11: V11_TABLES, 12: V12_TABLES, 13: V13_TABLES, 14: V14_TABLES, 15: V15_TABLES, 16: TABLES}[version]
+              11: V11_TABLES, 12: V12_TABLES, 13: V13_TABLES, 14: V14_TABLES,
+              15: V15_TABLES, 16: V15_TABLES, 17: V17_TABLES, 18: V18_TABLES, 19: TABLES}[version]
     keys = {'format', 'version', 'created_at', 'editorDraft', 'checksum', *tables}
     if version >= 3:
         keys.add('schema_version')
@@ -219,25 +292,40 @@ def _insert(db, table, rows, *, legacy=False, version=None):
         defaults.update({k: v for k, v in V13_DEFAULTS.get(table, {}).items() if k in columns})
     if version is not None and version < 16:
         defaults.update({k: v for k, v in V16_DEFAULTS.get(table, {}).items() if k in columns})
+    if version is not None and version < 17:
+        defaults.update({k: v for k, v in V17_DEFAULTS.get(table, {}).items() if k in columns})
+    if version is not None and version < 18:
+        defaults.update({k: v for k, v in V18_DEFAULTS.get(table, {}).items() if k in columns})
+    if version is not None and version < 19:
+        defaults.update({k: v for k, v in V19_DEFAULTS.get(table, {}).items() if k in columns})
     expected = columns - set(defaults)
     if legacy and table == 'jobs':
         expected = expected - JOB_COLUMNS
     if table == 'thought_checkpoints':
         rows = _order_checkpoint_rows(rows)
+    ckpt_seq_by_diary: dict[str, int] = {}
     for row in rows:
         if not isinstance(row, dict) or set(row) != expected:
             raise SchemaError(f'{table} 字段与备份版本不符')
         merged = {**defaults, **row}
+        if table == 'thought_checkpoints' and version is not None and version < 19 and 'logical_seq' in columns:
+            did = str(merged.get('diary_id') or '')
+            next_seq = ckpt_seq_by_diary.get(did, 0) + 1
+            ckpt_seq_by_diary[did] = next_seq
+            merged['logical_seq'] = next_seq
+        if table == 'lite_sync_ledger' and version is not None and version < 18:
+            merged['observed_ckpt_ids_json'] = merged['imported_ckpt_ids_json']
+            merged['observed_ref_ids_json'] = merged['imported_ref_ids_json']
+            if merged.get('deleted_at') is not None:
+                merged['suppressed_ckpt_ids_json'] = merged['imported_ckpt_ids_json']
+                merged['suppressed_ref_ids_json'] = merged['imported_ref_ids_json']
         keys = list(merged)
         names = ','.join(f'"{key}"' for key in keys)
         db._conn.execute(f'INSERT INTO "{table}" ({names}) VALUES ({",".join("?" for _ in keys)})', tuple(merged.values()))
 
 
-def validate_references(db):
-    """Check relationships SQLite cannot express across existing v2 tables."""
-    conn = db._conn
-    if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or conn.execute('PRAGMA foreign_key_check').fetchone():
-        raise SchemaError('备份数据库或来源关系不完整')
+def _validate_core_and_sync_references(conn):
+    """校验核心日记、草稿切片、处理运行、旧标注与移动同步固定详情引用。"""
     checks = [
         'SELECT 1 FROM diary_drafts x LEFT JOIN diaries d ON d.id=x.diary_id WHERE d.id IS NULL',
         'SELECT 1 FROM diaries d LEFT JOIN diary_revisions r ON r.id=d.latest_revision_id '
@@ -362,6 +450,9 @@ def validate_references(db):
         ).fetchone():
             raise SchemaError('同步来源边缺少版本详情')
 
+
+def _validate_thinking_and_knowledge_references(conn):
+    """校验收件箱文献、思考检查点、个人画像、知识库分块、节点引用、日记状态、路由样本与独立画板。"""
     from .inbox import document_hash, validate_document, validate_timestamp
     for row in conn.execute('SELECT * FROM import_batches'):
         if not isinstance(row['id'], str) or not row['id'].strip():
@@ -417,7 +508,16 @@ def validate_references(db):
             raise SchemaError('备份思考检查点引用列表不是合法 JSON') from exc
         if not isinstance(pinned, list):
             raise SchemaError('备份思考检查点引用列表必须是 JSON 数组')
+        if row['prefix_pinned_rag_json'] is not None:
+            try:
+                frozen_pinned = json.loads(row['prefix_pinned_rag_json'])
+            except (TypeError, ValueError) as exc:
+                raise SchemaError('备份思考检查点冻结前缀引用列表不是合法 JSON') from exc
+            if not isinstance(frozen_pinned, list):
+                raise SchemaError('备份思考检查点冻结前缀引用列表必须是 JSON 数组')
         _loads_object(row['metrics_json'], '思考检查点指标')
+        if type(row['logical_seq']) is not int or row['logical_seq'] < 0:
+            raise SchemaError('备份思考检查点逻辑序号不合法')
         validate_timestamp(row['created_at'])
         ckpt_by_id[ckpt_id] = row
     for ckpt_id, row in ckpt_by_id.items():
@@ -651,6 +751,111 @@ def validate_references(db):
         validate_timestamp(row['created_at'])
         validate_timestamp(row['updated_at'])
 
+
+def _validate_lite_sync_references(conn):
+    """校验离线副库同步账本、文献映射、未解析依赖与冲突表。"""
+    from .inbox import validate_timestamp
+
+    for row in conn.execute('SELECT * FROM lite_sync_ledger'):
+        for field in ('store_key', 'source_board_id', 'target_board_id'):
+            val = row[field]
+            if not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线同步账本缺少有效标识')
+        if not isinstance(row['last_updated_at'], str) or '\0' in row['last_updated_at']:
+            raise SchemaError('备份离线同步账本时间戳字段不合法')
+        for json_field in (
+            'imported_ckpt_ids_json',
+            'imported_ref_ids_json',
+            'observed_ckpt_ids_json',
+            'observed_ref_ids_json',
+            'suppressed_ckpt_ids_json',
+            'suppressed_ref_ids_json',
+        ):
+            try:
+                parsed_ids = json.loads(row[json_field])
+            except (TypeError, ValueError) as exc:
+                raise SchemaError('备份离线同步账本已导入列表不是合法 JSON') from exc
+            if not isinstance(parsed_ids, list) or any(not isinstance(x, str) for x in parsed_ids):
+                raise SchemaError('备份离线同步账本已导入列表必须是字符串数组')
+        if type(row['last_source_version']) is not int or row['last_source_version'] < 0:
+            raise SchemaError('备份离线同步账本版本号不合法')
+        for digest_field in (
+            'last_source_digest',
+            'last_target_digest',
+            'last_source_graph_digest',
+            'last_target_graph_digest',
+        ):
+            val = row[digest_field]
+            if not isinstance(val, str) or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线同步账本摘要字段不合法')
+        if row['deleted_at'] is not None:
+            validate_timestamp(row['deleted_at'])
+        validate_timestamp(row['updated_at'])
+
+    for row in conn.execute('SELECT * FROM lite_sync_doc_map'):
+        for field in ('store_key', 'lite_doc_id', 'target_doc_id'):
+            val = row[field]
+            if not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线文献映射缺少有效标识')
+        validate_timestamp(row['updated_at'])
+
+    for row in conn.execute('SELECT * FROM lite_sync_unresolved_refs'):
+        for field in ('store_key', 'source_board_id', 'target_board_id', 'lite_doc_id', 'target_ckpt_id'):
+            val = row[field]
+            if not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线未解析文献依赖缺少有效标识')
+        for opt_field in ('resolved_doc_id', 'repaired_ckpt_id'):
+            val = row[opt_field]
+            if val is not None and (not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val):
+                raise SchemaError('备份离线未解析文献修复标识不合法')
+        validate_timestamp(row['created_at'])
+        validate_timestamp(row['updated_at'])
+
+    for row in conn.execute('SELECT * FROM lite_sync_conflicts'):
+        for field in ('conflict_id', 'store_key', 'source_board_id', 'target_board_id'):
+            val = row[field]
+            if not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线同步冲突缺少有效标识')
+        if row['reason'] not in ('both_modified', 'identity_ambiguous', 'legacy_ownership_conflict'):
+            raise SchemaError('备份离线同步冲突原因不合法')
+        if row['status'] not in ('open', 'resolved'):
+            raise SchemaError('备份离线同步冲突状态不合法')
+        if row['resolution'] is not None and row['resolution'] not in (
+            'keep_desktop',
+            'accept_lite',
+            'merged',
+            'bind_existing',
+            'keep_separate',
+            'auto_converged',
+        ):
+            raise SchemaError('备份离线同步冲突解决方式不合法')
+        if not isinstance(row['source_title'], str) or len(row['source_title']) > 120 or '\0' in row['source_title']:
+            raise SchemaError('备份离线同步冲突来源标题不合法')
+        if not isinstance(row['source_body'], str) or len(row['source_body']) > 50_000 or '\0' in row['source_body']:
+            raise SchemaError('备份离线同步冲突来源正文不合法')
+        for opt_tag in ('source_mood', 'source_energy'):
+            val = row[opt_tag]
+            if val is not None and (not isinstance(val, str) or len(val) > 40 or '\0' in val):
+                raise SchemaError('备份离线同步冲突来源标签不合法')
+        if type(row['source_version']) is not int or row['source_version'] < 0:
+            raise SchemaError('备份离线同步冲突来源版本号不合法')
+        for digest_field in ('source_digest', 'source_graph_digest', 'desktop_digest', 'desktop_graph_digest'):
+            val = row[digest_field]
+            if not isinstance(val, str) or len(val) > 128 or '\0' in val:
+                raise SchemaError('备份离线同步冲突摘要字段不合法')
+        for opt_ckpt in ('source_ckpt_id', 'desktop_ckpt_id'):
+            val = row[opt_ckpt]
+            if val is not None and (not isinstance(val, str) or not val.strip() or len(val) > 128 or '\0' in val):
+                raise SchemaError('备份离线同步冲突检查点标识不合法')
+        _loads_object(row['details_json'], '离线同步冲突详情')
+        validate_timestamp(row['created_at'])
+        validate_timestamp(row['updated_at'])
+        if row['resolved_at'] is not None:
+            validate_timestamp(row['resolved_at'])
+
+
+def _validate_judgment_references(db, conn):
+    """校验判断案例、人工回答与训练导出清单哈希。"""
     from .judgments.repository import validate_stored_cases
     validate_stored_cases(db)
     from .judgments.review import validate_answers
@@ -663,6 +868,17 @@ def validate_references(db):
             raise SchemaError('备份导出清单缺少 file_hashes')
         if not valid_members(db, manifest) or {n: hashlib.sha256(t.encode()).hexdigest() for n,t in files.items()} != manifest['file_hashes']:
             raise SchemaError('训练快照资格或文件哈希不符')
+
+
+def validate_references(db):
+    """Check relationships SQLite cannot express across existing v2 tables."""
+    conn = db._conn
+    if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or conn.execute('PRAGMA foreign_key_check').fetchone():
+        raise SchemaError('备份数据库或来源关系不完整')
+    _validate_core_and_sync_references(conn)
+    _validate_thinking_and_knowledge_references(conn)
+    _validate_lite_sync_references(conn)
+    _validate_judgment_references(db, conn)
 
 
 def _require_int(value, field, *, minimum=1):
@@ -858,6 +1074,12 @@ def restore_backup(db, backup):
         try:
             with stage.transaction():
                 for table in TABLES:
+                    if table in LITE_SYNC_V19_TABLES and backup['version'] < 19:
+                        continue
+                    if table in LITE_SYNC_V18_TABLES and backup['version'] < 18:
+                        continue
+                    if table in LITE_SYNC_TABLES and backup['version'] < 17:
+                        continue
                     if table in THINKING_BOARD_TABLES and backup['version'] < 15:
                         continue
                     if table in ROUTING_DATASET_TABLES and backup['version'] < 14:

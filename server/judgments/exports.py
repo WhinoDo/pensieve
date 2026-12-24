@@ -23,8 +23,7 @@ def digest(value):
 
 
 def latest(db, owner):
-    return [dict(r) for r in db._conn.execute('SELECT c.* FROM judgment_case_versions c WHERE owner_id=? '
-        'AND case_version=(SELECT max(case_version) FROM judgment_case_versions WHERE case_id=c.case_id) ORDER BY case_id', (owner,))]
+    return JudgmentRepository(db).list_latest_cases(owner)
 
 
 def reasons(row):

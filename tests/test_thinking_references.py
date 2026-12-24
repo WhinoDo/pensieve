@@ -118,7 +118,7 @@ def test_migration_21_backup_v13_roundtrip_and_v12_compat(tmp_path, monkeypatch)
 
     upgraded = Database(v12_path)
     try:
-        assert upgraded.migrations_applied == [21, 22, 23, 24, 25]
+        assert upgraded.migrations_applied == [21, 22, 23, 24, 25, 26, 27, 28, 29]
         assert "knowledge_chunk_embeddings" in DERIVED_CACHE_TABLES
         indexed = index_reference_document(upgraded, doc_id_legacy)
         assert indexed["chunk_count"] >= 1
@@ -146,7 +146,7 @@ def test_migration_21_backup_v13_roundtrip_and_v12_compat(tmp_path, monkeypatch)
         assert cached_count >= 1
 
         backup_v13 = upgraded.full_backup()
-        assert backup_v13["version"] == VERSION == 16
+        assert backup_v13["version"] == VERSION == 19
         assert "knowledge_chunk_embeddings" not in backup_v13
         assert len(backup_v13["knowledge_document_chunks"]) == indexed["chunk_count"]
         assert len(backup_v13["thinking_node_references"]) == 1
@@ -171,7 +171,7 @@ def test_migration_21_backup_v13_roundtrip_and_v12_compat(tmp_path, monkeypatch)
         counts_v12 = restored_v12.restore_backup(v12_pkg)
         assert all(counts_v12[t] == 0 for t in NODE_REFERENCE_TABLES)
         after_v12 = restored_v12.full_backup()
-        assert after_v12["version"] == 16
+        assert after_v12["version"] == 19
         assert after_v12["knowledge_document_meta"][0]["summary_text"] == ""
         assert after_v12["knowledge_document_meta"][0]["outline_json"] == "[]"
     finally:

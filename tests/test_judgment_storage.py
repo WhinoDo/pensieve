@@ -196,6 +196,6 @@ def test_new_tables_are_restored_via_authenticated_api(tmp_path):
         result = client.post('/api/backups/restore', json={'confirm': True, 'backup': backup})
         assert result.status_code == 200, result.text
         after = client.get('/api/backup').json()
-        assert after['version'] == 16
+        assert after['version'] == 19
         for table in source.BACKUP_TABLES:
             assert after[table] == backup[table]

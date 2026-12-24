@@ -20,7 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from server.backup import TABLES, RUNTIME_TABLES, DERIVED_CACHE_TABLES
+from server.backup import known_schema_tables, required_schema_tables
 from server.migrations import MIGRATIONS, check_schema_compatibility
 from server.sync.bootstrap import CLAIM_KEY
 from server.sync.schema import READ_MODEL_VERSION
@@ -38,10 +38,11 @@ def _state(conn):
     if 'schema_migrations' not in tables or {r[0] for r in conn.execute('SELECT version FROM schema_migrations')} != {m[0] for m in MIGRATIONS}:
         raise RuntimeError('请先按发布流程完成当前 schema 迁移')
     business = {name for name in tables if not name.startswith('sqlite_')}
-    expected = set(TABLES) | set(RUNTIME_TABLES) | set(DERIVED_CACHE_TABLES) | {'sessions', 'agent_tokens', 'schema_migrations'}
-    if expected - business:
-        raise RuntimeError('数据库缺少当前 schema 表：' + ', '.join(sorted(expected - business)))
-    unknown = business - expected
+    required = required_schema_tables()
+    known = known_schema_tables()
+    if required - business:
+        raise RuntimeError('数据库缺少当前 schema 表：' + ', '.join(sorted(required - business)))
+    unknown = business - known
     if unknown:
         raise RuntimeError('未知表，拒绝重建：' + ', '.join(sorted(unknown)))
     if conn.execute('SELECT 1 FROM sync_runtime_state WHERE key=?', (CLAIM_KEY,)).fetchone():

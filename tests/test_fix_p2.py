@@ -9,8 +9,10 @@ import json
 import random
 import sqlite3
 
+import httpx
 import pytest
 
+from server import agent_runtime
 from server.agentjev import to_agentjev_case
 from server.datasets.export import build_export, split_by_source_group
 from server.jobs import _is_retryable
@@ -233,7 +235,7 @@ def test_insert_candidates_deterministic_replay_not_reported_as_inserted(tmp_pat
 def test_run_migrations_on_bare_connection_is_self_contained(tmp_path):
     conn = sqlite3.connect(tmp_path / "bare.db")
     try:
-        assert run_migrations(conn) == list(range(1, 26))
+        assert run_migrations(conn) == list(range(1, 30))
         assert run_migrations(conn) == []
     finally:
         conn.close()
@@ -267,7 +269,7 @@ def test_migration_duplicate_columns_skip_via_pragma_not_error_text(tmp_path):
     conn.close()
     db = Database(path)
     try:
-        assert db.migrations_applied == list(range(1, 26))
+        assert db.migrations_applied == list(range(1, 30))
         columns = {row[1] for row in db._conn.execute("PRAGMA table_info(diaries)")}
         assert {"owner_id", "latest_revision_id", "legacy_flag", "withdrawn"} <= columns
     finally:
@@ -376,7 +378,9 @@ def test_generate_llm_cases_rejects_unknown_workflow_before_call(monkeypatch):
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "test")
     calls = []
     monkeypatch.setattr(
-        "server.questions.httpx.post", lambda *a, **kw: calls.append(1)
+        agent_runtime,
+        "DEFAULT_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda req: (calls.append(1), httpx.Response(200, json={}, request=req))[1]),
     )
     with pytest.raises(SchemaError, match="workflow"):
         generate_llm_cases(workflows=["nope"])
@@ -386,15 +390,11 @@ def test_generate_llm_cases_rejects_unknown_workflow_before_call(monkeypatch):
 def test_generate_llm_cases_malformed_response_raises_schema_error(monkeypatch):
     monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "test")
-
-    class _Resp:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"choices": []}
-
-    monkeypatch.setattr("server.questions.httpx.post", lambda *a, **kw: _Resp())
+    monkeypatch.setattr(
+        agent_runtime,
+        "DEFAULT_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda req: httpx.Response(200, json={"choices": []}, request=req)),
+    )
     with pytest.raises(SchemaError, match="结构异常"):
         generate_llm_cases()
 

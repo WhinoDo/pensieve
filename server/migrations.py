@@ -27,8 +27,9 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
         1,
         "personal-dataset foundation",
         [
-            # 兼容建表：diaries 基表由 db.SCHEMA_SQL 维护，但 run_migrations
-            # 也支持在裸连接上独立执行，这里保证 diaries 存在（下方 ALTER 依赖它）。
+            # 兼容建表：基础表（sessions/records/generation_runs/diaries）需先由
+            # Database（db.SCHEMA_SQL）初始化再执行 run_migrations；此处保留
+            # CREATE TABLE IF NOT EXISTS diaries 仅保证下方 ALTER TABLE diaries 不断链。
             """
             CREATE TABLE IF NOT EXISTS diaries (
               id TEXT PRIMARY KEY,
@@ -562,6 +563,247 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             revoked_at TEXT
         )""",
         "CREATE INDEX IF NOT EXISTS idx_agent_tokens_active ON agent_tokens(revoked_at, created_at DESC)",
+    ]),
+    # 迁移 26：Cascade 统一派生记忆索引表（FTS5 倒排 + 1-Bit 二值签名与归一化原向量缓存；
+    # 全量属运行时派生缓存表，不进入完整备份包，空库恢复后自动重建）。
+    (26, "create memory cascade derived index tables", [
+        """CREATE TABLE IF NOT EXISTS memory_cascade_units (
+            unit_id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL DEFAULT 'pensieve',
+            unit_kind TEXT NOT NULL CHECK(unit_kind IN (
+                'dataset_item', 'diary_chunk', 'inbox_chunk', 'memory_index'
+            )),
+            source_id TEXT NOT NULL,
+            source_version INTEGER NOT NULL DEFAULT 1,
+            chunk_index INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            heading TEXT NOT NULL DEFAULT '',
+            body_text TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            content_hash TEXT NOT NULL,
+            source_created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_cascade_units_kind_owner ON memory_cascade_units(unit_kind, owner_id, source_created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_cascade_units_source ON memory_cascade_units(unit_kind, source_id)",
+        """CREATE VIRTUAL TABLE IF NOT EXISTS memory_cascade_fts USING fts5(
+            unit_id UNINDEXED,
+            owner_id UNINDEXED,
+            unit_kind UNINDEXED,
+            title_tokens,
+            body_tokens,
+            tokenize='unicode61'
+        )""",
+        """CREATE TABLE IF NOT EXISTS memory_cascade_vectors (
+            unit_id TEXT NOT NULL REFERENCES memory_cascade_units(unit_id) ON DELETE CASCADE,
+            model_id TEXT NOT NULL,
+            dim INTEGER NOT NULL CHECK(dim > 0),
+            bits_blob BLOB NOT NULL,
+            norm_vector_blob BLOB NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(unit_id, model_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_cascade_vectors_model ON memory_cascade_vectors(model_id, unit_id)",
+    ]),
+    # 迁移 27：思考检查点冻结前缀引用快照列（prefix_pinned_rag_json）与离线副库持久化同步账本表
+    # （lite_sync_ledger / lite_sync_doc_map），保障修改历史 Pin 不改写 RadixAttention 固化前缀，
+    # 且删除的离线画板在失去 JSON 进度文件后不会复活。
+    (27, "freeze checkpoint prefix pins and persist lite sync ledger", [
+        "ALTER TABLE thought_checkpoints ADD COLUMN prefix_pinned_rag_json TEXT",
+        """CREATE TABLE IF NOT EXISTS lite_sync_ledger (
+            store_key TEXT NOT NULL,
+            source_board_id TEXT NOT NULL,
+            target_board_id TEXT NOT NULL,
+            last_updated_at TEXT NOT NULL DEFAULT '',
+            imported_ckpt_ids_json TEXT NOT NULL DEFAULT '[]',
+            imported_ref_ids_json TEXT NOT NULL DEFAULT '[]',
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(store_key, source_board_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_lite_sync_ledger_target ON lite_sync_ledger(target_board_id)",
+        """CREATE TABLE IF NOT EXISTS lite_sync_doc_map (
+            store_key TEXT NOT NULL,
+            lite_doc_id TEXT NOT NULL,
+            target_doc_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(store_key, lite_doc_id)
+        )""",
+    ]),
+    # 迁移 28：扩展离线同步账本（分离已观察边界、删除抑制集与内容版本/摘要）、
+    # 新增未解析离线文献依赖追踪表（lite_sync_unresolved_refs），并执行一次可重入的
+    # Cascade 派生缓存历史孤儿清理（绝不改动任何权威业务表）。
+    (28, "harden lite sync ledger, unresolved ref tracking, and prune cascade orphans", [
+        "ALTER TABLE lite_sync_ledger ADD COLUMN observed_ckpt_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN observed_ref_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN suppressed_ckpt_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN suppressed_ref_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN last_source_version INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN last_source_digest TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN last_target_digest TEXT NOT NULL DEFAULT ''",
+        """UPDATE lite_sync_ledger
+        SET observed_ckpt_ids_json = imported_ckpt_ids_json,
+            observed_ref_ids_json = imported_ref_ids_json,
+            suppressed_ckpt_ids_json = CASE WHEN deleted_at IS NOT NULL THEN imported_ckpt_ids_json ELSE '[]' END,
+            suppressed_ref_ids_json = CASE WHEN deleted_at IS NOT NULL THEN imported_ref_ids_json ELSE '[]' END
+        WHERE observed_ckpt_ids_json = '[]'
+          AND observed_ref_ids_json = '[]'
+          AND (imported_ckpt_ids_json <> '[]' OR imported_ref_ids_json <> '[]')""",
+        """CREATE TABLE IF NOT EXISTS lite_sync_unresolved_refs (
+            store_key TEXT NOT NULL,
+            source_board_id TEXT NOT NULL,
+            target_board_id TEXT NOT NULL,
+            lite_doc_id TEXT NOT NULL,
+            target_ckpt_id TEXT NOT NULL,
+            resolved_doc_id TEXT,
+            repaired_ckpt_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(store_key, source_board_id, lite_doc_id, target_ckpt_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_lite_sync_unresolved_target ON lite_sync_unresolved_refs(target_board_id)",
+        """DELETE FROM memory_cascade_fts WHERE unit_id IN (
+            SELECT u.unit_id FROM memory_cascade_units u
+            WHERE (u.unit_kind = 'diary_chunk' AND NOT EXISTS (
+                SELECT 1 FROM diary_revisions r
+                JOIN diaries d ON d.latest_revision_id = r.id
+                WHERE r.id = u.source_id
+                  AND d.withdrawn = 0
+                  AND trim(COALESCE(r.raw_text, '')) <> ''
+            ))
+            OR (u.unit_kind = 'dataset_item' AND NOT EXISTS (
+                SELECT 1 FROM dataset_items di
+                WHERE di.id = u.source_id
+                  AND di.item_version = u.source_version
+                  AND di.status = 'approved'
+                  AND json_valid(di.lineage_json)
+                  AND json_extract(di.lineage_json, '$.memory_eligible') = 1
+            ))
+            OR (u.unit_kind = 'inbox_chunk' AND NOT EXISTS (
+                SELECT 1 FROM inbox_documents doc
+                JOIN import_batches b ON b.id = doc.batch_id
+                LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
+                WHERE doc.id = u.source_id
+                  AND b.undone_at IS NULL
+                  AND COALESCE(meta.kb_mode, 'context') <> 'off'
+                  AND trim(COALESCE(doc.content, '')) <> ''
+            ))
+            OR (u.unit_kind = 'memory_index' AND NOT EXISTS (
+                SELECT 1 FROM memory_index mi
+                WHERE ('mem:' || mi.memory_id) = u.unit_id
+            ))
+        )""",
+        """DELETE FROM memory_cascade_vectors WHERE unit_id IN (
+            SELECT u.unit_id FROM memory_cascade_units u
+            WHERE (u.unit_kind = 'diary_chunk' AND NOT EXISTS (
+                SELECT 1 FROM diary_revisions r
+                JOIN diaries d ON d.latest_revision_id = r.id
+                WHERE r.id = u.source_id
+                  AND d.withdrawn = 0
+                  AND trim(COALESCE(r.raw_text, '')) <> ''
+            ))
+            OR (u.unit_kind = 'dataset_item' AND NOT EXISTS (
+                SELECT 1 FROM dataset_items di
+                WHERE di.id = u.source_id
+                  AND di.item_version = u.source_version
+                  AND di.status = 'approved'
+                  AND json_valid(di.lineage_json)
+                  AND json_extract(di.lineage_json, '$.memory_eligible') = 1
+            ))
+            OR (u.unit_kind = 'inbox_chunk' AND NOT EXISTS (
+                SELECT 1 FROM inbox_documents doc
+                JOIN import_batches b ON b.id = doc.batch_id
+                LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
+                WHERE doc.id = u.source_id
+                  AND b.undone_at IS NULL
+                  AND COALESCE(meta.kb_mode, 'context') <> 'off'
+                  AND trim(COALESCE(doc.content, '')) <> ''
+            ))
+            OR (u.unit_kind = 'memory_index' AND NOT EXISTS (
+                SELECT 1 FROM memory_index mi
+                WHERE ('mem:' || mi.memory_id) = u.unit_id
+            ))
+        )""",
+        """DELETE FROM memory_cascade_units
+        WHERE (unit_kind = 'diary_chunk' AND NOT EXISTS (
+            SELECT 1 FROM diary_revisions r
+            JOIN diaries d ON d.latest_revision_id = r.id
+            WHERE r.id = memory_cascade_units.source_id
+              AND d.withdrawn = 0
+              AND trim(COALESCE(r.raw_text, '')) <> ''
+        ))
+        OR (unit_kind = 'dataset_item' AND NOT EXISTS (
+            SELECT 1 FROM dataset_items di
+            WHERE di.id = memory_cascade_units.source_id
+              AND di.item_version = memory_cascade_units.source_version
+              AND di.status = 'approved'
+              AND json_valid(di.lineage_json)
+              AND json_extract(di.lineage_json, '$.memory_eligible') = 1
+        ))
+        OR (unit_kind = 'inbox_chunk' AND NOT EXISTS (
+            SELECT 1 FROM inbox_documents doc
+            JOIN import_batches b ON b.id = doc.batch_id
+            LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
+            WHERE doc.id = memory_cascade_units.source_id
+              AND b.undone_at IS NULL
+              AND COALESCE(meta.kb_mode, 'context') <> 'off'
+              AND trim(COALESCE(doc.content, '')) <> ''
+        ))
+        OR (unit_kind = 'memory_index' AND NOT EXISTS (
+            SELECT 1 FROM memory_index mi
+            WHERE ('mem:' || mi.memory_id) = memory_cascade_units.unit_id
+        ))""",
+    ]),
+    # 迁移 29：为思考检查点补充单调逻辑顺序（logical_seq）与父指针索引以免疫时钟回拨，
+    # 为离线同步账本补充图谱摘要基线列，并新增持久化冲突记录表（lite_sync_conflicts）。
+    (29, "checkpoint logical ordering, lite sync graph digests, and conflict tracking", [
+        "ALTER TABLE thought_checkpoints ADD COLUMN logical_seq INTEGER NOT NULL DEFAULT 0",
+        """WITH ranked AS (
+            SELECT
+                rowid AS _rid,
+                ROW_NUMBER() OVER (
+                    PARTITION BY diary_id
+                    ORDER BY created_at ASC, rowid ASC
+                ) AS seq
+            FROM thought_checkpoints
+        )
+        UPDATE thought_checkpoints
+        SET logical_seq = ranked.seq
+        FROM ranked
+        WHERE thought_checkpoints.rowid = ranked._rid
+          AND thought_checkpoints.logical_seq = 0""",
+        "CREATE INDEX IF NOT EXISTS idx_thought_ckpts_diary_logical ON thought_checkpoints(diary_id, status, logical_seq DESC, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_thought_ckpts_parent ON thought_checkpoints(parent_ckpt_id)",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN last_source_graph_digest TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE lite_sync_ledger ADD COLUMN last_target_graph_digest TEXT NOT NULL DEFAULT ''",
+        """CREATE TABLE IF NOT EXISTS lite_sync_conflicts (
+            conflict_id TEXT PRIMARY KEY,
+            store_key TEXT NOT NULL,
+            source_board_id TEXT NOT NULL,
+            target_board_id TEXT NOT NULL,
+            reason TEXT NOT NULL CHECK(reason IN ('both_modified', 'identity_ambiguous', 'legacy_ownership_conflict')),
+            status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved')),
+            resolution TEXT CHECK(resolution IS NULL OR resolution IN ('keep_desktop', 'accept_lite', 'merged', 'bind_existing', 'keep_separate', 'auto_converged')),
+            source_title TEXT NOT NULL DEFAULT '',
+            source_body TEXT NOT NULL DEFAULT '',
+            source_mood TEXT,
+            source_energy TEXT,
+            source_version INTEGER NOT NULL DEFAULT 0,
+            source_digest TEXT NOT NULL DEFAULT '',
+            source_graph_digest TEXT NOT NULL DEFAULT '',
+            source_ckpt_id TEXT,
+            desktop_ckpt_id TEXT,
+            desktop_digest TEXT NOT NULL DEFAULT '',
+            desktop_graph_digest TEXT NOT NULL DEFAULT '',
+            details_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_lite_sync_conflicts_status ON lite_sync_conflicts(status, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_lite_sync_conflicts_target ON lite_sync_conflicts(target_board_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_lite_sync_conflicts_source ON lite_sync_conflicts(store_key, source_board_id, status)",
     ]),
 ]
 

@@ -3,21 +3,19 @@ import json
 import re
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from ..auth import require_session
 from ..pensieve import PensieveModule
 from ..schema import SchemaError
 from ..judgments import exports
 from ..judgments.batch import BatchReadError, read_batch
+from ..judgments.repository import JudgmentRepository
 from ..judgments.review import answer_case, review_case, current
 from ..judgments.schema import AnswerRequest, ReviewRequest, JudgmentCase
 from ..judgments.api_schema import CasePreviewResponse, ExportPreviewRequest, ExportPreviewResponse, ExportRequest, ExportResponse
 from ..judgments.api_schema import JudgmentBatchRequest, JudgmentBatchResponse, JudgmentBatchErrorEnvelope
-from .writing import require_session
 
 router=APIRouter(dependencies=[Depends(require_session)])
 
-# exports.latest 的查询条件；列表分页需要同条件 COUNT，避免全量加载后内存切片
-_LATEST_SQL=('FROM judgment_case_versions c WHERE owner_id=? AND case_version='
-             '(SELECT max(case_version) FROM judgment_case_versions WHERE case_id=c.case_id)')
 _EXPORT_ID_RE=re.compile(r'[A-Za-z0-9._-]+')
 
 
@@ -34,11 +32,10 @@ def invoke(fn, *args):
 def list_cases(request: Request, offset: int=Query(0,ge=0), limit: int=Query(20,ge=1,le=100)):
     db=request.app.state.db
     owner='pensieve'
+    repo=JudgmentRepository(db)
     with db.transaction():
-        # 分页下推 SQL：全量加载再切片会随数据量线性膨胀
-        rows=[dict(r) for r in db._conn.execute(
-            f'SELECT c.* {_LATEST_SQL} ORDER BY case_id LIMIT ? OFFSET ?', (owner, limit, offset))]
-        total=db._conn.execute(f'SELECT COUNT(*) {_LATEST_SQL}', (owner,)).fetchone()[0]
+        rows=repo.list_latest_cases(owner, limit=limit, offset=offset)
+        total=repo.count_latest_cases(owner)
         return dict(total=total,cases=[dict(case=json.loads(r['payload_json']),source_state=r['source_state']) for r in rows])
 
 

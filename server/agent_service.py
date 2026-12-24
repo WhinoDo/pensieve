@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
+import logging
 import os
 import re
 import secrets
 import shlex
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -15,17 +18,9 @@ from typing import Any, Literal
 from fastapi import Request
 
 from . import agent_runtime
-from .inbox import apply_documents, document_hash, preview_documents
+from .inbox import find_or_ingest_document
 from .memory.profile_kb import set_knowledge_document_mode
 from .memory.reference_store import list_node_references
-from .plugins.thinking import (
-    DivergeNodeRequest,
-    GraphStateModel,
-    ThinkingStreamRequest,
-    _resolve_engine,
-    diverge_thinking_node,
-    stream_thinking_graph,
-)
 from .thinking_graph import (
     MockThinkingEngine,
     ThinkingBoardError,
@@ -38,21 +33,43 @@ from .thinking_graph import (
     create_thinking_board,
     describe_engine_runtime,
     get_ancestor_chain,
+    get_latest_active_checkpoint_summary,
     get_thinking_board,
-    list_checkpoints,
     normalize_graph_state,
     synthesize_graph_to_markdown,
 )
+from .thinking_service import (
+    DivergeNodeRequest,
+    GraphStateModel,
+    ThinkingStreamRequest,
+    ThinkingTargetNodeNotFound,
+    iter_diverge_node_events,
+    iter_thinking_stream_events,
+    resolve_thinking_engine,
+    validate_diverge_target,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
+logger = logging.getLogger(__name__)
+_SUMMARIZE_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
+    "_pensieve_summarize_cancel_event",
+    default=None,
+)
 
 
 class AgentModelUnavailableError(RuntimeError):
     """模型端点未配置、离线不可达或调用失败。"""
 
-    def __init__(self, message: str, *, code: str = "model_unavailable") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "model_unavailable",
+        correlation_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.correlation_id = correlation_id
 
 
 def resolve_bridge_assets_dir() -> Path:
@@ -90,16 +107,28 @@ def _write_if_changed(target: Path, content: bytes, *, mode: int) -> None:
 
 
 def sync_bridge_assets(data_dir: Path) -> tuple[Path, Path]:
-    """将桥接脚本与 Skill 同步到稳定数据目录（避免依赖 PyInstaller 临时解压目录）。"""
+    """将桥接脚本、离线副库模块与 Skill 同步到稳定数据目录（桌面端关闭后仍支持离线回退写副库）。"""
     assets_dir = resolve_bridge_assets_dir()
     src_script = assets_dir / "pensieve_agent.py"
+    src_lite = assets_dir / "pensieve_lite_store.py"
+    src_io = (
+        assets_dir / "thinking_io.py"
+        if (assets_dir / "thinking_io.py").is_file()
+        else ROOT / "server" / "thinking_io.py"
+    )
     src_skill = assets_dir / "claude-skill" / "SKILL.md"
     bin_dir = Path(data_dir) / "bin"
     dst_script = bin_dir / "pensieve_agent.py"
+    dst_lite = bin_dir / "pensieve_lite_store.py"
+    dst_io = bin_dir / "thinking_io.py"
     dst_skill = bin_dir / "claude-skill" / "SKILL.md"
 
     if src_script.is_file():
         _write_if_changed(dst_script, src_script.read_bytes(), mode=0o700)
+    if src_lite.is_file():
+        _write_if_changed(dst_lite, src_lite.read_bytes(), mode=0o600)
+    if src_io.is_file():
+        _write_if_changed(dst_io, src_io.read_bytes(), mode=0o600)
     if src_skill.is_file():
         _write_if_changed(dst_skill, src_skill.read_bytes(), mode=0o600)
     return (
@@ -180,11 +209,9 @@ def get_agent_endpoint_info(request: Request) -> dict[str, Any]:
 
 
 def get_latest_board_snapshot(db: Any, board_id: str) -> dict[str, Any]:
-    """读取思考画板详情、最新检查点图谱与已挂载参考文献。"""
+    """读取思考画板详情、最新活跃检查点图谱（按需单条解码）、检查点总数与已挂载参考文献。"""
     board = get_thinking_board(db, board_id)
-    checkpoints = list_checkpoints(db, board_id)
-    active_ckpts = [item for item in checkpoints if item.get("status") == "active"]
-    latest_ckpt = active_ckpts[-1] if active_ckpts else None
+    latest_ckpt, checkpoint_count = get_latest_active_checkpoint_summary(db, board_id)
     graph = (
         normalize_graph_state(latest_ckpt.get("graph") or {})
         if latest_ckpt is not None
@@ -195,7 +222,7 @@ def get_latest_board_snapshot(db: Any, board_id: str) -> dict[str, Any]:
         "board": board,
         "active_ckpt_id": latest_ckpt["ckpt_id"] if latest_ckpt else None,
         "checkpoint": latest_ckpt,
-        "checkpoint_count": len(checkpoints),
+        "checkpoint_count": checkpoint_count,
         "graph": graph,
         "references": references,
     }
@@ -208,110 +235,33 @@ def ingest_inbox_knowledge(
     content: str,
     kb_mode: Literal["context", "sidecar", "off"] = "context",
     source_path: str | None = None,
+    preserve_existing_mode: bool = False,
+    sync_index: bool = True,
 ) -> dict[str, Any]:
     """一步完成文本哈希去重、收件箱不可变入库与知识库模式应用。"""
-    clean_title = title.strip()
-    clean_content = content.strip()
     source_kind: Literal["file", "paste"] = "file" if (source_path and source_path.strip()) else "paste"
-    doc_payload = [
-        {
-            "title": clean_title,
-            "content": clean_content,
-            "source_kind": source_kind,
-            "source_path": source_path.strip() if source_kind == "file" and source_path else None,
-            "source_modified_at": None,
-        }
-    ]
-    preview = preview_documents(db, doc_payload)
-    first = preview["items"][0] if preview["items"] else {}
-    if first.get("status") == "invalid":
-        raise ValueError(str(first.get("error") or "知识内容不合法"))
-
-    if first.get("status") == "duplicate":
-        digest = document_hash(clean_content)
-        with db._lock:
-            existing = db._conn.execute(
-                """
-                SELECT doc.id, doc.batch_id FROM inbox_documents doc
-                JOIN import_batches b ON b.id = doc.batch_id
-                WHERE doc.content_hash = ? AND b.undone_at IS NULL
-                LIMIT 1
-                """,
-                (digest,),
-            ).fetchone()
-        doc_id = str(existing["id"]) if existing is not None else None
-        batch_id = str(existing["batch_id"]) if existing is not None else None
-        updated_doc = set_knowledge_document_mode(db, doc_id, kb_mode) if doc_id else None
-        return {
-            "ok": True,
-            "added": 0,
-            "skipped": 1,
-            "doc_id": doc_id,
-            "batch_id": batch_id,
-            "document": updated_doc,
-        }
-
-    result = apply_documents(db, doc_payload, preview["content_hash"], [0])
+    result = find_or_ingest_document(
+        db,
+        title=title,
+        content=content,
+        source_kind=source_kind,
+        source_path=source_path.strip() if source_kind == "file" and source_path else None,
+    )
+    doc_id = str(result.get("doc_id") or "") or None
     batch_id = str(result.get("batch_id") or "") or None
-    doc_id: str | None = None
-    created_doc: dict[str, Any] | None = None
-    if batch_id:
-        with db._lock:
-            row = db._conn.execute(
-                "SELECT id FROM inbox_documents WHERE batch_id = ? LIMIT 1",
-                (batch_id,),
-            ).fetchone()
-        if row is not None:
-            doc_id = str(row["id"])
-            created_doc = set_knowledge_document_mode(db, doc_id, kb_mode)
+    created = bool(result.get("created"))
+    doc: dict[str, Any] | None = None
+    if doc_id and (created or not preserve_existing_mode):
+        doc = set_knowledge_document_mode(db, doc_id, kb_mode, sync_index=sync_index)
     return {
         "ok": True,
         "added": int(result.get("added", 0)),
         "skipped": int(result.get("skipped", 0)),
         "doc_id": doc_id,
         "batch_id": batch_id,
-        "document": created_doc,
+        "created": created,
+        "document": doc,
     }
-
-
-def _parse_sse_chunk(buffer: str) -> tuple[list[tuple[str, dict[str, Any]]], str]:
-    """解析 SSE 帧缓冲，返回完整事件列表与未闭合残留字节。"""
-    events: list[tuple[str, dict[str, Any]]] = []
-    while "\n\n" in buffer:
-        raw_frame, buffer = buffer.split("\n\n", 1)
-        event_name = "message"
-        data_lines: list[str] = []
-        for line in raw_frame.splitlines():
-            if not line or line.startswith(":"):
-                continue
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[5:].lstrip())
-        if not data_lines:
-            continue
-        raw_data = "\n".join(data_lines)
-        try:
-            parsed = json.loads(raw_data)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            events.append((event_name, parsed))
-    return events, buffer
-
-
-async def _consume_sse_response(response: Any) -> list[tuple[str, dict[str, Any]]]:
-    events: list[tuple[str, dict[str, Any]]] = []
-    buffer = ""
-    async for chunk in response.body_iterator:
-        text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
-        buffer += text
-        parsed_events, buffer = _parse_sse_chunk(buffer)
-        events.extend(parsed_events)
-    if buffer.strip():
-        tail_events, _ = _parse_sse_chunk(buffer + "\n\n")
-        events.extend(tail_events)
-    return events
 
 
 async def collect_thinking_cards(
@@ -325,8 +275,9 @@ async def collect_thinking_cards(
     mood: str | None = None,
     energy: str | None = None,
 ) -> dict[str, Any]:
-    """消费实时思考图谱 SSE 流并聚合为一次性结构化 JSON（零逻辑复制）。"""
+    """直接消费实时思考图谱服务事件流并聚合为一次性结构化 JSON（零 SSE 序列化往返）。"""
     db = request.app.state.db
+    engine = resolve_thinking_engine(request)
     source_board_id = (board_id or "").strip() or None
     target_persist_id = (persist_board_id or "").strip() or None
     effective_board_id = target_persist_id or source_board_id
@@ -362,14 +313,11 @@ async def collect_thinking_cards(
         current_graph=GraphStateModel.model_validate(initial_graph_dict),
         seq=1,
         auto_checkpoint=bool(target_persist_id),
-        refresh_profile=True,
+        refresh_profile=not bool(target_persist_id and parent_ckpt_id),
         mood=mood,
         energy=energy,
         topology_override=topology_override,
     )
-
-    sse_response = await stream_thinking_graph(stream_req, request, _="agent-api")
-    events = await _consume_sse_response(sse_response)
 
     working_graph = normalize_graph_state(initial_graph_dict)
     ops: list[dict[str, Any]] = []
@@ -378,10 +326,17 @@ async def collect_thinking_cards(
     saved_ckpt: dict[str, Any] | None = None
     done_info: dict[str, Any] = {}
     errors: list[str] = []
+    diagnostic_ids: list[str] = []
 
-    for event_name, payload in events:
+    async for ev in iter_thinking_stream_events(
+        db,
+        engine,
+        stream_req,
+        is_disconnected=request.is_disconnected,
+    ):
+        event_name, payload = ev.event, ev.data
         if event_name == "gate":
-            gate_info = payload
+            gate_info = dict(payload)
         elif event_name == "graph_op":
             op = payload.get("op")
             if isinstance(op, dict):
@@ -399,11 +354,30 @@ async def collect_thinking_cards(
             msg = str(payload.get("message") or "").strip()
             if msg:
                 errors.append(msg)
+            err_ref = payload.get("error_ref")
+            if isinstance(err_ref, str) and err_ref.strip() and err_ref.strip() not in diagnostic_ids:
+                diagnostic_ids.append(err_ref.strip())
         elif event_name == "done":
-            done_info = payload
+            done_info = dict(payload)
 
-    # 如果调用方明确要求落库到画板，且流内未自动落检查点（例如句末未带标点），则显式补存一次检查点
-    if target_persist_id and saved_ckpt is None and working_graph["nodes"] and ops:
+    completion_reason = str(done_info.get("completion_reason") or "")
+    if completion_reason not in ("completed", "skipped", "failed", "cancelled"):
+        if errors:
+            completion_reason = "failed"
+        elif done_info.get("skipped"):
+            completion_reason = "skipped"
+        else:
+            completion_reason = "cancelled" if not done_info else "completed"
+
+    # B3 不变量：仅在流正常完成（completed）且未自动落检查点时补存一次活动检查点；
+    # 中途失败（failed）或取消/断连（cancelled）绝不把半成品写入活动检查点。
+    if (
+        target_persist_id
+        and completion_reason == "completed"
+        and saved_ckpt is None
+        and working_graph["nodes"]
+        and ops
+    ):
         chain = get_ancestor_chain(db, parent_ckpt_id, diary_id=target_persist_id)
         effective_parent = chain[-1]["ckpt_id"] if chain else None
         try:
@@ -423,11 +397,15 @@ async def collect_thinking_cards(
         except (ThinkingCheckpointError, ThinkingCheckpointNotFound):
             saved_ckpt = None
 
-    if errors and not ops and not working_graph["nodes"]:
-        raise AgentModelUnavailableError("；".join(errors))
+    if completion_reason == "failed" and not ops and not working_graph["nodes"]:
+        raise AgentModelUnavailableError("；".join(errors) or "思考图谱生成暂不可用")
 
+    is_ok = completion_reason in ("completed", "skipped")
+    is_partial = (not is_ok) and bool(ops)
     return {
-        "ok": True,
+        "ok": is_ok,
+        "partial": is_partial,
+        "completion_reason": completion_reason,
         "board_id": target_persist_id or source_board_id,
         "persisted": bool(saved_ckpt is not None),
         "ckpt_id": saved_ckpt["ckpt_id"] if saved_ckpt else parent_ckpt_id,
@@ -437,8 +415,12 @@ async def collect_thinking_cards(
         "gate": gate_info,
         "rag_hints": rag_hints,
         "warnings": errors,
+        "diagnostic_ids": diagnostic_ids,
         "meta": {
             "skipped": bool(done_info.get("skipped", False)),
+            "completion_reason": completion_reason,
+            "partial": is_partial,
+            "diagnostic_ids": diagnostic_ids,
             "tok_per_sec": done_info.get("tok_per_sec", 0.0),
             "generator_model": done_info.get("generator_model"),
         },
@@ -458,8 +440,9 @@ async def collect_diverged_cards(
     persist: bool = False,
     extra_doc_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """围绕指定语义卡片局部发散并聚合为同步 JSON。"""
+    """直接消费节点发散服务事件流并聚合为同步 JSON（零 SSE 序列化往返）。"""
     db = request.app.state.db
+    engine = resolve_thinking_engine(request)
     clean_board_id = (board_id or "").strip() or None
     parent_ckpt_id: str | None = None
     resolved_body = body_text
@@ -497,8 +480,7 @@ async def collect_diverged_cards(
         extra_doc_ids=list(extra_doc_ids or []),
         seq=1,
     )
-    sse_response = await diverge_thinking_node(diverge_req, request, _="agent-api")
-    events = await _consume_sse_response(sse_response)
+    prevalidated = validate_diverge_target(diverge_req)
 
     working_graph = normalize_graph_state(resolved_graph)
     new_node_ids: list[str] = []
@@ -509,11 +491,19 @@ async def collect_diverged_cards(
     saved_ckpt: dict[str, Any] | None = None
     done_info: dict[str, Any] = {}
     errors: list[str] = []
+    diagnostic_ids: list[str] = []
     ops_count = 0
 
-    for event_name, payload in events:
+    async for ev in iter_diverge_node_events(
+        db,
+        engine,
+        diverge_req,
+        is_disconnected=request.is_disconnected,
+        prevalidated=prevalidated,
+    ):
+        event_name, payload = ev.event, ev.data
         if event_name == "diverge_meta":
-            diverge_meta = payload
+            diverge_meta = dict(payload)
         elif event_name == "graph_op":
             op = payload.get("op")
             if isinstance(op, dict):
@@ -535,16 +525,27 @@ async def collect_diverged_cards(
             msg = str(payload.get("message") or "").strip()
             if msg:
                 errors.append(msg)
+            err_ref = payload.get("error_ref")
+            if isinstance(err_ref, str) and err_ref.strip() and err_ref.strip() not in diagnostic_ids:
+                diagnostic_ids.append(err_ref.strip())
         elif event_name == "done":
-            done_info = payload
+            done_info = dict(payload)
 
-    if errors and ops_count == 0:
-        raise AgentModelUnavailableError("；".join(errors))
+    completion_reason = str(done_info.get("completion_reason") or "")
+    if completion_reason not in ("completed", "skipped", "failed", "cancelled"):
+        completion_reason = "failed" if errors else ("cancelled" if not done_info else "completed")
 
+    if (completion_reason == "failed" or errors) and ops_count == 0:
+        raise AgentModelUnavailableError("；".join(errors) or "节点发散暂不可用")
+
+    is_ok = completion_reason in ("completed", "skipped") and not errors
+    is_partial = (not is_ok) and ops_count > 0
     added_nodes = [n for n in working_graph["nodes"] if str(n.get("id") or "") in set(new_node_ids)]
     added_edges = [e for e in working_graph["edges"] if str(e.get("id") or "") in set(new_edge_ids)]
     return {
-        "ok": True,
+        "ok": is_ok,
+        "partial": is_partial,
+        "completion_reason": completion_reason,
         "board_id": clean_board_id,
         "target_node_id": target_node_id.strip(),
         "persisted": bool(saved_ckpt is not None),
@@ -556,7 +557,11 @@ async def collect_diverged_cards(
         "ops_count": ops_count,
         "diverge_meta": diverge_meta,
         "warnings": errors,
+        "diagnostic_ids": diagnostic_ids,
         "meta": {
+            "completion_reason": completion_reason,
+            "partial": is_partial,
+            "diagnostic_ids": diagnostic_ids,
             "tok_per_sec": done_info.get("tok_per_sec", 0.0),
         },
     }
@@ -628,10 +633,15 @@ def summarize_with_runtime(
     style: Literal["concise", "detailed", "action_oriented"] = "concise",
     include_reference_footnotes: bool = True,
     save_to_board_title: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """执行确定性图谱合流并调用内置模型运行时输出结构化内容总结。"""
+    active_cancel = cancel_event if cancel_event is not None else _SUMMARIZE_CANCEL_EVENT.get()
+    if active_cancel is not None and active_cancel.is_set():
+        raise AgentModelUnavailableError("内容总结请求已取消", code="cancelled")
+
     db = request.app.state.db
-    engine = _resolve_engine(request)
+    engine = resolve_thinking_engine(request)
     runtime_info = describe_engine_runtime(engine)
     clean_board_id = (board_id or "").strip() or None
 
@@ -708,8 +718,31 @@ def summarize_with_runtime(
                 kind="extract",
                 timeout=60.0,
             )
+        except agent_runtime.ModelCallError as exc:
+            logger.warning(
+                "agent_summarize_failed correlation_id=%s code=%s stage=%s retryable=%s",
+                exc.correlation_id,
+                exc.code,
+                exc.stage,
+                exc.retryable,
+            )
+            raise AgentModelUnavailableError(
+                f"内容总结调用模型失败（{exc.code}，ref={exc.correlation_id}）",
+                code=exc.code,
+                correlation_id=exc.correlation_id,
+            ) from exc
         except Exception as exc:
-            raise AgentModelUnavailableError(f"内容总结调用模型失败：{exc}") from exc
+            cid = f"sum-{uuid.uuid4().hex[:8]}"
+            logger.warning(
+                "agent_summarize_failed correlation_id=%s error_type=%s",
+                cid,
+                type(exc).__name__,
+            )
+            raise AgentModelUnavailableError(
+                f"内容总结调用模型失败（ref={cid}），请检查模型配置后重试",
+                code="model_unavailable",
+                correlation_id=cid,
+            ) from exc
 
         raw_content = ""
         try:
@@ -737,6 +770,8 @@ def summarize_with_runtime(
             }
 
     markdown = _format_summary_markdown(summary_data, synthesized_markdown)
+    if active_cancel is not None and active_cancel.is_set():
+        raise AgentModelUnavailableError("内容总结请求已取消，未写入画板", code="cancelled")
     saved_board: dict[str, Any] | None = None
     clean_save_title = (save_to_board_title or "").strip()
     if clean_save_title:

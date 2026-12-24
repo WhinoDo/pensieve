@@ -554,3 +554,227 @@ def test_agent_dynamic_mcp_manifest_resources_and_call(app_and_client):
         )
         assert unknown_tool.status_code == 404
         assert unknown_tool.json()["detail"]["code"] == "unknown_mcp_tool"
+
+
+def test_agent_attach_reference_pdf_and_grounded_push_cards(app_and_client, tmp_path):
+    """验证 /api/agent/v1/references/attach 沙箱提取 PDF/Markdown 挂载文献源节点，及 push-cards 自动反查原文切片。"""
+    import base64
+
+    app, client = app_and_client
+    read_only = _issue_token(client, "RefReadOnly", ["read"])
+    writer = _issue_token(client, "RefWriter", ["read", "write"])
+    ro_headers = {"Authorization": f"Bearer {read_only['raw_token']}"}
+    wr_headers = {"Authorization": f"Bearer {writer['raw_token']}"}
+
+    sample_pdf_bytes = (Path(__file__).parent / "fixtures" / "imports" / "sample.pdf").read_bytes()
+    pdf_b64 = base64.b64encode(sample_pdf_bytes).decode("ascii")
+
+    with TestClient(app) as anon:
+        # 1. read-only 令牌被 403 拦截
+        denied = anon.post(
+            "/api/agent/v1/references/attach",
+            headers=ro_headers,
+            json={"title": "禁止写入", "content": "测试"},
+        )
+        assert denied.status_code == 403
+
+        # 2. 经 /api/agent/v1/mcp/call 挂载二进制 PDF 并自动创建思考画板与 source 文献源节点
+        pdf_call = anon.post(
+            "/api/agent/v1/mcp/call",
+            headers=wr_headers,
+            json={
+                "name": "pensieve_attach_reference",
+                "arguments": {
+                    "board_title": "π1 论文精读",
+                    "filename": "pi1_report.pdf",
+                    "content_base64": pdf_b64,
+                    "title": "π1 Architecture PDF",
+                    "node_id": "src_pdf_1",
+                },
+            },
+        )
+        assert pdf_call.status_code == 200, pdf_call.text
+        pdf_res = pdf_call.json()["structured_content"]
+        assert pdf_res["ok"] is True
+        assert pdf_res["created_board"] is True
+        board_id = pdf_res["board"]["board_id"]
+        pdf_doc_id = pdf_res["doc_id"]
+        assert pdf_res["source_node_id"] == "src_pdf_1"
+        assert len(pdf_res["chunks_preview"]) >= 1
+
+        # 3. 同一画板再挂一份结构化技术报告文本，并推入带逐字 quote 与公式卡片的图谱
+        md_attach = anon.post(
+            "/api/agent/v1/references/attach",
+            headers=wr_headers,
+            json={
+                "board_id": board_id,
+                "title": "π1 Method Notes",
+                "content": (
+                    "# Architecture\n\n"
+                    "The model couples a pretrained VLM backbone with a dedicated flow-matching action expert.\n"
+                ),
+                "node_id": "src_notes_1",
+            },
+        )
+        assert md_attach.status_code == 200, md_attach.text
+        md_doc_id = md_attach.json()["doc_id"]
+
+        pushed = anon.post(
+            "/api/agent/v1/boards/push-cards",
+            headers=wr_headers,
+            json={
+                "board_id": board_id,
+                "ops": [
+                    {"op": "upsert_node", "id": "iss_1", "kind": "issue", "label": "π1 核心架构设计", "parent_id": None},
+                    {
+                        "op": "upsert_node",
+                        "id": "fact_1",
+                        "kind": "fact",
+                        "label": "预训练 VLM 主干与流匹配动作专家耦合",
+                        "parent_id": "iss_1",
+                        "ref_doc_ids": [md_doc_id],
+                        "quote": "couples a pretrained VLM backbone with a dedicated flow-matching action expert.",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "form_1",
+                        "kind": "formula",
+                        "label": "流匹配速度场损失",
+                        "parent_id": "iss_1",
+                        "latex": "$$L(\\theta) = \\|v_\\theta(x_t, t) - (x_1 - x_0)\\|_2^2$$",
+                    },
+                ],
+            },
+        )
+        assert pushed.status_code == 200, pushed.text
+        nodes_map = {n["id"]: n for n in pushed.json()["graph"]["nodes"]}
+        assert nodes_map["form_1"]["latex"] == "L(\\theta) = \\|v_\\theta(x_t, t) - (x_1 - x_0)\\|_2^2"
+        ev = nodes_map["fact_1"]["evidence"]
+        assert ev["source_type"] == "inbox_doc"
+        assert ev["source_id"] == md_doc_id
+        assert ev["chunk_id"]
+
+        # 4. 将已有 doc_id 作为附加参考（create_source_node=False）绑定到已有卡片
+        bind_existing = anon.post(
+            "/api/agent/v1/references/attach",
+            headers=wr_headers,
+            json={
+                "board_id": board_id,
+                "doc_id": pdf_doc_id,
+                "node_id": "fact_1",
+                "create_source_node": False,
+            },
+        )
+        assert bind_existing.status_code == 200, bind_existing.text
+        updated_fact = next(n for n in bind_existing.json()["graph"]["nodes"] if n["id"] == "fact_1")
+        assert set(updated_fact["ref_doc_ids"]) == {md_doc_id, pdf_doc_id}
+
+        # 5. 读取画板详情确认三处文献绑定与完整备份恢复均通过
+        board_detail = anon.get(f"/api/agent/v1/boards/{board_id}", headers=ro_headers)
+        assert board_detail.status_code == 200
+        assert len(board_detail.json()["references"]) == 3
+
+    backup_json = client.get("/api/backup").json()
+    restore_target = create_app(db_path=tmp_path / "agent-ref-restore.db", auth_password="pw")
+    try:
+        counts = restore_target.state.db.restore_backup(backup_json)
+        assert counts["thinking_boards"] == 1
+        assert counts["thinking_node_references"] == 3
+    finally:
+        restore_target.state.db.close()
+
+
+def test_lite_store_auto_registration_incremental_sync_and_no_resurrection(app_and_client, tmp_path, monkeypatch):
+    """验证离线副库自动登记、二进制 PDF 暂存迁移、增量检查点追加、以及用户删除画板后重启不复活。"""
+    import base64
+    from server.lite_sync import sync_lite_stores_to_db
+    from server.thinking_graph import delete_thinking_board, get_thinking_board, list_checkpoints
+    from tools.pensieve_lite_store import LiteBoardStore
+
+    app, client = app_and_client
+    db = app.state.db
+    reg_path = tmp_path / "isolated-home" / "lite-stores.json"
+    monkeypatch.setenv("PENSIEVE_LITE_REGISTRY_PATH", str(reg_path))
+
+    store_a = LiteBoardStore(tmp_path / "codex-data" / "plugin-boards.db")
+    store_b = LiteBoardStore(tmp_path / "agy-data" / "plugin-boards.db")
+
+    sample_pdf_b64 = base64.b64encode(
+        (Path(__file__).parent / "fixtures" / "imports" / "sample.pdf").read_bytes()
+    ).decode("ascii")
+
+    # 副库 A：挂载离线二进制 PDF + 推送带公式的卡片
+    ref_out = store_a.attach_reference(
+        board_title="Codex 离线论文画板",
+        title="Offline Sample PDF",
+        filename="sample.pdf",
+        content_base64=sample_pdf_b64,
+        node_id="src_lite_1",
+    )
+    board_a_id = ref_out["board"]["board_id"]
+    lite_doc_id = ref_out["doc_id"]
+    store_a.push_cards(
+        board_id=board_a_id,
+        body="离线阅读摘要。",
+        ops=[
+            {"op": "upsert_node", "id": "n1", "kind": "issue", "label": "核心问题", "parent_id": None},
+            {"op": "upsert_node", "id": "n2", "kind": "formula", "label": "能量方程", "parent_id": "n1", "latex": "E=mc^2"},
+            {"op": "upsert_node", "id": "n3", "kind": "fact", "label": "引用 PDF", "parent_id": "n1", "ref_doc_ids": [lite_doc_id]},
+        ],
+    )
+
+    # 副库 B：另一宿主离线新建画板
+    saved_b = store_b.push_cards(
+        title="Antigravity 离线画板",
+        ops=[{"op": "upsert_node", "id": "b1", "kind": "issue", "label": "多宿主同步", "parent_id": None}],
+    )
+    board_b_id = saved_b["board"]["board_id"]
+
+    # 确认两个不同目录的副库均已自动写入注册表
+    reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert len(reg_data["stores"]) == 2
+
+    # 第一次合入：两张画板、3 个检查点与 1 份离线 PDF 全部合入主库
+    sync1 = sync_lite_stores_to_db(db)
+    assert sync1["errors"] == []
+    assert sync1["scanned_stores"] == 2
+    assert sync1["boards_created"] == 2
+    assert sync1["checkpoints_imported"] == 3
+    assert sync1["references_imported"] == 1
+
+    board_a = get_thinking_board(db, board_a_id)
+    assert board_a["title"] == "Codex 离线论文画板"
+    ckpts_a = list_checkpoints(db, board_a_id)
+    assert len(ckpts_a) == 2
+    nodes_a = {n["id"]: n for n in ckpts_a[-1]["graph"]["nodes"]}
+    assert nodes_a["n2"]["latex"] == "E=mc^2"
+    assert not nodes_a["n3"]["ref_doc_ids"][0].startswith("litedoc-")
+
+    # 第二次无变化合入：完全幂等
+    sync2 = sync_lite_stores_to_db(db)
+    assert sync2["boards_created"] == 0
+    assert sync2["checkpoints_imported"] == 0
+    assert sync2["references_imported"] == 0
+
+    # 用户在主库删除 board_b，同时离线副库给 board_a 追加一个新检查点
+    delete_thinking_board(db, board_b_id)
+    store_a.push_cards(
+        board_id=board_a_id,
+        ops=[{"op": "upsert_node", "id": "n4", "kind": "conclusion", "label": "后续离线补充结论", "parent_id": "n1", "ai_review": "需验证泛化边界"}],
+    )
+
+    sync3 = sync_lite_stores_to_db(db)
+    assert sync3["boards_created"] == 0
+    assert sync3["checkpoints_imported"] == 1
+    assert len(list_checkpoints(db, board_a_id)) == 3
+    with pytest.raises(Exception):
+        get_thinking_board(db, board_b_id)
+
+    # 备份恢复校验通过
+    backup_pkg = client.get("/api/backup").json()
+    restore_check = create_app(db_path=tmp_path / "lite-sync-restore.db", auth_password="pw")
+    try:
+        restored_counts = restore_check.state.db.restore_backup(backup_pkg)
+        assert restored_counts["thinking_boards"] >= 1
+    finally:
+        restore_check.state.db.close()

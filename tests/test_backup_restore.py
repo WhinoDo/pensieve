@@ -61,7 +61,7 @@ def test_full_backup_and_restore(tmp_path):
 
     # 2. 备份
     backup = db.full_backup()
-    assert backup["version"] == 16
+    assert backup["version"] == 19
     assert len(backup["diaries"]) == 1
     assert len(backup["diary_revisions"]) == 1
     assert len(backup["diary_drafts"]) == 1
@@ -102,7 +102,7 @@ def test_backup_api_includes_all_collections(tmp_path):
         c.post(f"/api/diaries/{diary['id']}/submit", json={"body": SAMPLE, "expected_version": diary["draft"]["draft_version"]})
         res = c.get("/api/backup")
         payload = json.loads(res.content)
-        assert payload["version"] == 16
+        assert payload["version"] == 19
         for key in ("diaries", "diary_revisions", "diary_drafts", "jobs", "records", "dataset_items", "import_batches", "inbox_documents"):
             assert key in payload, f"备份缺少 {key}"
         assert len(payload["diaries"]) == 1

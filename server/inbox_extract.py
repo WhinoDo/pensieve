@@ -299,6 +299,7 @@ def _pdf(data: bytes) -> dict:
         if len(reader.pages) > MAX_PAGES:
             raise ExtractionError(f"PDF 超过 {MAX_PAGES} 页，请拆分文件")
         stream_bytes = 0
+        stripped_nul_glyphs = False
         for number, page in enumerate(reader.pages, 1):
             stream = page.get_contents()
             if stream is not None:
@@ -306,6 +307,10 @@ def _pdf(data: bytes) -> dict:
                 if stream_bytes > MAX_ZIP_SIZE:
                     raise ExtractionError("PDF 解压后的内容流总大小超限")
             text = page.extract_text() or ""
+            if "\0" in text:
+                # LaTeX/Type1 数学字体未映射字形在 pypdf 中常解码为 \x00，剔除空字形并记录提示以支持真实学术论文导入
+                stripped_nul_glyphs = True
+                text = text.replace("\0", "")
             if text.strip():
                 has_text = True
             else:
@@ -314,6 +319,8 @@ def _pdf(data: bytes) -> dict:
     if not has_text:
         raise ExtractionError("PDF 中没有可提取的文字；扫描件或图片 PDF 请先进行 OCR 文字识别")
     warnings = ["仅提取 PDF 文字并标注页码，不保存原文件、图片或原版式；复杂排版的阅读顺序可能不同。"]
+    if stripped_nul_glyphs:
+        warnings.append("已自动剔除 PDF 数学或特殊字体中未映射的空字形字符。")
     if empty_pages:
         warnings.append(f"第 {', '.join(empty_pages)} 页没有可提取文字，可能需要 OCR 文字识别。")
     return {"content": output.value(), "warnings": warnings}

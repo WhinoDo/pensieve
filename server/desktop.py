@@ -12,6 +12,7 @@ import secrets
 import socket
 import sys
 import threading
+from typing import Any
 from urllib.parse import unquote
 
 from starlette.responses import JSONResponse
@@ -125,6 +126,34 @@ def _watch_parent(server) -> None:
         server.should_exit = True
 
 
+def _run_startup_lite_sync(app: Any, database: Any) -> dict[str, Any]:
+    """执行启动静默副库同步，将错误与未解决冲突均写入 stderr 提示并挂载至 app.state。"""
+    from .lite_sync import count_open_lite_sync_conflicts, sync_lite_stores_to_db
+
+    sync_summary = sync_lite_stores_to_db(database)
+    sync_errors = sync_summary.get("errors") or []
+    new_conflicts = sync_summary.get("conflicts") or []
+    open_conflicts = count_open_lite_sync_conflicts(database)
+    app.state.lite_sync_startup = {
+        "summary": sync_summary,
+        "new_conflicts": list(new_conflicts),
+        "open_conflicts": open_conflicts,
+    }
+    if sync_errors:
+        print(
+            f"Lite store startup sync completed with {len(sync_errors)} error(s)",
+            file=sys.stderr,
+            flush=True,
+        )
+    if new_conflicts or open_conflicts:
+        print(
+            f"Lite store startup sync has {len(new_conflicts)} new conflict(s) and {open_conflicts} open conflict(s)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return sync_summary
+
+
 def main() -> None:
     database = None
     session_token = None
@@ -138,6 +167,11 @@ def main() -> None:
         import uvicorn
 
         database = app.state.db
+        if os.environ.get("PENSIEVE_AUTO_SYNC_LITE", "1").strip() != "0":
+            try:
+                _run_startup_lite_sync(app, database)
+            except Exception as sync_err:
+                print(f"Lite store startup sync skipped ({type(sync_err).__name__})", file=sys.stderr, flush=True)
         token = secrets.token_urlsafe(32)
         # The private session is process-owned and removed at shutdown.
         session_token = database.create_session(ttl_days=36500)["token"]

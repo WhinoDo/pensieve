@@ -79,7 +79,7 @@ def sync_tables(db):
 def test_new_database_creates_sync_foundation(tmp_path):
     db = Database(tmp_path / 'new.db')
     try:
-        assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         assert sync_tables(db) == set(SYNC_TABLES)
         indexes = {
             row[0]
@@ -98,11 +98,11 @@ def test_v5_upgrade_applies_sync_migration_and_preserves_data(tmp_path, monkeypa
     path, diary_id = make_v5_database(tmp_path, monkeypatch)
     db = Database(path)
     try:
-        assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         assert db.get_diary(diary_id) is not None
         backup = db.full_backup()
-        assert backup['version'] == VERSION == 16
-        assert backup['schema_version'] == 16
+        assert backup['version'] == VERSION == 19
+        assert backup['schema_version'] == 19
         # 底座只建表，不背填历史业务数据。
         assert all(backup[table] == [] for table in PERSISTENT_SYNC_TABLES)
         assert all(table not in backup for table in RUNTIME_SYNC_TABLES)
@@ -128,7 +128,7 @@ def test_migration_six_rolls_back_all_ddl_on_failure(tmp_path, monkeypatch):
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='sync_metadata'").fetchall() == []
         assert conn.execute('SELECT count(*) FROM diaries').fetchone()[0] == 1
     db = Database(path)
-    assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+    assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
     db.close()
 
 
@@ -158,7 +158,7 @@ def test_migration_gap_is_rejected_and_real_v6_history_only_adds_seven(tmp_path,
         db.close()
     db = Database(path)
     try:
-        assert db.migrations_applied == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        assert db.migrations_applied == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         assert sync_tables(db) == set(SYNC_TABLES)
     finally:
         db.close()
@@ -225,7 +225,7 @@ def test_backup_v6_keeps_persistent_sync_state_and_excludes_runtime(tmp_path):
     current = source.full_backup()
     source.close()
 
-    assert current['version'] == 16 and current['schema_version'] == 16
+    assert current['version'] == 19 and current['schema_version'] == 19
     assert current['sync_metadata'][0]['server_id'] == meta['server_id']
     assert set(current) - {'format', 'version', 'schema_version', 'created_at', 'editorDraft', 'checksum'} == set(TABLES)
     # v7 必须包含固定版本详情/来源索引；运行时快照与签名 key 不进备份。
@@ -427,7 +427,7 @@ def test_v5_backup_restores_into_v6_with_empty_sync_state(tmp_path, monkeypatch)
     try:
         counts = target.restore_backup(backup)
         assert target.get_diary(diary_id) is not None
-        assert target.full_backup()['version'] == 16
+        assert target.full_backup()['version'] == 19
         assert target.get_draft(diary_id)['accepted_spans'] == []
         assert target._conn.execute(
             'SELECT accepted_spans_json FROM diary_drafts WHERE diary_id=?', (diary_id,)

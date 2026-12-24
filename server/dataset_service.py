@@ -2,8 +2,6 @@
 import json
 from typing import Any
 
-from fastapi import HTTPException
-
 from .personal import (
     PersonalSchemaError,
     _default_display,
@@ -13,6 +11,33 @@ from .personal import (
 )
 from .schema import SchemaError
 from .sync.journal import current_entity_version, record_change
+
+
+class _DomainRejection(Exception):
+    """领域写入口的稳定拒绝基类；旧 HTTP 与同步操作各自映射自身错误形状。"""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int,
+        detail: Any = None,
+        current_version: int | None = None,
+        current_state: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.detail = message if detail is None else detail
+        self.current_version = current_version
+        self.current_state = current_state
+
+
+class CandidateApproveRejection(_DomainRejection):
+    """候选确认转正的稳定领域拒绝；由边界调用方映射为 HTTP 或同步错误形状。"""
+
 
 # 允许被确认成正式条目的候选状态。rejected / revoked / superseded / source_stale
 # 表示候选已被否决或来源失效，任何调用路径都不得把它们转正。
@@ -27,17 +52,35 @@ def approve(database: Any, candidate: dict[str, Any], *, answer: dict[str, Any] 
     # 会被下面的 review_status='approved' 覆盖，所以在覆盖前校验真实状态。
     status = candidate.get('status', 'proposed')
     if status not in APPROVABLE_CANDIDATE_STATUSES:
-        raise HTTPException(409, f'当前状态 {status} 不可确认为正式条目')
+        raise CandidateApproveRejection(
+            "state_conflict",
+            f"当前状态 {status} 不可确认为正式条目",
+            status_code=409,
+            current_state=str(status),
+        )
     revision = database.get_revision(candidate['revision_id'])
     if not revision or not (database.source_is_current(revision['id']) or database.evidence_is_current(revision['id'], candidate.get('evidence', []))):
-        raise HTTPException(409, '原文已经更正或撤回，请确认最新版本')
+        raise CandidateApproveRejection(
+            "source_invalidated",
+            "原文已经更正或撤回，请确认最新版本",
+            status_code=409,
+            current_state="stale",
+        )
     evidence = candidate.get('evidence') or []
     valid = bool(evidence) and all(e.get('quote') and e['quote'] in revision['raw_text'] for e in evidence)
     if not valid and not answer:
-        raise HTTPException(422, '引用无法在原文中定位，请先补充或更正信息')
+        raise CandidateApproveRejection(
+            "invalid_payload",
+            "引用无法在原文中定位，请先补充或更正信息",
+            status_code=422,
+        )
     statement = statement_type or candidate['statement_type']
     if statement == 'inferred_reason' and not answer:
-        raise HTTPException(422, '模型推测需要通过回答澄清后才能确认')
+        raise CandidateApproveRejection(
+            "invalid_payload",
+            "模型推测需要通过回答澄清后才能确认",
+            status_code=422,
+        )
     if answer and statement == 'inferred_reason':
         statement = 'reported_reason'
     data = payload or candidate['payload']
@@ -62,31 +105,8 @@ def approve(database: Any, candidate: dict[str, Any], *, answer: dict[str, Any] 
     return item
 
 
-class QuestionAnswerRejection(Exception):
-    """题目作答的稳定领域拒绝；旧 HTTP 与同步操作各自映射自己的错误形状。
-
-    ``status_code``/``detail`` 是旧答案路由原本返回的 HTTP 状态与 detail
-    （字符串或结构化对象），旧路由原样映射以保持既有契约；同步侧只使用
-    ``code``/``current_*`` 这些无正文事实。
-    """
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        status_code: int,
-        detail: Any = None,
-        current_version: int | None = None,
-        current_state: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-        self.detail = message if detail is None else detail
-        self.current_version = current_version
-        self.current_state = current_state
+class QuestionAnswerRejection(_DomainRejection):
+    """题目作答的稳定领域拒绝；旧 HTTP 与同步操作各自映射自己的错误形状。"""
 
 
 # 作答选项的固定业务词表：旧 HTTP 作答与同步 question_answer 必须共用同一份，
@@ -339,19 +359,18 @@ def answer_question(
                         database, candidate, answer=answer, payload=payload,
                         statement_type=statement,
                     )
-                except HTTPException as exc:
-                    # 旧路由原本就透传这些 409/422；转成领域拒绝后仍按原状态与
-                    # detail 映射回去，同步侧再按事实分类（来源失效/冲突/校验）。
-                    detail = exc.detail
-                    message = detail if isinstance(detail, str) else (
-                        detail.get("message") if isinstance(detail, dict) else None
-                    ) or "候选确认未通过"
-                    if exc.status_code == 409:
-                        code = "source_invalidated" if "原文已经更正或撤回" in message else "conflict"
-                    else:
-                        code = "invalid_request"
+                except CandidateApproveRejection as exc:
+                    mapped_code = (
+                        "source_invalidated"
+                        if exc.code == "source_invalidated"
+                        else ("conflict" if exc.status_code == 409 else "invalid_request")
+                    )
                     raise QuestionAnswerRejection(
-                        code, message, status_code=exc.status_code, detail=detail,
+                        mapped_code,
+                        exc.message,
+                        status_code=exc.status_code,
+                        detail=exc.detail,
+                        current_state=exc.current_state,
                     ) from exc
                 log_review(database, "candidate", candidate["id"], "approved", after_ref=answer["id"])
             elif response in NEGATIVE_RESPONSES:
@@ -376,31 +395,8 @@ CANDIDATE_SOURCE_INVALID = QUESTION_SOURCE_INVALID
 CANDIDATE_SOURCE_MISSING = QUESTION_SOURCE_MISSING
 
 
-class CandidateReviewRejection(Exception):
-    """候选审核的稳定领域拒绝；旧 HTTP 与同步操作各自映射自己的错误形状。
-
-    ``status_code``/``detail`` 是旧审核路由原本返回的 HTTP 状态与 detail
-    （字符串或结构化对象），旧路由原样映射以保持既有契约；同步侧只使用
-    ``code``/``current_*`` 这些无正文事实。
-    """
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        status_code: int,
-        detail: Any = None,
-        current_version: int | None = None,
-        current_state: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-        self.detail = message if detail is None else detail
-        self.current_version = current_version
-        self.current_state = current_state
+class CandidateReviewRejection(_DomainRejection):
+    """候选审核的稳定领域拒绝；旧 HTTP 与同步操作各自映射自己的错误形状。"""
 
 
 def candidate_source_state(database: Any, owner_id: str, candidate_id: str) -> str:
@@ -573,21 +569,22 @@ def review_candidate(
             raise CandidateReviewRejection(
                 "invalid_payload", str(exc), status_code=422, detail=str(exc),
             ) from exc
-        except HTTPException as exc:
-            # 旧路由原本就透传这些 409/422；转成领域拒绝后仍按原状态与
-            # detail 映射回去，同步侧再按事实分类。
-            detail = exc.detail
-            message = detail if isinstance(detail, str) else (
-                detail.get("message") if isinstance(detail, dict) else None
-            ) or "候选确认未通过"
-            if exc.status_code == 409:
-                code = "source_invalidated" if "原文已经更正或撤回" in message else "conflict"
-            elif exc.status_code == 422:
-                code = "invalid_payload"
-            else:
-                code = "invalid_request"
+        except CandidateApproveRejection as exc:
+            mapped_code = (
+                "source_invalidated"
+                if exc.code == "source_invalidated"
+                else (
+                    "conflict"
+                    if exc.status_code == 409
+                    else ("invalid_payload" if exc.status_code == 422 else "invalid_request")
+                )
+            )
             raise CandidateReviewRejection(
-                code, message, status_code=exc.status_code, detail=detail,
+                mapped_code,
+                exc.message,
+                status_code=exc.status_code,
+                detail=exc.detail,
+                current_state=exc.current_state,
             ) from exc
         database.set_candidate_status(candidate_id, "approved")
         log_review(
@@ -625,31 +622,8 @@ def close_resolved_questions(database: Any, candidate_ids: set[str] | None = Non
 # 归属一律从业务行读，不从同步 registry 猜、也不补造 owner。
 
 
-class WithdrawRejection(Exception):
-    """撤回与共用版本围栏的稳定领域拒绝；旧 HTTP 与同步操作各自映射错误形状。
-
-    ``status_code``/``detail`` 是旧条目/日记路由原本返回的 HTTP 状态与 detail
-    （字符串或结构化对象），旧路由原样映射以保持既有契约；同步侧只使用
-    ``code``/``current_*`` 这些无正文事实。
-    """
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        status_code: int,
-        detail: Any = None,
-        current_version: int | None = None,
-        current_state: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-        self.detail = message if detail is None else detail
-        self.current_version = current_version
-        self.current_state = current_state
+class WithdrawRejection(_DomainRejection):
+    """撤回与共用版本围栏的稳定领域拒绝；旧 HTTP 与同步操作各自映射错误形状。"""
 
 
 def require_item_version(current: int, expected: int | None) -> None:

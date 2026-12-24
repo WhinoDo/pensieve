@@ -1,8 +1,11 @@
 """approve() 的状态守卫：候选行的真实状态在覆盖前校验。"""
 import pytest
-from fastapi import HTTPException
 
-from server.dataset_service import APPROVABLE_CANDIDATE_STATUSES, approve
+from server.dataset_service import (
+    APPROVABLE_CANDIDATE_STATUSES,
+    CandidateApproveRejection,
+    approve,
+)
 
 
 class _NeverTouched:
@@ -14,14 +17,16 @@ class _NeverTouched:
 
 @pytest.mark.parametrize("status", ["rejected", "revoked", "superseded", "source_stale", "approved"])
 def test_approve_rejects_non_approvable_status(status):
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(CandidateApproveRejection) as exc:
         approve(_NeverTouched(), {"id": "c1", "status": status, "revision_id": "r1"})
     assert exc.value.status_code == 409
+    assert exc.value.code == "state_conflict"
 
 
 def test_approve_status_guard_precedes_db_access():
-    with pytest.raises(HTTPException):
+    with pytest.raises(CandidateApproveRejection) as exc:
         approve(_NeverTouched(), {"id": "c1", "status": "rejected", "revision_id": "r1"})
+    assert exc.value.status_code == 409
 
 
 def test_approvable_statuses_match_call_site_filter():

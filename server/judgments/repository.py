@@ -251,6 +251,51 @@ class JudgmentRepository:
             self.db._conn.execute("UPDATE dataset_split_assignments SET status='conflict' WHERE owner_id=? AND protocol_version=? AND lineage_group_id=? AND partition<>?", (*key, partition))
             return dict(self.db._conn.execute('SELECT * FROM dataset_split_assignments WHERE owner_id=? AND protocol_version=? AND lineage_group_id=?', key).fetchone())
 
+    _LATEST_CASES_FROM = (
+        'FROM judgment_case_versions c WHERE owner_id=? AND case_version='
+        '(SELECT max(case_version) FROM judgment_case_versions WHERE case_id=c.case_id)'
+    )
+
+    def list_latest_cases(
+        self,
+        owner_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict]:
+        """查询每个 case_id 的最新版本行（列表分页与导出 latest 共享唯一条件）。"""
+        if limit is None:
+            rows = self.db._conn.execute(
+                f'SELECT c.* {self._LATEST_CASES_FROM} ORDER BY case_id',
+                (owner_id,),
+            ).fetchall()
+        else:
+            rows = self.db._conn.execute(
+                f'SELECT c.* {self._LATEST_CASES_FROM} ORDER BY case_id LIMIT ? OFFSET ?',
+                (owner_id, limit, offset),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_run_for_revision(
+        self,
+        revision_id: str,
+        *,
+        owner_id: str,
+        recipe_version: str,
+    ) -> dict | None:
+        row = self.db._conn.execute(
+            "SELECT * FROM processing_runs WHERE revision_id=? AND owner_id=? AND recipe_version=? ORDER BY created_at DESC LIMIT 1",
+            (revision_id, owner_id, recipe_version),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def count_latest_cases(self, owner_id: str) -> int:
+        row = self.db._conn.execute(
+            f'SELECT COUNT(*) {self._LATEST_CASES_FROM}',
+            (owner_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
 
 def validate_stored_cases(db):
     """Restore boundary: indexes, evidence and dependency edges must agree."""

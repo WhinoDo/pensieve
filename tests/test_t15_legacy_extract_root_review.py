@@ -6,9 +6,11 @@ HTTP/SQLite/任务调度均真实；唯一外部模型边界由现有 FakeRespon
 import json
 import threading
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from server import agent_runtime
 from server.db import Database
 from server.main import create_app
 from tests.test_diary import FakeResponse, GOOD_ROW, create_diary
@@ -22,11 +24,15 @@ def keyed_api(tmp_path, monkeypatch):
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "synthetic-key")
     calls = []
 
-    def model(*args, **kwargs):
-        calls.append(kwargs["json"])
-        return FakeResponse({"choices": [{"message": {"content": json.dumps([GOOD_ROW])}}]})
+    def model(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps([GOOD_ROW])}}]},
+            request=request,
+        )
 
-    monkeypatch.setattr("httpx.post", model)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(model))
     app = create_app(db_path=tmp_path / "legacy-root.db", auth_password="test-password")
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
@@ -70,7 +76,7 @@ def test_real_worker_reclaims_expired_lease_and_old_request_cannot_overwrite(key
     gate_lock = threading.Lock()
     entered = 0
 
-    def gated(*args, **kwargs):
+    def gated(request: httpx.Request) -> httpx.Response:
         nonlocal entered
         with gate_lock:
             entered += 1
@@ -78,9 +84,9 @@ def test_real_worker_reclaims_expired_lease_and_old_request_cannot_overwrite(key
         if first:
             started.set()
             assert release.wait(15), "测试必须释放旧租约的模型调用"
-        return model(*args, **kwargs)
+        return model(request)
 
-    monkeypatch.setattr("httpx.post", gated)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(gated))
     thread = threading.Thread(target=lambda: result.setdefault("response", _request(client, diary)))
     other = Database(db.path)
     try:
@@ -135,11 +141,11 @@ def test_worker_internal_finish_failure_remains_retryable_and_atomic(keyed_api, 
     app, client, db, calls, model = keyed_api
     diary = create_diary(client)
 
-    def unavailable(*_args, **_kwargs):
+    def unavailable(_request: httpx.Request) -> httpx.Response:
         raise TimeoutError("synthetic model timeout")
 
     with monkeypatch.context() as patch:
-        patch.setattr("httpx.post", unavailable)
+        patch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(unavailable))
         failed = _request(client, diary)
         assert failed.status_code == 502, failed.text
     job = _only_job(db)
@@ -199,7 +205,11 @@ def test_first_retry_after_source_change_is_stable_conflict(keyed_api, monkeypat
     _app, client, db, calls, _model = keyed_api
     diary = create_diary(client)
     with monkeypatch.context() as patch:
-        patch.setattr("httpx.post", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("transient")))
+        patch.setattr(
+            agent_runtime,
+            "DEFAULT_HTTP_TRANSPORT",
+            httpx.MockTransport(lambda _req: (_ for _ in ()).throw(TimeoutError("transient"))),
+        )
         assert _request(client, diary).status_code == 502
     if mutation == "edit":
         edited = client.put(f"/api/diaries/{diary['id']}", json={
@@ -272,10 +282,10 @@ def test_two_application_connections_share_one_live_lease(keyed_api, monkeypatch
     second_app = create_app(db_path=db.path, auth_password="test-password")
     entered, release = threading.Event(), threading.Event()
     result = {}
-    def blocked(*args, **kwargs):
+    def blocked(request: httpx.Request) -> httpx.Response:
         entered.set(); assert release.wait(15)
-        return model(*args, **kwargs)
-    monkeypatch.setattr("httpx.post", blocked)
+        return model(request)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(blocked))
     thread = threading.Thread(target=lambda: result.setdefault("response", _request(client, diary)))
     try:
         with TestClient(second_app) as second:
@@ -300,7 +310,11 @@ def test_worker_attempt_limit_preserves_identity_for_explicit_retry(keyed_api, m
     app, client, db, calls, _model = keyed_api
     diary = create_diary(client)
     with monkeypatch.context() as patch:
-        patch.setattr("httpx.post", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("temporary")))
+        patch.setattr(
+            agent_runtime,
+            "DEFAULT_HTTP_TRANSPORT",
+            httpx.MockTransport(lambda _req: (_ for _ in ()).throw(TimeoutError("temporary"))),
+        )
         assert _request(client, diary).status_code == 502
     job = _only_job(db)
     identity = json.loads(job["result_json"])["request"]
@@ -322,7 +336,11 @@ def test_worker_finish_failure_leaves_recoverable_lease(keyed_api, monkeypatch):
     app, client, db, calls, _model = keyed_api
     diary = create_diary(client)
     with monkeypatch.context() as patch:
-        patch.setattr("httpx.post", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("temporary")))
+        patch.setattr(
+            agent_runtime,
+            "DEFAULT_HTTP_TRANSPORT",
+            httpx.MockTransport(lambda _req: (_ for _ in ()).throw(TimeoutError("temporary"))),
+        )
         assert _request(client, diary).status_code == 502
     job = _only_job(db)
     identity = json.loads(job["result_json"])["request"]

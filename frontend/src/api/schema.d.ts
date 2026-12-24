@@ -1805,6 +1805,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/lite-conflicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Thinking Lite Conflicts */
+        get: operations["get_thinking_lite_conflicts_api_thinking_lite_conflicts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/lite-conflicts/{conflict_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Thinking Lite Conflict */
+        post: operations["resolve_thinking_lite_conflict_api_thinking_lite_conflicts__conflict_id__resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/routing-cases/capture": {
         parameters: {
             query?: never;
@@ -2176,6 +2210,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/v1/references/attach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agent Attach Reference
+         * @description 将外部 PDF/Office/文本资料通过沙箱提取并去重入库，生成精确偏移分块并挂载为思考画板文献源节点。
+         */
+        post: operations["agent_attach_reference_api_agent_v1_references_attach_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agent/v1/boards/import": {
         parameters: {
             query?: never;
@@ -2369,6 +2423,92 @@ export interface components {
             /** Removed Ids */
             removed_ids: string[];
             checkpoint?: components["schemas"]["CheckpointItem"] | null;
+        };
+        /** AgentAttachReferenceRequest */
+        AgentAttachReferenceRequest: {
+            /** Board Id */
+            board_id?: string | null;
+            /** Board Title */
+            board_title?: string | null;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Content */
+            content?: string | null;
+            /** Filename */
+            filename?: string | null;
+            /** Content Base64 */
+            content_base64?: string | null;
+            /**
+             * Kb Mode
+             * @default sidecar
+             * @enum {string}
+             */
+            kb_mode: "sidecar" | "context" | "off";
+            /** Source Path */
+            source_path?: string | null;
+            /** Node Id */
+            node_id?: string | null;
+            /** Parent Node Id */
+            parent_node_id?: string | null;
+            /**
+             * Create Source Node
+             * @default true
+             */
+            create_source_node: boolean;
+            /** Anchor Quote */
+            anchor_quote?: string | null;
+            /** Anchor Start */
+            anchor_start?: number | null;
+            /** Anchor End */
+            anchor_end?: number | null;
+        };
+        /** AgentAttachReferenceResponse */
+        AgentAttachReferenceResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Mode
+             * @default desktop
+             */
+            mode: string;
+            /**
+             * Created Board
+             * @default false
+             */
+            created_board: boolean;
+            /** Board */
+            board: {
+                [key: string]: unknown;
+            };
+            /** Checkpoint Id */
+            checkpoint_id?: string | null;
+            /** Doc Id */
+            doc_id: string;
+            /** Source Node Id */
+            source_node_id: string;
+            /** Graph */
+            graph: {
+                [key: string]: unknown;
+            };
+            /** Ops */
+            ops: {
+                [key: string]: unknown;
+            }[];
+            /** Reference */
+            reference: {
+                [key: string]: unknown;
+            };
+            /** Chunks Preview */
+            chunks_preview?: {
+                [key: string]: unknown;
+            }[];
+            /** Warnings */
+            warnings?: string[];
         };
         /** AgentBoardDetailResponse */
         AgentBoardDetailResponse: {
@@ -3288,14 +3428,31 @@ export interface components {
              * @default true
              */
             ok: boolean;
+            /**
+             * Partial
+             * @default false
+             */
+            partial: boolean;
+            /**
+             * Completion Reason
+             * @default completed
+             * @enum {string}
+             */
+            completion_reason: "completed" | "skipped" | "failed" | "cancelled";
             /** Board Id */
             board_id?: string | null;
+            /** Board */
+            board?: {
+                [key: string]: unknown;
+            } | null;
             /** Target Node Id */
             target_node_id: string;
             /** Persisted */
             persisted: boolean;
             /** Ckpt Id */
             ckpt_id?: string | null;
+            /** Checkpoint Id */
+            checkpoint_id?: string | null;
             /** Added Nodes */
             added_nodes: {
                 [key: string]: unknown;
@@ -3312,6 +3469,10 @@ export interface components {
             edges: {
                 [key: string]: unknown;
             }[];
+            /** Graph */
+            graph?: {
+                [key: string]: unknown;
+            };
             /** Ops Count */
             ops_count: number;
             /** Diverge Meta */
@@ -3320,6 +3481,8 @@ export interface components {
             } | null;
             /** Warnings */
             warnings?: string[];
+            /** Diagnostic Ids */
+            diagnostic_ids?: string[];
             /** Meta */
             meta?: {
                 [key: string]: unknown;
@@ -3749,12 +3912,29 @@ export interface components {
              * @default true
              */
             ok: boolean;
+            /**
+             * Partial
+             * @default false
+             */
+            partial: boolean;
+            /**
+             * Completion Reason
+             * @default completed
+             * @enum {string}
+             */
+            completion_reason: "completed" | "skipped" | "failed" | "cancelled";
             /** Board Id */
             board_id?: string | null;
+            /** Board */
+            board?: {
+                [key: string]: unknown;
+            } | null;
             /** Persisted */
             persisted: boolean;
             /** Ckpt Id */
             ckpt_id?: string | null;
+            /** Checkpoint Id */
+            checkpoint_id?: string | null;
             /** Nodes */
             nodes: {
                 [key: string]: unknown;
@@ -3763,6 +3943,10 @@ export interface components {
             edges: {
                 [key: string]: unknown;
             }[];
+            /** Graph */
+            graph?: {
+                [key: string]: unknown;
+            };
             /** Ops Count */
             ops_count: number;
             /** Gate */
@@ -3775,6 +3959,8 @@ export interface components {
             }[];
             /** Warnings */
             warnings?: string[];
+            /** Diagnostic Ids */
+            diagnostic_ids?: string[];
             /** Meta */
             meta?: {
                 [key: string]: unknown;
@@ -4207,6 +4393,141 @@ export interface components {
              */
             label_observed_at: string;
         };
+        /** LiteSyncConflictItem */
+        LiteSyncConflictItem: {
+            /** Conflict Id */
+            conflict_id: string;
+            /**
+             * Conflict Revision
+             * @default
+             */
+            conflict_revision: string;
+            /** Store Key */
+            store_key: string;
+            /** Source Board Id */
+            source_board_id: string;
+            /** Target Board Id */
+            target_board_id: string;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "both_modified" | "identity_ambiguous" | "legacy_ownership_conflict";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "open" | "resolved";
+            /** Resolution */
+            resolution?: string | null;
+            /** Allowed Resolutions */
+            allowed_resolutions?: string[];
+            /**
+             * Source Title
+             * @default
+             */
+            source_title: string;
+            /**
+             * Source Body
+             * @default
+             */
+            source_body: string;
+            /** Source Mood */
+            source_mood?: string | null;
+            /** Source Energy */
+            source_energy?: string | null;
+            /**
+             * Source Version
+             * @default 0
+             */
+            source_version: number;
+            /**
+             * Source Digest
+             * @default
+             */
+            source_digest: string;
+            /**
+             * Source Graph Digest
+             * @default
+             */
+            source_graph_digest: string;
+            /** Source Ckpt Id */
+            source_ckpt_id?: string | null;
+            /** Desktop Ckpt Id */
+            desktop_ckpt_id?: string | null;
+            /**
+             * Desktop Digest
+             * @default
+             */
+            desktop_digest: string;
+            /**
+             * Desktop Graph Digest
+             * @default
+             */
+            desktop_graph_digest: string;
+            /** Current Desktop Ckpt Id */
+            current_desktop_ckpt_id?: string | null;
+            /**
+             * Current Desktop Digest
+             * @default
+             */
+            current_desktop_digest: string;
+            /**
+             * Current Desktop Graph Digest
+             * @default
+             */
+            current_desktop_graph_digest: string;
+            /**
+             * Desktop State Token
+             * @default
+             */
+            desktop_state_token: string;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+            /** Resolved At */
+            resolved_at?: string | null;
+        };
+        /** LiteSyncConflictListResponse */
+        LiteSyncConflictListResponse: {
+            /** Conflicts */
+            conflicts: components["schemas"]["LiteSyncConflictItem"][];
+            /** Open Count */
+            open_count: number;
+            /** Duplicate Candidates */
+            duplicate_candidates?: components["schemas"]["LiteSyncDuplicateCandidateItem"][];
+        };
+        /** LiteSyncDuplicateCandidateItem */
+        LiteSyncDuplicateCandidateItem: {
+            /** Source Board Id */
+            source_board_id: string;
+            /** Legacy Store Key */
+            legacy_store_key: string;
+            /** Legacy Target Board Id */
+            legacy_target_board_id: string;
+            /** Legacy Target Exists */
+            legacy_target_exists: boolean;
+            /** Legacy Deleted At */
+            legacy_deleted_at?: string | null;
+            /** New Store Key */
+            new_store_key: string;
+            /** New Target Board Id */
+            new_target_board_id: string;
+            /** New Target Exists */
+            new_target_exists: boolean;
+            /** Shared Ckpt Ids */
+            shared_ckpt_ids?: string[];
+            /**
+             * Has Independent Desktop Edits
+             * @default false
+             */
+            has_independent_desktop_edits: boolean;
+        };
         /** LoginBody */
         LoginBody: {
             /** Password */
@@ -4502,6 +4823,41 @@ export interface components {
             heading: string;
             /** Char Start */
             char_start: number;
+        };
+        /** ResolveLiteConflictRequest */
+        ResolveLiteConflictRequest: {
+            /**
+             * Resolution
+             * @enum {string}
+             */
+            resolution: "keep_desktop" | "accept_lite" | "merged" | "bind_existing" | "keep_separate";
+            /** Expected Conflict Revision */
+            expected_conflict_revision?: string | null;
+            /** Expected Desktop State Token */
+            expected_desktop_state_token?: string | null;
+            /** Expected Desktop Digest */
+            expected_desktop_digest?: string | null;
+            /** Expected Desktop Ckpt Id */
+            expected_desktop_ckpt_id?: string | null;
+            /** Expected Desktop Graph Digest */
+            expected_desktop_graph_digest?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Body */
+            body?: string | null;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            graph?: components["schemas"]["GraphStateModel"] | null;
+        };
+        /** ResolveLiteConflictResponse */
+        ResolveLiteConflictResponse: {
+            conflict: components["schemas"]["LiteSyncConflictItem"];
+            /** Target Board Id */
+            target_board_id: string;
+            /** Active Ckpt Id */
+            active_ckpt_id?: string | null;
         };
         /** RetractNoisePruneRequest */
         RetractNoisePruneRequest: {
@@ -5305,6 +5661,12 @@ export interface components {
             mode: "append" | "replace";
             /** Board */
             board: {
+                [key: string]: unknown;
+            };
+            /** Checkpoint Id */
+            checkpoint_id?: string | null;
+            /** Graph */
+            graph?: {
                 [key: string]: unknown;
             };
         };
@@ -10089,6 +10451,80 @@ export interface operations {
             };
         };
     };
+    get_thinking_lite_conflicts_api_thinking_lite_conflicts_get: {
+        parameters: {
+            query?: {
+                status?: "open" | "resolved" | "all";
+                board_id?: string | null;
+                limit?: number | null;
+                offset?: number;
+                include_body?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiteSyncConflictListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_thinking_lite_conflict_api_thinking_lite_conflicts__conflict_id__resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conflict_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveLiteConflictRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveLiteConflictResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     capture_thinking_routing_case_api_thinking_routing_cases_capture_post: {
         parameters: {
             query?: never;
@@ -10289,6 +10725,8 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExportRoutingCasesResponse"];
+                    "application/zip": string;
+                    "application/jsonl": string;
                 };
             };
             /** @description Validation Error */
@@ -10767,6 +11205,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentPushCardsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_attach_reference_api_agent_v1_references_attach_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentAttachReferenceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentAttachReferenceResponse"];
                 };
             };
             /** @description Validation Error */

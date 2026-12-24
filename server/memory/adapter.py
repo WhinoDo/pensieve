@@ -1,8 +1,9 @@
 """长期记忆适配层（计划 §12）。
 
 MemoryAdapter 统一协调访问：只写入 approved 且 memory_eligible 的条目；
-召回结果回查 SQLite 保证撤销立即生效。第一版提供 SQLite 回退实现，
-Mem0 OSS 作为可替换后端（接口保持一致）。
+召回结果经 LiveStatusGuard 实时回查 SQLite 主表保证撤销立即生效。
+SQLiteMemoryAdapter 通过 Cascade 派生索引（FTS5 + 可选 1-Bit 混合向量精排）
+突破早期 LIMIT 200 窗口截断，同时保留 memory_index 持久表用于完整备份。
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..personal import now_iso
+from .index import CascadeIndexer, CascadeUnit, OptionalOnnxEmbedder, hybrid_search, tokenize_query
+from .tracks.guard import LiveStatusGuard
 
 logger = logging.getLogger(__name__)
 
@@ -69,32 +72,24 @@ class MemoryAdapter(ABC):
 
 
 class SQLiteMemoryAdapter(MemoryAdapter):
-    """基于 SQLite 的检索回退实现（无向量，关键词匹配）。
+    """基于 SQLite + Cascade 派生索引的记忆实现（FTS5 倒排 + 可选 1-Bit 混合向量精排）。
 
-    生产向量索引由 Mem0/Qdrant 提供；本实现保证来源可追溯、
-    撤销即时生效，语义能力有限但接口一致。
+    保留 memory_index 持久表用于完整备份，通过 Cascade 索引突破 200 条窗口截断；
+    每次召回经 LiveStatusGuard 实时回查 dataset_items，保证来源可追溯、撤销即时生效。
     """
 
-    def __init__(self, database: Any):
+    def __init__(self, database: Any, *, embedder: OptionalOnnxEmbedder | None = None):
         self.db = database
+        self._embedder = embedder
         self._ensure_table()
 
     def _ensure_table(self) -> None:
         with self.db._lock:
-            self.db._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS memory_index (
-                  memory_id TEXT PRIMARY KEY,
-                  item_id TEXT NOT NULL,
-                  item_version INTEGER NOT NULL,
-                  text TEXT NOT NULL,
-                  metadata_json TEXT NOT NULL,
-                  created_at TEXT NOT NULL,
-                  UNIQUE (item_id, item_version)
-                )
-                """
-            )
-            self.db._commit()
+            exists = self.db._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_index'"
+            ).fetchone()
+        if exists is None:
+            raise RuntimeError("memory_index 表尚未初始化，请先执行数据库迁移")
 
     def write(
         self,
@@ -108,6 +103,7 @@ class SQLiteMemoryAdapter(MemoryAdapter):
         if existing:
             return existing
         memory_id = f"mem-{item_id}-v{item_version}"
+        created_at = now_iso()
         with self.db._lock:
             self.db._conn.execute(
                 """
@@ -120,10 +116,29 @@ class SQLiteMemoryAdapter(MemoryAdapter):
                     item_version,
                     text,
                     json.dumps(metadata, ensure_ascii=False),
-                    now_iso(),
+                    created_at,
                 ),
             )
             self.db._commit()
+        owner_id = str(metadata.get("owner_id") or "pensieve")
+        CascadeIndexer.upsert_units(
+            self.db,
+            [
+                CascadeUnit(
+                    unit_id=f"mem:{memory_id}",
+                    owner_id=owner_id,
+                    unit_kind="memory_index",
+                    source_id=item_id,
+                    source_version=int(item_version),
+                    chunk_index=0,
+                    title="",
+                    heading="",
+                    body_text=text,
+                    metadata={**metadata, "memory_id": memory_id},
+                    source_created_at=created_at,
+                )
+            ],
+        )
         return memory_id
 
     def reconcile(self, item_id: str, item_version: int) -> str | None:
@@ -141,11 +156,60 @@ class SQLiteMemoryAdapter(MemoryAdapter):
         limit: int = 5,
         filters: dict[str, Any] | None = None,
     ) -> list[MemoryRecord]:
-        """关键词匹配 + SQLite 回查（撤销条目立即不可见）。"""
+        """Cascade FTS5 + 可选 1-Bit 混合召回 + LiveStatusGuard 实时回查（撤销条目立即不可见）。"""
+        if limit <= 0:
+            return []
         filters = filters or {}
-        # owner/kind/valid 谓词下推到 SQL：先过滤再 LIMIT，避免新增条目挤掉目标匹配。
         owner = filters.get("owner_id")
         kind = filters.get("kind")
+        valid_from, valid_to = filters.get("valid_from"), filters.get("valid_to")
+        normalized_query = (query or "").strip()
+
+        # 非空查询且具备标准分词或向量能力时走 Cascade 索引（突破 200 条上限并支持 1-Bit 向量精排）
+        if normalized_query and CascadeIndexer.ensure_ready(self.db) and (
+            tokenize_query(normalized_query) or (self._embedder is not None and self._embedder.available)
+        ):
+            CascadeIndexer.sync_memory_index(self.db)
+            hits = hybrid_search(
+                self.db,
+                normalized_query,
+                unit_kinds=("memory_index",),
+                owner_id=owner,
+                embedder=self._embedder,
+                lex_top_k=max(64, limit * 8),
+                vec_top_k=max(64, limit * 8),
+            )
+            if hits:
+                allowed = LiveStatusGuard.filter_dataset_items(
+                    self.db,
+                    [(h.source_id, h.source_version) for h in hits],
+                    valid_from=valid_from,
+                    valid_to=valid_to,
+                )
+                results: list[MemoryRecord] = []
+                for hit in hits:
+                    if (hit.source_id, hit.source_version) not in allowed:
+                        continue
+                    meta = {k: v for k, v in hit.metadata.items() if k != "memory_id"}
+                    if kind and meta.get("kind") != kind:
+                        continue
+                    memory_id = str(hit.metadata.get("memory_id") or hit.unit_id.removeprefix("mem:"))
+                    results.append(
+                        MemoryRecord(
+                            memory_id=memory_id,
+                            item_id=hit.source_id,
+                            item_version=hit.source_version,
+                            text=hit.body_text,
+                            metadata=meta,
+                            score=hit.score,
+                        )
+                    )
+                    if len(results) >= limit:
+                        break
+                return results
+            return []
+
+        # 空查询或单字符拉丁回退：按 SQL 过滤与 LiveStatusGuard 实时回查
         where: list[str] = []
         params: list[Any] = []
         join = ""
@@ -157,7 +221,6 @@ class SQLiteMemoryAdapter(MemoryAdapter):
         if kind:
             where.append("json_extract(metadata_json,'$.kind')=?")
             params.append(kind)
-        valid_from, valid_to = filters.get("valid_from"), filters.get("valid_to")
         if valid_from or valid_to:
             join = " JOIN dataset_items d ON d.id=m.item_id AND d.item_version=m.item_version"
             if valid_from:
@@ -169,20 +232,31 @@ class SQLiteMemoryAdapter(MemoryAdapter):
         sql = f"SELECT m.* FROM memory_index m{join}"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY created_at DESC LIMIT 200"
+        sql += " ORDER BY m.created_at DESC LIMIT 200"
         with self.db._lock:
             rows = self.db._conn.execute(sql, params).fetchall()
 
-        results: list[MemoryRecord] = []
-        query_lower = query.lower()
-        # 分词只依赖查询本身，提到循环外避免逐行重算。
-        query_tokens = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2}", query_lower) + [query_lower[i:i+2] for i in range(len(query_lower)-1) if re.match(r"[\u4e00-\u9fff]{2}", query_lower[i:i+2])])
+        results = []
+        query_lower = normalized_query.lower()
+        query_tokens = set(
+            re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2}", query_lower)
+            + [
+                query_lower[i : i + 2]
+                for i in range(len(query_lower) - 1)
+                if re.match(r"[\u4e00-\u9fff]{2}", query_lower[i : i + 2])
+            ]
+        )
+        allowed = LiveStatusGuard.filter_dataset_items(
+            self.db,
+            [(str(r["item_id"]), int(r["item_version"])) for r in rows],
+            valid_from=valid_from,
+            valid_to=valid_to,
+        )
         for row in rows:
             try:
                 metadata = json.loads(row["metadata_json"] or "{}")
             except (ValueError, TypeError):
-                continue  # 坏行跳过，不放弃整个召回
-            # 简易相关性：查询词在 text 中出现
+                continue
             text_lower = row["text"].lower()
             score = 0.0
             for token in query_tokens:
@@ -190,15 +264,7 @@ class SQLiteMemoryAdapter(MemoryAdapter):
                     score += 1.0
             if score <= 0 and query_lower:
                 continue
-            # 回查 SQLite：条目必须仍然 approved
-            item = self._get_item_status(row["item_id"])
-            if not item or item.get("status") != "approved" or item["item_version"] != row["item_version"]:
-                continue  # 撤销/失效立即退出召回
-            try:
-                eligible = json.loads(item.get("lineage_json") or "{}").get("memory_eligible")
-            except (ValueError, TypeError):
-                continue
-            if not eligible:
+            if (str(row["item_id"]), int(row["item_version"])) not in allowed:
                 continue
             results.append(
                 MemoryRecord(
@@ -215,11 +281,17 @@ class SQLiteMemoryAdapter(MemoryAdapter):
 
     def forget(self, item_id: str, item_version: int) -> bool:
         with self.db._lock:
+            rows = self.db._conn.execute(
+                "SELECT memory_id FROM memory_index WHERE item_id=? AND item_version=?",
+                (item_id, item_version),
+            ).fetchall()
             cursor = self.db._conn.execute(
                 "DELETE FROM memory_index WHERE item_id=? AND item_version=?",
                 (item_id, item_version),
             )
             self.db._commit()
+        for r in rows:
+            CascadeIndexer.delete_unit(self.db, f"mem:{r['memory_id']}")
         return cursor.rowcount > 0
 
     def _get_item_status(self, item_id: str) -> dict[str, Any] | None:
@@ -257,11 +329,12 @@ def memory_sync_handler(database: Any, adapter: MemoryAdapter) -> Any:
     def handle(job: dict[str, Any]) -> dict[str, Any]:
         with database.transaction():
             item_ref = job.get("input_ref") or ""
-            target = next((it for it in database.list_dataset_items() if it["id"] == item_ref), None)
+            # 先精确查完整 ID，避免误拆包含 '@' 的标识；仅在精确查找未命中时按 id@version 回退。
+            target = database.get_dataset_item(item_ref)
             if not target and "@" in item_ref:
                 base, _, version = item_ref.rpartition("@")
                 if version.isdigit():
-                    target = next((it for it in database.list_dataset_items() if it["id"] == base and it["item_version"] == int(version)), None)
+                    target = database.get_dataset_item(base, item_version=int(version))
             if not target:
                 return {"result_ref": "deleted"}
             if target["status"] != "approved" or not target.get("memory_eligible"):

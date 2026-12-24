@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -36,7 +37,7 @@ from ..routing_dataset import (
 )
 from ..schema import SchemaError
 from ..thinking_graph import get_checkpoint
-from .imports import require_session
+from ..auth import require_session
 from .thinking import GraphNodeModel, GraphStateModel, _resolve_engine
 
 router = APIRouter()
@@ -334,8 +335,10 @@ def _resolve_generator_model(
             return sanitize_generator_model(model_attr)
         if stream_client is not None and type(stream_client).__name__ == "MockThinkingEngine":
             return "mock"
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug(
+            "resolve_generator_model_fallback error=%s", type(exc).__name__
+        )
     return None
 
 
@@ -587,7 +590,18 @@ def batch_review_thinking_routing_cases(
         raise _translate_routing_error(exc) from exc
 
 
-@router.post("/api/thinking/routing-cases/export", response_model=ExportRoutingCasesResponse)
+@router.post(
+    "/api/thinking/routing-cases/export",
+    response_model=ExportRoutingCasesResponse,
+    responses={
+        200: {
+            "content": {
+                "application/zip": {"schema": {"type": "string", "format": "binary"}},
+                "application/jsonl": {"schema": {"type": "string"}},
+            }
+        }
+    },
+)
 def export_thinking_routing_cases(
     body: ExportRoutingCasesRequest,
     request: Request,

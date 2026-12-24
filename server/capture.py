@@ -229,7 +229,7 @@ def reconcile(db, revision_id, previous_id=None):
         # 身份冻结，血缘在此断开，跨版本的共享文本拿不到稳定的 segment ID。
         parent = db._conn.execute(
             'SELECT id FROM diary_revisions WHERE diary_id=? AND revision_no=?',
-            (revision['diary_id'], int(revision['revision_no']) - 1),
+            (old['diary_id'], int(old['revision_no']) - 1),
         ).fetchone()
         reconcile(db, previous_id, parent['id'] if parent else None)
     previous = list(db._conn.execute(

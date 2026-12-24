@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from .. import inbox, inbox_extract
 from ..pensieve import PensieveModule
 from ..schema import SchemaError
-from .imports import require_session
+from ..auth import require_session
 
 router = APIRouter()
 

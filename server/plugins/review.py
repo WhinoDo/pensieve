@@ -8,10 +8,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from ..auth import COOKIE_NAME
+from ..auth import require_session
 from ..dataset_service import (
     CandidateReviewRejection,
     QuestionAnswerRejection,
@@ -39,16 +39,6 @@ from ..sync.schema import DEFAULT_OWNER
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
-
-
-def require_session(
-    request: Request,
-    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-) -> str:
-    database = request.app.state.db
-    if not pensieve_session or not database.get_session(pensieve_session):
-        raise HTTPException(status_code=401, detail="未登录")
-    return pensieve_session
 
 
 class ReviewBody(BaseModel):
@@ -153,7 +143,13 @@ def batch_review(
                 errors += 1
                 logger.warning("批量审核失败 candidate_id=%s", candidate_id, exc_info=exc)
                 detail = getattr(exc, "detail", None)
-                reason = detail if isinstance(detail, str) else (str(exc) or type(exc).__name__)
+                if isinstance(detail, str) and detail.strip():
+                    reason = detail
+                elif isinstance(detail, dict):
+                    extracted = detail.get("message") or detail.get("code")
+                    reason = str(extracted) if extracted else (str(exc) or type(exc).__name__)
+                else:
+                    reason = str(exc) or type(exc).__name__
                 failed.append({"id": candidate_id, "reason": reason})
         return {"approved": approved, "rejected": rejected, "errors": errors, "failed": failed}
 

@@ -10,10 +10,10 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from ..auth import COOKIE_NAME
+from ..auth import require_session
 from ..pensieve import PensieveModule
 from ..personal import SCHEMA_VERSION, PersonalSchemaError, content_hash, validate_dataset_item
 from ..schema import SchemaError
@@ -22,16 +22,6 @@ router = APIRouter()
 
 MAX_IMPORT_ITEMS = 5000
 SUPPORTED_FORMATS = {"personal-jsonl"}
-
-
-def require_session(
-    request: Request,
-    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-) -> str:
-    database = request.app.state.db
-    if not pensieve_session or not database.get_session(pensieve_session):
-        raise HTTPException(status_code=401, detail="未登录")
-    return pensieve_session
 
 
 class ImportPreviewBody(BaseModel):
@@ -115,8 +105,11 @@ def preview_import(
         raise HTTPException(status_code=400, detail=f"超过最大条目数 {MAX_IMPORT_ITEMS}")
 
     database = request.app.state.db
-    # 一次取全量建索引：循环内再查库是 O(rows × dataset) 的全表扫描
-    existing_items = database.list_dataset_items()
+    # 仅按本次导入涉及的 id / logical_id 分批查询，避免每次预览全表加载。
+    existing_items = database.find_dataset_items_for_import(
+        item_ids=(row.get("id") for row in rows if isinstance(row.get("id"), str)),
+        logical_ids=(row.get("logical_id") for row in rows if isinstance(row.get("logical_id"), str)),
+    )
     existing_by_id = {it["id"]: it for it in existing_items}
     existing_logical: dict[str, list[dict[str, Any]]] = {}
     for it in existing_items:
@@ -235,7 +228,15 @@ def apply_import_full(
     accept_set = set(body.accept_ids) if body.accept_ids is not None else None
 
     with database.transaction():
-        existing = database.list_dataset_items()
+        selected_rows = (
+            [row for row in rows if isinstance(row.get("id"), str) and row["id"] in accept_set]
+            if accept_set is not None
+            else rows
+        )
+        existing = database.find_dataset_items_for_import(
+            item_ids=(row.get("id") for row in selected_rows if isinstance(row.get("id"), str)),
+            logical_ids=(row.get("logical_id") for row in selected_rows if isinstance(row.get("logical_id"), str)),
+        )
         ids = {it["id"]: it for it in existing}
         versions = {(it["logical_id"], it["item_version"]) for it in existing}
         validated_rows = []

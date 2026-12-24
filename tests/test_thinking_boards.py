@@ -158,7 +158,7 @@ def test_thinking_boards_migration_23_rollback_and_v14_v15_backup_restore(tmp_pa
     # 3. 正常升级到 v23/v24，创建思维导图并做 v16 备份与空库恢复
     upgraded = Database(db_path)
     try:
-        assert upgraded.migrations_applied == [23, 24, 25]
+        assert upgraded.migrations_applied == [23, 24, 25, 26, 27, 28, 29]
         with upgraded.transaction():
             upgraded._conn.execute(
                 """
@@ -169,8 +169,8 @@ def test_thinking_boards_migration_23_rollback_and_v14_v15_backup_restore(tmp_pa
                  "2026-12-18T08:10:00+00:00", "2026-12-18T08:00:00+00:00", "2026-12-18T08:05:00+00:00"),
             )
         backup_v16 = upgraded.full_backup()
-        assert backup_v16["version"] == VERSION == 16
-        assert backup_v16["schema_version"] == 16
+        assert backup_v16["version"] == VERSION == 19
+        assert backup_v16["schema_version"] == 19
         assert len(backup_v16["thinking_boards"]) == 1
         assert backup_v16["thinking_boards"][0]["archived_at"] == "2026-12-18T08:10:00+00:00"
     finally:
@@ -196,7 +196,7 @@ def test_thinking_boards_migration_23_rollback_and_v14_v15_backup_restore(tmp_pa
         counts_v14 = restore_backup(restored_v14, v14_backup)
         assert counts_v14["diaries"] == 1
         assert counts_v14["thinking_boards"] == 0
-        assert restored_v14.full_backup()["version"] == 16
+        assert restored_v14.full_backup()["version"] == 19
     finally:
         restored_v14.close()
 
@@ -244,7 +244,7 @@ def test_archival_metadata_diary_purge_checkpoint_closure_and_v15_compat(tmp_pat
 
     upgraded = Database(v23_path)
     try:
-        assert upgraded.migrations_applied == [24, 25]
+        assert upgraded.migrations_applied == [24, 25, 26, 27, 28, 29]
     finally:
         upgraded.close()
 
@@ -254,7 +254,7 @@ def test_archival_metadata_diary_purge_checkpoint_closure_and_v15_compat(tmp_pat
         assert counts["thinking_boards"] == 1
         assert counts["diary_states"] == 1
         after = restored_v15.full_backup()
-        assert after["version"] == 16
+        assert after["version"] == 19
         assert after["thinking_boards"][0]["archived_at"] is None
         assert after["diary_states"][0]["archived_at"] is None
 

@@ -18,6 +18,7 @@ import difflib
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import time
@@ -74,10 +75,18 @@ VALID_ENGINE_TIERS: frozenset[str] = frozenset({"local", "deep_api", "auto"})
 VALID_EDGE_KINDS: frozenset[str] = frozenset({"tree", "reference_link"})
 VALID_RAG_RELATIONS: frozenset[str] = frozenset({"similar_case", "view_shift", "archived_attempt"})
 VALID_CHECKPOINT_TRIGGERS: frozenset[str] = frozenset({"text_milestone", "node_diverge", "ref_attach", "manual"})
+VALID_EVIDENCE_SOURCE_TYPES: frozenset[str] = frozenset({"diary_body", "node_note", "inbox_doc"})
 MAX_GHOST_QUESTIONS = 2
 MAX_DIVERGE_CARDS = 4
 MAX_DIVERGE_CONTEXT_CHARS = 10_000
+MAX_NODE_ID_CHARS = 64
+MAX_LABEL_CHARS = 240
+MAX_NOTE_CHARS = 8000
+MAX_AI_REVIEW_CHARS = 2000
 MAX_LATEX_CHARS = 600
+MAX_EDGE_ID_CHARS = 80
+MAX_EDGE_RELATION_CHARS = 40
+MAX_EVIDENCE_ID_CHARS = 128
 FANOUT_GUARD_THRESHOLD = 5
 
 TOPOLOGY_TO_ENTRY_MODE: dict[ThinkingTopology, EntryMode] = {
@@ -1234,10 +1243,160 @@ class NdjsonGraphOpParser:
         return ops_from_carry + ([op] if op is not None else [])
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _normalize_evidence_dict(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    start = raw.get("start")
+    end = raw.get("end")
+    quote = raw.get("quote")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or start < 0
+        or end <= 0
+        or not isinstance(quote, str)
+        or not quote
+    ):
+        return None
+    normalized: dict[str, Any] = {
+        "start": start,
+        "end": end,
+        "quote": quote,
+    }
+    source_type = raw.get("source_type")
+    if isinstance(source_type, str) and source_type in VALID_EVIDENCE_SOURCE_TYPES:
+        normalized["source_type"] = source_type
+    source_id = raw.get("source_id")
+    if isinstance(source_id, str) and source_id:
+        normalized["source_id"] = source_id[:MAX_EVIDENCE_ID_CHARS]
+    chunk_id = raw.get("chunk_id")
+    if isinstance(chunk_id, str) and chunk_id:
+        normalized["chunk_id"] = chunk_id[:MAX_EVIDENCE_ID_CHARS]
+    return normalized
+
+
+def _normalize_node_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str):
+        raw_id = str(raw_id) if raw_id is not None else ""
+    node_id = raw_id.strip()[:MAX_NODE_ID_CHARS]
+    if not node_id:
+        return None
+
+    node = dict(raw)
+    node["id"] = node_id
+
+    raw_kind = node.get("kind")
+    node["kind"] = raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_CARD_KINDS else "fact"
+
+    raw_label = node.get("label")
+    if isinstance(raw_label, str) and raw_label.strip():
+        node["label"] = raw_label[:MAX_LABEL_CHARS]
+    else:
+        node["label"] = "未命名节点"
+
+    raw_parent = node.get("parent_id")
+    if raw_parent is None:
+        node["parent_id"] = None
+    elif isinstance(raw_parent, str) and raw_parent.strip():
+        clean_parent = raw_parent.strip()[:MAX_NODE_ID_CHARS]
+        node["parent_id"] = None if clean_parent == node_id else clean_parent
+    else:
+        node["parent_id"] = None
+
+    if "origin" in node and node["origin"] is not None:
+        if not isinstance(node["origin"], str) or node["origin"] not in VALID_NODE_ORIGINS:
+            node["origin"] = "reference" if node["kind"] == "source" else "body"
+
+    if "stage" in node and node["stage"] is not None:
+        if not isinstance(node["stage"], str) or node["stage"] not in VALID_NODE_STAGES:
+            node["stage"] = "committed"
+
+    if "note" in node and node["note"] is not None:
+        note_str = node["note"] if isinstance(node["note"], str) else str(node["note"])
+        node["note"] = note_str[:MAX_NOTE_CHARS]
+
+    if "ai_review" in node and node["ai_review"] is not None:
+        review_str = node["ai_review"] if isinstance(node["ai_review"], str) else str(node["ai_review"])
+        node["ai_review"] = review_str[:MAX_AI_REVIEW_CHARS]
+
+    if "latex" in node and node["latex"] is not None:
+        latex_str = node["latex"] if isinstance(node["latex"], str) else str(node["latex"])
+        node["latex"] = latex_str[:MAX_LATEX_CHARS]
+
+    if "evidence" in node and node["evidence"] is not None:
+        clean_ev = _normalize_evidence_dict(node["evidence"])
+        if clean_ev is not None:
+            node["evidence"] = clean_ev
+        else:
+            node.pop("evidence", None)
+
+    if "insert_skeleton" in node and node["insert_skeleton"] is not None and not isinstance(node["insert_skeleton"], str):
+        node.pop("insert_skeleton", None)
+
+    for bool_key in ("pinned", "collapsed", "personal_eligible"):
+        if bool_key in node and node[bool_key] is not None and not isinstance(node[bool_key], bool):
+            node.pop(bool_key, None)
+
+    for coord_key in ("x", "y"):
+        if coord_key in node and node[coord_key] is not None:
+            if not _is_finite_number(node[coord_key]):
+                node.pop(coord_key, None)
+
+    if "ref_doc_ids" in node and node["ref_doc_ids"] is not None:
+        if isinstance(node["ref_doc_ids"], list):
+            node["ref_doc_ids"] = [
+                str(x).strip() for x in node["ref_doc_ids"] if isinstance(x, str) and x.strip()
+            ]
+        else:
+            node.pop("ref_doc_ids", None)
+
+    return node
+
+
+def _normalize_edge_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
+    raw_from = raw.get("from")
+    raw_to = raw.get("to")
+    src = (raw_from if isinstance(raw_from, str) else str(raw_from or "")).strip()[:MAX_NODE_ID_CHARS]
+    dst = (raw_to if isinstance(raw_to, str) else str(raw_to or "")).strip()[:MAX_NODE_ID_CHARS]
+    if not src or not dst:
+        return None
+    edge = dict(raw)
+    raw_id = edge.get("id")
+    eid = (raw_id if isinstance(raw_id, str) else str(raw_id or "")).strip()[:MAX_EDGE_ID_CHARS]
+    edge["id"] = eid or f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
+    edge["from"] = src
+    edge["to"] = dst
+    raw_rel = edge.get("relation")
+    if raw_rel is None:
+        edge["relation"] = ""
+    else:
+        rel_str = raw_rel if isinstance(raw_rel, str) else str(raw_rel)
+        edge["relation"] = rel_str[:MAX_EDGE_RELATION_CHARS]
+    if "edge_kind" in edge and edge["edge_kind"] is not None:
+        if not isinstance(edge["edge_kind"], str) or edge["edge_kind"] not in VALID_EDGE_KINDS:
+            edge["edge_kind"] = "tree"
+    return edge
+
+
 def normalize_graph_state(graph: dict[str, Any] | None) -> dict[str, Any]:
     raw = graph if isinstance(graph, dict) else {}
-    nodes = [dict(n) for n in (raw.get("nodes") or []) if isinstance(n, dict) and n.get("id")]
-    edges = [dict(e) for e in (raw.get("edges") or []) if isinstance(e, dict) and e.get("from") and e.get("to")]
+    nodes: list[dict[str, Any]] = []
+    for n in raw.get("nodes") or []:
+        if isinstance(n, dict) and n.get("id"):
+            clean_node = _normalize_node_dict(n)
+            if clean_node is not None:
+                nodes.append(clean_node)
+    edges: list[dict[str, Any]] = []
+    for e in raw.get("edges") or []:
+        if isinstance(e, dict) and e.get("from") and e.get("to"):
+            clean_edge = _normalize_edge_dict(e)
+            if clean_edge is not None:
+                edges.append(clean_edge)
     return {"nodes": nodes, "edges": edges}
 
 
@@ -1249,25 +1408,81 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
 
     kind = op.get("op")
     if kind == "upsert_node":
-        node_id = op["id"]
+        raw_node_id = op.get("id")
+        node_id = (raw_node_id if isinstance(raw_node_id, str) else str(raw_node_id or "")).strip()[:MAX_NODE_ID_CHARS]
+        if not node_id:
+            return {"nodes": nodes, "edges": edges}
         idx = next((i for i, n in enumerate(nodes) if n.get("id") == node_id), -1)
+        raw_kind = op.get("kind")
+        resolved_kind = raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_CARD_KINDS else "fact"
+        raw_label = op.get("label")
+        resolved_label = (
+            raw_label[:MAX_LABEL_CHARS]
+            if isinstance(raw_label, str) and raw_label.strip()
+            else "未命名节点"
+        )
+        raw_parent = op.get("parent_id")
+        resolved_parent = (
+            raw_parent.strip()[:MAX_NODE_ID_CHARS]
+            if isinstance(raw_parent, str) and raw_parent.strip()
+            else None
+        )
+        if resolved_parent == node_id:
+            resolved_parent = None
         next_node: dict[str, Any] = {
             "id": node_id,
-            "kind": op["kind"],
-            "label": op["label"],
-            "parent_id": op.get("parent_id"),
+            "kind": resolved_kind,
+            "label": resolved_label,
+            "parent_id": resolved_parent,
         }
         if "evidence" in op and op["evidence"] is not None:
-            next_node["evidence"] = op["evidence"]
-        if "insert_skeleton" in op and op["insert_skeleton"]:
+            clean_ev = _normalize_evidence_dict(op["evidence"])
+            if clean_ev is not None:
+                next_node["evidence"] = clean_ev
+        if "insert_skeleton" in op and isinstance(op["insert_skeleton"], str) and op["insert_skeleton"]:
             next_node["insert_skeleton"] = op["insert_skeleton"]
-        for opt_key in ("origin", "stage", "note", "ai_review", "latex", "ref_doc_ids", "collapsed"):
-            if opt_key in op and op[opt_key] is not None:
-                next_node[opt_key] = op[opt_key]
+        if "origin" in op and op["origin"] is not None:
+            raw_origin = op["origin"]
+            next_node["origin"] = (
+                raw_origin
+                if isinstance(raw_origin, str) and raw_origin in VALID_NODE_ORIGINS
+                else ("reference" if resolved_kind == "source" else "body")
+            )
+        if "stage" in op and op["stage"] is not None:
+            raw_stage = op["stage"]
+            next_node["stage"] = (
+                raw_stage
+                if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES
+                else "committed"
+            )
+        if "note" in op and op["note"] is not None:
+            note_val = op["note"] if isinstance(op["note"], str) else str(op["note"])
+            next_node["note"] = note_val[:MAX_NOTE_CHARS]
+        if "ai_review" in op and op["ai_review"] is not None:
+            review_val = op["ai_review"] if isinstance(op["ai_review"], str) else str(op["ai_review"])
+            next_node["ai_review"] = review_val[:MAX_AI_REVIEW_CHARS]
+        if "latex" in op and op["latex"] is not None:
+            latex_val = op["latex"] if isinstance(op["latex"], str) else str(op["latex"])
+            next_node["latex"] = latex_val[:MAX_LATEX_CHARS]
+        if "ref_doc_ids" in op and isinstance(op["ref_doc_ids"], list):
+            next_node["ref_doc_ids"] = [
+                str(x).strip() for x in op["ref_doc_ids"] if isinstance(x, str) and x.strip()
+            ]
+        for bool_key in ("collapsed", "personal_eligible", "pinned"):
+            if bool_key in op and isinstance(op[bool_key], bool):
+                next_node[bool_key] = op[bool_key]
+        if "x" in op and _is_finite_number(op["x"]):
+            next_node["x"] = float(op["x"])
+        if "y" in op and _is_finite_number(op["y"]):
+            next_node["y"] = float(op["y"])
         if idx >= 0:
             prev = nodes[idx]
-            # 保留用户拖拽微调锁定坐标与既有来源/折叠元数据（不变量 #1 & #3）
-            for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "ref_doc_ids", "note"):
+            # 保留用户拖拽微调锁定坐标与既有来源/折叠/样本资格元数据（不变量 #1 & #3）；
+            # 若 op 显式传 pinned=False 且未给新坐标，则释放旧坐标，不再从 prev 继承。
+            explicitly_unpinned = next_node.get("pinned") is False
+            for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "ref_doc_ids", "note", "personal_eligible"):
+                if explicitly_unpinned and keep_key in ("x", "y"):
+                    continue
                 if keep_key in prev and keep_key not in next_node:
                     next_node[keep_key] = prev[keep_key]
             if (
@@ -1300,12 +1515,13 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
             e.get("from") == parent_id and e.get("to") == node_id and e.get("edge_kind") != "reference_link"
             for e in edges
         ):
-            edges.append({"id": f"e_{parent_id}_{node_id}", "from": parent_id, "to": node_id, "relation": ""})
+            edges.append({"id": f"e_{parent_id}_{node_id}"[:MAX_EDGE_ID_CHARS], "from": parent_id, "to": node_id, "relation": ""})
     elif kind == "upsert_edge":
-        edge_id = op["id"]
-        src, dst = op["from"], op["to"]
+        src = str(op.get("from") or "").strip()[:MAX_NODE_ID_CHARS]
+        dst = str(op.get("to") or "").strip()[:MAX_NODE_ID_CHARS]
         if not src or not dst or src == dst:
             return {"nodes": nodes, "edges": edges}
+        edge_id = str(op.get("id") or f"e_{src}_{dst}").strip()[:MAX_EDGE_ID_CHARS] or f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
         is_ref_link = op.get("edge_kind") == "reference_link"
         flipped_from_reverse = False
         if not is_ref_link:
@@ -1315,7 +1531,7 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
                 if src_node is not None and src_node.get("parent_id") == dst:
                     # 模型将父子边方向写反（如子节点 -> 根节点）：自动翻转为正向父子边并保留 relation
                     src, dst = dst, src
-                    edge_id = f"e_{src}_{dst}"
+                    edge_id = f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
                     flipped_from_reverse = True
                 else:
                     # 拒绝指向根节点（parent_id=None）或与 parent_id 冲突的跨分支/同级实线边，维持单父树结构
@@ -1324,9 +1540,10 @@ def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
             (i for i, e in enumerate(edges) if e.get("id") == edge_id or (e.get("from") == src and e.get("to") == dst)),
             -1,
         )
-        relation = op.get("relation", "")
+        raw_rel = op.get("relation", "")
+        relation = (raw_rel if isinstance(raw_rel, str) else str(raw_rel or ""))[:MAX_EDGE_RELATION_CHARS]
         if flipped_from_reverse and not relation and idx >= 0 and edges[idx].get("relation"):
-            relation = edges[idx]["relation"]
+            relation = str(edges[idx]["relation"])[:MAX_EDGE_RELATION_CHARS]
         next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": relation}
         if op.get("edge_kind") in VALID_EDGE_KINDS:
             next_edge["edge_kind"] = op["edge_kind"]
@@ -2594,22 +2811,66 @@ def _canonical_graph_summary(graph: dict[str, Any]) -> str:
     )
 
 
+def _canonical_pinned_item(item: dict[str, Any]) -> dict[str, str]:
+    return {
+        "ref_id": str(item.get("ref_id", "")),
+        "title": str(item.get("title", "")),
+        "snippet": str(item.get("snippet", "")),
+        "relation": str(item.get("relation", "")),
+    }
+
+
 def _canonical_pinned_rag(pinned_rag: list[dict[str, Any]]) -> str:
     if not pinned_rag:
         return ""
     compact = [
-        {
-            "ref_id": str(item.get("ref_id", "")),
-            "title": str(item.get("title", "")),
-            "snippet": str(item.get("snippet", "")),
-            "relation": str(item.get("relation", "")),
-        }
+        _canonical_pinned_item(item)
         for item in pinned_rag
         if isinstance(item, dict) and item.get("ref_id")
     ]
     if not compact:
         return ""
     return json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _effective_checkpoint_prefix_pinned(ckpt: dict[str, Any]) -> list[dict[str, Any]]:
+    """返回该检查点在历史前缀中已冻结的 Pin 快照；旧行未独立冻结时回退其 pinned_rag 基线。"""
+    frozen = ckpt.get("prefix_pinned_rag")
+    if isinstance(frozen, list):
+        return frozen
+    raw = ckpt.get("pinned_rag")
+    return raw if isinstance(raw, list) else []
+
+
+def _pending_leaf_pinned_updates(checkpoint_chain: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """提取叶节点在冻结前缀之后新增或更新的已授权 Pin，仅注入当轮 [LIVE_TURN]。"""
+    if not checkpoint_chain:
+        return []
+    leaf = checkpoint_chain[-1]
+    frozen = leaf.get("prefix_pinned_rag")
+    if not isinstance(frozen, list):
+        return []
+    current = leaf.get("pinned_rag")
+    if not isinstance(current, list) or not current:
+        return []
+    frozen_sigs = {
+        json.dumps(_canonical_pinned_item(item), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        for item in frozen
+        if isinstance(item, dict) and item.get("ref_id")
+    }
+    pending: list[dict[str, Any]] = []
+    seen_ref_ids: set[str] = set()
+    for item in current:
+        if not isinstance(item, dict) or not item.get("ref_id"):
+            continue
+        rid = str(item["ref_id"])
+        if rid in seen_ref_ids:
+            continue
+        sig = json.dumps(_canonical_pinned_item(item), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if sig not in frozen_sigs:
+            seen_ref_ids.add(rid)
+            pending.append(item)
+    return pending
 
 
 _TEMPLATE_BLOCK_DETECT_RE = re.compile(r"(?:^|\n)[ \t]*【(?:开头|状态|内容)】")
@@ -2905,6 +3166,8 @@ def build_prefix_aligned_messages(
     profile_snapshot: str = "",
     kb_context_blocks: list[dict[str, str]] | None = None,
     ambient_meta: dict[str, str] | None = None,
+    segment_size: int | None = None,
+    context_meta: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """构造严格对齐 SGLang RadixAttention 前缀树的消息序列。
 
@@ -2912,7 +3175,9 @@ def build_prefix_aligned_messages(
     - 祖先链中每个已固化 Checkpoint 产生确定性的 (user, assistant) 对，
       仅包含当时正文增量、图谱摘要与用户显式 Pin 的参考；
     - 绝不将未确认的旁路 RAG 写入前缀；知识库背景与场景路由仅附于最末尾的 [LIVE_TURN]；
-    - 回退至父 Checkpoint 后分叉续写，前序消息字节与原分支完全一致。
+    - 回退至父 Checkpoint 后分叉续写，前序消息字节与原分支完全一致；
+    - 默认完整重放合法祖先链（绝不在底层静默丢弃根节点）；当显式指定 ``segment_size`` 时，
+      按固定段边界显式切分并插入 ``[CONTEXT_BOUNDARY]`` 锚点，段内前缀字节保持稳定。
     """
     resolved_profile = (profile_snapshot or "").strip()
     if not resolved_profile and checkpoint_chain:
@@ -2932,11 +3197,56 @@ def build_prefix_aligned_messages(
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_content},
     ]
+
+    total_ckpts = len(checkpoint_chain)
+    start_idx = 0
+    segment_index = 0
+    if segment_size is not None and segment_size > 0 and total_ckpts > segment_size:
+        segment_index = (total_ckpts - 1) // segment_size
+        start_idx = segment_index * segment_size
+
     prev_snapshot = ""
-    for idx, ckpt in enumerate(checkpoint_chain, start=1):
+    if start_idx > 0:
+        boundary_ckpt = checkpoint_chain[start_idx - 1]
+        boundary_ckpt_id = str(boundary_ckpt.get("ckpt_id") or "")
+        prev_snapshot = str(boundary_ckpt.get("diary_body_snapshot") or "")
+        boundary_pinned_json = _canonical_pinned_rag(_effective_checkpoint_prefix_pinned(boundary_ckpt))
+        boundary_user_lines = [
+            f"[CONTEXT_BOUNDARY segment={segment_index} omitted={start_idx} before={boundary_ckpt_id}]",
+            "截断起点正文基线：",
+            prev_snapshot,
+        ]
+        if boundary_pinned_json:
+            boundary_user_lines.extend(["截断起点参考锚点：", boundary_pinned_json])
+        messages.append({"role": "user", "content": "\n".join(boundary_user_lines)})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"[GRAPH_STATE #{start_idx}]\n{_canonical_graph_summary(boundary_ckpt.get('graph') or {})}",
+            }
+        )
+
+    if context_meta is not None:
+        context_meta.clear()
+        context_meta.update(
+            {
+                "truncated": start_idx > 0,
+                "omitted_checkpoints": start_idx,
+                "segment_index": segment_index,
+                "total_checkpoints": total_ckpts,
+                "boundary_ckpt_id": str(checkpoint_chain[start_idx - 1].get("ckpt_id") or "")
+                if start_idx > 0
+                else None,
+                "first_included_ckpt_id": str(checkpoint_chain[start_idx].get("ckpt_id") or "")
+                if start_idx < total_ckpts
+                else None,
+            }
+        )
+
+    for idx, ckpt in enumerate(checkpoint_chain[start_idx:], start=start_idx + 1):
         snapshot = str(ckpt.get("diary_body_snapshot") or "")
         delta = compute_text_delta(prev_snapshot, snapshot)
-        pinned_json = _canonical_pinned_rag(ckpt.get("pinned_rag") or [])
+        pinned_json = _canonical_pinned_rag(_effective_checkpoint_prefix_pinned(ckpt))
         user_lines = [f"[CHECKPOINT #{idx}]", "正文增量：", delta]
         if pinned_json:
             user_lines.extend(["用户显式引入的参考锚点：", pinned_json])
@@ -2948,6 +3258,13 @@ def build_prefix_aligned_messages(
             }
         )
         prev_snapshot = snapshot
+
+    pending_pinned_json = _canonical_pinned_rag(_pending_leaf_pinned_updates(checkpoint_chain))
+    pending_pinned_lines = (
+        ["用户显式引入的参考锚点（本轮更新）：", pending_pinned_json]
+        if pending_pinned_json
+        else []
+    )
 
     kb_lines: list[str] = []
     if kb_context_blocks:
@@ -2988,6 +3305,8 @@ def build_prefix_aligned_messages(
         ]
         if meta_lines:
             live_lines.extend(meta_lines)
+        if pending_pinned_lines:
+            live_lines.extend(pending_pinned_lines)
         if kb_lines:
             live_lines.extend(kb_lines)
         live_lines.append(
@@ -3031,6 +3350,8 @@ def build_prefix_aligned_messages(
                 "待补齐 AI 评价的个人判断节点（请复用原 id 输出 upsert_node 补上客观犀利、指出隐含前提或潜在漏洞的 ai_review）："
                 + "、".join(unreviewed_conclusions)
             )
+        if pending_pinned_lines:
+            live_lines.extend(pending_pinned_lines)
         if kb_lines:
             live_lines.extend(kb_lines)
         live_lines.append(policy.guidance)
@@ -3067,6 +3388,10 @@ def serialize_prefix_bytes(
 
 class ThinkingCheckpointError(ValueError):
     """思考图谱检查点领域异常。"""
+
+
+class ThinkingCheckpointConflict(ThinkingCheckpointError):
+    """检查点分支切换与当前未解决冲突状态不兼容（应映射为 HTTP 409）。"""
 
 
 class ThinkingCheckpointNotFound(LookupError):
@@ -3192,24 +3517,80 @@ def _board_preview(body: str) -> str:
     return compact[:80]
 
 
-def _count_board_active_nodes(conn: Any, board_id: str) -> int:
-    row = conn.execute(
-        """
-        SELECT graph_json FROM thought_checkpoints
-        WHERE diary_id = ? AND status = 'active'
-        ORDER BY created_at DESC, rowid DESC
-        LIMIT 1
-        """,
-        (board_id,),
-    ).fetchone()
-    if row is None:
-        return 0
+def _count_graph_nodes_json(raw_graph_json: Any) -> int:
     try:
-        graph = json.loads(row["graph_json"] or "{}")
+        graph = json.loads(raw_graph_json or "{}")
         nodes = graph.get("nodes") if isinstance(graph, dict) else None
         return len(nodes) if isinstance(nodes, list) else 0
     except Exception:
         return 0
+
+
+_ACTIVE_CHECKPOINT_ORDER_SQL = """
+    CASE WHEN NOT EXISTS (
+        SELECT 1 FROM thought_checkpoints ch
+        WHERE ch.diary_id = tc.diary_id
+          AND ch.status = 'active'
+          AND ch.parent_ckpt_id = tc.ckpt_id
+    ) THEN 1 ELSE 0 END DESC,
+    tc.logical_seq DESC,
+    tc.created_at DESC,
+    tc.rowid DESC
+"""
+
+
+def _has_logical_seq_column(conn: Any) -> bool:
+    return any(str(r[1]) == "logical_seq" for r in conn.execute("PRAGMA table_info(thought_checkpoints)").fetchall())
+
+
+def next_checkpoint_logical_seq(conn: Any, diary_id: str, *, min_seq: int = 0) -> int:
+    """为同一 diary_id/board_id 生成严格递增的逻辑顺序号，免疫时钟回拨与同秒写入。"""
+    if not _has_logical_seq_column(conn):
+        return max(1, min_seq + 1)
+    row = conn.execute(
+        "SELECT COALESCE(MAX(logical_seq), 0) FROM thought_checkpoints WHERE diary_id = ?",
+        (diary_id,),
+    ).fetchone()
+    current_max = int(row[0] or 0) if row is not None else 0
+    return max(current_max, min_seq) + 1
+
+
+def select_latest_active_checkpoint_row(conn: Any, diary_id: str) -> Any | None:
+    """统一选择指定画板/日记的唯一活动分支末端（活动叶优先，其次 logical_seq、created_at、rowid）。"""
+    if _has_logical_seq_column(conn):
+        return conn.execute(
+            f"""
+            SELECT tc.* FROM thought_checkpoints tc
+            WHERE tc.diary_id = ? AND tc.status = 'active'
+            ORDER BY {_ACTIVE_CHECKPOINT_ORDER_SQL}
+            LIMIT 1
+            """,
+            (diary_id,),
+        ).fetchone()
+    return conn.execute(
+        """
+        SELECT tc.* FROM thought_checkpoints tc
+        WHERE tc.diary_id = ? AND tc.status = 'active'
+        ORDER BY
+            CASE WHEN NOT EXISTS (
+                SELECT 1 FROM thought_checkpoints ch
+                WHERE ch.diary_id = tc.diary_id
+                  AND ch.status = 'active'
+                  AND ch.parent_ckpt_id = tc.ckpt_id
+            ) THEN 1 ELSE 0 END DESC,
+            tc.created_at DESC,
+            tc.rowid DESC
+        LIMIT 1
+        """,
+        (diary_id,),
+    ).fetchone()
+
+
+def _count_board_active_nodes(conn: Any, board_id: str) -> int:
+    row = select_latest_active_checkpoint_row(conn, board_id)
+    if row is None:
+        return 0
+    return _count_graph_nodes_json(row["graph_json"])
 
 
 def _row_to_board_detail(row: Any, node_count: int = 0) -> dict[str, Any]:
@@ -3229,30 +3610,57 @@ def _row_to_board_detail(row: Any, node_count: int = 0) -> dict[str, Any]:
     }
 
 
-def list_thinking_boards(db: Any) -> list[dict[str, Any]]:
+def list_thinking_boards(db: Any, *, limit: int | None = None) -> list[dict[str, Any]]:
+    """按目标画板范围的单条关联子查询读取思考画板与最新活跃检查点节点数。
+
+    仅按 ``thinking_boards`` 目标集合通过索引定位最新 active 活动末端，不扫描无关日记的历史检查点，
+    严格遵循活动叶优先 + logical_seq + created_at + rowid 顺序以免疫时钟回拨。
+    """
     with db._lock:
-        rows = db._conn.execute(
+        order_sql = (
+            _ACTIVE_CHECKPOINT_ORDER_SQL
+            if _has_logical_seq_column(db._conn)
+            else """
+                CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM thought_checkpoints ch
+                    WHERE ch.diary_id = tc.diary_id
+                      AND ch.status = 'active'
+                      AND ch.parent_ckpt_id = tc.ckpt_id
+                ) THEN 1 ELSE 0 END DESC,
+                tc.created_at DESC,
+                tc.rowid DESC
             """
-            SELECT board_id, title, body, mood, energy, archived_at, created_at, updated_at
-            FROM thinking_boards
-            ORDER BY updated_at DESC, rowid DESC
-            """
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            node_count = _count_board_active_nodes(db._conn, row["board_id"])
-            results.append(
-                {
-                    "board_id": row["board_id"],
-                    "title": row["title"] or DEFAULT_BOARD_TITLE,
-                    "preview": _board_preview(row["body"] or ""),
-                    "node_count": node_count,
-                    "archived_at": row["archived_at"],
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                }
-            )
-    return results
+        )
+        sql = f"""
+            SELECT b.board_id, b.title, b.body, b.mood, b.energy, b.archived_at,
+                   b.created_at, b.updated_at,
+                   (
+                       SELECT tc.graph_json
+                       FROM thought_checkpoints tc
+                       WHERE tc.diary_id = b.board_id AND tc.status = 'active'
+                       ORDER BY {order_sql}
+                       LIMIT 1
+                   ) AS latest_graph_json
+            FROM thinking_boards b
+            ORDER BY b.updated_at DESC, b.rowid DESC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (max(0, int(limit)),)
+        rows = db._conn.execute(sql, params).fetchall()
+    return [
+        {
+            "board_id": row["board_id"],
+            "title": row["title"] or DEFAULT_BOARD_TITLE,
+            "preview": _board_preview(row["body"] or ""),
+            "node_count": _count_graph_nodes_json(row["latest_graph_json"]) if row["latest_graph_json"] is not None else 0,
+            "archived_at": row["archived_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row in rows
+    ]
 
 
 def create_thinking_board(
@@ -3368,11 +3776,63 @@ def delete_thinking_board(db: Any, board_id: str) -> bool:
         db._conn.execute("DELETE FROM thinking_node_references WHERE diary_id = ?", (clean_id,))
         db._conn.execute("DELETE FROM thinking_routing_cases WHERE diary_id = ?", (clean_id,))
         db._conn.execute("DELETE FROM thinking_boards WHERE board_id = ?", (clean_id,))
+        has_ledger = db._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_sync_ledger'"
+        ).fetchone()
+        if has_ledger is not None:
+            deleted_ts = now_iso()
+            ledger_cols = {
+                str(r[1])
+                for r in db._conn.execute("PRAGMA table_info(lite_sync_ledger)").fetchall()
+            }
+            if {
+                "observed_ckpt_ids_json",
+                "observed_ref_ids_json",
+                "suppressed_ckpt_ids_json",
+                "suppressed_ref_ids_json",
+            } <= ledger_cols:
+                db._conn.execute(
+                    """
+                    UPDATE lite_sync_ledger
+                    SET deleted_at = COALESCE(deleted_at, ?),
+                        suppressed_ckpt_ids_json = observed_ckpt_ids_json,
+                        suppressed_ref_ids_json = observed_ref_ids_json,
+                        updated_at = ?
+                    WHERE target_board_id = ?
+                    """,
+                    (deleted_ts, deleted_ts, clean_id),
+                )
+            else:
+                db._conn.execute(
+                    """
+                    UPDATE lite_sync_ledger
+                    SET deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+                    WHERE target_board_id = ?
+                    """,
+                    (deleted_ts, deleted_ts, clean_id),
+                )
+        has_unresolved = db._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_sync_unresolved_refs'"
+        ).fetchone()
+        if has_unresolved is not None:
+            db._conn.execute(
+                "DELETE FROM lite_sync_unresolved_refs WHERE target_board_id = ?",
+                (clean_id,),
+            )
+        has_conflicts = db._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_sync_conflicts'"
+        ).fetchone()
+        if has_conflicts is not None:
+            db._conn.execute(
+                "DELETE FROM lite_sync_conflicts WHERE target_board_id = ?",
+                (clean_id,),
+            )
     return True
 
 
 def _row_to_checkpoint(row: Any) -> dict[str, Any]:
     keys = row.keys() if hasattr(row, "keys") else ()
+    raw_prefix_pinned = row["prefix_pinned_rag_json"] if "prefix_pinned_rag_json" in keys else None
     return {
         "ckpt_id": row["ckpt_id"],
         "diary_id": row["diary_id"],
@@ -3380,8 +3840,9 @@ def _row_to_checkpoint(row: Any) -> dict[str, Any]:
         "branch_name": row["branch_name"],
         "status": row["status"],
         "diary_body_snapshot": row["diary_body_snapshot"],
-        "graph": json.loads(row["graph_json"]),
+        "graph": normalize_graph_state(json.loads(row["graph_json"])),
         "pinned_rag": json.loads(row["pinned_rag_json"]),
+        "prefix_pinned_rag": json.loads(raw_prefix_pinned) if raw_prefix_pinned is not None else None,
         "archive_note": row["archive_note"],
         "metrics": json.loads(row["metrics_json"]),
         "profile_snapshot": row["profile_snapshot"] if "profile_snapshot" in keys else None,
@@ -3391,17 +3852,57 @@ def _row_to_checkpoint(row: Any) -> dict[str, Any]:
     }
 
 
+def _order_checkpoints_topologically(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """保证同日记/画板内父检查点始终排在子检查点之前，且保持既定逻辑顺序。"""
+    if len(items) <= 1:
+        return items
+    by_id = {item["ckpt_id"]: item for item in items}
+    emitted: set[str] = set()
+    ordered: list[dict[str, Any]] = []
+    remaining = list(items)
+    while remaining:
+        progressed: list[dict[str, Any]] = []
+        next_remaining: list[dict[str, Any]] = []
+        for item in remaining:
+            pid = item.get("parent_ckpt_id")
+            if not pid or pid in emitted or pid not in by_id:
+                progressed.append(item)
+                emitted.add(item["ckpt_id"])
+            else:
+                next_remaining.append(item)
+        if not progressed:
+            ordered.extend(next_remaining)
+            break
+        ordered.extend(progressed)
+        remaining = next_remaining
+    return ordered
+
+
 def list_checkpoints(db: Any, diary_id: str) -> list[dict[str, Any]]:
     with db._lock:
-        rows = db._conn.execute(
-            """
-            SELECT * FROM thought_checkpoints
-            WHERE diary_id = ?
-            ORDER BY created_at ASC, rowid ASC
-            """,
-            (diary_id,),
-        ).fetchall()
-    return [_row_to_checkpoint(row) for row in rows]
+        if _has_logical_seq_column(db._conn):
+            rows = db._conn.execute(
+                """
+                SELECT * FROM thought_checkpoints
+                WHERE diary_id = ?
+                ORDER BY
+                    CASE WHEN logical_seq > 0 THEN 0 ELSE 1 END ASC,
+                    logical_seq ASC,
+                    created_at ASC,
+                    rowid ASC
+                """,
+                (diary_id,),
+            ).fetchall()
+        else:
+            rows = db._conn.execute(
+                """
+                SELECT * FROM thought_checkpoints
+                WHERE diary_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (diary_id,),
+            ).fetchall()
+    return _order_checkpoints_topologically([_row_to_checkpoint(row) for row in rows])
 
 
 def get_checkpoint(db: Any, ckpt_id: str) -> dict[str, Any] | None:
@@ -3413,31 +3914,57 @@ def get_checkpoint(db: Any, ckpt_id: str) -> dict[str, Any] | None:
     return _row_to_checkpoint(row) if row else None
 
 
+def get_latest_active_checkpoint_summary(db: Any, diary_id: str) -> tuple[dict[str, Any] | None, int]:
+    """单次读快照内仅解码最新一条 active 检查点并返回该日记/画板的检查点总数（避免全量解码历史图谱）。"""
+    with db.read_snapshot():
+        total = int(
+            db._conn.execute(
+                "SELECT COUNT(*) FROM thought_checkpoints WHERE diary_id = ?",
+                (diary_id,),
+            ).fetchone()[0]
+        )
+        row = select_latest_active_checkpoint_row(db._conn, diary_id)
+    return (_row_to_checkpoint(row) if row is not None else None), total
+
+
 def get_ancestor_chain(
     db: Any,
     ckpt_id: str | None,
     *,
     diary_id: str | None = None,
+    max_depth: int | None = None,
 ) -> list[dict[str, Any]]:
-    """按根 → 叶顺序返回从根检查点到 ``ckpt_id`` 的祖先链（传 diary_id 时严格隔离跨日记引用）。"""
+    """按根 → 叶顺序返回从根检查点到 ``ckpt_id`` 的完整祖先链（单快照单条递归 CTE，防环并隔离跨日记引用）。"""
     if not ckpt_id:
         return []
-    chain: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    cursor: str | None = ckpt_id
-    while cursor:
-        if cursor in seen:
-            break
-        seen.add(cursor)
-        item = get_checkpoint(db, cursor)
-        if item is None:
-            break
-        if diary_id and item["diary_id"] != diary_id:
-            return []
-        chain.append(item)
-        cursor = item["parent_ckpt_id"]
-    chain.reverse()
-    return chain
+    depth_clause = "AND c.depth < ?" if max_depth is not None else ""
+    params: tuple[Any, ...] = (ckpt_id, max(0, int(max_depth))) if max_depth is not None else (ckpt_id,)
+    with db.read_snapshot():
+        rows = db._conn.execute(
+            f"""
+            WITH RECURSIVE chain(ckpt_id, parent_ckpt_id, diary_id, depth, visited) AS (
+                SELECT ckpt_id, parent_ckpt_id, diary_id, 0, ',' || ckpt_id || ','
+                FROM thought_checkpoints
+                WHERE ckpt_id = ?
+                UNION ALL
+                SELECT p.ckpt_id, p.parent_ckpt_id, p.diary_id, c.depth + 1, c.visited || p.ckpt_id || ','
+                FROM thought_checkpoints p
+                JOIN chain c ON p.ckpt_id = c.parent_ckpt_id
+                WHERE c.parent_ckpt_id IS NOT NULL
+                  {depth_clause}
+                  AND instr(c.visited, ',' || p.ckpt_id || ',') = 0
+            )
+            SELECT tc.*
+            FROM chain c
+            JOIN thought_checkpoints tc ON tc.ckpt_id = c.ckpt_id
+            ORDER BY c.depth DESC
+            """,
+            params,
+        ).fetchall()
+    items = [_row_to_checkpoint(row) for row in rows]
+    if diary_id and any(item["diary_id"] != diary_id for item in items):
+        return []
+    return items
 
 
 def create_checkpoint(
@@ -3454,30 +3981,54 @@ def create_checkpoint(
     trigger_kind: str = "text_milestone",
     focus_node_id: str | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(diary_id, str) or not diary_id.strip():
-        raise ThinkingCheckpointError("diary_id 不能为空")
+    if not isinstance(diary_id, str) or "\0" in diary_id or not diary_id.strip():
+        raise ThinkingCheckpointError("diary_id 不能为空或包含空字符")
+    clean_diary_id = diary_id.strip()
+    if parent_ckpt_id is not None:
+        if not isinstance(parent_ckpt_id, str) or "\0" in parent_ckpt_id:
+            raise ThinkingCheckpointError("parent_ckpt_id 不合法")
+        parent_ckpt_id = parent_ckpt_id.strip() or None
     resolved_trigger = trigger_kind if trigger_kind in VALID_CHECKPOINT_TRIGGERS else "text_milestone"
-    resolved_focus = focus_node_id.strip() if isinstance(focus_node_id, str) and focus_node_id.strip() else None
+    resolved_focus = (
+        focus_node_id.replace("\0", "").strip() or None
+        if isinstance(focus_node_id, str)
+        else None
+    )
+    clean_branch_input = (
+        branch_name.replace("\0", "").strip()
+        if isinstance(branch_name, str)
+        else ""
+    )
     normalized_graph = normalize_graph_state(graph)
     ckpt_id = f"ckpt-{uuid.uuid4().hex[:12]}"
     created_at = now_iso()
 
     with db.transaction():
-        resolved_branch = (branch_name or "").strip() or "main"
+        resolved_branch = clean_branch_input or "main"
         inherited_pinned: list[dict[str, Any]] = list(pinned_rag or [])
         resolved_profile_snapshot: str | None = (
             profile_snapshot.strip() if isinstance(profile_snapshot, str) and profile_snapshot.strip() else None
         )
+        parent_logical_seq = 0
+        has_logical_seq = _has_logical_seq_column(db._conn)
         if parent_ckpt_id:
-            parent_row = db._conn.execute(
-                "SELECT diary_id, branch_name, pinned_rag_json, profile_snapshot FROM thought_checkpoints WHERE ckpt_id = ?",
-                (parent_ckpt_id,),
-            ).fetchone()
+            if has_logical_seq:
+                parent_row = db._conn.execute(
+                    "SELECT diary_id, branch_name, pinned_rag_json, profile_snapshot, logical_seq FROM thought_checkpoints WHERE ckpt_id = ?",
+                    (parent_ckpt_id,),
+                ).fetchone()
+            else:
+                parent_row = db._conn.execute(
+                    "SELECT diary_id, branch_name, pinned_rag_json, profile_snapshot FROM thought_checkpoints WHERE ckpt_id = ?",
+                    (parent_ckpt_id,),
+                ).fetchone()
             if parent_row is None:
                 raise ThinkingCheckpointNotFound(f"父检查点 {parent_ckpt_id} 不存在")
-            if parent_row["diary_id"] != diary_id:
+            if parent_row["diary_id"] != clean_diary_id:
                 raise ThinkingCheckpointError("父检查点不属于当前日记")
-            if not branch_name:
+            if has_logical_seq:
+                parent_logical_seq = int(parent_row["logical_seq"] or 0)
+            if not clean_branch_input:
                 # 若父节点已有子节点（说明是回退后的新分叉），自动分配分支名
                 sibling_count = db._conn.execute(
                     "SELECT count(*) FROM thought_checkpoints WHERE parent_ckpt_id = ?",
@@ -3486,51 +4037,276 @@ def create_checkpoint(
                 if sibling_count > 0:
                     existing_branches = db._conn.execute(
                         "SELECT count(DISTINCT branch_name) FROM thought_checkpoints WHERE diary_id = ?",
-                        (diary_id,),
+                        (clean_diary_id,),
                     ).fetchone()[0]
                     resolved_branch = f"branch-{existing_branches + 1}"
                 else:
-                    resolved_branch = parent_row["branch_name"]
+                    resolved_branch = str(parent_row["branch_name"] or "").replace("\0", "").strip() or "main"
             if pinned_rag is None:
                 inherited_pinned = json.loads(parent_row["pinned_rag_json"] or "[]")
             if resolved_profile_snapshot is None and parent_row["profile_snapshot"]:
                 resolved_profile_snapshot = str(parent_row["profile_snapshot"])
 
-        db._conn.execute(
-            """
-            INSERT INTO thought_checkpoints(
-                ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
-                diary_body_snapshot, graph_json, pinned_rag_json,
-                archive_note, metrics_json, profile_snapshot,
-                trigger_kind, focus_node_id, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                ckpt_id,
-                diary_id.strip(),
-                parent_ckpt_id,
-                resolved_branch,
-                "active",
-                diary_body_snapshot,
-                json.dumps(normalized_graph, ensure_ascii=False),
-                json.dumps(inherited_pinned, ensure_ascii=False),
-                None,
-                json.dumps(metrics or {}, ensure_ascii=False),
-                resolved_profile_snapshot,
-                resolved_trigger,
-                resolved_focus,
-                created_at,
-            ),
-        )
-        clean_diary_id = diary_id.strip()
+        pinned_json_str = json.dumps(inherited_pinned, ensure_ascii=False)
+        if has_logical_seq:
+            logical_seq = next_checkpoint_logical_seq(db._conn, clean_diary_id, min_seq=parent_logical_seq)
+            db._conn.execute(
+                """
+                INSERT INTO thought_checkpoints(
+                    ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
+                    diary_body_snapshot, graph_json, pinned_rag_json, prefix_pinned_rag_json,
+                    archive_note, metrics_json, profile_snapshot,
+                    trigger_kind, focus_node_id, logical_seq, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    ckpt_id,
+                    clean_diary_id,
+                    parent_ckpt_id,
+                    resolved_branch,
+                    "active",
+                    diary_body_snapshot,
+                    json.dumps(normalized_graph, ensure_ascii=False),
+                    pinned_json_str,
+                    pinned_json_str,
+                    None,
+                    json.dumps(metrics or {}, ensure_ascii=False),
+                    resolved_profile_snapshot,
+                    resolved_trigger,
+                    resolved_focus,
+                    logical_seq,
+                    created_at,
+                ),
+            )
+        else:
+            db._conn.execute(
+                """
+                INSERT INTO thought_checkpoints(
+                    ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
+                    diary_body_snapshot, graph_json, pinned_rag_json, prefix_pinned_rag_json,
+                    archive_note, metrics_json, profile_snapshot,
+                    trigger_kind, focus_node_id, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    ckpt_id,
+                    clean_diary_id,
+                    parent_ckpt_id,
+                    resolved_branch,
+                    "active",
+                    diary_body_snapshot,
+                    json.dumps(normalized_graph, ensure_ascii=False),
+                    pinned_json_str,
+                    pinned_json_str,
+                    None,
+                    json.dumps(metrics or {}, ensure_ascii=False),
+                    resolved_profile_snapshot,
+                    resolved_trigger,
+                    resolved_focus,
+                    created_at,
+                ),
+            )
         if clean_diary_id.startswith("board-"):
             db._conn.execute(
-                "UPDATE thinking_boards SET updated_at = ? WHERE board_id = ?",
+                "UPDATE thinking_boards SET updated_at = MAX(updated_at, ?) WHERE board_id = ?",
                 (created_at, clean_diary_id),
             )
     created = get_checkpoint(db, ckpt_id)
     assert created is not None
     return created
+
+
+def _load_checkpoints_ordered_in_tx(conn: Any, diary_id: str) -> list[Any]:
+    if _has_logical_seq_column(conn):
+        return conn.execute(
+            """
+            SELECT * FROM thought_checkpoints
+            WHERE diary_id = ?
+            ORDER BY
+                CASE WHEN logical_seq > 0 THEN 0 ELSE 1 END ASC,
+                logical_seq ASC,
+                created_at ASC,
+                rowid ASC
+            """,
+            (diary_id,),
+        ).fetchall()
+    return conn.execute(
+        """
+        SELECT * FROM thought_checkpoints
+        WHERE diary_id = ?
+        ORDER BY created_at ASC, rowid ASC
+        """,
+        (diary_id,),
+    ).fetchall()
+
+
+def _parse_checkpoint_metrics_safe(raw: Any) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def find_open_conflict_pending_ckpt_ids_in_tx(
+    conn: Any,
+    diary_id: str,
+    by_id: dict[str, Any],
+) -> set[str]:
+    """收集该画板所有尚未解决的离线冲突待处理分支检查点 ID（含末端与中间节点，不含桌面公共祖先）。"""
+    has_conflicts = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_sync_conflicts'"
+        ).fetchone()
+        is not None
+    )
+    if not has_conflicts:
+        return set()
+
+    open_rows = conn.execute(
+        """
+        SELECT conflict_id, source_ckpt_id, details_json
+        FROM lite_sync_conflicts
+        WHERE target_board_id = ? AND status = 'open'
+        """,
+        (diary_id,),
+    ).fetchall()
+    if not open_rows:
+        return set()
+
+    open_branch_names: set[str] = set()
+    open_source_ckpts: set[str] = set()
+    for crow in open_rows:
+        if crow["source_ckpt_id"]:
+            open_source_ckpts.add(str(crow["source_ckpt_id"]))
+        details = _parse_checkpoint_metrics_safe(crow["details_json"])
+        bname = details.get("branch_name")
+        if isinstance(bname, str) and bname.strip():
+            open_branch_names.add(bname.strip())
+
+    def _is_pending_row(row: Any) -> bool:
+        cid = str(row["ckpt_id"])
+        branch = str(row["branch_name"] or "")
+        metrics = _parse_checkpoint_metrics_safe(row["metrics_json"])
+        if cid in open_source_ckpts:
+            return True
+        if branch in open_branch_names:
+            return True
+        if branch.startswith("lite-conflict-") and row["status"] == "archived":
+            return True
+        if metrics.get("conflict_pending") is True and row["status"] == "archived":
+            return True
+        return False
+
+    pending_ids: set[str] = set()
+    # 1. 所有直接标记为待处理分支的归档检查点（含 source_ckpt_id 及其待处理祖先/中间节点）
+    for cid, row in by_id.items():
+        if row["status"] == "archived" and _is_pending_row(row):
+            pending_ids.add(cid)
+
+    # 2. 沿每个 open conflict 的 source_ckpt_id 向上回溯，确保链上未激活的待处理中间节点全部受保护
+    for tip_id in open_source_ckpts:
+        cursor: str | None = tip_id
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            row = by_id.get(cursor)
+            if row is None:
+                break
+            if row["status"] != "archived":
+                break
+            if _is_pending_row(row):
+                pending_ids.add(cursor)
+                cursor = str(row["parent_ckpt_id"]) if row["parent_ckpt_id"] else None
+            else:
+                break
+
+    # 3. 任何挂在待处理节点之下的派生子节点（如修复快照等）在冲突解决前同样不可经普通回滚激活
+    changed = True
+    while changed:
+        changed = False
+        for cid, row in by_id.items():
+            if cid in pending_ids or row["status"] != "archived":
+                continue
+            pid = str(row["parent_ckpt_id"]) if row["parent_ckpt_id"] else None
+            if pid and pid in pending_ids:
+                pending_ids.add(cid)
+                changed = True
+
+    return pending_ids
+
+
+def activate_checkpoint_branch_in_tx(
+    conn: Any,
+    *,
+    diary_id: str,
+    target_ckpt_id: str,
+    allow_pending_conflict_branch: bool = False,
+    archive_note: str | None = None,
+) -> tuple[Any, list[str], list[Any]]:
+    """统一事务内分支激活器：校验目标整条祖先路径，原子归档旧活动分支并激活目标路径。
+
+    普通回滚（``allow_pending_conflict_branch=False``）在落库前检查目标整条路径，
+    若包含任一未解决离线冲突的待处理检查点，直接抛出 ``ThinkingCheckpointConflict``（HTTP 409），
+    确保只有显式冲突解决入口能提升待处理分支。
+    """
+    rows = _load_checkpoints_ordered_in_tx(conn, diary_id)
+    by_id = {str(row["ckpt_id"]): row for row in rows}
+    target = by_id.get(target_ckpt_id)
+    if target is None:
+        raise ThinkingCheckpointNotFound(f"检查点 {target_ckpt_id} 不存在")
+
+    # 收集目标节点的完整祖先路径（含目标本身）
+    keep_active: set[str] = set()
+    cursor: str | None = target_ckpt_id
+    while cursor and cursor not in keep_active:
+        keep_active.add(cursor)
+        row = by_id.get(cursor)
+        cursor = str(row["parent_ckpt_id"]) if (row is not None and row["parent_ckpt_id"]) else None
+
+    if not allow_pending_conflict_branch:
+        pending_ids = find_open_conflict_pending_ckpt_ids_in_tx(conn, diary_id, by_id)
+        blocked = keep_active & pending_ids
+        if blocked:
+            raise ThinkingCheckpointConflict(
+                "目标检查点位于未解决离线同步冲突的待处理分支，不能通过普通回滚激活，请先在冲突解决入口确认"
+            )
+
+    cleaned_note = (
+        archive_note.strip()
+        if isinstance(archive_note, str) and archive_note.strip()
+        else None
+    )
+
+    # 所有不属于目标祖先链的当前活动节点一律归档（包含目标子孙与原兄弟活动分支），
+    # 保证活动链严格保持单条根 → 目标的线性路径，绝不物理删除。
+    archived_ids: list[str] = []
+    for row in rows:
+        cid = str(row["ckpt_id"])
+        if cid not in keep_active and row["status"] == "active":
+            archived_ids.append(cid)
+            conn.execute(
+                """
+                UPDATE thought_checkpoints
+                SET status = 'archived',
+                    archive_note = COALESCE(?, archive_note)
+                WHERE ckpt_id = ?
+                """,
+                (cleaned_note, cid),
+            )
+
+    for aid in keep_active:
+        conn.execute(
+            "UPDATE thought_checkpoints SET status = 'active' WHERE ckpt_id = ?",
+            (aid,),
+        )
+
+    activated = conn.execute(
+        "SELECT * FROM thought_checkpoints WHERE ckpt_id = ? LIMIT 1",
+        (target_ckpt_id,),
+    ).fetchone()
+    assert activated is not None
+    return activated, archived_ids, rows
 
 
 def rollback_to_checkpoint(
@@ -3541,74 +4317,44 @@ def rollback_to_checkpoint(
     archive_note: str | None = None,
 ) -> dict[str, Any]:
     """回退至目标 Checkpoint：将目标之后的活动子链标为 archived（不物理删除）。"""
+    cleaned_note = (
+        archive_note.strip()
+        if isinstance(archive_note, str) and archive_note.strip()
+        else None
+    )
     with db.transaction():
-        rows = db._conn.execute(
-            """
-            SELECT * FROM thought_checkpoints
-            WHERE diary_id = ?
-            ORDER BY created_at ASC, rowid ASC
-            """,
-            (diary_id,),
-        ).fetchall()
-        by_id = {row["ckpt_id"]: row for row in rows}
-        target = by_id.get(target_ckpt_id)
-        if target is None:
-            raise ThinkingCheckpointNotFound(f"检查点 {target_ckpt_id} 不存在")
-
-        # 收集目标节点的祖先集合（含目标本身），均保持 active
-        keep_active: set[str] = set()
-        cursor: str | None = target_ckpt_id
-        while cursor and cursor not in keep_active:
-            keep_active.add(cursor)
-            row = by_id.get(cursor)
-            cursor = row["parent_ckpt_id"] if row is not None else None
-
-        cleaned_note = (
-            archive_note.strip()
-            if isinstance(archive_note, str) and archive_note.strip()
-            else None
+        _, archived_ids, rows = activate_checkpoint_branch_in_tx(
+            db._conn,
+            diary_id=diary_id,
+            target_ckpt_id=target_ckpt_id,
+            allow_pending_conflict_branch=False,
+            archive_note=cleaned_note,
         )
-
-        # 所有不属于目标祖先链的当前活动节点一律归档（包含目标子孙与原兄弟活动分支），
-        # 保证活动链严格保持单条根 → 目标的线性路径，绝不物理删除。
-        archived_ids: list[str] = []
-        for row in rows:
-            cid = row["ckpt_id"]
-            if cid not in keep_active and row["status"] == "active":
-                archived_ids.append(cid)
-                db._conn.execute(
-                    """
-                    UPDATE thought_checkpoints
-                    SET status = 'archived',
-                        archive_note = COALESCE(?, archive_note)
-                    WHERE ckpt_id = ?
-                    """,
-                    (cleaned_note, cid),
-                )
-
-        # 若目标本身曾属于被归档分支，恢复回滚路径为 active
-        for aid in keep_active:
-            db._conn.execute(
-                "UPDATE thought_checkpoints SET status = 'active' WHERE ckpt_id = ?",
-                (aid,),
-            )
 
         # 支持滑动实时归档后补填放弃原因：若目标已是当前活跃末端且传入非空 archive_note，
         # 将备注写入挂在该目标节点下的最新一条已归档子链，并返回对应 ID 供伴随采样钩子使用。
         if not archived_ids and cleaned_note:
+            by_id = {str(row["ckpt_id"]): row for row in rows}
+            keep_active: set[str] = set()
+            cursor: str | None = target_ckpt_id
+            while cursor and cursor not in keep_active:
+                keep_active.add(cursor)
+                row = by_id.get(cursor)
+                cursor = str(row["parent_ckpt_id"]) if (row is not None and row["parent_ckpt_id"]) else None
+            pending_ids = find_open_conflict_pending_ckpt_ids_in_tx(db._conn, diary_id, by_id)
             archived_children: dict[str, list[Any]] = {}
             for row in rows:
-                cid = row["ckpt_id"]
-                pid = row["parent_ckpt_id"]
-                if cid not in keep_active and row["status"] == "archived" and pid:
+                cid = str(row["ckpt_id"])
+                pid = str(row["parent_ckpt_id"]) if row["parent_ckpt_id"] else None
+                if cid not in keep_active and cid not in pending_ids and row["status"] == "archived" and pid:
                     archived_children.setdefault(pid, []).append(row)
             direct_kids = archived_children.get(target_ckpt_id) or []
             if direct_kids:
                 note_chain_ids: list[str] = []
                 cursor_row: Any | None = direct_kids[-1]
                 seen_note: set[str] = set()
-                while cursor_row is not None and cursor_row["ckpt_id"] not in seen_note:
-                    cid = cursor_row["ckpt_id"]
+                while cursor_row is not None and str(cursor_row["ckpt_id"]) not in seen_note:
+                    cid = str(cursor_row["ckpt_id"])
                     seen_note.add(cid)
                     note_chain_ids.append(cid)
                     next_kids = archived_children.get(cid) or []
@@ -3649,12 +4395,20 @@ def pin_reference_to_checkpoint(
     }
     with db.transaction():
         row = db._conn.execute(
-            "SELECT pinned_rag_json FROM thought_checkpoints WHERE ckpt_id = ?",
+            "SELECT pinned_rag_json, prefix_pinned_rag_json FROM thought_checkpoints WHERE ckpt_id = ?",
             (ckpt_id,),
         ).fetchone()
         if row is None:
             raise ThinkingCheckpointNotFound(f"检查点 {ckpt_id} 不存在")
-        pinned: list[dict[str, Any]] = json.loads(row["pinned_rag_json"] or "[]")
+        raw_existing_pinned = row["pinned_rag_json"] or "[]"
+        # 若为升级前或旧备份恢复行（prefix_pinned_rag_json 为 NULL），首次改写前冻结原前缀快照，
+        # 确保已使用该祖先的旧分支逐字节不变。
+        frozen_prefix_json = (
+            row["prefix_pinned_rag_json"]
+            if row["prefix_pinned_rag_json"] is not None
+            else raw_existing_pinned
+        )
+        pinned: list[dict[str, Any]] = json.loads(raw_existing_pinned)
         existing_idx = next(
             (i for i, item in enumerate(pinned) if isinstance(item, dict) and item.get("ref_id") == ref_id),
             None,
@@ -3662,8 +4416,13 @@ def pin_reference_to_checkpoint(
         if existing_idx is None:
             pinned.append(normalized_ref)
             db._conn.execute(
-                "UPDATE thought_checkpoints SET pinned_rag_json = ? WHERE ckpt_id = ?",
-                (json.dumps(pinned, ensure_ascii=False), ckpt_id),
+                """
+                UPDATE thought_checkpoints
+                SET pinned_rag_json = ?,
+                    prefix_pinned_rag_json = COALESCE(prefix_pinned_rag_json, ?)
+                WHERE ckpt_id = ?
+                """,
+                (json.dumps(pinned, ensure_ascii=False), frozen_prefix_json, ckpt_id),
             )
         elif (
             pinned[existing_idx].get("relation") != normalized_ref["relation"]
@@ -3672,8 +4431,13 @@ def pin_reference_to_checkpoint(
         ):
             pinned[existing_idx] = {**pinned[existing_idx], **normalized_ref}
             db._conn.execute(
-                "UPDATE thought_checkpoints SET pinned_rag_json = ? WHERE ckpt_id = ?",
-                (json.dumps(pinned, ensure_ascii=False), ckpt_id),
+                """
+                UPDATE thought_checkpoints
+                SET pinned_rag_json = ?,
+                    prefix_pinned_rag_json = COALESCE(prefix_pinned_rag_json, ?)
+                WHERE ckpt_id = ?
+                """,
+                (json.dumps(pinned, ensure_ascii=False), frozen_prefix_json, ckpt_id),
             )
     updated = get_checkpoint(db, ckpt_id)
     assert updated is not None
@@ -6478,6 +7242,9 @@ def build_card_chat_messages(
         f"- 类型：{target_kind_cn}",
         f"- 卡片内容：{str(target_node.get('label') or '').strip()}",
     ]
+    target_latex = clean_latex_expression(target_node.get("latex"))
+    if target_latex:
+        lines.append(f"- 公式 LaTeX：$${target_latex}$$")
     if target_node.get("note"):
         lines.append(f"- 卡片备注：{str(target_node['note']).strip()}")
     ev = target_node.get("evidence")
@@ -6507,6 +7274,9 @@ def build_card_chat_messages(
         for child in direct_children[:10]:
             c_kind_cn = CARD_KIND_CN_LABELS.get(str(child.get("kind") or "fact"), "节点")
             c_line = f"- [{c_kind_cn}] {str(child.get('label') or '').strip()}"
+            c_latex = clean_latex_expression(child.get("latex"))
+            if c_latex:
+                c_line += f" | LaTeX: {c_latex[:120]}"
             if child.get("note"):
                 c_line += f"（{str(child['note']).strip()[:80]}）"
             lines.append(c_line)

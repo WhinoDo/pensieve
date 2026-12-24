@@ -10,9 +10,20 @@ from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Cookie, HTTPException, Request, Response
 
 COOKIE_NAME = "pensieve_session"
+
+
+def require_session(
+    request: Request,
+    pensieve_session: str | None = Cookie(default=None, alias=COOKIE_NAME),
+) -> str:
+    """应用级 Cookie 会话校验依赖，供全部受保护插件路由复用。"""
+    database = request.app.state.db
+    if not pensieve_session or not database.get_session(pensieve_session):
+        raise HTTPException(status_code=401, detail="未登录")
+    return pensieve_session
 
 
 class AuthConfig:

@@ -118,6 +118,7 @@ def test_mcp_stdio_protocol_and_cli_end_to_end(tmp_path):
         assert {
             "pensieve_open_board",
             "pensieve_push_cards",
+            "pensieve_attach_reference",
             "pensieve_get_context",
             "pensieve_read_board",
             "pensieve_upsert_board",
@@ -612,3 +613,364 @@ def test_mcp_hot_reload_list_changed_and_zero_update_new_tool(tmp_path):
         proc.wait(timeout=5)
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_mcp_attach_reference_pdf_and_grounded_push_cards_with_backup(tmp_path):
+    """验证通过 MCP 挂载本地 PDF 与技术文档生成 source 文献源节点，并在 push_cards 时自动对齐原文切片与公式卡片。"""
+    from server.db import Database
+
+    sample_pdf = ROOT / "tests" / "fixtures" / "imports" / "sample.pdf"
+    paper_md = tmp_path / "pi1_arch.md"
+    paper_md.write_text(
+        "# π1 Architecture Overview\n\n"
+        "π1 decouples high-level VLM semantic planning from a continuous flow-matching action expert.\n\n"
+        "## Flow Matching Objective\n\n"
+        "The action expert minimizes conditional flow matching loss over continuous robot action chunks.\n",
+        encoding="utf-8",
+    )
+
+    _port, raw_token, endpoint_file, stop = _serve_temp_api(tmp_path)
+    try:
+        env = {
+            **os.environ,
+            "PENSIEVE_AGENT_TOKEN": raw_token,
+            "PENSIEVE_ENDPOINT_FILE": str(endpoint_file),
+            "PENSIEVE_API_URL": "",
+        }
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pensieve_attach_reference",
+                    "arguments": {
+                        "board_title": "π1 架构精读",
+                        "file_path": str(paper_md),
+                        "title": "π1 Technical Report",
+                        "node_id": "src_pi1",
+                    },
+                },
+            },
+        ]
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), "mcp"],
+            input="\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        by_id = {m["id"]: m for m in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+        attach_res = by_id[2]["result"]["structuredContent"]
+        assert attach_res["ok"] is True
+        assert attach_res["mode"] == "desktop"
+        assert attach_res["created_board"] is True
+        board_id = attach_res["board"]["board_id"]
+        doc_id = attach_res["doc_id"]
+        assert attach_res["source_node_id"] == "src_pi1"
+        assert len(attach_res["chunks_preview"]) >= 1
+
+        # CLI 再挂载一份真实 PDF 二进制文件到同一画板，并推送带原文 quote 和公式的语义卡片
+        cli_pdf = subprocess.run(
+            [
+                sys.executable,
+                str(BRIDGE),
+                "attach-reference",
+                "--board-id",
+                board_id,
+                "--file",
+                str(sample_pdf),
+                "--title",
+                "π1 Appendix PDF",
+                "--node-id",
+                "src_pdf",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=20,
+        )
+        assert cli_pdf.returncode == 0, cli_pdf.stderr
+        pdf_meta = json.loads(cli_pdf.stdout)
+        assert pdf_meta["ok"] is True
+        assert pdf_meta["source_node_id"] == "src_pdf"
+        assert pdf_meta["doc_id"] != doc_id
+
+        push_req = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_push_cards",
+                "arguments": {
+                    "board_id": board_id,
+                    "ops": [
+                        {
+                            "op": "upsert_node",
+                            "id": "n_issue",
+                            "kind": "issue",
+                            "label": "π1 如何兼顾语义推理与高频连续动作控制？",
+                            "parent_id": None,
+                        },
+                        {
+                            "op": "upsert_node",
+                            "id": "n_fact",
+                            "kind": "fact",
+                            "label": "VLM 高层规划与连续流匹配动作专家解耦",
+                            "parent_id": "n_issue",
+                            "ref_doc_ids": [doc_id],
+                            "quote": "decouples high-level VLM semantic planning from a continuous flow-matching action expert.",
+                        },
+                        {
+                            "op": "upsert_node",
+                            "id": "n_formula",
+                            "kind": "formula",
+                            "label": "条件流匹配损失函数",
+                            "parent_id": "n_issue",
+                            "latex": "$$\\mathcal{L}_{CFM}(\\theta) = \\mathbb{E}\\left[\\|v_\\theta(x_t, t) - u_t\\|^2\\right]$$",
+                        },
+                        {
+                            "op": "upsert_edge",
+                            "id": "e_ref_fact",
+                            "from": "src_pi1",
+                            "to": "n_fact",
+                            "relation": "原文依据",
+                            "edge_kind": "reference_link",
+                        },
+                    ],
+                },
+            },
+        }
+        proc2 = subprocess.run(
+            [sys.executable, str(BRIDGE), "mcp"],
+            input=json.dumps(push_req, ensure_ascii=False) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=20,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        pushed = json.loads(proc2.stdout.splitlines()[0])["result"]["structuredContent"]
+        nodes_by_id = {n["id"]: n for n in pushed["graph"]["nodes"]}
+        assert nodes_by_id["n_formula"]["latex"] == "\\mathcal{L}_{CFM}(\\theta) = \\mathbb{E}\\left[\\|v_\\theta(x_t, t) - u_t\\|^2\\right]"
+        fact_ev = nodes_by_id["n_fact"]["evidence"]
+        assert fact_ev["source_type"] == "inbox_doc"
+        assert fact_ev["source_id"] == doc_id
+        assert fact_ev["chunk_id"]
+        assert fact_ev["end"] - fact_ev["start"] == len(fact_ev["quote"])
+    finally:
+        stop()
+
+    # 验证落库后的完整备份与空库恢复 100% 通过校验
+    check_db = Database(tmp_path / "mcp-cli.db")
+    try:
+        pkg = check_db.full_backup()
+    finally:
+        check_db.close()
+
+    restored_db = Database(tmp_path / "mcp-restored.db")
+    try:
+        counts = restored_db.restore_backup(pkg)
+        assert counts["thinking_boards"] == 1
+        assert counts["thinking_node_references"] == 2
+        assert counts["knowledge_document_chunks"] >= 2
+    finally:
+        restored_db.close()
+
+
+def test_offline_lite_store_auto_merges_into_desktop_on_startup(tmp_path, monkeypatch):
+    """桌面端未启动时写入离线副库（含公式卡与暂存 PDF 文献源），下次桌面端启动自动静默合入主库且删除后不复活。"""
+    import httpx
+    from server.lite_sync import sync_lite_stores_to_db
+    from tests.test_desktop import desktop_env
+
+    sample_pdf = ROOT / "tests" / "fixtures" / "imports" / "sample.pdf"
+    lite_dir = tmp_path / "codex-plugin-data"
+    registry_file = tmp_path / "pensieve-home" / "lite-stores.json"
+
+    offline_env = {
+        **os.environ,
+        "PENSIEVE_AGENT_TOKEN": "",
+        "PENSIEVE_API_URL": "",
+        "PENSIEVE_ENDPOINT_FILE": str(tmp_path / "offline-missing.json"),
+        "PENSIEVE_PLUGIN_DATA": str(lite_dir),
+        "PENSIEVE_LITE_REGISTRY_PATH": str(registry_file),
+    }
+
+    # 1. 桌面端未开启时，通过 MCP 在离线副库挂载 PDF 并推送思考图谱（含公式卡片）
+    offline_reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_attach_reference",
+                "arguments": {
+                    "board_title": "离线 π1 论文图谱",
+                    "file_path": str(sample_pdf),
+                    "title": "Sample Paper PDF",
+                    "node_id": "src_offline_pdf",
+                },
+            },
+        },
+    ]
+    proc1 = subprocess.run(
+        [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(lite_dir)],
+        input="\n".join(json.dumps(r, ensure_ascii=False) for r in offline_reqs) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=offline_env,
+        timeout=20,
+    )
+    assert proc1.returncode == 0, proc1.stderr
+    res1 = {m["id"]: m for m in (json.loads(line) for line in proc1.stdout.splitlines() if line.strip())}
+    attached = res1[2]["result"]["structuredContent"]
+    assert attached["mode"] == "lite"
+    board_id = attached["board"]["board_id"]
+    lite_doc_id = attached["doc_id"]
+    assert lite_doc_id.startswith("litedoc-")
+    assert registry_file.is_file()
+
+    push_offline = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "pensieve_push_cards",
+            "arguments": {
+                "board_id": board_id,
+                "body": "离线整理的论文核心结构要点。",
+                "ops": [
+                    {"op": "upsert_node", "id": "root_1", "kind": "issue", "label": "离线架构拆解", "parent_id": None},
+                    {
+                        "op": "upsert_node",
+                        "id": "math_1",
+                        "kind": "formula",
+                        "label": "流匹配目标",
+                        "parent_id": "root_1",
+                        "latex": "v_t(x) = x_1 - x_0",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "fact_1",
+                        "kind": "fact",
+                        "label": "关联离线 PDF",
+                        "parent_id": "root_1",
+                        "ref_doc_ids": [lite_doc_id],
+                    },
+                ],
+            },
+        },
+    }
+    proc2 = subprocess.run(
+        [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(lite_dir)],
+        input=json.dumps(push_offline, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=offline_env,
+        timeout=20,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+
+    # 2. 启动真实 server.desktop 子进程，验证自动扫描副库并合入主库（含 PDF 提取分块与完整备份校验）
+    desktop_data = tmp_path / "desktop-userdata"
+    desktop_data.mkdir(parents=True, exist_ok=True)
+    d_env = {
+        **desktop_env(desktop_data),
+        "PENSIEVE_LITE_REGISTRY_PATH": str(registry_file),
+    }
+    d_proc = subprocess.Popen(
+        [sys.executable, "-m", "server.desktop"],
+        cwd=ROOT,
+        env=d_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        ready_line = d_proc.stdout.readline()
+        assert ready_line, d_proc.stderr.read()
+        ready = json.loads(ready_line)
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{ready['port']}",
+            timeout=10.0,
+            trust_env=False,
+            headers={"x-pensieve-desktop-token": ready["token"]},
+        ) as client:
+            boards_resp = client.get("/api/thinking/boards")
+            assert boards_resp.status_code == 200, boards_resp.text
+            boards = boards_resp.json()["boards"]
+            matched = [b for b in boards if b["board_id"] == board_id]
+            assert len(matched) == 1
+            assert matched[0]["title"] == "离线 π1 论文图谱"
+
+            ckpts_resp = client.get("/api/thinking/checkpoints", params={"diary_id": board_id})
+            assert ckpts_resp.status_code == 200
+            ckpts = ckpts_resp.json()["checkpoints"]
+            assert len(ckpts) == 2
+            latest_nodes = {n["id"]: n for n in ckpts[-1]["graph"]["nodes"]}
+            assert latest_nodes["math_1"]["latex"] == "v_t(x) = x_1 - x_0"
+            real_ref_ids = latest_nodes["fact_1"]["ref_doc_ids"]
+            assert len(real_ref_ids) == 1 and not real_ref_ids[0].startswith("litedoc-")
+
+            refs_resp = client.get("/api/thinking/references", params={"diary_id": board_id})
+            assert refs_resp.status_code == 200
+            refs = refs_resp.json()["references"]
+            assert len(refs) == 1
+            assert refs[0]["node_id"] == "src_offline_pdf"
+            assert refs[0]["chunk_count"] >= 1
+
+            # 完整备份 + 空库恢复兼容校验（restore_backup 要求目标为空库）
+            backup_pkg = client.get("/api/backup").json()
+
+            # 用户在桌面端主动删除该思考画板
+            del_resp = client.delete(f"/api/thinking/boards/{board_id}")
+            assert del_resp.status_code == 200
+            assert all(b["board_id"] != board_id for b in client.get("/api/thinking/boards").json()["boards"])
+
+        d_proc.stdin.write("stop\n")
+        d_proc.stdin.flush()
+        d_proc.stdin.close()
+        assert d_proc.wait(timeout=15) == 0, d_proc.stderr.read()
+    finally:
+        if d_proc.poll() is None:
+            d_proc.kill()
+            d_proc.wait(timeout=5)
+
+    from server.db import Database
+
+    empty_restore_db = Database(tmp_path / "desktop-empty-restore.db")
+    try:
+        restored_counts = empty_restore_db.restore_backup(backup_pkg)
+        assert restored_counts["thinking_boards"] == 1
+        assert restored_counts["thinking_node_references"] == 1
+        assert restored_counts["knowledge_document_chunks"] >= 1
+    finally:
+        empty_restore_db.close()
+
+    # 3. 再次执行启动对账：已同步且被用户删除的画板绝不复活，重复扫描完全幂等
+
+    monkeypatch.setenv("PENSIEVE_LITE_REGISTRY_PATH", str(registry_file))
+    reopened_db = Database(desktop_data / "pensieve.db")
+    try:
+        resync = sync_lite_stores_to_db(reopened_db)
+        assert resync["boards_created"] == 0
+        assert resync["checkpoints_imported"] == 0
+        row = reopened_db._conn.execute(
+            "SELECT 1 FROM thinking_boards WHERE board_id = ?",
+            (board_id,),
+        ).fetchone()
+        assert row is None
+    finally:
+        reopened_db.close()

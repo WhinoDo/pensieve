@@ -37,7 +37,8 @@ def _snapshot(conn, columns=None):
     result = {}
     for table, names in columns.items():
         rows = conn.execute(f'SELECT {",".join(map(_quote, names))} FROM {_quote(table)}').fetchall()
-        canonical = sorted([list(row) for row in rows], key=lambda row: json.dumps(row, ensure_ascii=False))
+        normalized = [[{'blob_hex': v.hex()} if isinstance(v, bytes) else v for v in row] for row in rows]
+        canonical = sorted(normalized, key=lambda row: json.dumps(row, ensure_ascii=False))
         result[table] = {'count': len(rows), 'sha256': _hash(canonical)}
     return columns, result
 

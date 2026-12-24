@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -163,8 +164,10 @@ def _load_runs_store_fallback(tuning_root: Path) -> dict[str, Any]:
             data.setdefault("active_version", "baseline")
             data.setdefault("runs", [])
             return data
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "gateway_tuning_runs_json_corrupt error=%s", type(exc).__name__
+        )
     return {"active_version": "baseline", "base_model": None, "runs": [], "last_rollback": None}
 
 

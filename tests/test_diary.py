@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from server import agent_runtime
 from server.main import create_app
 
 
@@ -93,16 +95,16 @@ BAD_ROW: dict[str, Any] = {
 
 @pytest.fixture()
 def mock_llm(monkeypatch: pytest.MonkeyPatch):
-    """让 server.plugins.diary.httpx.post 返回一好一坏两条候选。"""
+    """通过显式 MockTransport 让日记提取经过与生产相同的 httpx.Client 策略并返回一好一坏两条候选。"""
     content = json.dumps([GOOD_ROW, BAD_ROW], ensure_ascii=False)
     captured: dict[str, Any] = {}
 
-    def handler(url: str, **kwargs: Any) -> FakeResponse:
-        captured["url"] = url
-        captured["payload"] = kwargs.get("json")
-        return FakeResponse({"choices": [{"message": {"content": content}}]})
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["payload"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=request)
 
-    monkeypatch.setattr("server.plugins.diary.httpx.post", handler)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(handler))
     monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "https://mock.local/v1")
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "test-key")
     return captured
@@ -389,10 +391,10 @@ def test_extract_rolls_back_all_writes_on_midway_failure(
 ):
     """逐行写入中途失败时，已写入的行必须一并回滚（不能留半成品）。"""
 
-    def handler(url: str, **kwargs: Any) -> FakeResponse:
-        return FakeResponse({"choices": [{"message": {"content": _multi_good_rows(3)}}]})
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": _multi_good_rows(3)}}]}, request=request)
 
-    monkeypatch.setattr("server.plugins.diary.httpx.post", handler)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(handler))
     monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "https://mock.local/v1")
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "test-key")
 
@@ -427,10 +429,10 @@ def test_extract_truncates_to_max_scenarios(
 
     content = _multi_good_rows(MAX_SCENARIOS + 3)
 
-    def handler(url: str, **kwargs: Any) -> FakeResponse:
-        return FakeResponse({"choices": [{"message": {"content": content}}]})
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=request)
 
-    monkeypatch.setattr("server.plugins.diary.httpx.post", handler)
+    monkeypatch.setattr(agent_runtime, "DEFAULT_HTTP_TRANSPORT", httpx.MockTransport(handler))
     monkeypatch.setenv("PENSIEVE_LLM_BASE_URL", "https://mock.local/v1")
     monkeypatch.setenv("PENSIEVE_LLM_API_KEY", "test-key")
 

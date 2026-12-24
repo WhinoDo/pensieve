@@ -21,3 +21,4 @@ def _env_path(name: str, default: Path) -> Path:
 DATA_DIR = _env_path("PENSIEVE_DATA_DIR", ROOT / "data")
 DB_PATH = _env_path("PENSIEVE_DB", DATA_DIR / "pensieve.db")
 SEED_DIR = _env_path("PENSIEVE_SEED_DIR", ROOT / "seed")
+FRONTEND_DIST = _env_path("PENSIEVE_FRONTEND_DIST", ROOT / "frontend" / "dist")

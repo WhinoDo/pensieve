@@ -135,6 +135,17 @@ def test_pdf_keeps_page_numbers_and_warns_about_empty_pages():
     assert any("第 3 页" in warning and "OCR" in warning for warning in result["warnings"])
 
 
+def test_pdf_strips_latex_unmapped_nul_glyphs_with_warning(monkeypatch):
+    from pypdf import PageObject
+
+    original = PageObject.extract_text
+    monkeypatch.setattr(PageObject, "extract_text", lambda self, *a, **kw: (original(self, *a, **kw) or "") + "\0π0.5")
+    result = extract.parse_document((FIXTURES / "sample.pdf").read_bytes(), ".pdf")
+    assert "\0" not in result["content"]
+    assert "π0.5" in result["content"]
+    assert any("空字形" in warning for warning in result["warnings"])
+
+
 @pytest.mark.parametrize("extension,data,message", [
     (".csv", b"", "为空"), (".csv", b"\n, \n", "没有"),
     (".csv", b"\xffbad encoding", "编码"), (".csv", b"a\0b", "NUL"),

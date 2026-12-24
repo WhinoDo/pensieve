@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
 from datetime import date as date_type, datetime, timezone
+import hashlib
 import json
+import logging
 import os
+from pathlib import Path
+import tempfile
+import threading
 from typing import Any, Literal
 from urllib.parse import urlparse
 import uuid
@@ -13,12 +20,19 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
+from .. import inbox_extract
 from ..mcp_registry import (
     APP_RESOURCE_MIME,
     APP_RESOURCE_URI,
     build_mcp_manifest,
     read_mcp_app_html,
+)
+from ..memory.reference_store import (
+    attach_reference_to_node,
+    get_reference_document_detail,
+    load_board_reference_lookup,
 )
 from ..thinking_io import (
     ThinkingIOError,
@@ -29,6 +43,7 @@ from ..thinking_io import (
 
 from ..agent_service import (
     AgentModelUnavailableError,
+    _SUMMARIZE_CANCEL_EVENT,
     build_claude_mcp_command,
     collect_diverged_cards,
     collect_thinking_cards,
@@ -44,10 +59,21 @@ from ..pensieve import PensieveModule
 from ..schema import SchemaError
 from ..spans import SpanRangeError
 from ..thinking_graph import (
+    MAX_AI_REVIEW_CHARS,
+    MAX_EDGE_ID_CHARS,
+    MAX_EDGE_RELATION_CHARS,
+    MAX_LABEL_CHARS,
+    MAX_LATEX_CHARS,
+    MAX_NODE_ID_CHARS,
+    MAX_NOTE_CHARS,
     ThinkingBoardError,
     ThinkingBoardNotFound,
     ThinkingTopology,
+    VALID_CARD_KINDS,
+    VALID_NODE_ORIGINS,
+    VALID_NODE_STAGES,
     apply_graph_op,
+    clean_latex_expression,
     create_checkpoint,
     create_thinking_board,
     describe_engine_runtime,
@@ -56,8 +82,9 @@ from ..thinking_graph import (
     list_thinking_boards,
     normalize_graph_state,
     update_thinking_board,
+    validate_evidence,
 )
-from .imports import require_session
+from ..auth import require_session
 from .thinking import GraphStateModel, _resolve_engine
 
 router = APIRouter()
@@ -276,6 +303,8 @@ class UpsertBoardResponse(BaseModel):
     created: bool
     mode: Literal["append", "replace"]
     board: dict[str, Any]
+    checkpoint_id: str | None = None
+    graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
 
 
 class AddInboxRequest(BaseModel):
@@ -323,15 +352,21 @@ class GenerateCardsRequest(BaseModel):
 
 class GenerateCardsResponse(BaseModel):
     ok: bool = True
+    partial: bool = False
+    completion_reason: Literal["completed", "skipped", "failed", "cancelled"] = "completed"
     board_id: str | None = None
+    board: dict[str, Any] | None = None
     persisted: bool
     ckpt_id: str | None = None
+    checkpoint_id: str | None = None
     nodes: list[dict[str, Any]]
     edges: list[dict[str, Any]]
+    graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
     ops_count: int
     gate: dict[str, Any] | None = None
     rag_hints: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    diagnostic_ids: list[str] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -349,17 +384,23 @@ class DivergeCardRequest(BaseModel):
 
 class DivergeCardResponse(BaseModel):
     ok: bool = True
+    partial: bool = False
+    completion_reason: Literal["completed", "skipped", "failed", "cancelled"] = "completed"
     board_id: str | None = None
+    board: dict[str, Any] | None = None
     target_node_id: str
     persisted: bool
     ckpt_id: str | None = None
+    checkpoint_id: str | None = None
     added_nodes: list[dict[str, Any]]
     added_edges: list[dict[str, Any]]
     nodes: list[dict[str, Any]]
     edges: list[dict[str, Any]]
+    graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
     ops_count: int
     diverge_meta: dict[str, Any] | None = None
     warnings: list[str] = Field(default_factory=list)
+    diagnostic_ids: list[str] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -451,7 +492,7 @@ def agent_read_board(
 ) -> dict[str, Any]:
     try:
         snapshot = get_latest_board_snapshot(request.app.state.db, board_id)
-    except ThinkingBoardNotFound as exc:
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     return {
         "ok": True,
@@ -490,7 +531,14 @@ def agent_upsert_board(
                     update_mood="mood" in fields_set,
                     update_energy="energy" in fields_set,
                 )
-            return {"ok": True, "created": True, "mode": body.mode, "board": board}
+            return {
+                "ok": True,
+                "created": True,
+                "mode": body.mode,
+                "board": board,
+                "checkpoint_id": None,
+                "graph": {"nodes": [], "edges": []},
+            }
 
         existing = get_thinking_board(db, clean_board_id)
         existing_body = str(existing.get("body") or "")
@@ -522,8 +570,16 @@ def agent_upsert_board(
             update_mood="mood" in fields_set,
             update_energy="energy" in fields_set,
         )
-        return {"ok": True, "created": False, "mode": body.mode, "board": board}
-    except ThinkingBoardNotFound as exc:
+        snapshot = get_latest_board_snapshot(db, board["board_id"])
+        return {
+            "ok": True,
+            "created": False,
+            "mode": body.mode,
+            "board": snapshot["board"],
+            "checkpoint_id": snapshot["active_ckpt_id"],
+            "graph": snapshot["graph"],
+        }
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except ThinkingBoardError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -635,6 +691,25 @@ def agent_append_diary(
     }
 
 
+def _attach_mcp_ui_board_fields(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """为 generate-cards / diverge-card 补齐 MCP UI 快照字段（保留全部既有顶层字段向后兼容）。"""
+    enriched = dict(payload)
+    enriched["graph"] = {
+        "nodes": list(enriched.get("nodes") or []),
+        "edges": list(enriched.get("edges") or []),
+    }
+    enriched["checkpoint_id"] = enriched.get("ckpt_id")
+    board_id = enriched.get("board_id")
+    if isinstance(board_id, str) and board_id.strip():
+        try:
+            enriched["board"] = get_thinking_board(db, board_id.strip())
+        except (ThinkingBoardNotFound, LookupError):
+            enriched["board"] = None
+    else:
+        enriched["board"] = None
+    return enriched
+
+
 @router.post("/api/agent/v1/thinking/generate-cards", response_model=GenerateCardsResponse)
 async def agent_generate_cards(
     body: GenerateCardsRequest,
@@ -644,7 +719,7 @@ async def agent_generate_cards(
     if body.persist_board_id and body.persist_board_id.strip():
         _assert_token_scopes(token_record, "write")
     try:
-        return await collect_thinking_cards(
+        result = await collect_thinking_cards(
             request,
             text=body.text,
             board_id=body.board_id,
@@ -654,12 +729,16 @@ async def agent_generate_cards(
             mood=body.mood,
             energy=body.energy,
         )
-    except ThinkingBoardNotFound as exc:
+        return _attach_mcp_ui_board_fields(request.app.state.db, result)
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except AgentModelUnavailableError as exc:
-        raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
+        detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+        if exc.correlation_id:
+            detail["correlation_id"] = exc.correlation_id
+        raise HTTPException(503, detail) from exc
 
 
 @router.post("/api/agent/v1/thinking/diverge-card", response_model=DivergeCardResponse)
@@ -671,7 +750,7 @@ async def agent_diverge_card(
     if body.persist:
         _assert_token_scopes(token_record, "write")
     try:
-        return await collect_diverged_cards(
+        result = await collect_diverged_cards(
             request,
             target_node_id=body.target_node_id,
             prompt=body.prompt,
@@ -683,14 +762,18 @@ async def agent_diverge_card(
             persist=body.persist,
             extra_doc_ids=body.extra_doc_ids,
         )
-    except ThinkingBoardNotFound as exc:
+        return _attach_mcp_ui_board_fields(request.app.state.db, result)
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except HTTPException:
         raise
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except AgentModelUnavailableError as exc:
-        raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
+        detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+        if exc.correlation_id:
+            detail["correlation_id"] = exc.correlation_id
+        raise HTTPException(503, detail) from exc
 
 
 @router.post("/api/agent/v1/thinking/summarize", response_model=SummarizeResponse)
@@ -710,20 +793,36 @@ def agent_summarize(
             include_reference_footnotes=body.include_reference_footnotes,
             save_to_board_title=body.save_to_board_title,
         )
-    except ThinkingBoardNotFound as exc:
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except AgentModelUnavailableError as exc:
-        raise HTTPException(503, {"code": exc.code, "message": str(exc)}) from exc
+        detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+        if exc.correlation_id:
+            detail["correlation_id"] = exc.correlation_id
+        raise HTTPException(503, detail) from exc
+
+
+_MAX_PUSH_CARD_OPS = 4000
+_MAX_APP_SAVE_NODES = 2000
+_MAX_APP_SAVE_EDGES = 4000
+_AGENT_MAX_REFERENCE_TEXT_CHARS = 1_000_000
 
 
 class AgentPushCardsRequest(BaseModel):
     board_id: str | None = Field(default=None, max_length=128)
     title: str | None = Field(default=None, max_length=120)
     body: str | None = Field(default=None, max_length=50_000)
-    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=_MAX_PUSH_CARD_OPS)
     replace_graph: bool = False
+
+
+class PensieveAppSaveGraphRequest(BaseModel):
+    board_id: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=120)
+    body: str | None = Field(default=None, max_length=50_000)
+    graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
 
 
 class AgentPushCardsResponse(BaseModel):
@@ -753,6 +852,149 @@ class AgentExportBoardResponse(BaseModel):
     content_text: str | None = None
 
 
+class AgentAttachReferenceRequest(BaseModel):
+    board_id: str | None = Field(default=None, max_length=128)
+    board_title: str | None = Field(default=None, max_length=120)
+    doc_id: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+    content: str | None = Field(default=None, max_length=_AGENT_MAX_REFERENCE_TEXT_CHARS)
+    filename: str | None = Field(default=None, max_length=255)
+    content_base64: str | None = Field(default=None, max_length=28_000_000)
+    kb_mode: Literal["sidecar", "context", "off"] = "sidecar"
+    source_path: str | None = Field(default=None, max_length=2048)
+    node_id: str | None = Field(default=None, max_length=64)
+    parent_node_id: str | None = Field(default=None, max_length=64)
+    create_source_node: bool = True
+    anchor_quote: str | None = Field(default=None, max_length=600)
+    anchor_start: int | None = Field(default=None, ge=0)
+    anchor_end: int | None = Field(default=None, ge=1)
+
+
+class AgentAttachReferenceResponse(BaseModel):
+    ok: bool = True
+    mode: str = "desktop"
+    created_board: bool = False
+    board: dict[str, Any]
+    checkpoint_id: str | None = None
+    doc_id: str
+    source_node_id: str
+    graph: dict[str, Any]
+    ops: list[dict[str, Any]]
+    reference: dict[str, Any]
+    chunks_preview: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+_AGENT_TEXT_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".tex", ".rst", ".json"})
+
+_load_board_reference_lookup = load_board_reference_lookup
+
+
+def _validate_push_card_op_enums(ops: list[dict[str, Any]]) -> None:
+    """在触碰数据库前预检所有 upsert_node 操作的显式枚举字段，非法值一律 422 拒绝。"""
+    for raw_op in ops:
+        if not isinstance(raw_op, dict) or raw_op.get("op") != "upsert_node":
+            continue
+        if "kind" in raw_op and raw_op["kind"] is not None:
+            raw_kind = raw_op["kind"]
+            if not isinstance(raw_kind, str) or raw_kind not in VALID_CARD_KINDS:
+                raise HTTPException(
+                    422,
+                    detail=f"非法卡片类型 kind: {raw_kind!r}，允许值: {', '.join(sorted(VALID_CARD_KINDS))}",
+                )
+        if "origin" in raw_op and raw_op["origin"] is not None:
+            raw_origin = raw_op["origin"]
+            if not isinstance(raw_origin, str) or raw_origin not in VALID_NODE_ORIGINS:
+                raise HTTPException(
+                    422,
+                    detail=f"非法节点来源 origin: {raw_origin!r}，允许值: {', '.join(sorted(VALID_NODE_ORIGINS))}",
+                )
+        if "stage" in raw_op and raw_op["stage"] is not None:
+            raw_stage = raw_op["stage"]
+            if not isinstance(raw_stage, str) or raw_stage not in VALID_NODE_STAGES:
+                raise HTTPException(
+                    422,
+                    detail=f"非法节点阶段 stage: {raw_stage!r}，允许值: {', '.join(sorted(VALID_NODE_STAGES))}",
+                )
+
+
+def _save_app_full_graph(
+    body: PensieveAppSaveGraphRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """供 MCP App pensieve_app_save_graph 直接整图规范化保存（无 200 ops 截断，完整保留 pinned/x/y）。"""
+    raw_graph = body.graph if isinstance(body.graph, dict) else {"nodes": [], "edges": []}
+    raw_nodes = raw_graph.get("nodes") if isinstance(raw_graph.get("nodes"), list) else []
+    raw_edges = raw_graph.get("edges") if isinstance(raw_graph.get("edges"), list) else []
+    if len(raw_nodes) > _MAX_APP_SAVE_NODES:
+        raise HTTPException(422, f"画板节点数超过上限（最多 {_MAX_APP_SAVE_NODES} 个）")
+    if len(raw_edges) > _MAX_APP_SAVE_EDGES:
+        raise HTTPException(422, f"画板连线数超过上限（最多 {_MAX_APP_SAVE_EDGES} 条）")
+
+    db = request.app.state.db
+    created = False
+    try:
+        if body.board_id and body.board_id.strip():
+            snapshot = get_latest_board_snapshot(db, body.board_id.strip())
+            board = snapshot["board"]
+            parent_ckpt_id = snapshot["active_ckpt_id"]
+            next_body = body.body if body.body is not None else str(board.get("body") or "")
+            if body.title is not None or body.body is not None:
+                board = update_thinking_board(
+                    db,
+                    board["board_id"],
+                    title=body.title,
+                    body=body.body,
+                )
+        else:
+            board = create_thinking_board(db, title=body.title or "Agent 思考画板", body=body.body or "")
+            created = True
+            parent_ckpt_id = None
+            next_body = body.body or ""
+    except (ThinkingBoardNotFound, LookupError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ThinkingBoardError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    normalized = normalize_graph_state(raw_graph)
+    for node in normalized["nodes"]:
+        node.setdefault("origin", "reference" if node.get("kind") == "source" else "node_input")
+        node.setdefault("stage", "committed")
+        if node.get("kind") == "formula" and isinstance(node.get("latex"), str):
+            cleaned_latex = clean_latex_expression(node["latex"])
+            if cleaned_latex:
+                node["latex"] = cleaned_latex
+            else:
+                node.pop("latex", None)
+    normalized = normalize_graph_state(normalized)
+
+    applied_count = len(normalized["nodes"]) + len(normalized["edges"])
+    ckpt = create_checkpoint(
+        db,
+        diary_id=board["board_id"],
+        parent_ckpt_id=parent_ckpt_id,
+        diary_body_snapshot=next_body,
+        graph=normalized,
+        metrics={
+            "source": "pensieve_app_save_graph",
+            "applied_ops": applied_count,
+            "topology": "concept_hierarchy",
+            "sibling_order": "document_order",
+        },
+        trigger_kind="manual",
+    )
+    board = get_thinking_board(db, board["board_id"])
+    return {
+        "ok": True,
+        "created": created,
+        "mode": "desktop",
+        "board": board,
+        "checkpoint_id": ckpt["ckpt_id"],
+        "graph": normalized,
+        "applied_ops": applied_count,
+    }
+
+
 @router.post("/api/agent/v1/boards/push-cards", response_model=AgentPushCardsResponse)
 def agent_push_cards(
     body: AgentPushCardsRequest,
@@ -760,6 +1002,7 @@ def agent_push_cards(
     _: dict[str, Any] = Depends(require_agent_scope("write")),
 ) -> dict[str, Any]:
     """允许外部 Agent 直接提交结构化 IBIS ops 新建或增量更新思考画板（无需本地 SGLang）。"""
+    _validate_push_card_op_enums(body.ops)
     db = request.app.state.db
     created = False
     try:
@@ -782,10 +1025,22 @@ def agent_push_cards(
             parent_ckpt_id = None
             base_graph = {"nodes": [], "edges": []}
             next_body = body.body or ""
-    except ThinkingBoardNotFound as exc:
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except ThinkingBoardError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+    hinted_doc_ids: set[str] = set()
+    for raw_op in body.ops:
+        if not isinstance(raw_op, dict):
+            continue
+        for ref_id in (raw_op.get("ref_doc_ids") or []) if isinstance(raw_op.get("ref_doc_ids"), list) else []:
+            if isinstance(ref_id, str) and ref_id.strip():
+                hinted_doc_ids.add(ref_id.strip())
+        ev = raw_op.get("evidence")
+        if isinstance(ev, dict) and isinstance(ev.get("source_id"), str) and ev["source_id"].strip():
+            hinted_doc_ids.add(ev["source_id"].strip())
+    ref_docs_map, chunks_by_doc = _load_board_reference_lookup(db, board["board_id"], hinted_doc_ids)
 
     working = normalize_graph_state(base_graph)
     applied = 0
@@ -799,17 +1054,66 @@ def agent_push_cards(
         if op_type == "upsert_node":
             if not op.get("id") or not op.get("label"):
                 continue
-            op.setdefault("kind", "fact")
-            op.setdefault("parent_id", None)
-            op.setdefault("origin", "node_input")
-            op.setdefault("stage", "committed")
+            op["id"] = str(op["id"]).strip()[:MAX_NODE_ID_CHARS]
+            op["label"] = str(op["label"]).strip()[:MAX_LABEL_CHARS]
+            if not op["id"] or not op["label"]:
+                continue
+            if op.get("kind") is None:
+                op["kind"] = "fact"
+            if op.get("parent_id") is not None:
+                clean_parent = str(op["parent_id"]).strip()[:MAX_NODE_ID_CHARS]
+                op["parent_id"] = clean_parent or None
+            else:
+                op["parent_id"] = None
+            if op.get("origin") is None:
+                op["origin"] = "node_input"
+            if op.get("stage") is None:
+                op["stage"] = "committed"
             if op.get("kind") == "source":
                 op["origin"] = "reference"
+            if op.get("note") is not None:
+                op["note"] = str(op["note"])[:MAX_NOTE_CHARS]
+            if op.get("ai_review") is not None:
+                op["ai_review"] = str(op["ai_review"])[:MAX_AI_REVIEW_CHARS]
+            if op.get("kind") == "formula" and isinstance(op.get("latex"), str):
+                cleaned_latex = clean_latex_expression(op["latex"])
+                if cleaned_latex:
+                    op["latex"] = cleaned_latex
+                else:
+                    op.pop("latex", None)
+            elif op.get("latex") is not None:
+                op["latex"] = str(op["latex"])[:MAX_LATEX_CHARS]
+            raw_ev = op.get("evidence")
+            if raw_ev is None and isinstance(op.get("quote"), str) and op["quote"].strip():
+                node_refs = op.get("ref_doc_ids")
+                if isinstance(node_refs, list) and len(node_refs) == 1 and isinstance(node_refs[0], str):
+                    raw_ev = {"quote": op["quote"].strip(), "source_type": "inbox_doc", "source_id": node_refs[0].strip()}
+                else:
+                    raw_ev = op["quote"].strip()
+            if raw_ev is not None:
+                validated_ev = validate_evidence(next_body, raw_ev, reference_docs=ref_docs_map)
+                if validated_ev is not None:
+                    if (
+                        validated_ev.get("source_type") == "inbox_doc"
+                        and not validated_ev.get("chunk_id")
+                        and isinstance(validated_ev.get("source_id"), str)
+                    ):
+                        sid = validated_ev["source_id"]
+                        ev_start = int(validated_ev["start"])
+                        for c_start, c_end, cid in chunks_by_doc.get(sid, ()):
+                            if c_start <= ev_start < c_end:
+                                validated_ev["chunk_id"] = cid
+                                break
+                    op["evidence"] = validated_ev
+                else:
+                    op.pop("evidence", None)
         elif op_type == "upsert_edge":
             if not op.get("from") or not op.get("to"):
                 continue
-            op.setdefault("id", f"e_{op['from']}_{op['to']}_{uuid.uuid4().hex[:4]}")
-            op.setdefault("relation", "展开")
+            op["from"] = str(op["from"]).strip()[:MAX_NODE_ID_CHARS]
+            op["to"] = str(op["to"]).strip()[:MAX_NODE_ID_CHARS]
+            op["id"] = str(op.get("id") or f"e_{op['from']}_{op['to']}_{uuid.uuid4().hex[:4]}").strip()[:MAX_EDGE_ID_CHARS]
+            op["relation"] = str(op.get("relation") if op.get("relation") is not None else "展开")[:MAX_EDGE_RELATION_CHARS]
         elif op_type == "remove_node" and not op.get("id"):
             continue
         working = apply_graph_op(working, op)
@@ -822,7 +1126,12 @@ def agent_push_cards(
         parent_ckpt_id=parent_ckpt_id,
         diary_body_snapshot=next_body,
         graph=working,
-        metrics={"source": "agent_push_cards", "applied_ops": applied},
+        metrics={
+            "source": "agent_push_cards",
+            "applied_ops": applied,
+            "topology": "concept_hierarchy",
+            "sibling_order": "document_order",
+        },
         trigger_kind="manual",
     )
     board = get_thinking_board(db, board["board_id"])
@@ -833,6 +1142,335 @@ def agent_push_cards(
         "checkpoint_id": ckpt["ckpt_id"],
         "graph": working,
         "applied_ops": applied,
+    }
+
+
+async def _prepare_attach_reference_content(
+    body: AgentAttachReferenceRequest,
+    *,
+    clean_doc_id: str | None,
+    clean_filename: str | None,
+) -> tuple[str, str, list[str]]:
+    """事务外提取文本或二进制附件正文（绝不在 SQLite 写锁内运行子进程）。"""
+    warnings: list[str] = []
+    if clean_doc_id is not None:
+        return "", "参考文献", warnings
+
+    extracted_text = (body.content or "").strip()
+    if not extracted_text and body.content_base64:
+        try:
+            raw_bytes = base64.b64decode(body.content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, "content_base64 不是合法的 Base64 数据") from exc
+        if not raw_bytes:
+            raise HTTPException(422, "上传的文献文件为空")
+        if len(raw_bytes) > inbox_extract.MAX_UPLOAD:
+            raise HTTPException(413, "文献文件超过 20 MiB 上限，请拆分后上传")
+        if not clean_filename:
+            raise HTTPException(422, "上传 content_base64 时必须提供带扩展名的 filename（如 paper.pdf）")
+        suffix = Path(clean_filename).suffix.lower()
+        if suffix in _AGENT_TEXT_EXTENSIONS:
+            try:
+                decoded = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(422, "文本文件不是有效的 UTF-8 编码") from exc
+            if "\0" in decoded or not decoded.strip():
+                raise HTTPException(422, "文本文件为空或包含 NUL 控制字符")
+            if len(decoded) > _AGENT_MAX_REFERENCE_TEXT_CHARS:
+                raise HTTPException(
+                    422,
+                    f"文本文件超过 {_AGENT_MAX_REFERENCE_TEXT_CHARS:,} 字符上限，请拆分后上传",
+                )
+            extracted_text = decoded.strip()
+        else:
+            try:
+                extension = inbox_extract.validate_filename(clean_filename)
+            except SchemaError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            with tempfile.TemporaryDirectory(prefix="pensieve-agent-ref-") as tmp_dir:
+                tmp_path = f"{tmp_dir}/input"
+                with os.fdopen(os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+                    target.write(raw_bytes)
+                try:
+                    extracted = await run_in_threadpool(inbox_extract.extract_file, tmp_path, extension)
+                except inbox_extract.ExtractionBusy as exc:
+                    raise HTTPException(429, str(exc)) from exc
+                except SchemaError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+            extracted_text = str(extracted.get("content") or "").strip()
+            warnings.extend(str(w) for w in (extracted.get("warnings") or []) if w)
+
+    if not extracted_text:
+        raise HTTPException(422, "请提供已有 doc_id、文献正文 content，或二进制文件（filename + content_base64）")
+
+    derived_title = (
+        (body.title or "").strip()
+        or (Path(clean_filename).stem.strip() if clean_filename else "")
+        or "参考文献"
+    )[:300]
+    return extracted_text, derived_title, warnings
+
+
+def _commit_attach_reference_in_tx(
+    db: Any,
+    body: AgentAttachReferenceRequest,
+    *,
+    clean_doc_id: str | None,
+    clean_board_id: str | None,
+    clean_parent: str | None,
+    clean_node: str | None,
+    clean_filename: str | None,
+    extracted_text: str,
+    derived_title: str,
+) -> dict[str, Any]:
+    """在单事务内复核目标画板/节点、入库文献、挂载绑定并落检查点；任一步骤失败整笔回滚。"""
+    created_board = False
+    added_new_doc = False
+    ops: list[dict[str, Any]] = []
+    with db.transaction():
+        try:
+            if clean_board_id is not None:
+                snapshot = get_latest_board_snapshot(db, clean_board_id)
+                board = snapshot["board"]
+                parent_ckpt_id = snapshot["active_ckpt_id"]
+                working = normalize_graph_state(snapshot["graph"])
+                board_body = str(board.get("body") or "")
+            else:
+                board = None
+                parent_ckpt_id = None
+                working = {"nodes": [], "edges": []}
+                board_body = ""
+        except (ThinkingBoardNotFound, LookupError) as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ThinkingBoardError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        existing_node_ids = {str(n.get("id") or "") for n in working["nodes"]}
+        if body.create_source_node:
+            if clean_parent and clean_parent not in existing_node_ids:
+                raise HTTPException(404, f"父节点 {clean_parent} 不存在于当前思考画板")
+        else:
+            target_node_id = (clean_node or clean_parent or "").strip()
+            if target_node_id not in existing_node_ids:
+                raise HTTPException(404, f"目标节点 {target_node_id} 不存在于当前思考画板")
+
+        if clean_doc_id is not None:
+            try:
+                existing_detail = get_reference_document_detail(db, clean_doc_id)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            resolved_doc_id = clean_doc_id
+            derived_title = (body.title or existing_detail.get("title") or "参考文献").strip()[:300]
+        else:
+            try:
+                ingested = ingest_inbox_knowledge(
+                    db,
+                    title=derived_title,
+                    content=extracted_text,
+                    kb_mode=body.kb_mode,
+                    source_path=(body.source_path or clean_filename),
+                    preserve_existing_mode=True,
+                    sync_index=False,
+                )
+            except (ValueError, SchemaError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            resolved_doc_id = str(ingested.get("doc_id") or "")
+            if not resolved_doc_id:
+                raise HTTPException(500, "参考文献入库失败")
+            added_new_doc = int(ingested.get("added", 0)) > 0
+
+        if board is None:
+            try:
+                board = create_thinking_board(
+                    db,
+                    title=(body.board_title or derived_title)[:120],
+                    body="",
+                )
+                created_board = True
+            except ThinkingBoardError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+        try:
+            if body.create_source_node:
+                seed = f"{resolved_doc_id}:{clean_parent or 'root'}:{body.anchor_start or ''}:{body.anchor_quote or ''}"
+                source_node_id = clean_node or f"src_{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:8]}"
+                bound = attach_reference_to_node(
+                    db,
+                    diary_id=board["board_id"],
+                    node_id=source_node_id,
+                    doc_id=resolved_doc_id,
+                    role="source_node",
+                    anchor_quote=body.anchor_quote,
+                    anchor_start=body.anchor_start,
+                    anchor_end=body.anchor_end,
+                )
+                label = (
+                    f"摘录：{bound['anchor_quote'][:22]}"
+                    if bound.get("anchor_quote")
+                    else str(bound["title"])[:42]
+                )
+                node_op: dict[str, Any] = {
+                    "op": "upsert_node",
+                    "id": source_node_id,
+                    "kind": "source",
+                    "label": label,
+                    "parent_id": clean_parent,
+                    "origin": "reference",
+                    "stage": "committed",
+                    "ref_doc_ids": [resolved_doc_id],
+                    "note": str(bound.get("summary_text") or "")[:220],
+                }
+                if (
+                    bound.get("anchor_quote")
+                    and bound.get("anchor_start") is not None
+                    and bound.get("anchor_end") is not None
+                ):
+                    node_op["evidence"] = {
+                        "start": int(bound["anchor_start"]),
+                        "end": int(bound["anchor_end"]),
+                        "quote": str(bound["anchor_quote"]),
+                        "source_type": "inbox_doc",
+                        "source_id": resolved_doc_id,
+                    }
+                ops.append(node_op)
+                if clean_parent:
+                    ops.append(
+                        {
+                            "op": "upsert_edge",
+                            "id": f"e_{clean_parent}_{source_node_id}",
+                            "from": clean_parent,
+                            "to": source_node_id,
+                            "relation": "参考文献",
+                            "edge_kind": "tree",
+                        }
+                    )
+                for op in ops:
+                    working = apply_graph_op(working, op)
+            else:
+                target_node_id = (clean_node or clean_parent or "").strip()
+                bound = attach_reference_to_node(
+                    db,
+                    diary_id=board["board_id"],
+                    node_id=target_node_id,
+                    doc_id=resolved_doc_id,
+                    role="attached_ref",
+                    anchor_quote=body.anchor_quote,
+                    anchor_start=body.anchor_start,
+                    anchor_end=body.anchor_end,
+                )
+                source_node_id = target_node_id
+                for node in working["nodes"]:
+                    if node.get("id") == target_node_id:
+                        existing_refs = list(node.get("ref_doc_ids") or [])
+                        if resolved_doc_id not in existing_refs:
+                            existing_refs.append(resolved_doc_id)
+                        node["ref_doc_ids"] = existing_refs
+                        break
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (ValueError, SchemaError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        working = normalize_graph_state(working)
+        ckpt = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=parent_ckpt_id,
+            diary_body_snapshot=board_body,
+            graph=working,
+            metrics={"source": "agent_attach_reference", "doc_id": resolved_doc_id},
+            trigger_kind="ref_attach",
+            focus_node_id=source_node_id,
+        )
+    return {
+        "created_board": created_board,
+        "added_new_doc": added_new_doc,
+        "board_id": board["board_id"],
+        "checkpoint_id": ckpt["ckpt_id"],
+        "doc_id": resolved_doc_id,
+        "source_node_id": source_node_id,
+        "graph": working,
+        "ops": ops,
+        "reference": bound,
+    }
+
+
+@router.post("/api/agent/v1/references/attach", response_model=AgentAttachReferenceResponse)
+async def agent_attach_reference(
+    body: AgentAttachReferenceRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_agent_scope("write")),
+) -> dict[str, Any]:
+    """将外部 PDF/Office/文本资料通过沙箱提取并去重入库，生成精确偏移分块并挂载为思考画板文献源节点。"""
+    db = request.app.state.db
+    clean_doc_id = (body.doc_id or "").strip() or None
+    clean_board_id = (body.board_id or "").strip() or None
+    clean_parent = (body.parent_node_id or "").strip() or None
+    clean_node = (body.node_id or "").strip() or None
+    clean_filename = Path(body.filename).name.strip() if isinstance(body.filename, str) and body.filename.strip() else None
+
+    if not body.create_source_node:
+        target_node_id_pre = (clean_node or clean_parent or "").strip()
+        if not target_node_id_pre:
+            raise HTTPException(422, "create_source_node=false 时必须指定已存在的 node_id")
+        if clean_board_id is None:
+            raise HTTPException(404, f"目标节点 {target_node_id_pre} 不存在于新建空白思考画板")
+    elif clean_board_id is None and clean_parent is not None:
+        raise HTTPException(404, f"父节点 {clean_parent} 不存在于新建空白思考画板")
+
+    extracted_text, derived_title, warnings = await _prepare_attach_reference_content(
+        body,
+        clean_doc_id=clean_doc_id,
+        clean_filename=clean_filename,
+    )
+    committed = _commit_attach_reference_in_tx(
+        db,
+        body,
+        clean_doc_id=clean_doc_id,
+        clean_board_id=clean_board_id,
+        clean_parent=clean_parent,
+        clean_node=clean_node,
+        clean_filename=clean_filename,
+        extracted_text=extracted_text,
+        derived_title=derived_title,
+    )
+
+    if committed["added_new_doc"] and body.kb_mode != "off":
+        try:
+            from ..memory.index import CascadeIndexer
+
+            CascadeIndexer.sync_inbox_documents(db)
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "attach_ref_cascade_sync_degraded error=%s", type(exc).__name__
+            )
+
+    board = get_thinking_board(db, committed["board_id"])
+    detail = get_reference_document_detail(db, committed["doc_id"])
+    chunks_preview = [
+        {
+            "chunk_id": c["chunk_id"],
+            "chunk_index": c["chunk_index"],
+            "heading": c["heading"],
+            "char_start": c["char_start"],
+            "char_end": c["char_end"],
+            "preview": str(c.get("chunk_text") or "")[:200],
+        }
+        for c in (detail.get("chunks") or [])[:24]
+    ]
+    return {
+        "ok": True,
+        "mode": "desktop",
+        "created_board": committed["created_board"],
+        "board": board,
+        "checkpoint_id": committed["checkpoint_id"],
+        "doc_id": committed["doc_id"],
+        "source_node_id": committed["source_node_id"],
+        "graph": committed["graph"],
+        "ops": committed["ops"],
+        "reference": committed["reference"],
+        "chunks_preview": chunks_preview,
+        "warnings": warnings,
     }
 
 
@@ -886,7 +1524,7 @@ def agent_export_board(
 ) -> dict[str, Any]:
     try:
         snapshot = get_latest_board_snapshot(request.app.state.db, board_id)
-    except ThinkingBoardNotFound as exc:
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     board = snapshot["board"]
     try:
@@ -1052,7 +1690,7 @@ async def agent_capture_screenshot(
         )
     try:
         snapshot = get_latest_board_snapshot(request.app.state.db, clean_board_id)
-    except ThinkingBoardNotFound as exc:
+    except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
 
     board = snapshot["board"]
@@ -1150,7 +1788,29 @@ class AgentMcpCallResponse(BaseModel):
     is_error: bool = False
 
 
+def _resolve_mcp_tool_error(result: dict[str, Any]) -> bool:
+    """仅依据结构化终态字段判定 MCP 工具是否失败，绝不扫描自然语言错误文案。
+
+    映射契约：
+    - completion_reason == 'completed' / 'skipped' -> 正常完成（除非显式 ok is False）
+    - completion_reason == 'failed' / 'cancelled' -> 工具失败（is_error=True）
+    - 无 completion_reason 时，显式 ok is False -> 工具失败
+    """
+    reason = result.get("completion_reason")
+    if isinstance(reason, str) and reason:
+        if reason in ("failed", "cancelled"):
+            return True
+        if reason in ("completed", "skipped"):
+            return result.get("ok") is False
+        return True
+    if isinstance(result.get("ok"), bool):
+        return not result["ok"]
+    return False
+
+
 def _format_mcp_call_envelope(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    is_error = _resolve_mcp_tool_error(result)
+    envelope_ok = not is_error
     if (
         tool_name == "pensieve_capture_screenshot"
         and isinstance(result.get("image_base64"), str)
@@ -1160,21 +1820,21 @@ def _format_mcp_call_envelope(tool_name: str, result: dict[str, Any]) -> dict[st
         image_b64 = result["image_base64"]
         meta = {key: value for key, value in result.items() if key != "image_base64"}
         return {
-            "ok": True,
+            "ok": envelope_ok,
             "content": [
                 {"type": "image", "data": image_b64, "mimeType": mime_type},
                 {"type": "text", "text": json.dumps(meta, ensure_ascii=False, indent=2)},
             ],
             "structured_content": meta,
-            "is_error": False,
+            "is_error": is_error,
         }
     return {
-        "ok": True,
+        "ok": envelope_ok,
         "content": [
             {"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)},
         ],
         "structured_content": result,
-        "is_error": False,
+        "is_error": is_error,
     }
 
 
@@ -1244,7 +1904,7 @@ async def agent_mcp_call(
             res = agent_read_board(board_id=bid, request=request, _=token_record)
             res["mode"] = "desktop"
             return _format_mcp_call_envelope(name, res)
-        boards = list_thinking_boards(request.app.state.db)[:20]
+        boards = await run_in_threadpool(list_thinking_boards, request.app.state.db, limit=20)
         if boards:
             first_id = str(boards[0]["board_id"])
             res = agent_read_board(board_id=first_id, request=request, _=token_record)
@@ -1275,6 +1935,13 @@ async def agent_mcp_call(
         res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
+    if name == "pensieve_attach_reference":
+        _assert_token_scopes(token_record, "write")
+        req_model = _validate_model(AgentAttachReferenceRequest, args)
+        res = await agent_attach_reference(body=req_model, request=request, _=token_record)
+        res["mode"] = "desktop"
+        return _format_mcp_call_envelope(name, res)
+
     if name == "pensieve_add_inbox":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(AddInboxRequest, args)
@@ -1291,18 +1958,33 @@ async def agent_mcp_call(
         _assert_token_scopes(token_record, "ai")
         req_model = _validate_model(GenerateCardsRequest, args)
         res = await agent_generate_cards(body=req_model, request=request, token_record=token_record)
+        res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_diverge_card":
         _assert_token_scopes(token_record, "ai")
         req_model = _validate_model(DivergeCardRequest, args)
         res = await agent_diverge_card(body=req_model, request=request, token_record=token_record)
+        res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_summarize":
         _assert_token_scopes(token_record, "ai")
         req_model = _validate_model(SummarizeRequest, args)
-        res = agent_summarize(body=req_model, request=request, token_record=token_record)
+        cancel_event = threading.Event()
+        ctx_token = _SUMMARIZE_CANCEL_EVENT.set(cancel_event)
+        try:
+            res = await run_in_threadpool(
+                agent_summarize,
+                body=req_model,
+                request=request,
+                token_record=token_record,
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+        finally:
+            _SUMMARIZE_CANCEL_EVENT.reset(ctx_token)
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_capture_screenshot":
@@ -1312,7 +1994,7 @@ async def agent_mcp_call(
 
     if name == "pensieve_app_list_boards":
         _assert_token_scopes(token_record, "read")
-        boards = list_thinking_boards(request.app.state.db)[:20]
+        boards = await run_in_threadpool(list_thinking_boards, request.app.state.db, limit=20)
         return _format_mcp_call_envelope(name, {"mode": "desktop", "boards": boards})
 
     if name == "pensieve_app_read_board":
@@ -1327,25 +2009,16 @@ async def agent_mcp_call(
     if name == "pensieve_app_save_graph":
         _assert_token_scopes(token_record, "write")
         graph = args.get("graph") if isinstance(args.get("graph"), dict) else {"nodes": [], "edges": []}
-        ops: list[dict[str, Any]] = []
-        for node in graph.get("nodes") or []:
-            if isinstance(node, dict) and node.get("id"):
-                ops.append({"op": "upsert_node", **node})
-        for edge in graph.get("edges") or []:
-            if isinstance(edge, dict) and edge.get("from") and edge.get("to"):
-                ops.append({"op": "upsert_edge", **edge})
         req_model = _validate_model(
-            AgentPushCardsRequest,
+            PensieveAppSaveGraphRequest,
             {
                 "board_id": str(args.get("board_id") or "").strip() or None,
                 "title": str(args.get("title") or "").strip() or None,
                 "body": str(args["body"]) if args.get("body") is not None else None,
-                "ops": ops,
-                "replace_graph": True,
+                "graph": graph,
             },
         )
-        res = agent_push_cards(body=req_model, request=request, _=token_record)
-        res["mode"] = "desktop"
+        res = _save_app_full_graph(req_model, request)
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_app_import_board":

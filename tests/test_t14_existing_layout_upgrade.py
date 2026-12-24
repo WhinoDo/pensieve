@@ -116,6 +116,31 @@ def test_cold_read_model_is_preserved_and_can_bootstrap_after_upgrade(source):
         assert SyncRepository(db).ensure_read_model()['ready']
 
 
+def test_upgrade_preserves_non_empty_cascade_fts_and_vectors(source):
+    from server.memory.index import CascadeIndexer, OptionalOnnxEmbedder
+
+    with closing(Database(source)) as db:
+        diary = db.insert_diary('2026-12-22', '用于验证非空 FTS5 影子表在布局升级后内容与指纹完全一致。')
+        db.create_revision(diary['id'], '用于验证非空 FTS5 影子表在布局升级后内容与指纹完全一致。', template_version='freeform/1')
+        CascadeIndexer.sync_diary_revisions(db)
+        emb = OptionalOnnxEmbedder(
+            embedder=lambda texts: [[0.8, -0.2, 0.4, 0.1] for _ in texts],
+            model_id='layout-upgrade-test',
+        )
+        assert CascadeIndexer.ensure_vectors(db, embedder=emb, unit_kinds=('diary_chunk',)) >= 1
+        assert db._conn.execute('SELECT count(*) FROM memory_cascade_fts').fetchone()[0] >= 1
+
+    before = _image(source)
+    result = compact.upgrade_layout(source, apply=True)
+    assert result['status'] == 'upgraded' and result['applied'] and result['backup_verified']
+    assert _image(source) == before == _image(Path(result['backup']))
+    with closing(Database(source)) as reopened:
+        from server.memory.index import hybrid_search
+
+        hits = hybrid_search(reopened, '影子表 布局升级', unit_kinds=('diary_chunk',))
+        assert len(hits) >= 1
+
+
 @pytest.mark.parametrize('guard', ['full', 'future_schema', 'old_schema', 'unknown_table', 'missing_table',
                                   'future_read_model', 'live', 'expired', 'malformed'])
 def test_unsupported_or_claimed_sources_are_unchanged(tmp_path, guard):

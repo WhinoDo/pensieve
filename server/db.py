@@ -10,20 +10,26 @@ import secrets
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .migrations import check_schema_compatibility, run_migrations
+from .personal import content_hash as personal_content_hash
 from .schema import SchemaError, validate_row
 from .spans import (
     decode_wire_spans,
     encode_wire_spans,
     validate_wire_spans,
 )
-from .sync.details import current_date_generation, next_date_generation
-from .sync.schema import canonical_json
+from .sync.details import (
+    current_date_generation,
+    next_date_generation,
+    personal_item_export_eligible,
+)
+from .sync.schema import DEFAULT_OWNER, canonical_json
 from .sync.journal import (
     candidate_lifecycle,
     case_lifecycle,
@@ -1503,7 +1509,8 @@ class Database:
     def get_revision(self, revision_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM diary_revisions WHERE id=?", (revision_id,)
+                "SELECT *, LENGTH(raw_text) AS chars FROM diary_revisions WHERE id=?",
+                (revision_id,),
             ).fetchone()
         if not row:
             return None
@@ -1692,8 +1699,37 @@ class Database:
                                    ('terminal_failed' if status == 'failed' else status, error_code, now, job['run_id']))
             return job
 
+    def get_owned_diary(self, diary_id: str, *, owner_id: str = "pensieve") -> dict[str, Any] | None:
+        """按 owner_id 隔离读取单条日记原始行（不开启新事务，可安全复用外层事务）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM diaries WHERE id=? AND owner_id=?",
+                (diary_id, owner_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def read_sync_metadata_row(self) -> dict[str, Any] | None:
+        """只读单行 sync_metadata 真实已提交水位（不初始化 metadata、不触发 bootstrap）。"""
+        return read_sync_metadata_row(self)
+
+    def latest_failed_job_for_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE run_id=? AND status='failed' ORDER BY created_at DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def count_model_calls_for_run(self, run_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT count(*) FROM model_calls WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def requeue_job(self, job_id: str, error_code: str | None = None, error_detail: str | None = None,
-                    *, lease: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                    *, lease: dict[str, Any] | None = None, reset_attempts: bool = False) -> dict[str, Any] | None:
         """Worker retries back off; explicit user retries can run immediately."""
         now = datetime.now(timezone.utc)
         with self.transaction():
@@ -1707,11 +1743,18 @@ class Database:
                     or not self.source_is_current(run['revision_id'])):
                     return None
             delay = min(300, 2 ** min(9, max(1, int(lease['attempts'])))) if lease else 0
-            self._conn.execute(
-                "UPDATE jobs SET status='queued', lease_owner=NULL, lease_expires_at=NULL,"
-                " error_code=?, error_detail=?, updated_at=?, next_attempt_at=?, finished_at=NULL WHERE id=?",
-                (error_code, error_detail, now.isoformat(), (now + timedelta(seconds=delay)).isoformat(), job_id),
-            )
+            if reset_attempts:
+                self._conn.execute(
+                    "UPDATE jobs SET attempts=0, status='queued', lease_owner=NULL, lease_expires_at=NULL,"
+                    " error_code=?, error_detail=?, updated_at=?, next_attempt_at=?, finished_at=NULL WHERE id=?",
+                    (error_code, error_detail, now.isoformat(), (now + timedelta(seconds=delay)).isoformat(), job_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE jobs SET status='queued', lease_owner=NULL, lease_expires_at=NULL,"
+                    " error_code=?, error_detail=?, updated_at=?, next_attempt_at=?, finished_at=NULL WHERE id=?",
+                    (error_code, error_detail, now.isoformat(), (now + timedelta(seconds=delay)).isoformat(), job_id),
+                )
             if job and job['run_id']:
                 self._conn.execute('UPDATE processing_runs SET status=?,error_code=?,updated_at=? WHERE id=?',
                                    ('retryable_failed' if lease else 'queued', error_code, now.isoformat(), job['run_id']))
@@ -1982,12 +2025,13 @@ class Database:
                     item.get("status", item.get("review_status", "approved")),
                     json.dumps(lineage, ensure_ascii=False),
                     json.dumps(item.get("source") or {}, ensure_ascii=False),
-                    item.get("content_hash") or self._body_hash(json.dumps(item.get("payload") or {}, sort_keys=True)),
+                    item.get("content_hash") or personal_content_hash(item.get("payload") or {}),
                     now,
                     now,
                 ),
             )
             status = item.get("status", item.get("review_status", "approved"))
+            source_obj = item.get("source") or {}
             record_change(
                 self,
                 entity_type="personal_item",
@@ -1999,12 +2043,138 @@ class Database:
                     "logical_id": item["logical_id"],
                     "status": status,
                     "source_state": "current" if status != "source_stale" else "stale",
-                    "export_eligible": bool(item.get("export_eligible", lineage.get("export_eligible", True))),
+                    "export_eligible": personal_item_export_eligible(
+                        status=status,
+                        lineage=lineage,
+                        source=source_obj if isinstance(source_obj, dict) else {},
+                    ),
                     "memory_eligible": bool(item.get("memory_eligible", lineage.get("memory_eligible", False))),
                 },
             )
             self._commit()
         return item
+
+    @staticmethod
+    def _decode_dataset_item_row(row: Any, *, entity_version: int = 0) -> dict[str, Any]:
+        lineage = json.loads(row["lineage_json"] or "{}")
+        return {
+            **lineage,
+            "schema_version": "personal-dataset/1",
+            "review_status": row["status"],
+            "id": row["id"],
+            "logical_id": row["logical_id"],
+            "item_version": int(row["item_version"]),
+            "owner_id": row["owner_id"],
+            "kind": row["kind"],
+            "payload": json.loads(row["payload_json"]),
+            "display_text": row["display_text"],
+            "status": row["status"],
+            "lineage": lineage,
+            "source": json.loads(row["source_json"] or "{}"),
+            "content_hash": row["content_hash"],
+            "memory_eligible": bool(lineage.get("memory_eligible", False)),
+            "export_eligible": bool(lineage.get("export_eligible", True)),
+            "statement_type": lineage.get("statement_type"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "entity_version": entity_version,
+        }
+
+    def get_dataset_item(
+        self,
+        item_id: str,
+        *,
+        item_version: int | None = None,
+    ) -> dict[str, Any] | None:
+        """按主键（及可选版本号）精确读取单条个人数据条目，避免记忆任务全表扫描。"""
+        if not item_id:
+            return None
+        with self.read_snapshot():
+            if item_version is None:
+                row = self._conn.execute(
+                    "SELECT * FROM dataset_items WHERE id = ? LIMIT 1",
+                    (item_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM dataset_items WHERE id = ? AND item_version = ? LIMIT 1",
+                    (item_id, int(item_version)),
+                ).fetchone()
+            if row is None:
+                return None
+            owner_id = row["owner_id"] or DEFAULT_OWNER
+            ver_row = self._conn.execute(
+                "SELECT entity_version FROM sync_entity_registry"
+                " WHERE owner_id=? AND entity_type='personal_item' AND entity_id=?",
+                (owner_id, row["id"]),
+            ).fetchone()
+            ev = int(ver_row["entity_version"]) if ver_row is not None else 0
+        return self._decode_dataset_item_row(row, entity_version=ev)
+
+    def find_dataset_items_for_import(
+        self,
+        *,
+        item_ids: Iterable[str],
+        logical_ids: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        """按批次涉及的 id 与 logical_id 精准批量读取现有条目（消除导入预览/提交全表扫描）。"""
+        def _safe_utf8_keys(values: Iterable[str]) -> list[str]:
+            out: list[str] = []
+            seen: set[str] = set()
+            for v in values:
+                if not isinstance(v, str) or not v or v in seen:
+                    continue
+                try:
+                    v.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                seen.add(v)
+                out.append(v)
+            return out
+
+        clean_ids = _safe_utf8_keys(item_ids)
+        clean_logicals = _safe_utf8_keys(logical_ids)
+        if not clean_ids and not clean_logicals:
+            return []
+        rows_by_id: dict[str, Any] = {}
+        with self.read_snapshot():
+            for offset in range(0, len(clean_ids), 200):
+                batch = clean_ids[offset : offset + 200]
+                placeholders = ",".join("?" for _ in batch)
+                for row in self._conn.execute(
+                    f"SELECT * FROM dataset_items WHERE id IN ({placeholders})",
+                    batch,
+                ).fetchall():
+                    rows_by_id[str(row["id"])] = row
+            for offset in range(0, len(clean_logicals), 200):
+                batch = clean_logicals[offset : offset + 200]
+                placeholders = ",".join("?" for _ in batch)
+                for row in self._conn.execute(
+                    f"SELECT * FROM dataset_items WHERE logical_id IN ({placeholders})",
+                    batch,
+                ).fetchall():
+                    rows_by_id[str(row["id"])] = row
+            versions = entity_versions(self, "personal_item") if rows_by_id else {}
+        return [
+            self._decode_dataset_item_row(row, entity_version=versions.get(row["id"], 0))
+            for row in rows_by_id.values()
+        ]
+
+    def get_dataset_export(self, export_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dataset_exports WHERE id=?", (export_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_dataset_exports(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, format, status, created_at, manifest_json "
+                "FROM dataset_exports ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_dataset_items(self, status: str | None = None) -> list[dict[str, Any]]:
         sql = "SELECT * FROM dataset_items"
@@ -2017,34 +2187,10 @@ class Database:
         with self.read_snapshot():
             rows = self._conn.execute(sql, params).fetchall()
             versions = entity_versions(self, "personal_item") if rows else {}
-        items = []
-        for row in rows:
-            lineage = json.loads(row["lineage_json"] or "{}")
-            items.append(
-                {
-                    **lineage,
-                    "schema_version": "personal-dataset/1",
-                    "review_status": row["status"],
-                    "id": row["id"],
-                    "logical_id": row["logical_id"],
-                    "item_version": int(row["item_version"]),
-                    "owner_id": row["owner_id"],
-                    "kind": row["kind"],
-                    "payload": json.loads(row["payload_json"]),
-                    "display_text": row["display_text"],
-                    "status": row["status"],
-                    "lineage": lineage,
-                    "source": json.loads(row["source_json"] or "{}"),
-                    "content_hash": row["content_hash"],
-                    "memory_eligible": bool(lineage.get("memory_eligible", False)),
-                    "export_eligible": bool(lineage.get("export_eligible", True)),
-                    "statement_type": lineage.get("statement_type"),
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                    "entity_version": versions.get(row["id"], 0),
-                }
-            )
-        return items
+        return [
+            self._decode_dataset_item_row(row, entity_version=versions.get(row["id"], 0))
+            for row in rows
+        ]
 
     # —— 题目与答案 ————————————————————————————————————
 
@@ -2236,12 +2382,33 @@ class Database:
                 (status, _now(), item_id),
             )
             if cursor.rowcount:
+                row = self._conn.execute(
+                    "SELECT lineage_json, source_json FROM dataset_items WHERE id=?",
+                    (item_id,),
+                ).fetchone()
+                try:
+                    raw_lineage = json.loads(row["lineage_json"] or "{}") if row else {}
+                except (TypeError, ValueError):
+                    raw_lineage = {}
+                try:
+                    raw_source = json.loads(row["source_json"] or "{}") if row else {}
+                except (TypeError, ValueError):
+                    raw_source = {}
+                export_eligible = personal_item_export_eligible(
+                    status=status,
+                    lineage=raw_lineage if isinstance(raw_lineage, dict) else {},
+                    source=raw_source if isinstance(raw_source, dict) else {},
+                )
                 record_change(
                     self,
                     entity_type="personal_item",
                     entity_id=item_id,
                     lifecycle=item_lifecycle(status),
-                    projection={"entity_type": "personal_item", "status": status},
+                    projection={
+                        "entity_type": "personal_item",
+                        "status": status,
+                        "export_eligible": export_eligible,
+                    },
                 )
             self._commit()
         return cursor.rowcount > 0
@@ -2254,36 +2421,37 @@ class Database:
         new_version: int | None = None,
     ) -> dict[str, Any] | None:
         """旧版本 → superseded，创建新版本并建立 supersedes 关系。"""
-        items = self.list_dataset_items()
-        old = next((it for it in items if it["id"] == item_id), None)
-        if not old:
-            return None
-        logical_id = old["logical_id"]
-        version = new_version or (max(
-            (int(it["item_version"]) for it in items if it["logical_id"] == logical_id),
-            default=0,
-        ) + 1)
-        lineage = dict(old.get("lineage") or {})
-        lineage["supersedes_id"] = old["id"]
-        new_item = {
-            **old,
-            "id": f"{logical_id}@v{version}",
-            "logical_id": logical_id,
-            "item_version": version,
-            "owner_id": old.get("owner_id", "pensieve"),
-            "kind": old["kind"],
-            "payload": new_payload,
-            "display_text": old.get("display_text"),
-            "status": "approved",
-            # upsert 将顶层字段并入 lineage，不能带回旧版本的追溯指针。
-            "supersedes_id": old["id"],
-            "lineage": lineage,
-            "source": old.get("source") or {},
-            "content_hash": self._body_hash(json.dumps(new_payload, sort_keys=True)),
-        }
-        self.set_item_status(item_id, "superseded")
-        self.upsert_dataset_item(new_item)
-        return new_item
+        with self.transaction():
+            items = self.list_dataset_items()
+            old = next((it for it in items if it["id"] == item_id), None)
+            if not old:
+                return None
+            logical_id = old["logical_id"]
+            version = new_version or (max(
+                (int(it["item_version"]) for it in items if it["logical_id"] == logical_id),
+                default=0,
+            ) + 1)
+            lineage = dict(old.get("lineage") or {})
+            lineage["supersedes_id"] = old["id"]
+            new_item = {
+                **old,
+                "id": f"{logical_id}@v{version}",
+                "logical_id": logical_id,
+                "item_version": version,
+                "owner_id": old.get("owner_id", "pensieve"),
+                "kind": old["kind"],
+                "payload": new_payload,
+                "display_text": old.get("display_text"),
+                "status": "approved",
+                # upsert 将顶层字段并入 lineage，不能带回旧版本的追溯指针。
+                "supersedes_id": old["id"],
+                "lineage": lineage,
+                "source": old.get("source") or {},
+                "content_hash": personal_content_hash(new_payload),
+            }
+            self.set_item_status(item_id, "superseded")
+            self.upsert_dataset_item(new_item)
+            return new_item
 
     def items_by_source(self, diary_id: str | None = None, revision_id: str | None = None) -> list[dict[str, Any]]:
         """按来源查条目（lineage 联动用）。"""
@@ -2657,15 +2825,21 @@ class Database:
                 "SELECT mood, energy, archived_at FROM diary_states WHERE diary_id=?",
                 (diary_id,),
             ).fetchone()
+            def _clean_state_tag(raw: Any) -> str | None:
+                if not isinstance(raw, str):
+                    return None
+                cleaned = raw.replace("\0", "").strip()
+                return cleaned[:40] if cleaned else None
+
             clean_mood = (
-                (mood.strip()[:40] if isinstance(mood, str) and mood.strip() else None)
+                _clean_state_tag(mood)
                 if update_mood
-                else (existing["mood"] if existing else None)
+                else (_clean_state_tag(existing["mood"]) if existing else None)
             )
             clean_energy = (
-                (energy.strip()[:40] if isinstance(energy, str) and energy.strip() else None)
+                _clean_state_tag(energy)
                 if update_energy
-                else (existing["energy"] if existing else None)
+                else (_clean_state_tag(existing["energy"]) if existing else None)
             )
             if update_archived:
                 if archived:
@@ -2747,11 +2921,28 @@ class Database:
             for qid in question_ids:
                 self._conn.execute("DELETE FROM answers_v2 WHERE question_id=?", (qid,))
                 self._conn.execute("DELETE FROM questions_v2 WHERE id=?", (qid,))
+            memory_ids: set[str] = set()
             for iid in item_ids:
+                memory_ids.update(
+                    str(r[0])
+                    for r in self._conn.execute(
+                        "SELECT memory_id FROM memory_index WHERE item_id=?", (iid,)
+                    ).fetchall()
+                    if r[0]
+                )
                 self._conn.execute("DELETE FROM memory_index WHERE item_id=?", (iid,))
                 self._conn.execute("DELETE FROM memory_links WHERE item_id=?", (iid,))
                 self._conn.execute("DELETE FROM dataset_items WHERE id=?", (iid,))
                 self._conn.execute("DELETE FROM jobs WHERE input_ref=?", (iid,))
+            from .memory.index.cascade import CascadeIndexer
+
+            CascadeIndexer.purge_diary_in_tx(
+                self._conn,
+                diary_id=diary_id,
+                revision_ids=revisions,
+                item_ids=item_ids,
+                memory_ids=memory_ids,
+            )
             for rid in revisions:
                 self._conn.execute("DELETE FROM model_calls WHERE run_id IN (SELECT id FROM processing_runs WHERE revision_id=?)", (rid,))
                 self._conn.execute("DELETE FROM jobs WHERE run_id IN (SELECT id FROM processing_runs WHERE revision_id=?)", (rid,))
@@ -2917,3 +3108,13 @@ class Database:
                     " COALESCE((SELECT MAX(seq) FROM sync_changes),0)) WHERE id=1"
                 )
             return len(items)
+
+
+def read_sync_metadata_row(database: Any) -> dict[str, Any] | None:
+    """只读单行 sync_metadata 真实已提交水位，兼容仅提供 ``_lock``/``_conn`` 的最小测试替身。"""
+    with database._lock:
+        row = database._conn.execute(
+            "SELECT contract_version, server_id, owner_id, epoch, published_seq"
+            " FROM sync_metadata WHERE id=1"
+        ).fetchone()
+    return dict(row) if row is not None else None

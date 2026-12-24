@@ -289,7 +289,7 @@ def _stage_count(db: Database, suffix: str) -> int:
 def test_migration_16_adds_runtime_stage_tables_with_matching_shapes(tmp_path):
     db = Database(tmp_path / "migration16.db")
     try:
-        assert db.migrations_applied[-10:] == [16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        assert db.migrations_applied[-14:] == [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         assert set(bootstrap.STAGE_TABLES) <= set(RUNTIME_SYNC_TABLES)
         assert not set(bootstrap.STAGE_TABLES) & set(TABLES)
         for suffix in bootstrap.STAGE_SUFFIXES:
@@ -320,7 +320,7 @@ def test_stage_is_runtime_for_backup_and_restore_clears_it(tmp_path):
         assert _stage_count(db, "entity_details") > 0
         assert _claim_value(db)["phase"] == "stage_ready"
         backup = db.full_backup()
-        assert backup["version"] == 16
+        assert backup["version"] == 19
         assert not (set(backup) & set(bootstrap.STAGE_TABLES))
     finally:
         db.close()

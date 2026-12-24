@@ -159,6 +159,21 @@ def _evidence(value: Any) -> list[dict[str, Any]]:
     return items
 
 
+def personal_item_export_eligible(
+    *,
+    status: str,
+    lineage: dict[str, Any],
+    source: dict[str, Any],
+) -> bool:
+    """按个人条目权威状态与血缘计算导出资格（对齐 datasets/export.py）。"""
+    if status != "approved":
+        return False
+    lineage_flag = lineage.get("export_eligible")
+    if isinstance(lineage_flag, bool):
+        return lineage_flag
+    return bool(source)
+
+
 def question_task(question_type: str, metadata: dict[str, Any]) -> str | None:
     """契约 §13 的 type+phase → judgment Task 冻结映射。"""
     if question_type != "decision_review":
@@ -396,7 +411,11 @@ def capture_current(
             }
         export_eligible = hint.get("export_eligible")
         if export_eligible is None:
-            export_eligible = bool(source) and row["status"] == "approved"
+            export_eligible = personal_item_export_eligible(
+                status=row["status"],
+                lineage=lineage,
+                source=source,
+            )
         detail = {
             "entity_type": "personal_item",
             "logical_id": row["logical_id"],
@@ -1828,14 +1847,15 @@ def build_wire_projection(
                 if lifecycle == "invalidated"
                 else lifecycle if lifecycle in ("superseded", "revoked") else "current"
             )
+        export_eligible = hint.get("export_eligible")
+        if export_eligible is None:
+            export_eligible = detail.get("export_eligible") if detail else False
         return {
             "entity_type": "personal_item",
             "item_version": int(item_version),
             "source_state": source_state,
             "payload_ref": ref,
-            "export_eligible": bool(
-                hint.get("export_eligible", detail.get("export_eligible") if detail else False)
-            ),
+            "export_eligible": bool(export_eligible),
         }
 
     if entity_type == "question":

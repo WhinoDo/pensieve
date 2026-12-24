@@ -89,13 +89,19 @@ def test_direct_mode_wraps_transport_error(monkeypatch):
     import httpx
     from server.agent_runtime import complete
 
-    def boom(*a, **kw):
+    def boom(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused")
 
     monkeypatch.setenv("PENSIEVE_AGENT_RUNTIME", "direct")
-    monkeypatch.setattr(httpx, "post", boom)
     with pytest.raises(ValueError) as excinfo:
-        complete({"model": "test-model"}, "https://example.invalid", "k", kind="extract", timeout=1)
+        complete(
+            {"model": "test-model"},
+            "https://example.invalid",
+            "k",
+            kind="extract",
+            timeout=1,
+            transport=httpx.MockTransport(boom),
+        )
     assert excinfo.value.__cause__ is not None
 
 
@@ -103,13 +109,19 @@ def test_direct_mode_wraps_http_status_error(monkeypatch):
     import httpx
     from server.agent_runtime import complete
 
-    def fake_post(*a, **kw):
-        return httpx.Response(500, request=httpx.Request("POST", "https://example.invalid"))
+    def fake_post(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, request=request)
 
     monkeypatch.setenv("PENSIEVE_AGENT_RUNTIME", "direct")
-    monkeypatch.setattr(httpx, "post", fake_post)
     with pytest.raises(ValueError) as excinfo:
-        complete({"model": "test-model"}, "https://example.invalid", "k", kind="extract", timeout=1)
+        complete(
+            {"model": "test-model"},
+            "https://example.invalid",
+            "k",
+            kind="extract",
+            timeout=1,
+            transport=httpx.MockTransport(fake_post),
+        )
     assert "500" in str(excinfo.value)
 
 

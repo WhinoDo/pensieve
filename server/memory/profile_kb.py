@@ -18,7 +18,14 @@ import re
 from typing import Any, Literal
 
 from ..personal import now_iso
-from .sidecar_rag import OptionalOnnxEmbedder, _cosine_similarity, _lexical_score, tokenize_query
+from .index import (
+    CascadeIndexer,
+    OptionalOnnxEmbedder,
+    heading_exact_boost as _heading_exact_boost,
+    hybrid_search,
+    split_markdown_chunks,
+)
+from .tracks.guard import LiveStatusGuard
 
 DEFAULT_OWNER = "pensieve"
 KbMode = Literal["context", "sidecar", "off"]
@@ -257,55 +264,7 @@ def split_document_chunks(
     overlap: int = CHUNK_OVERLAP_CHARS,
 ) -> list[dict[str, str]]:
     """按 Markdown 标题、空行段落与定长滑窗将文档切分为语义块，避免长文档只检索开头。"""
-    text = (content or "").replace("\r\n", "\n").strip()
-    if not text:
-        return []
-
-    sections: list[tuple[str, str]] = []
-    current_heading = (title or "").strip()
-    buffer_lines: list[str] = []
-
-    def _flush() -> None:
-        block = "\n".join(buffer_lines).strip()
-        buffer_lines.clear()
-        if block:
-            sections.append((current_heading, block))
-
-    for raw_line in text.split("\n"):
-        heading_match = _HEADING_RE.match(raw_line.strip())
-        if heading_match:
-            _flush()
-            current_heading = heading_match.group(2).strip()[:120]
-        else:
-            buffer_lines.append(raw_line)
-    _flush()
-
-    chunks: list[dict[str, str]] = []
-    for heading, body in sections:
-        paragraphs = [p.strip() for p in _BLANK_SPLIT_RE.split(body) if p.strip()]
-        assembled = ""
-        for para in paragraphs:
-            if not assembled:
-                assembled = para
-            elif len(assembled) + 1 + len(para) <= chunk_size:
-                assembled = f"{assembled}\n{para}"
-            else:
-                chunks.append({"heading": heading, "text": assembled})
-                assembled = para
-        if assembled:
-            if len(assembled) <= chunk_size:
-                chunks.append({"heading": heading, "text": assembled})
-            else:
-                step = max(80, chunk_size - overlap)
-                cursor = 0
-                while cursor < len(assembled):
-                    piece = assembled[cursor : cursor + chunk_size].strip()
-                    if piece:
-                        chunks.append({"heading": heading, "text": piece})
-                    if cursor + chunk_size >= len(assembled):
-                        break
-                    cursor += step
-    return chunks
+    return split_markdown_chunks(title, content, chunk_size=chunk_size, overlap=overlap)
 
 
 def list_knowledge_documents(db: Any) -> list[dict[str, Any]]:
@@ -348,7 +307,13 @@ def list_knowledge_documents(db: Any) -> list[dict[str, Any]]:
     return items
 
 
-def set_knowledge_document_mode(db: Any, doc_id: str, kb_mode: str) -> dict[str, Any]:
+def set_knowledge_document_mode(
+    db: Any,
+    doc_id: str,
+    kb_mode: str,
+    *,
+    sync_index: bool = True,
+) -> dict[str, Any]:
     """切换某份已收集资料的知识库参与模式（context / sidecar / off）。"""
     if kb_mode not in VALID_KB_MODES:
         raise ValueError(f"不支持的知识库模式：{kb_mode!r}")
@@ -375,22 +340,16 @@ def set_knowledge_document_mode(db: Any, doc_id: str, kb_mode: str) -> dict[str,
             """,
             (doc_id, kb_mode, updated_at),
         )
+    if sync_index:
+        if kb_mode == "off":
+            CascadeIndexer.delete_source(db, "inbox_chunk", doc_id)
+        else:
+            CascadeIndexer.sync_inbox_documents(db)
     docs = list_knowledge_documents(db)
     match = next((d for d in docs if d["id"] == doc_id), None)
     if match is None:
         raise LookupError("目标资料不存在或已撤销")
     return match
-
-
-def _heading_exact_boost(query_lower: str, title: str, heading: str) -> float:
-    """当标题或小节名中的核心词（>= 2 字）直接出现在当前句子中时，给予精准匹配加成。"""
-    boost = 0.0
-    for source in (title, heading):
-        for term in _TERM_SPLIT_RE.split((source or "").lower()):
-            term = term.strip()
-            if len(term) >= 2 and term in query_lower:
-                boost = max(boost, 0.35 if len(term) >= 3 else 0.22)
-    return boost
 
 
 def retrieve_knowledge_context(
@@ -401,101 +360,58 @@ def retrieve_knowledge_context(
     max_total_chars: int = MAX_KB_CONTEXT_CHARS,
     min_score: float = 0.22,
     embedder: OptionalOnnxEmbedder | None = None,
+    sync_inbox: bool = True,
 ) -> list[dict[str, Any]]:
-    """检索 ``kb_mode='context'`` 的知识库段落块，供当轮 ``[LIVE_TURN]`` 尾部背景注入。"""
+    """检索 ``kb_mode='context'`` 的知识库段落块，供当轮 ``[LIVE_TURN]`` 尾部背景注入。
+
+    复用 Cascade 派生分块与 1-Bit + 原向量缓存，避免每次请求重切文档与重跑 ONNX 编码。
+    """
     normalized_query = (query or "").strip()
     if not normalized_query or limit <= 0:
         return []
 
-    with db._lock:
-        rows = db._conn.execute(
-            """
-            SELECT doc.id, doc.title, doc.content, doc.created_at
-            FROM inbox_documents doc
-            JOIN import_batches b ON b.id = doc.batch_id
-            LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
-            WHERE b.undone_at IS NULL
-              AND COALESCE(meta.kb_mode, 'context') = 'context'
-            ORDER BY doc.created_at DESC
-            LIMIT 120
-            """
-        ).fetchall()
-    if not rows:
+    if sync_inbox:
+        CascadeIndexer.sync_inbox_documents(db)
+    raw_hits = hybrid_search(
+        db,
+        normalized_query,
+        unit_kinds=("inbox_chunk",),
+        embedder=embedder,
+        include_heading_boost=True,
+        min_vec_only_score=min_score,
+    )
+    if not raw_hits:
         return []
 
-    query_tokens = tokenize_query(normalized_query)
-    if not query_tokens:
+    valid_docs = LiveStatusGuard.filter_inbox_documents(
+        db,
+        [h.source_id for h in raw_hits],
+        allowed_modes=frozenset({"context"}),
+    )
+
+    scored = [
+        (h.score, h)
+        for h in raw_hits
+        if h.source_id in valid_docs and h.score >= min_score
+    ]
+    if not scored:
         return []
-    query_lower = normalized_query.lower()
-
-    chunk_pool: list[tuple[float, dict[str, Any]]] = []
-    for row in rows:
-        doc_id = str(row["id"])
-        title = str(row["title"] or "").strip() or "知识库资料"
-        chunks = split_document_chunks(title, str(row["content"] or ""))
-        for idx, chunk in enumerate(chunks[:60]):
-            heading = chunk["heading"]
-            text = chunk["text"]
-            searchable = f"{title}\n{heading}\n{text}" if heading and heading != title else f"{title}\n{text}"
-            lex_score, _ = _lexical_score(query_tokens, searchable)
-            boost = _heading_exact_boost(query_lower, title, heading)
-            base_score = lex_score + boost
-            if base_score <= 0.0 and not (embedder and embedder.available):
-                continue
-            chunk_pool.append(
-                (
-                    base_score,
-                    {
-                        "doc_id": doc_id,
-                        "chunk_index": idx,
-                        "title": title,
-                        "heading": heading,
-                        "text": re.sub(r"\s+", " ", text).strip(),
-                        "created_at": str(row["created_at"]),
-                    },
-                )
-            )
-    if not chunk_pool:
-        return []
-
-    chunk_pool.sort(key=lambda pair: (pair[0], pair[1]["created_at"]), reverse=True)
-
-    vector_scores: dict[tuple[str, int], float] = {}
-    if embedder is not None and embedder.available:
-        rerank_slice = chunk_pool[:32]
-        texts = [normalized_query] + [
-            f"{item['title']} {item['heading']} {item['text']}"[:512] for _, item in rerank_slice
-        ]
-        vecs = embedder.encode(texts)
-        if vecs and len(vecs) == len(texts):
-            q_vec = vecs[0]
-            for i, (_, item) in enumerate(rerank_slice):
-                vector_scores[(item["doc_id"], item["chunk_index"])] = _cosine_similarity(q_vec, vecs[i + 1])
-
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for base_score, item in chunk_pool:
-        vec = vector_scores.get((item["doc_id"], item["chunk_index"]))
-        if vec is not None:
-            final_score = 0.60 * vec + 0.40 * min(1.0, base_score)
-        else:
-            final_score = min(1.5, base_score)
-        if final_score >= min_score:
-            scored.append((final_score, item))
-
-    scored.sort(key=lambda pair: (pair[0], pair[1]["created_at"]), reverse=True)
 
     results: list[dict[str, Any]] = []
     used_chars = 0
     per_doc_count: dict[str, int] = {}
-    for score, item in scored:
-        doc_id = item["doc_id"]
+    for score, hit in scored:
+        doc_id = hit.source_id
         if per_doc_count.get(doc_id, 0) >= 1 and len(scored) > limit:
             continue
         remaining = max_total_chars - used_chars
         if remaining < 40:
             break
-        prefix_label = f"{item['heading']}：" if item["heading"] and item["heading"] != item["title"] else ""
-        snippet_raw = f"{prefix_label}{item['text']}"
+        title = valid_docs[doc_id]["title"]
+        heading = hit.heading
+        text = re.sub(r"\s+", " ", hit.body_text).strip()
+        prefix_label = f"{heading}：" if heading and heading != title else ""
+        snippet_raw = f"{prefix_label}{text}"
         snippet = snippet_raw[: min(240, remaining)].rstrip()
         if len(snippet_raw) > len(snippet):
             snippet += "…"
@@ -504,8 +420,8 @@ def retrieve_knowledge_context(
         results.append(
             {
                 "doc_id": doc_id,
-                "title": item["title"],
-                "heading": item["heading"],
+                "title": title,
+                "heading": heading,
                 "snippet": snippet,
                 "score": round(float(score), 4),
             }

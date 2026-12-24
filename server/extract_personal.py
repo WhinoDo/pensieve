@@ -194,7 +194,7 @@ def extract_personal_handler(database: Any) -> Any:
         if current.get('status') == 'succeeded':
             return json.loads(current.get('result_json') or '{}')
         if not database.job_lease_is_current(job):
-            raise ValueError('任务租约已失效')
+            return {"result_ref": "lease_lost", "accepted": 0, "rejected": 0}
         revision_id = job.get("input_ref") or ""
         revision = database.get_revision(revision_id)
         if not revision:
@@ -206,8 +206,19 @@ def extract_personal_handler(database: Any) -> Any:
         diary_date = diary.get("diary_date") or revision.get("template_date") or ""
         candidates, rejected = extract_personal_candidates(raw_text, diary_date, revision_id)
         with database.transaction():
-            if not database.job_lease_is_current(job) or not database.source_is_current(revision_id):
-                return {"result_ref": "stale", "accepted": 0, "rejected": 0}
+            if not database.job_lease_is_current(job):
+                return {"result_ref": "lease_lost", "accepted": 0, "rejected": 0}
+            if not database.source_is_current(revision_id):
+                stale_result = {"result_ref": "stale", "accepted": 0, "rejected": 0}
+                if not database.finish_job(
+                    job['id'],
+                    'succeeded',
+                    lease=job,
+                    result_ref='stale',
+                    result=stale_result,
+                ):
+                    return {"result_ref": "lease_lost", "accepted": 0, "rejected": 0}
+                return stale_result
             if candidates:
                 candidates = database.insert_candidates(revision_id, candidates)
             database.record_generation(
@@ -237,9 +248,14 @@ def extract_personal_handler(database: Any) -> Any:
                 "accepted": len(candidates),
                 "rejected": rejected,
             }
-            if not database.finish_job(job['id'], 'succeeded', lease=job,
-                                       result_ref=result['result_ref'], result=result):
-                raise ValueError('任务租约已失效')
+            if not database.finish_job(
+                job['id'],
+                'succeeded',
+                lease=job,
+                result_ref=result['result_ref'],
+                result=result,
+            ):
+                raise RuntimeError('任务租约已失效')
         return result
 
     return handle

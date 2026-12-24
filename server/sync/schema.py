@@ -106,6 +106,7 @@ LIFECYCLES = frozenset(
         "ready_for_review",
         "accepted",
         "rejected",
+        "ready",
         "expired",
     }
 )

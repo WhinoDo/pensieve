@@ -213,7 +213,14 @@ def _db_image(db) -> dict:
         for name in names:
             quoted = name.replace('"', '""')
             rows = [dict(row) for row in db._conn.execute(f'SELECT * FROM "{quoted}"')]
-            image[name] = sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
+            image[name] = sorted(
+                rows,
+                key=lambda row: json.dumps(
+                    row,
+                    sort_keys=True,
+                    default=lambda v: f"bytes:{v.hex()}" if isinstance(v, (bytes, bytearray)) else str(v),
+                ),
+            )
     return image
 
 

@@ -352,7 +352,7 @@ def test_migration_22_backup_v14_roundtrip_v13_compat_and_tamper_rejection(tmp_p
 
     upgraded = Database(v13_path)
     try:
-        assert upgraded.migrations_applied == [22, 23, 24, 25]
+        assert upgraded.migrations_applied == [22, 23, 24, 25, 26, 27, 28, 29]
         rec = build_ibis_option_weighing_record(
             diary_id=d13["id"],
             issue_node_id="n_issue_1",
@@ -379,8 +379,8 @@ def test_migration_22_backup_v14_roundtrip_v13_compat_and_tamper_rejection(tmp_p
         assert approved["training_authorized"] is True
 
         backup_v14 = upgraded.full_backup()
-        assert backup_v14["version"] == VERSION == 16
-        assert backup_v14["schema_version"] == 16
+        assert backup_v14["version"] == VERSION == 19
+        assert backup_v14["schema_version"] == 19
         assert len(backup_v14["thinking_routing_cases"]) == 1
     finally:
         upgraded.close()
@@ -400,7 +400,7 @@ def test_migration_22_backup_v14_roundtrip_v13_compat_and_tamper_rejection(tmp_p
         counts_v13 = restored_v13.restore_backup(v13_pkg)
         assert all(counts_v13[t] == 0 for t in ROUTING_DATASET_TABLES)
         after_v13 = restored_v13.full_backup()
-        assert after_v13["version"] == 16
+        assert after_v13["version"] == 19
         assert after_v13["thinking_routing_cases"] == []
     finally:
         restored_v13.close()

@@ -2727,11 +2727,13 @@ WRITE_ROUTE_EXCLUSIONS = {
     ("POST", "/api/thinking/boards/import"): "导入外部文件为独立思考画板（thinking_boards 本地表，非移动同步实体）",
     ("PUT", "/api/thinking/boards/{board_id}"): "更新独立思维导图画布标题、正文与状态（thinking_boards 本地思考表，非移动同步实体）",
     ("DELETE", "/api/thinking/boards/{board_id}"): "删除独立思维导图画布及其检查点与文献挂载（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/thinking/lite-conflicts/{conflict_id}/resolve"): "在单事务内解决离线副库同步双端冲突并更新活动分支与账本基线（本地思考表，非移动同步实体）",
     ("POST", "/api/agent-tokens"): "认证控制入口：仅写非备份 agent_tokens 令牌哈希表，不是业务同步数据",
     ("DELETE", "/api/agent-tokens/{token_id}"): "认证控制入口：仅更新 agent_tokens.revoked_at 吊销状态，不是业务同步数据",
     ("POST", "/api/agent/v1/boards/upsert"): "外部 Agent 新建或追加本地思考画板（thinking_boards 本地表，非移动同步实体）",
     ("POST", "/api/agent/v1/boards/import"): "外部 Agent 导入文件新建本地思考画板（thinking_boards 本地表，非移动同步实体）",
     ("POST", "/api/agent/v1/boards/push-cards"): "外部 Agent 直接推送 IBIS 语义卡片至本地思考画板（thinking_boards 本地表，非移动同步实体）",
+    ("POST", "/api/agent/v1/references/attach"): "外部 Agent 挂载参考文献到思考画板（仅写 import_batches/inbox_documents/knowledge_document_meta/knowledge_document_chunks/thinking_boards/thinking_node_references/thought_checkpoints 本地表及 agent_tokens.last_used_at，不触碰移动同步实体）",
     ("POST", "/api/agent/v1/inbox/add"): "外部 Agent 投递资料收件箱（import_batches/inbox_documents/knowledge_document_meta 本地表）",
     ("POST", "/api/agent/v1/thinking/generate-cards"): "外部 Agent 同步聚合思考图谱卡片生成（可选写 thought_checkpoints 本地表，非移动同步实体）",
     ("POST", "/api/agent/v1/thinking/diverge-card"): "外部 Agent 同步聚合节点发散（可选写 thought_checkpoints 本地表，非移动同步实体）",
@@ -2823,6 +2825,7 @@ READ_ONLY_ROUTE_CASES = {
     ("GET", "/api/thinking/boards"): "只读独立思维导图画布列表与活跃节点计数",
     ("GET", "/api/thinking/boards/{board_id}"): "只读单张独立思维导图画布详情",
     ("GET", "/api/thinking/boards/{board_id}/export"): "只读导出思考画板为多格式文件流",
+    ("GET", "/api/thinking/lite-conflicts"): "只读查询离线副库同步冲突记录与历史重复画板候选",
     ("GET", "/api/agent-tokens"): "只读外部 Agent 接入地址与令牌元数据（不含明文与哈希）",
 }
 

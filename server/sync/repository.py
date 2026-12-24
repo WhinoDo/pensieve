@@ -677,8 +677,10 @@ class SyncRepository:
                 {"case_id": row["case_id"]},
             )
         for row in conn.execute(
-            "SELECT id, item_version, status FROM dataset_items"
+            "SELECT id, item_version, status, lineage_json, source_json FROM dataset_items"
         ).fetchall():
+            lineage = detail_store._obj(row["lineage_json"])
+            source = detail_store._obj(row["source_json"])
             baseline(
                 "personal_item",
                 row["id"],
@@ -686,7 +688,11 @@ class SyncRepository:
                 {
                     "item_version": int(row["item_version"]),
                     "status": row["status"],
-                    "export_eligible": row["status"] == "approved",
+                    "export_eligible": detail_store.personal_item_export_eligible(
+                        status=row["status"],
+                        lineage=lineage,
+                        source=source,
+                    ),
                 },
             )
         for row in conn.execute(

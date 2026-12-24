@@ -39,18 +39,32 @@ class JobWorker:
         # 这些 handler 在业务事务内自行写任务终态（业务与成功结果同事务提交）。
         # worker 不能再 finish：重复写会把已提交的结果/请求身份覆盖成空。
         self.finalizing_handlers: set[str] = set()
+        # 需要保留冻结请求身份的特殊终态处理器（如旧 diary_extract）：不由通用
+        # max_attempts 分支用 result=None 覆盖其 result_json。
+        self.preserve_identity_kinds: set[str] = set()
         self.event_bus = event_bus or get_default_bus()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.worker_id = f"worker-{uuid.uuid4().hex[:8]}"
 
-    def register(self, kind: str, handler: Any, *, finalizes: bool = False) -> None:
-        """注册处理器；``finalizes`` 表示 handler 已自行写终态。"""
+    def register(
+        self,
+        kind: str,
+        handler: Any,
+        *,
+        finalizes: bool = False,
+        enforce_max_attempts: bool = True,
+    ) -> None:
+        """注册处理器；``finalizes`` 表示 handler 已自行在业务事务内写终态。"""
         self.handlers[kind] = handler
         if finalizes:
             self.finalizing_handlers.add(kind)
         else:
             self.finalizing_handlers.discard(kind)
+        if enforce_max_attempts:
+            self.preserve_identity_kinds.discard(kind)
+        else:
+            self.preserve_identity_kinds.add(kind)
 
     def register_stage(self, step: str, handler: Any, validate: Any, *, recipe_version: str) -> None:
         """Opt in only when a stage implementation and its output validator exist."""
@@ -96,7 +110,7 @@ class JobWorker:
         job = self._next_job()
         if not job:
             return False
-        if job['attempts'] > job['max_attempts'] and job['kind'] not in self.finalizing_handlers:
+        if job['attempts'] > job['max_attempts'] and job['kind'] not in self.preserve_identity_kinds:
             changed = self.db.finish_job(job['id'], 'failed', lease=job, error_code='max_attempts')
             if changed:
                 self._emit(job, 'failed', error_code='max_attempts')
@@ -154,7 +168,7 @@ class JobWorker:
             elif finished.get('lease_generation') == job['lease_generation']:
                 # 只在本次终态写入真正生效时才发事件：写入失败再回读 job，
                 # 会把过期租约下的旧状态（如 running）当成结果重播。
-                self._emit(job, finished.get('status', 'succeeded'))
+                self._emit(job, finished.get('status', 'succeeded'), error_code=finished.get('error_code'))
         except Exception as exc:  # noqa: BLE001
             retryable = _is_retryable(exc)
             detail = MODEL_NOT_CONFIGURED_MESSAGE if str(exc) == MODEL_NOT_CONFIGURED_MESSAGE else ('连接暂时失败，请稍后重试' if retryable else '处理失败，请重试')

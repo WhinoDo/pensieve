@@ -1047,3 +1047,52 @@ def test_purge_clears_preimages_and_earlier_invalidated_exports(purge_api, scope
     )
     completed = snapshots.complete_snapshot(db, snapshot_id=fresh["snapshot_id"])
     assert completed["catch_up_high_water"] >= fresh["high_water"]
+
+
+@pytest.mark.parametrize("scope", ["diary", "content_only"])
+def test_mobile_sync_purge_immediately_clears_cascade_derived_tables(purge_api, scope):
+    """R01 回归：经移动同步 diary_purge 清除后，Cascade 派生正文、FTS 与向量表必须同事务清空。"""
+    from server.memory.index import CascadeIndexer, OptionalOnnxEmbedder
+
+    _app, client, db = purge_api
+    epoch = _metadata(db)["epoch"]
+    marker = "MOBILE_SYNC_PURGE_CASCADE_MARKER_5512"
+    diary = db.insert_diary("2027-02-15", marker)
+    db.create_revision(diary["id"], marker, template_version="freeform/1")
+    ctrl = db.insert_diary("2027-02-16", "MOBILE_SYNC_CONTROL_DIARY_8899")
+    db.create_revision(ctrl["id"], "MOBILE_SYNC_CONTROL_DIARY_8899", template_version="freeform/1")
+
+    CascadeIndexer.sync_diary_revisions(db)
+    emb = OptionalOnnxEmbedder(
+        embedder=lambda texts: [[0.6, 0.3, -0.4, 0.2] for _ in texts],
+        model_id="mobile-sync-purge-test",
+    )
+    assert CascadeIndexer.ensure_vectors(db, embedder=emb, unit_kinds=("diary_chunk",)) >= 2
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM memory_cascade_units WHERE body_text LIKE ?",
+        (f"%{marker}%",),
+    ).fetchone()[0] == 1
+
+    op = _purge_op(
+        f"op-purge-cascade-{scope}",
+        diary_id=diary["id"],
+        expected=current_entity_version(db, "diary", diary["id"]),
+        scope=scope,
+    )
+    [applied] = _result(_post(client, epoch, op))
+    assert applied["state"] == ("deleted" if scope == "diary" else "applied")
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM memory_cascade_units WHERE body_text LIKE ?",
+        (f"%{marker}%",),
+    ).fetchone()[0] == 0
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM memory_cascade_fts WHERE body_tokens LIKE ?",
+        (f"%{marker.lower()}%",),
+    ).fetchone()[0] == 0
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM memory_cascade_vectors WHERE unit_id NOT IN (SELECT unit_id FROM memory_cascade_units)"
+    ).fetchone()[0] == 0
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM memory_cascade_units WHERE body_text LIKE ?",
+        ("%MOBILE_SYNC_CONTROL_DIARY_8899%",),
+    ).fetchone()[0] == 1

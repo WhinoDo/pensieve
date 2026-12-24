@@ -145,6 +145,40 @@ def preview_documents(database, documents: list[Any]) -> dict[str, Any]:
     return {"content_hash": content_hash, "total": len(documents), "counts": counts, "items": items}
 
 
+def _insert_batch_documents_in_tx(
+    conn,
+    documents: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """在调用方事务内统一写入 import_batches 与 inbox_documents 行，返回 (batch_id, doc_ids)。"""
+    batch_id = f"imp-{uuid.uuid4().hex}"
+    created_at = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO import_batches(id,created_at,document_count,undone_at) VALUES (?,?,?,NULL)",
+        (batch_id, created_at, len(documents)),
+    )
+    doc_ids: list[str] = []
+    for document in documents:
+        doc_id = f"src-{uuid.uuid4().hex}"
+        conn.execute(
+            """INSERT INTO inbox_documents
+               (id,batch_id,title,content,content_hash,source_kind,source_path,source_modified_at,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                doc_id,
+                batch_id,
+                document["title"],
+                document["content"],
+                document["content_hash"],
+                document["source_kind"],
+                document["source_path"],
+                document["source_modified_at"],
+                created_at,
+            ),
+        )
+        doc_ids.append(doc_id)
+    return batch_id, doc_ids
+
+
 def apply_documents(database, documents: list[Any], content_hash: str, accept_indices: list[int]) -> dict[str, Any]:
     if _request_hash(documents) != content_hash:
         raise PreviewChanged("资料已变化，请重新预览后再导入")
@@ -168,23 +202,72 @@ def apply_documents(database, documents: list[Any], content_hash: str, accept_in
                 seen.add(document["content_hash"])
         batch_id = None
         if new:
-            batch_id = f"imp-{uuid.uuid4().hex}"
-            created_at = datetime.now(timezone.utc).isoformat()
-            database._conn.execute(
-                "INSERT INTO import_batches(id,created_at,document_count,undone_at) VALUES (?,?,?,NULL)",
-                (batch_id, created_at, len(new)),
-            )
-            for document in new:
-                database._conn.execute(
-                    """INSERT INTO inbox_documents
-                       (id,batch_id,title,content,content_hash,source_kind,source_path,source_modified_at,created_at)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (f"src-{uuid.uuid4().hex}", batch_id, document["title"], document["content"],
-                     document["content_hash"], document["source_kind"], document["source_path"],
-                     document["source_modified_at"], created_at),
-                )
+            batch_id, _ = _insert_batch_documents_in_tx(database._conn, new)
     return {"ok": True, "batch_id": batch_id, "added": len(new),
             "skipped": len(documents) - len(new), "total": len(documents)}
+
+
+def find_or_ingest_document(
+    database,
+    *,
+    title: str,
+    content: str,
+    source_kind: str = "paste",
+    source_path: str | None = None,
+    source_modified_at: str | None = None,
+) -> dict[str, Any]:
+    """按内容哈希去重查找或单事务入库单份资料。
+
+    统一收敛快捷知识、思考引用、Agent 挂载与 Lite 暂存的查重/建批/反查逻辑；
+    复用既有资料时是否覆盖 ``kb_mode``、是否建立节点绑定与是否同步检索索引，
+    均由调用方按自身用例语义显式决定。
+    """
+    clean_title = (title or "").strip()[:300]
+    clean_content = (content or "").strip()
+    clean_kind = "file" if source_kind == "file" else "paste"
+    clean_path = (source_path or "").strip() if isinstance(source_path, str) and source_path.strip() else None
+    if clean_kind == "file" and not clean_path:
+        clean_path = clean_title or None
+    document = validate_document(
+        {
+            "title": clean_title,
+            "content": clean_content,
+            "source_kind": clean_kind,
+            "source_path": clean_path if clean_kind == "file" else None,
+            "source_modified_at": source_modified_at,
+        }
+    )
+    digest = document_hash(document["content"])
+    with database.transaction():
+        existing = database._conn.execute(
+            """
+            SELECT doc.id, doc.batch_id FROM inbox_documents doc
+            JOIN import_batches b ON b.id = doc.batch_id
+            WHERE doc.content_hash = ? AND b.undone_at IS NULL
+            LIMIT 1
+            """,
+            (digest,),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "doc_id": str(existing["id"]),
+                "batch_id": str(existing["batch_id"]),
+                "created": False,
+                "added": 0,
+                "skipped": 1,
+            }
+        batch_id, doc_ids = _insert_batch_documents_in_tx(
+            database._conn,
+            [{**document, "content_hash": digest}],
+        )
+        doc_id = doc_ids[0]
+    return {
+        "doc_id": doc_id,
+        "batch_id": batch_id,
+        "created": True,
+        "added": 1,
+        "skipped": 0,
+    }
 
 
 _SUMMARY = """id,batch_id,title,source_kind,source_path,source_modified_at,created_at,
@@ -220,6 +303,13 @@ def undo_batch(database, batch_id: str) -> dict[str, Any]:
         removed = 0
         undone_at = batch["undone_at"]
         if undone_at is None:
+            doc_ids = [
+                str(r["id"])
+                for r in database._conn.execute(
+                    "SELECT id FROM inbox_documents WHERE batch_id=?",
+                    (batch_id,),
+                ).fetchall()
+            ]
             database._conn.execute(
                 "DELETE FROM knowledge_document_meta WHERE doc_id IN (SELECT id FROM inbox_documents WHERE batch_id=?)",
                 (batch_id,),
@@ -227,4 +317,24 @@ def undo_batch(database, batch_id: str) -> dict[str, Any]:
             removed = database._conn.execute("DELETE FROM inbox_documents WHERE batch_id=?", (batch_id,)).rowcount
             undone_at = datetime.now(timezone.utc).isoformat()
             database._conn.execute("UPDATE import_batches SET undone_at=? WHERE id=?", (undone_at, batch_id))
+            if doc_ids:
+                has_lite_doc_map = (
+                    database._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_sync_doc_map'"
+                    ).fetchone()
+                    is not None
+                )
+                if has_lite_doc_map:
+                    for offset in range(0, len(doc_ids), 200):
+                        chunk = doc_ids[offset : offset + 200]
+                        placeholders = ",".join("?" for _ in chunk)
+                        database._conn.execute(
+                            f"DELETE FROM lite_sync_doc_map WHERE target_doc_id IN ({placeholders})",
+                            chunk,
+                        )
+                from .memory.index import CascadeIndexer
+
+                CascadeIndexer.delete_sources_in_tx(database._conn, "inbox_chunk", doc_ids)
+        else:
+            doc_ids = []
     return {"ok": True, "batch_id": batch_id, "removed": removed, "undone_at": undone_at}

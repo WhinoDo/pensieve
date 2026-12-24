@@ -13,14 +13,20 @@ from __future__ import annotations
 
 import array
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..personal import now_iso
-from .profile_kb import _heading_exact_boost
-from .sidecar_rag import OptionalOnnxEmbedder, _cosine_similarity, _lexical_score, tokenize_query
+from .index import (
+    OptionalOnnxEmbedder,
+    cosine_similarity as _cosine_similarity,
+    heading_exact_boost as _heading_exact_boost,
+    lexical_score as _lexical_score,
+    tokenize_query,
+)
 
 ReferenceRole = Literal["source_node", "attached_ref"]
 VALID_REFERENCE_ROLES: frozenset[str] = frozenset({"source_node", "attached_ref"})
@@ -591,9 +597,11 @@ def _load_or_compute_chunk_vectors(
                     """,
                     to_cache,
                 )
-        except Exception:
-            # 向量缓存属于运行时派生加速层，写入失败绝不阻断主检索
-            pass
+        except Exception as exc:
+            # 向量缓存属于运行时派生加速层，写入失败记录匿名诊断但不阻断主检索
+            logging.getLogger(__name__).debug(
+                "chunk_embeddings_cache_write_degraded error=%s", type(exc).__name__
+            )
     return vectors
 
 
@@ -711,3 +719,53 @@ def retrieve_reference_chunks(
         return picked[:limit]
 
     return scored[:limit]
+
+
+def load_board_reference_lookup(
+    db: Any,
+    board_id: str,
+    extra_doc_ids: set[str],
+) -> tuple[dict[str, str], dict[str, list[tuple[int, int, str]]]]:
+    """批量加载画板已挂载文献与指定 doc_id 的原文及偏移分块表，供 Agent 推卡对齐原文切片。"""
+    doc_ids = {d for d in extra_doc_ids if d}
+    with db._lock:
+        bound_rows = db._conn.execute(
+            "SELECT DISTINCT doc_id FROM thinking_node_references WHERE diary_id = ?",
+            (board_id,),
+        ).fetchall()
+        for r in bound_rows:
+            if r["doc_id"]:
+                doc_ids.add(str(r["doc_id"]))
+        if not doc_ids:
+            return {}, {}
+        ordered_ids = sorted(doc_ids)
+        placeholders = ",".join("?" for _ in ordered_ids)
+        doc_rows = db._conn.execute(
+            f"""
+            SELECT doc.id, doc.content
+            FROM inbox_documents doc
+            JOIN import_batches b ON b.id = doc.batch_id
+            WHERE doc.id IN ({placeholders}) AND b.undone_at IS NULL
+            """,
+            ordered_ids,
+        ).fetchall()
+        valid_ids = [str(r["id"]) for r in doc_rows]
+        if not valid_ids:
+            return {}, {}
+        c_placeholders = ",".join("?" for _ in valid_ids)
+        chunk_rows = db._conn.execute(
+            f"""
+            SELECT doc_id, chunk_id, char_start, char_end
+            FROM knowledge_document_chunks
+            WHERE doc_id IN ({c_placeholders})
+            ORDER BY chunk_index ASC
+            """,
+            valid_ids,
+        ).fetchall()
+    contents = {str(r["id"]): str(r["content"] or "") for r in doc_rows}
+    chunks_by_doc: dict[str, list[tuple[int, int, str]]] = {}
+    for cr in chunk_rows:
+        chunks_by_doc.setdefault(str(cr["doc_id"]), []).append(
+            (int(cr["char_start"]), int(cr["char_end"]), str(cr["chunk_id"]))
+        )
+    return contents, chunks_by_doc

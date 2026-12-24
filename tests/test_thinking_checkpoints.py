@@ -117,7 +117,7 @@ def test_migration_18_creates_thought_checkpoints_and_rolls_back_on_error(tmp_pa
     # 正常升级应用迁移 18、19、20，再次打开幂等跳过
     upgraded = Database(path)
     try:
-        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24, 25]
+        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         idx = upgraded._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_thought_ckpts_diary'"
         ).fetchone()
@@ -138,8 +138,8 @@ def test_backup_v10_roundtrip_and_v9_compat_restore(tmp_path, monkeypatch):
         diary = source.insert_diary("2026-12-14", "测试 Checkpoint 备份往返。")
         _seed_checkpoints(source, diary["id"])
         backup = source.full_backup()
-        assert backup["version"] == VERSION == 16
-        assert backup["schema_version"] == 16
+        assert backup["version"] == VERSION == 19
+        assert backup["schema_version"] == 19
         assert len(backup["thought_checkpoints"]) == 2
     finally:
         source.close()
@@ -192,7 +192,7 @@ def test_backup_v10_roundtrip_and_v9_compat_restore(tmp_path, monkeypatch):
         counts = target_v10.restore_backup(v9_pkg)
         assert all(counts[t] == 0 for t in THINKING_TABLES)
         assert target_v10.get_diary(d_old["id"]) is not None
-        assert target_v10.full_backup()["version"] == 16
+        assert target_v10.full_backup()["version"] == 19
         assert target_v10.full_backup()["thought_checkpoints"] == []
         assert all(target_v10.full_backup()[t] == [] for t in PROFILE_KB_TABLES)
         assert all(target_v10.full_backup()[t] == [] for t in DIARY_STATE_TABLES)
@@ -477,7 +477,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
 
     upgraded = Database(v10_path)
     try:
-        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24, 25]
+        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         # 2) 写入个人画像、知识库文档模式与检查点 profile_snapshot，校验 v11 完整备份往返
         save_personal_profile(
             upgraded,
@@ -508,7 +508,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
                 ("角色与工作背景：系统架构师",),
             )
         backup_v11 = upgraded.full_backup()
-        assert backup_v11["version"] == VERSION == 16
+        assert backup_v11["version"] == VERSION == 19
         assert len(backup_v11["personal_profiles"]) == 1
         assert len(backup_v11["knowledge_document_meta"]) == 1
 
@@ -538,7 +538,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
         assert counts_v10["thought_checkpoints"] == 2
         assert all(counts_v10[t] == 0 for t in PROFILE_KB_TABLES)
         after_v10 = restored_v10.full_backup()
-        assert after_v10["version"] == 16
+        assert after_v10["version"] == 19
         assert all(c["profile_snapshot"] is None for c in after_v10["thought_checkpoints"])
     finally:
         restored_v10.close()
@@ -600,14 +600,14 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
 
     upgraded = Database(v11_path)
     try:
-        assert upgraded.migrations_applied == [20, 21, 22, 23, 24, 25]
+        assert upgraded.migrations_applied == [20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
         saved = upgraded.save_diary_state(d11["id"], mood="不错", energy="高")
         assert saved["diary_id"] == d11["id"]
         assert saved["mood"] == "不错"
         assert saved["energy"] == "高"
         assert saved["updated_at"]
         backup_v12 = upgraded.full_backup()
-        assert backup_v12["version"] == VERSION == 16
+        assert backup_v12["version"] == VERSION == 19
         assert len(backup_v12["diary_states"]) == 1
     finally:
         upgraded.close()
@@ -627,7 +627,7 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
     try:
         counts_v11 = restored_v11.restore_backup(v11_pkg)
         assert all(counts_v11[t] == 0 for t in DIARY_STATE_TABLES)
-        assert restored_v11.full_backup()["version"] == 16
+        assert restored_v11.full_backup()["version"] == 19
     finally:
         restored_v11.close()
 
