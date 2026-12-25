@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import {
@@ -144,7 +144,20 @@ export function MorePage({
   onDiariesChanged,
 }: { diaryRevision?: number; onDiariesChanged?: () => void } = {}) {
   const reduced = useReducedMotion();
-  const [activeTab, setActiveTab] = useState<DataTab>('transfer');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = ((): DataTab => {
+    const raw = searchParams.get('tab');
+    return raw === 'transfer' || raw === 'backup' || raw === 'diaries' || raw === 'agent'
+      ? raw
+      : 'transfer';
+  })();
+  const [activeTab, setActiveTab] = useState<DataTab>(initialTab);
+  useEffect(() => {
+    const raw = searchParams.get('tab');
+    if (raw === 'transfer' || raw === 'backup' || raw === 'diaries' || raw === 'agent') {
+      setActiveTab((prev) => (prev === raw ? prev : raw));
+    }
+  }, [searchParams]);
   const [diaries, setDiaries] = useState<Diary[]>([]);
   const [boards, setBoards] = useState<ThinkingBoardSummary[]>([]);
   const [pastExports, setPastExports] = useState<ExportHistoryItem[]>([]);
@@ -276,6 +289,7 @@ export function MorePage({
             value={activeTab}
             onChange={(next) => {
               setActiveTab(next);
+              setSearchParams(next === 'transfer' ? {} : { tab: next }, { replace: true });
               setFeedback(null);
             }}
             ariaLabel="数据管理分区"
@@ -573,7 +587,11 @@ export function MorePage({
             </section>
           </motion.div>
         ) : activeTab === 'agent' ? (
-          <AgentAccessPanel key="data-agent" onFeedback={setFeedback} />
+          <AgentAccessPanel
+            key="data-agent"
+            onFeedback={setFeedback}
+            onBoardsChanged={onDiariesChanged}
+          />
         ) : (
           <motion.section
             key="data-diaries"

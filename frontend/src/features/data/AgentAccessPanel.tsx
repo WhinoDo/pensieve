@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import { isObject } from '../../types/guards';
 import { errorMessage } from '../../ui/errors';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
+import {
+  CONFLICT_REASON_META,
+  type LiteSyncConflictItem,
+  type ResolveLiteConflictResult,
+} from './liteConflictMerge';
 import {
   AGENT_CLIENT_LIST,
   AGENT_CLIENT_MAP,
@@ -13,6 +19,12 @@ import {
   type AgentScope,
   type SetupGuideMode,
 } from './agentSetupGuides';
+
+const LiteConflictResolverModal = lazy(() =>
+  import('./LiteConflictResolverModal').then((m) => ({
+    default: m.LiteConflictResolverModal,
+  })),
+);
 
 type AgentTokenItem = {
   id: string;
@@ -34,6 +46,27 @@ type CreateAgentTokenResponse = {
   raw_token: string;
   claude_mcp_command: string;
   endpoint: AgentEndpointInfo;
+};
+
+type LiteSyncSummaryResponse = {
+  ok: boolean;
+  scanned_stores: number;
+  boards_created: number;
+  boards_updated: number;
+  checkpoints_imported: number;
+  references_imported: number;
+  inbox_imported?: number;
+  open_conflict_count: number;
+  errors: string[];
+};
+
+type LiteConflictsCountResponse = {
+  open_count: number;
+};
+
+type LiteConflictsListResponse = {
+  conflicts: LiteSyncConflictItem[];
+  open_count: number;
 };
 
 const SCOPE_OPTIONS: readonly { value: AgentScope; label: string; desc: string }[] = [
@@ -115,10 +148,13 @@ async function copyToClipboard(value: string): Promise<boolean> {
 
 export function AgentAccessPanel({
   onFeedback,
+  onBoardsChanged,
 }: {
   onFeedback?: (msg: { text: string; tone: 'info' | 'success' | 'error' }) => void;
+  onBoardsChanged?: () => void;
 }) {
   const reduced = useReducedMotion();
+  const navigate = useNavigate();
   const [endpoint, setEndpoint] = useState<AgentEndpointInfo | null>(null);
   const [tokens, setTokens] = useState<AgentTokenItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -131,20 +167,120 @@ export function AgentAccessPanel({
   const [revoking, setRevoking] = useState<AgentTokenItem | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [syncingLite, setSyncingLite] = useState(false);
+  const [openConflictCount, setOpenConflictCount] = useState<number>(0);
+  const [openConflicts, setOpenConflicts] = useState<LiteSyncConflictItem[]>([]);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [activeConflictId, setActiveConflictId] = useState<string | null>(null);
+  const [lastResolvedBoardId, setLastResolvedBoardId] = useState<string | null>(null);
+  const [lastSyncSummary, setLastSyncSummary] = useState<LiteSyncSummaryResponse | null>(null);
+
+  const loadOpenConflictsList = useCallback(async () => {
+    try {
+      const data = await apiRequest<LiteConflictsListResponse>(
+        '/api/thinking/lite-conflicts?status=open&include_body=false',
+      );
+      setOpenConflicts(data.conflicts ?? []);
+      setOpenConflictCount(data.open_count ?? 0);
+      return data.conflicts ?? [];
+    } catch {
+      return [];
+    }
+  }, []);
 
   const loadTokens = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const data = await apiRequest<AgentTokensListResponse>('/api/agent-tokens');
+      const [data, conflicts] = await Promise.all([
+        apiRequest<AgentTokensListResponse>('/api/agent-tokens'),
+        apiRequest<LiteConflictsCountResponse>('/api/thinking/lite-conflicts?counts_only=true').catch(
+          () => ({ open_count: 0 }),
+        ),
+      ]);
       setEndpoint(data.endpoint);
       setTokens(data.tokens);
+      const nextCount = conflicts.open_count ?? 0;
+      setOpenConflictCount(nextCount);
+      if (nextCount > 0) {
+        void loadOpenConflictsList();
+      } else {
+        setOpenConflicts([]);
+      }
     } catch (cause) {
       setLoadError(errorMessage(cause));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadOpenConflictsList]);
+
+  const handleTriggerLiteSync = useCallback(async () => {
+    setSyncingLite(true);
+    try {
+      const res = await apiRequest<LiteSyncSummaryResponse>('/api/thinking/lite-sync', {
+        method: 'POST',
+      });
+      setLastSyncSummary(res);
+      const nextCount = res.open_conflict_count ?? 0;
+      setOpenConflictCount(nextCount);
+      if (nextCount > 0) {
+        await loadOpenConflictsList();
+      } else {
+        setOpenConflicts([]);
+      }
+      const totalChanges =
+        res.boards_created +
+        res.boards_updated +
+        res.checkpoints_imported +
+        res.references_imported +
+        (res.inbox_imported ?? 0);
+      if (totalChanges > 0) {
+        onBoardsChanged?.();
+      }
+      onFeedback?.({
+        text:
+          totalChanges > 0
+            ? `已同步插件副库：新增画板 ${res.boards_created}、更新 ${res.boards_updated}、检查点 ${res.checkpoints_imported}、资料 ${res.references_imported + (res.inbox_imported ?? 0)}`
+            : `已扫描 ${res.scanned_stores} 个插件副库，当前主库已是最新状态`,
+        tone: 'success',
+      });
+    } catch (cause) {
+      onFeedback?.({ text: errorMessage(cause), tone: 'error' });
+    } finally {
+      setSyncingLite(false);
+    }
+  }, [loadOpenConflictsList, onBoardsChanged, onFeedback]);
+
+  const handleOpenConflictWorkbench = useCallback(
+    async (conflictId?: string) => {
+      let currentList = openConflicts;
+      if (currentList.length === 0) {
+        currentList = await loadOpenConflictsList();
+      }
+      setActiveConflictId(conflictId ?? currentList[0]?.conflict_id ?? null);
+      setConflictModalOpen(true);
+    },
+    [openConflicts, loadOpenConflictsList],
+  );
+
+  const handleConflictResolved = useCallback(
+    async (result: ResolveLiteConflictResult) => {
+      setLastResolvedBoardId(result.target_board_id);
+      onBoardsChanged?.();
+      const remaining = await loadOpenConflictsList();
+      if (remaining.length === 0) {
+        setConflictModalOpen(false);
+        setActiveConflictId(null);
+      } else {
+        setActiveConflictId(remaining[0]?.conflict_id ?? null);
+      }
+      onFeedback?.({
+        text: `已完成冲突合流并更新画板（${result.target_board_id}），账本双端基线已同步推进`,
+        tone: 'success',
+      });
+    },
+    [loadOpenConflictsList, onBoardsChanged, onFeedback],
+  );
 
   useEffect(() => {
     void loadTokens();
@@ -544,6 +680,135 @@ export function AgentAccessPanel({
         ) : null}
       </section>
 
+      <section className="ps-card ps-stack" aria-labelledby="lite-sync-heading">
+        <div className="ps-section-head" style={{ marginBottom: 0 }}>
+          <div>
+            <h2 id="lite-sync-heading">插件离线副库实时回流</h2>
+            <p className="ps-section-desc" style={{ marginBottom: 0 }}>
+              在未开启桌面端时由 Claude Code、Codex 或 Antigravity 插件暂存的排障画板、参考文献与收件箱沉淀，无需重启桌面端即可在此一键幂等合入主库。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="ps-btn ps-btn--soft ps-btn--sm"
+            disabled={syncingLite}
+            onClick={() => void handleTriggerLiteSync()}
+          >
+            {syncingLite ? '正在同步…' : '🔄 立即同步插件副库'}
+          </button>
+        </div>
+        {openConflictCount > 0 ? (
+          <div className="ps-stack" style={{ gap: 10 }} data-testid="lite-conflict-alert-panel">
+            <div
+              className="ps-banner"
+              role="status"
+              style={{
+                margin: 0,
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+              }}
+            >
+              <span>
+                检测到 <strong>{openConflictCount}</strong> 项双端并发修改或归属待确认冲突（已安全保留桌面版本并将插件离线改动归入待处理分支）。
+              </span>
+              <button
+                type="button"
+                className="ps-btn ps-btn--primary ps-btn--sm"
+                data-testid="open-lite-conflict-workbench-btn"
+                onClick={() => void handleOpenConflictWorkbench()}
+              >
+                ⚖️ 审阅差异并无损合流
+              </button>
+            </div>
+
+            {openConflicts.length > 0 ? (
+              <div className="ps-conflict-inline-list" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {openConflicts.map((item) => (
+                  <div
+                    key={item.conflict_id}
+                    data-testid={`open-conflict-row-${item.conflict_id}`}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: '1px solid rgba(217, 119, 6, 0.28)',
+                      background: 'rgba(245, 158, 11, 0.06)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <strong style={{ fontSize: 13 }}>{item.source_title || item.target_board_id}</strong>
+                        <span className="ps-badge ps-badge--issue">
+                          {CONFLICT_REASON_META[item.reason]?.badge ?? item.reason}
+                        </span>
+                        <code style={{ fontSize: 11.5 }}>{item.target_board_id}</code>
+                      </div>
+                      <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
+                        最近检测：{formatTime(item.updated_at)} · 来源副库：<code>{item.store_key}</code>
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--ghost ps-btn--sm"
+                        onClick={() => navigate(`/write?board=${encodeURIComponent(item.target_board_id)}`)}
+                      >
+                        ↗ 查看当前画板
+                      </button>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn--soft ps-btn--sm"
+                        data-testid={`review-conflict-btn-${item.conflict_id}`}
+                        onClick={() => void handleOpenConflictWorkbench(item.conflict_id)}
+                      >
+                        打开逐卡对比
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {lastResolvedBoardId && openConflictCount === 0 ? (
+          <div
+            className="ps-banner ps-banner--success"
+            role="status"
+            data-testid="lite-conflict-resolved-banner"
+            style={{
+              margin: 0,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span>双端冲突已全部无损合流并同步更新账本基线，后续单端编辑不再重复报冲突。</span>
+            <button
+              type="button"
+              className="ps-btn ps-btn--primary ps-btn--sm"
+              data-testid="open-resolved-board-btn"
+              onClick={() => navigate(`/write?board=${encodeURIComponent(lastResolvedBoardId)}`)}
+            >
+              ↗ 打开已合流画板
+            </button>
+          </div>
+        ) : null}
+        {lastSyncSummary ? (
+          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ps-text-muted)' }}>
+            最近扫描 {lastSyncSummary.scanned_stores} 个副库 · 新建画板 {lastSyncSummary.boards_created} · 更新画板 {lastSyncSummary.boards_updated} · 检查点 {lastSyncSummary.checkpoints_imported} · 沉淀资料 {lastSyncSummary.references_imported + (lastSyncSummary.inbox_imported ?? 0)}
+          </p>
+        ) : null}
+      </section>
+
       <section className="ps-card ps-stack" aria-labelledby="agent-tokens-list-heading">
         <div className="ps-section-head" style={{ marginBottom: 0 }}>
           <h2 id="agent-tokens-list-heading">已签发令牌</h2>
@@ -641,6 +906,19 @@ export function AgentAccessPanel({
           </div>
         ) : null}
       </ConfirmDialog>
+
+      {conflictModalOpen ? (
+        <Suspense fallback={null}>
+          <LiteConflictResolverModal
+            open={conflictModalOpen}
+            conflicts={openConflicts}
+            initialConflictId={activeConflictId}
+            onClose={() => setConflictModalOpen(false)}
+            onResolved={(result) => void handleConflictResolved(result)}
+            onTriggerSync={handleTriggerLiteSync}
+          />
+        </Suspense>
+      ) : null}
     </motion.div>
   );
 }

@@ -12,8 +12,9 @@ description: 与本机运行的 Pensieve 桌面端或 Web 服务交互：写入�
 | 内容类型 | 选用工具 | 关键说明 |
 | :--- | :--- | :--- |
 | 调研笔记、方案草稿、任务推演、阶段复盘 | `pensieve_upsert_board` | 默认 `mode: "append"` 追加写入，避免覆盖用户原有内容；跨话题新建画板。 |
-| 论文 PDF、Office/表格或技术报告挂载学习图谱 | `pensieve_attach_reference` + `pensieve_push_cards` | 先传 `file_path`（默认 `kb_mode: "sidecar"`）沙箱提取并挂载 `source` **文献源节点**，再按金字塔分层（单父节点直接子卡控制在 2–4 张以内、文献源就近挂在对应分支下、少画冗余跨列虚线）推送 `issue` / `option` / `pro` / `con` / `fact` / `formula`（`latex`）/ `ghost_question` 学习卡片。 |
-| 外部文章、文档摘录、参考材料（仅入库） | `pensieve_add_inbox` | 自动按内容哈希去重并返回可撤销的 `batch_id`；常用 `kb_mode: "context"` 或 `"sidecar"`。 |
+| 代码开发卡点排障、报错堆栈拆解、Git Diff 走查与踩坑复盘 | `pensieve_triage_diagnostic` + `pensieve_push_cards` + `pensieve_read_board` | 报错堆栈、编译器输出或 `git diff` 优先传给 `pensieve_triage_diagnostic` 毫秒级零模型拆树并自动召回历史踩坑候选；在卡片上用 `dev_status`（`open`/`investigating`/`located`/`verified`/`pitfall`）标记生命周期，把 `path/to/file.py:120-145` 写入 `note`；回读时传 `view: "outline"` 或 `"open_blockers"`（自动保留祖先连通链）节省 Token。 |
+| 论文 PDF、Office/表格或技术报告挂载学习图谱 | `pensieve_attach_reference` + `pensieve_push_cards` | 先传 `file_path`（默认 `kb_mode: "sidecar"`）沙箱提取并挂载 `source` **文献源节点**，再按金字塔分层（单父节点直接子卡控制在 2–4 张以内、文献源就近挂在对应分支下、少画冗余跨列虚线）推送 `issue` / `option` / `pro` / `con` / `fact` / `formula`（支持自定义 `tag`、`icon` 及任意卡片携带 `latex` 公式）/ `ghost_question` 学习卡片。 |
+| 外部文章、文档摘录、参考材料（仅入库） | `pensieve_add_inbox` | 自动按内容哈希去重并返回可撤销的 `batch_id`；默认 `kb_mode: "sidecar"` 旁路隔离（需全局常驻检索时显式传 `"context"`）。 |
 | 用户本人的当日经历或随笔 | `pensieve_append_diary` | 安全追加至日记草稿末尾；仅在用户明确要求整理候选时才设 `trigger_capture: true`。 |
 
 > **禁止静默污染原则**：不要把外部调研结论伪装成用户个人事实写入日记；提交整理产出的也只是待用户本人审核的候选。

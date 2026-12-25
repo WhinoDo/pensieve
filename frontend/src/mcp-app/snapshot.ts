@@ -13,6 +13,7 @@ export interface BoardSummaryItem {
 
 export interface BoardSnapshotPayload {
   mode?: 'desktop' | 'lite';
+  workspace_root?: string;
   board?: {
     board_id: string;
     title: string;
@@ -62,6 +63,9 @@ export function extractSnapshot(raw: unknown): BoardSnapshotPayload | null {
   const payload: BoardSnapshotPayload = {};
   if (raw.mode === 'desktop' || raw.mode === 'lite') {
     payload.mode = raw.mode;
+  }
+  if (typeof raw.workspace_root === 'string' && raw.workspace_root.trim()) {
+    payload.workspace_root = raw.workspace_root.trim();
   }
   if (isRecord(raw.board) && typeof raw.board.board_id === 'string' && raw.board.board_id.trim()) {
     payload.board = {

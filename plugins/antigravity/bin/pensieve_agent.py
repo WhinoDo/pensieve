@@ -29,9 +29,6 @@ HTTP_TIMEOUT_SECONDS = 120.0
 APP_RESOURCE_URI = "ui://pensieve/board.html"
 APP_RESOURCE_MIME = "text/html;profile=mcp-app"
 
-_UI_BOARD_META: dict[str, Any] = {
-    "ui": {"resourceUri": APP_RESOURCE_URI},
-}
 _UI_PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_RESOURCE_URI},
     "com.google.antigravity/ui": {
@@ -386,14 +383,31 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、label、parent_id、note、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、可选贴合主题的动态短标签 tag(2-6字) 与单个视觉图标 icon(Emoji/学科符号)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
             "required": ["ops"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_triage_diagnostic",
+        "title": "零模型拆解报错堆栈与 Diff 因果树",
+        "description": "毫秒级（零 LLM / 零 SGLang 依赖）将 Python Traceback、JS/TS 堆栈、编译器报错（tsc/rustc/Go/pytest）或 git diff 拆解为带精确 file:line 源码锚点的金字塔排障卡片树，并自动从历史画板与旁路收件箱召回相似踩坑候选（虚线 candidate，零日记污染）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string", "description": "必填；原始报错堆栈、终端测试失败日志、编译器输出或 git diff 补丁文本"},
+                "board_id": {"type": "string", "description": "可选；增量挂载到已有思考画板，不传则新建排障画板"},
+                "title": {"type": "string", "description": "可选；新建画板时的自定义标题（最多 120 字）"},
+                "parent_node_id": {"type": "string", "description": "可选；将生成的排障子树挂载到指定父卡片下方"},
+                "recall_pitfalls": {"type": "boolean", "description": "是否自动从历史踩坑卡与旁路收件箱召回相似经验为待确认候选，默认 true"},
+                "persist": {"type": "boolean", "description": "是否持久化保存到画板，默认 true"},
+            },
+            "required": ["raw_text"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "pensieve_attach_reference",
@@ -425,7 +439,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_get_context",
@@ -438,16 +451,43 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "pensieve_read_board",
-        "description": "读取指定思考画板的正文、最新检查点思考图谱（语义卡片与连线）以及挂载参考文献。",
+        "description": "读取指定思考画板的正文、最新检查点思考图谱（语义卡片与连线）以及挂载参考文献。支持 view='outline' 或 'open_blockers' 节省上下文 Token。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "board_id": {"type": "string", "description": "思考画板 ID（如 board-xxxxxxxxxxxx）"},
+                "view": {
+                    "type": "string",
+                    "enum": ["full", "outline", "open_blockers"],
+                    "description": "可选视图粒度：full（默认完整图谱）、outline（紧凑层级 Markdown 大纲）、open_blockers（仅提取未闭环卡点/踩坑点及其祖先因果链）",
+                },
             },
             "required": ["board_id"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_search_knowledge",
+        "description": "按关键词秒级检索 Pensieve 全工作区语义卡片（含公式、源码锚点与踩坑备注）、思考画板、资料收件箱文献与历史记录（离线副库模式下自动检索本地插件库）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词（如错误码、文件名、公式符号或概念名）"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "cards", "boards", "diaries", "inbox", "items"],
+                    "description": "可选检索范围，默认 all",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "最大返回条数，默认 20",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "pensieve_upsert_board",
@@ -468,7 +508,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_add_inbox",
@@ -480,8 +519,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "content": {"type": "string", "description": "资料正文（最多 200000 字）"},
                 "kb_mode": {
                     "type": "string",
-                    "enum": ["context", "sidecar", "off"],
-                    "description": "知识库模式：context（默认，常驻检索上下文）、sidecar（旁路参考）、off（仅归档）",
+                    "enum": ["sidecar", "context", "off"],
+                    "description": "知识库模式：sidecar（默认，旁路参考隔离，避免污染常驻检索上下文与个人数据集）、context（常驻检索上下文）、off（仅归档）",
                 },
                 "source_path": {"type": "string", "description": "可选原始文件路径或来源标记"},
             },
@@ -532,7 +571,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_diverge_card",
@@ -565,7 +603,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["target_node_id"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_summarize",
@@ -677,8 +714,42 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "body": {"type": "string"},
                 "graph": {"type": "object"},
+                "layout_only": {"type": "boolean"},
             },
             "required": ["graph"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_save_to_inbox",
+        "description": "App-only: 将选中的踩坑复盘或新知识分支以 sidecar 模式沉淀至资料收件箱（不污染个人日记）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "kb_mode": {"type": "string", "enum": ["sidecar", "context", "off"]},
+                "source_path": {"type": "string"},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_triage_diagnostic",
+        "description": "App-only: 零模型即时拆解粘贴的报错堆栈或 git diff 并召回历史踩坑候选。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string"},
+                "board_id": {"type": "string"},
+                "title": {"type": "string"},
+                "parent_node_id": {"type": "string"},
+                "recall_pitfalls": {"type": "boolean"},
+            },
+            "required": ["raw_text"],
             "additionalProperties": False,
         },
         "_meta": _UI_APP_ONLY_META,
@@ -707,8 +778,37 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "board_id": {"type": "string"},
                 "format": {"type": "string"},
                 "include_candidates": {"type": "boolean"},
+                "svg_theme": {"type": "string"},
             },
             "required": ["board_id", "format"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_search_knowledge",
+        "description": "App-only: 跨工作区全部思考画板、历史踩坑卡片与资料收件箱执行秒级检索。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string", "enum": ["all", "cards", "boards", "inbox"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_read_reference",
+        "description": "App-only: 读取已挂载参考文献或收件箱资料的章节目录与精确字符偏移分块，供插件侧栏精读与摘录生卡。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_id": {"type": "string"},
+            },
+            "required": ["doc_id"],
             "additionalProperties": False,
         },
         "_meta": _UI_APP_ONLY_META,
@@ -716,12 +816,30 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _resolve_workspace_root() -> str | None:
+    explicit = os.environ.get("PENSIEVE_WORKSPACE_ROOT", "").strip()
+    if explicit:
+        return explicit
+    try:
+        cwd = os.getcwd().strip()
+        return cwd or None
+    except OSError:
+        return None
+
+
+def _attach_workspace_root(payload: dict[str, Any]) -> dict[str, Any]:
+    ws = _resolve_workspace_root()
+    if ws and "workspace_root" not in payload:
+        payload["workspace_root"] = ws
+    return payload
+
+
 def _list_boards_unified() -> dict[str, Any]:
     if _can_reach_desktop_api():
         ctx = call_agent_api("GET", "/api/agent/v1/context")
         boards = ctx.get("recent_boards") or ctx.get("boards") or []
-        return {"mode": "desktop", "boards": boards}
-    return {"mode": "lite", "boards": _get_lite_store().list_boards()}
+        return _attach_workspace_root({"mode": "desktop", "boards": boards})
+    return _attach_workspace_root({"mode": "lite", "boards": _get_lite_store().list_boards()})
 
 
 def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
@@ -729,7 +847,7 @@ def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
         if board_id:
             data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
             data["mode"] = "desktop"
-            return data
+            return _attach_workspace_root(data)
         listed = _list_boards_unified()
         boards = listed["boards"]
         if boards:
@@ -737,12 +855,12 @@ def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
             data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(first_id, safe='')}")
             data["mode"] = "desktop"
             data["boards"] = boards
-            return data
+            return _attach_workspace_root(data)
         created = call_agent_api("POST", "/api/agent/v1/boards/upsert", {"title": "思考画板", "body": ""})
         created["mode"] = "desktop"
         created["graph"] = {"nodes": [], "edges": []}
         created["boards"] = [created["board"]]
-        return created
+        return _attach_workspace_root(created)
 
     store = _get_lite_store()
     boards = store.list_boards()
@@ -750,13 +868,13 @@ def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
         found = store.get_board(board_id)
         if found is None:
             raise BridgeError(f"思考画板不存在：{board_id}")
-        return {"mode": "lite", "boards": boards, **found}
+        return _attach_workspace_root({"mode": "lite", "boards": boards, **found})
     if boards:
         found = store.get_board(str(boards[0]["board_id"]))
         if found is not None:
-            return {"mode": "lite", "boards": boards, **found}
+            return _attach_workspace_root({"mode": "lite", "boards": boards, **found})
     created = store.save_board(title="思考画板", body="", graph={"nodes": [], "edges": []})
-    return {"mode": "lite", "boards": store.list_boards(), **created}
+    return _attach_workspace_root({"mode": "lite", "boards": store.list_boards(), **created})
 
 
 _MAX_LOCAL_REFERENCE_BYTES = 20 * 1024 * 1024
@@ -847,6 +965,28 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             )
         except ValueError as exc:
             raise BridgeError(str(exc)) from exc
+    if name in ("pensieve_triage_diagnostic", "pensieve_app_triage_diagnostic"):
+        raw_text = str(arguments.get("raw_text") or "").strip()
+        if not raw_text:
+            raise BridgeError("缺少必填参数 raw_text")
+        payload_args = {
+            "raw_text": raw_text,
+            "board_id": str(arguments.get("board_id") or "").strip() or None,
+            "title": str(arguments.get("title") or "").strip() or None,
+            "parent_node_id": str(arguments.get("parent_node_id") or "").strip() or None,
+            "recall_pitfalls": bool(arguments.get("recall_pitfalls", True)),
+            "persist": True if name == "pensieve_app_triage_diagnostic" else bool(arguments.get("persist", True)),
+        }
+        if _can_reach_desktop_api():
+            res = call_agent_api("POST", "/api/agent/v1/thinking/triage-diagnostic", payload_args)
+            res["mode"] = "desktop"
+            return _attach_workspace_root(res)
+        store = _get_lite_store()
+        try:
+            res = store.triage_diagnostic(**payload_args)
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
+        return _attach_workspace_root(res)
     if name == "pensieve_push_cards":
         ops = arguments.get("ops") or []
         if not isinstance(ops, list):
@@ -854,7 +994,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if _can_reach_desktop_api():
             res = call_agent_api("POST", "/api/agent/v1/boards/push-cards", arguments)
             res["mode"] = "desktop"
-            return res
+            return _attach_workspace_root(res)
         store = _get_lite_store()
         saved = store.push_cards(
             board_id=str(arguments.get("board_id") or "").strip() or None,
@@ -866,7 +1006,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         saved["mode"] = "lite"
         saved["ok"] = True
         saved["boards"] = store.list_boards()
-        return saved
+        return _attach_workspace_root(saved)
     if name == "pensieve_app_list_boards":
         return _list_boards_unified()
     if name == "pensieve_app_read_board":
@@ -879,6 +1019,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         bid = str(arguments.get("board_id") or "").strip() or None
         title = str(arguments.get("title") or "").strip() or None
         body_text = str(arguments["body"]) if arguments.get("body") is not None else None
+        layout_only = bool(arguments.get("layout_only", False))
         if _can_reach_desktop_api():
             ops: list[dict[str, Any]] = []
             for node in graph.get("nodes") or []:
@@ -901,11 +1042,37 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             res["mode"] = "desktop"
             return res
         store = _get_lite_store()
-        saved = store.save_board(board_id=bid, title=title, body=body_text, graph=graph)
+        saved = store.save_board(
+            board_id=bid,
+            title=title,
+            body=body_text,
+            graph=graph,
+            create_ckpt=not (layout_only and bool(bid)),
+        )
         saved["mode"] = "lite"
         saved["ok"] = True
         saved["boards"] = store.list_boards()
         return saved
+    if name == "pensieve_app_save_to_inbox":
+        title_str = str(arguments.get("title") or "").strip()
+        content_str = str(arguments.get("content") or "").strip()
+        kb_mode = str(arguments.get("kb_mode") or "sidecar").strip()
+        source_path = str(arguments.get("source_path") or "").strip() or None
+        if not title_str or not content_str:
+            raise BridgeError("标题与内容均不能为空")
+        if _can_reach_desktop_api():
+            res = call_agent_api(
+                "POST",
+                "/api/agent/v1/inbox/add",
+                {"title": title_str, "content": content_str, "kb_mode": kb_mode, "source_path": source_path},
+            )
+            res["mode"] = "desktop"
+            return res
+        store = _get_lite_store()
+        try:
+            return store.add_inbox(title=title_str, content=content_str, kb_mode=kb_mode, source_path=source_path)
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
     if name == "pensieve_app_import_board":
         if _can_reach_desktop_api():
             res = call_agent_api("POST", "/api/agent/v1/boards/import", arguments)
@@ -939,12 +1106,16 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         bid = str(arguments.get("board_id") or "").strip()
         fmt = str(arguments.get("format") or "md").strip().lower()
         include_candidates = bool(arguments.get("include_candidates"))
+        svg_theme_raw = str(arguments.get("svg_theme") or "adaptive").strip().lower()
+        svg_theme = svg_theme_raw if svg_theme_raw in ("adaptive", "light", "dark") else "adaptive"
         if not bid:
             raise BridgeError("缺少必填参数 board_id")
         if _can_reach_desktop_api():
             return call_agent_api(
                 "GET",
-                f"/api/agent/v1/boards/{quote(bid, safe='')}/export?format={quote(fmt, safe='')}&include_candidates={'true' if include_candidates else 'false'}",
+                f"/api/agent/v1/boards/{quote(bid, safe='')}/export?format={quote(fmt, safe='')}"
+                f"&include_candidates={'true' if include_candidates else 'false'}"
+                f"&svg_theme={quote(svg_theme, safe='')}",
             )
         store = _get_lite_store()
         found = store.get_board(bid)
@@ -961,6 +1132,8 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 mood=found["board"].get("mood"),
                 energy=found["board"].get("energy"),
                 include_candidates=include_candidates or (fmt == "json"),
+                references=found.get("references") if isinstance(found.get("references"), list) else None,
+                svg_theme=svg_theme,
             )
         except Exception as exc:
             raise BridgeError(str(exc)) from exc
@@ -975,13 +1148,135 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         }
 
     if name == "pensieve_get_context":
-        return call_agent_api("GET", "/api/agent/v1/context")
+        if _can_reach_desktop_api():
+            return call_agent_api("GET", "/api/agent/v1/context")
+        store = _get_lite_store()
+        return {
+            "ok": True,
+            "mode": "lite",
+            "token_label": "lite-offline",
+            "scopes": ["read", "write"],
+            "capabilities": {
+                "runtime_mode": "lite_offline",
+                "gate_mode": "none",
+                "primary_is_local": False,
+                "deep_api_configured": False,
+                "mock_mode": False,
+                "screenshot_supported": False,
+                "board_svg_supported": True,
+                "dynamic_mcp_supported": False,
+            },
+            "today": {
+                "exists": False,
+                "diary_id": None,
+                "diary_date": datetime.now(timezone.utc).date().isoformat(),
+                "withdrawn": False,
+                "draft_version": 0,
+                "body_chars": 0,
+                "preview": "",
+            },
+            "boards": store.list_boards(),
+            "inbox_recent": store.list_inbox_recent(limit=15),
+        }
     if name == "pensieve_read_board":
         board_id = str(arguments.get("board_id") or "").strip()
         if not board_id:
             raise BridgeError("缺少必填参数 board_id")
-        return call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
+        raw_view = str(arguments.get("view") or "full").strip()
+        if raw_view not in ("full", "outline", "open_blockers"):
+            raise BridgeError(f"非法 view 参数：{raw_view}")
+        if _can_reach_desktop_api():
+            return call_agent_api(
+                "GET",
+                f"/api/agent/v1/boards/{quote(board_id, safe='')}?view={quote(raw_view, safe='')}",
+            )
+        store = _get_lite_store()
+        found = store.get_board(board_id)
+        if found is None:
+            raise BridgeError(f"思考画板不存在：{board_id}")
+        lite_mod = _load_sibling_module(
+            "pensieve_lite_store",
+            ("pensieve_lite_store.py", "../tools/pensieve_lite_store.py"),
+        )
+        proj_graph, outline_md, blockers = lite_mod.project_agent_board_view_connected(
+            found["graph"], raw_view
+        )
+        return {
+            "ok": True,
+            "mode": "lite",
+            "board": found["board"],
+            "active_ckpt_id": None,
+            "checkpoint_count": 1,
+            "view": raw_view,
+            "outline_markdown": outline_md,
+            "open_blockers": blockers,
+            "graph": proj_graph,
+            "references": found["references"] if raw_view == "full" else [],
+        }
+    if name in ("pensieve_search_knowledge", "pensieve_app_search_knowledge"):
+        q = str(arguments.get("query") or "").strip()
+        if not q:
+            raise BridgeError("缺少必填参数 query")
+        raw_scope = str(arguments.get("scope") or "all").strip()
+        raw_limit = max(1, min(50, int(arguments.get("limit") or 20)))
+        if _can_reach_desktop_api():
+            res = call_agent_api(
+                "GET",
+                f"/api/agent/v1/search?q={quote(q, safe='')}&scope={quote(raw_scope, safe='')}&limit={raw_limit}",
+            )
+            res["ok"] = True
+            res["mode"] = "desktop"
+            return res
+        return _get_lite_store().search_knowledge(q, scope=raw_scope, limit=raw_limit)
+    if name == "pensieve_app_read_reference":
+        doc_id = str(arguments.get("doc_id") or "").strip()
+        if not doc_id:
+            raise BridgeError("缺少必填参数 doc_id")
+        if _can_reach_desktop_api() and not doc_id.startswith(("litedoc-", "liteinbox-")):
+            res = call_agent_api("GET", f"/api/agent/v1/references/{quote(doc_id, safe='')}")
+            res["ok"] = True
+            res["mode"] = "desktop"
+            return res
+        try:
+            return _get_lite_store().get_reference_detail(doc_id)
+        except LookupError as exc:
+            if _can_reach_desktop_api():
+                res = call_agent_api("GET", f"/api/agent/v1/references/{quote(doc_id, safe='')}")
+                res["ok"] = True
+                res["mode"] = "desktop"
+                return res
+            raise BridgeError(str(exc)) from exc
     if name == "pensieve_upsert_board":
+        if not _can_reach_desktop_api():
+            store = _get_lite_store()
+            bid = str(arguments.get("board_id") or "").strip() or None
+            mode_arg = str(arguments.get("mode") or "append").strip()
+            incoming_body = str(arguments.get("body") or "")
+            existing = store.get_board(bid) if bid else None
+            if existing is not None and "body" in arguments and mode_arg != "replace":
+                prev_body = str(existing["board"].get("body") or "")
+                next_body = (prev_body + "\n\n" + incoming_body).strip() if prev_body else incoming_body
+            elif "body" in arguments:
+                next_body = incoming_body
+            else:
+                next_body = None
+            saved = store.save_board(
+                board_id=bid,
+                title=str(arguments.get("title") or "").strip() or None,
+                body=next_body,
+                mood=str(arguments["mood"]) if arguments.get("mood") is not None else None,
+                energy=str(arguments["energy"]) if arguments.get("energy") is not None else None,
+                graph=existing["graph"] if existing is not None else {"nodes": [], "edges": []},
+            )
+            return {
+                "ok": True,
+                "mode": mode_arg,
+                "runtime_mode": "lite",
+                "created": existing is None,
+                "board": saved["board"],
+                "checkpoint_id": saved["checkpoint_id"],
+                "graph": saved["graph"],
+            }
         res = call_agent_api("POST", "/api/agent/v1/boards/upsert", arguments)
         if isinstance(res, dict) and "graph" not in res:
             board_obj = res.get("board") if isinstance(res.get("board"), dict) else None
@@ -999,7 +1294,17 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 res.setdefault("checkpoint_id", None)
         return res
     if name == "pensieve_add_inbox":
-        return call_agent_api("POST", "/api/agent/v1/inbox/add", arguments)
+        if _can_reach_desktop_api():
+            return call_agent_api("POST", "/api/agent/v1/inbox/add", arguments)
+        try:
+            return _get_lite_store().add_inbox(
+                title=str(arguments.get("title") or ""),
+                content=str(arguments.get("content") or ""),
+                kb_mode=str(arguments.get("kb_mode") or "sidecar"),
+                source_path=str(arguments.get("source_path") or "").strip() or None,
+            )
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
     if name == "pensieve_append_diary":
         return call_agent_api("POST", "/api/agent/v1/diaries/append", arguments)
     if name == "pensieve_generate_cards":
@@ -1205,6 +1510,10 @@ def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[st
             content = remote.get("content")
             if isinstance(content, list):
                 structured = remote.get("structured_content")
+                if isinstance(structured, dict) and (
+                    "board" in structured or "boards" in structured or "graph" in structured
+                ):
+                    _attach_workspace_root(structured)
                 is_error = (
                     bool(remote.get("is_error"))
                     or (remote.get("ok") is False)
@@ -1477,8 +1786,16 @@ def build_parser() -> argparse.ArgumentParser:
     ai = sub.add_parser("add-inbox", help="投递文本到资料收件箱（自动去重）")
     ai.add_argument("--title", required=True)
     ai.add_argument("--content", required=True, help="资料正文；传 - 从 stdin 读取")
-    ai.add_argument("--kb-mode", choices=("context", "sidecar", "off"), default="context")
+    ai.add_argument("--kb-mode", choices=("sidecar", "context", "off"), default="sidecar")
     ai.add_argument("--source-path")
+
+    td = sub.add_parser("triage-diagnostic", help="零模型拆解报错堆栈、编译器输出或 git diff 为排障语义卡片树")
+    td.add_argument("--text", required=True, help="报错堆栈或 git diff；传 - 从 stdin 读取")
+    td.add_argument("--board-id", help="挂载到指定思考画板 ID（不传则新建）")
+    td.add_argument("--title", help="新建画板标题")
+    td.add_argument("--parent-node-id", help="挂载到指定父节点下方")
+    td.add_argument("--no-recall", action="store_true", help="关闭历史踩坑候选自动召回")
+    td.add_argument("--no-persist", action="store_true", help="仅干跑返回 ops，不落库")
 
     ar = sub.add_parser("attach-reference", help="挂载本地 PDF/Office/文本文件为思考画板文献源节点")
     ar.add_argument("--board-id", help="目标思考画板 ID（不传则自动新建）")
@@ -1583,6 +1900,20 @@ def main(argv: list[str] | None = None) -> int:
             if args.source_path:
                 payload["source_path"] = args.source_path
             _print_json(_dispatch_tool("pensieve_add_inbox", payload))
+            return 0
+        if args.command == "triage-diagnostic":
+            payload = {
+                "raw_text": _read_text_arg(args.text) or "",
+                "recall_pitfalls": not bool(args.no_recall),
+                "persist": not bool(args.no_persist),
+            }
+            if args.board_id:
+                payload["board_id"] = args.board_id
+            if args.title:
+                payload["title"] = args.title
+            if args.parent_node_id:
+                payload["parent_node_id"] = args.parent_node_id
+            _print_json(_dispatch_tool("pensieve_triage_diagnostic", payload))
             return 0
         if args.command == "attach-reference":
             payload = {

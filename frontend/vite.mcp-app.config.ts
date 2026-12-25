@@ -1,6 +1,7 @@
 import react from '@vitejs/plugin-react';
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
+import { katexWoff2Only } from './vite.katex-woff2';
 
 /**
  * 零依赖单文件内联插件：把构建产出的 JS/CSS 直接内联进单个 HTML 文档，
@@ -74,7 +75,7 @@ function inlineSingleFileHtml(): Plugin {
 export default defineConfig({
   root: resolve(__dirname, 'src/mcp-app'),
   base: './',
-  plugins: [react(), inlineSingleFileHtml()],
+  plugins: [katexWoff2Only(), react(), inlineSingleFileHtml()],
   build: {
     outDir: resolve(__dirname, '../tools/mcp-app'),
     emptyOutDir: true,

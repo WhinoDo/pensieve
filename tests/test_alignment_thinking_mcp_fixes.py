@@ -787,6 +787,10 @@ def test_v22_v23_openapi_builds_cleanly_and_declares_export_media_types(tmp_path
 
 
 def test_plugin_python_bundles_are_byte_for_byte_synced():
+    from server.mcp_registry import MCP_TOOLS as SERVER_MCP_TOOLS
+    from tools.build_plugins import PLUGIN_SKILL_MD
+    from tools.pensieve_agent import MCP_TOOLS as BRIDGE_MCP_TOOLS
+
     pairs = [
         (ROOT / "tools" / "pensieve_agent.py", ROOT / "plugins" / "antigravity" / "bin" / "pensieve_agent.py"),
         (ROOT / "tools" / "pensieve_agent.py", ROOT / "plugins" / "codex" / "bin" / "pensieve_agent.py"),
@@ -794,6 +798,484 @@ def test_plugin_python_bundles_are_byte_for_byte_synced():
         (ROOT / "tools" / "pensieve_lite_store.py", ROOT / "plugins" / "codex" / "bin" / "pensieve_lite_store.py"),
         (ROOT / "server" / "thinking_io.py", ROOT / "plugins" / "antigravity" / "bin" / "thinking_io.py"),
         (ROOT / "server" / "thinking_io.py", ROOT / "plugins" / "codex" / "bin" / "thinking_io.py"),
+        (ROOT / "tools" / "mcp-app" / "pensieve-app.html", ROOT / "plugins" / "antigravity" / "bin" / "pensieve-app.html"),
+        (ROOT / "tools" / "mcp-app" / "pensieve-app.html", ROOT / "plugins" / "codex" / "bin" / "pensieve-app.html"),
     ]
     for src, dst in pairs:
         assert dst.read_bytes() == src.read_bytes(), f"{dst} 与 {src} 不一致"
+
+    for plugin_skill in (
+        ROOT / "plugins" / "antigravity" / "skills" / "pensieve" / "SKILL.md",
+        ROOT / "plugins" / "codex" / "skills" / "pensieve" / "SKILL.md",
+    ):
+        assert plugin_skill.read_text(encoding="utf-8") == PLUGIN_SKILL_MD
+
+    assert [t["name"] for t in SERVER_MCP_TOOLS] == [t["name"] for t in BRIDGE_MCP_TOOLS]
+
+
+def test_cross_layer_latex_retention_lite_clear_and_safe_source_path(tmp_path: Path):
+    from server.agent_service import ingest_inbox_knowledge
+    from server.db import Database
+    from server.inbox import normalize_safe_source_path
+    from server.thinking_graph import apply_graph_op
+    from tools.pensieve_lite_store import apply_lite_graph_op
+
+    # 1. 非 formula 卡片在续写更新（未重传 latex）时保留既有公式，显式传空字符串时可清除
+    g = apply_graph_op(
+        {"nodes": [], "edges": []},
+        {
+            "op": "upsert_node",
+            "id": "n1",
+            "kind": "fact",
+            "label": "显存约束",
+            "parent_id": None,
+            "latex": "$$M_{kv} \\le 27$$",
+            "note": "初始备注",
+        },
+    )
+    assert g["nodes"][0]["latex"] == "M_{kv} \\le 27"
+    g2 = apply_graph_op(
+        g,
+        {
+            "op": "upsert_node",
+            "id": "n1",
+            "kind": "fact",
+            "label": "显存约束（修订）",
+            "parent_id": None,
+        },
+    )
+    assert g2["nodes"][0]["latex"] == "M_{kv} \\le 27"
+    assert g2["nodes"][0]["note"] == "初始备注"
+    g3 = apply_graph_op(
+        g2,
+        {
+            "op": "upsert_node",
+            "id": "n1",
+            "kind": "fact",
+            "label": "显存约束（清空公式与备注）",
+            "parent_id": None,
+            "latex": "",
+            "note": "",
+        },
+    )
+    assert "latex" not in g3["nodes"][0]
+    assert "note" not in g3["nodes"][0]
+
+    # 2. 离线副库 apply_lite_graph_op 同样剥离 $$ 定界符并支持清空 latex / note
+    lg = apply_lite_graph_op(
+        {"nodes": [], "edges": []},
+        {"op": "upsert_node", "id": "ln1", "kind": "con", "label": "误差界", "latex": "$$\\epsilon < 10^{-3}$$", "note": "n"},
+    )
+    assert lg["nodes"][0]["latex"] == "\\epsilon < 10^{-3}"
+    lg2 = apply_lite_graph_op(
+        lg,
+        {"op": "upsert_node", "id": "ln1", "kind": "con", "label": "误差界", "latex": "", "note": None},
+    )
+    assert "latex" not in lg2["nodes"][0]
+    assert "note" not in lg2["nodes"][0]
+
+    # 3. Agent 传入本机绝对路径、Windows 路径或论文 URL 时安全清洗且可通过 backup 校验
+    assert normalize_safe_source_path("/Users/alice/workspace/repo/server/main.py") == "workspace/repo/server/main.py"
+    assert normalize_safe_source_path("C:\\repo\\src\\..\\app.ts") == "repo/src/app.ts"
+    assert normalize_safe_source_path("https://arxiv.org/abs/2501.01234?v=1") == "arxiv.org/abs/2501.01234"
+    assert normalize_safe_source_path("///../..") is None
+
+    db = Database(tmp_path / "safe_path.db")
+    try:
+        res = ingest_inbox_knowledge(
+            db,
+            title="ArXiv 论文摘录",
+            content="RadixAttention prefix tree sharing.",
+            kb_mode="sidecar",
+            source_path="https://arxiv.org/abs/2312.07104",
+        )
+        assert res["created"] is True
+        assert res["doc_id"]
+    finally:
+        db.close()
+
+
+def test_iter2_batch_graph_ops_checkpoint_summary_and_cascade_watermark(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from server.agent_service import ingest_inbox_knowledge
+    from server.main import create_app
+    from server.memory.index.cascade import CascadeIndexer, hybrid_search
+    from server.memory.profile_kb import set_knowledge_document_mode
+    from server.thinking_graph import (
+        apply_graph_op,
+        apply_graph_ops_batch,
+        create_checkpoint,
+        create_thinking_board,
+    )
+
+    # 1. apply_graph_ops_batch 与逐条 apply_graph_op 结果完全一致
+    ops = [
+        {"op": "upsert_node", "id": "r", "kind": "issue", "label": "根问题", "parent_id": None},
+        {"op": "upsert_node", "id": "a", "kind": "option", "label": "方案 A", "parent_id": "r"},
+        {"op": "upsert_node", "id": "b", "kind": "fact", "label": "依据 B", "parent_id": "a", "latex": "$$x+1$$"},
+        {"op": "upsert_edge", "id": "e_rev", "from": "b", "to": "a", "relation": "反推翻转"},
+        {"op": "upsert_node", "id": "g", "kind": "ghost_question", "label": "待答盲点", "parent_id": "a"},
+        {"op": "remove_node", "id": "a", "cascade": False},
+    ]
+    seq_graph: dict = {"nodes": [], "edges": []}
+    for item in ops:
+        seq_graph = apply_graph_op(seq_graph, item)
+    batch_graph = apply_graph_ops_batch({"nodes": [], "edges": []}, ops)
+    assert batch_graph == seq_graph
+
+    # 2. summary_only 检查点懒加载与单条详情接口、长文献尾部召回与水位失效更新
+    app = create_app(db_path=tmp_path / "iter2.db", auth_password="pw")
+    try:
+        db = app.state.db
+        board = create_thinking_board(db, title="懒加载画板", body="正文")
+        ck1 = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=None,
+            diary_body_snapshot="第一版正文",
+            graph={"nodes": [{"id": "n1", "kind": "issue", "label": "议题 1", "parent_id": None}], "edges": []},
+        )
+        ck2 = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=ck1["ckpt_id"],
+            diary_body_snapshot="第二版正文",
+            graph={
+                "nodes": [
+                    {"id": "n1", "kind": "issue", "label": "议题 1", "parent_id": None},
+                    {"id": "n2", "kind": "conclusion", "label": "结论 2", "parent_id": "n1"},
+                ],
+                "edges": [{"id": "e_n1_n2", "from": "n1", "to": "n2", "relation": "结论"}],
+            },
+        )
+        with TestClient(app) as client:
+            assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+            r_sum = client.get(f"/api/thinking/checkpoints?diary_id={board['board_id']}&summary_only=true")
+            assert r_sum.status_code == 200
+            ck_items = r_sum.json()["checkpoints"]
+            assert len(ck_items) == 2
+            # 历史检查点返回轻量摘要（nodes 为空且标记 summary_only=True），活跃末端保留完整图谱
+            assert ck_items[0]["ckpt_id"] == ck1["ckpt_id"]
+            assert ck_items[0]["summary_only"] is True
+            assert ck_items[0]["node_count"] == 1
+            assert ck_items[0]["graph"]["nodes"] == []
+            assert ck_items[1]["ckpt_id"] == ck2["ckpt_id"]
+            assert ck_items[1]["summary_only"] is False
+            assert len(ck_items[1]["graph"]["nodes"]) == 2
+
+            # 按需拉取历史单点快照
+            r_single = client.get(f"/api/thinking/checkpoints/{ck1['ckpt_id']}?diary_id={board['board_id']}")
+            assert r_single.status_code == 200
+            assert r_single.json()["summary_only"] is False
+            assert len(r_single.json()["graph"]["nodes"]) == 1
+            assert r_single.json()["diary_body_snapshot"] == "第一版正文"
+
+        # 3. Cascade 水位快速短路与模式变更即时感知 + 长文献 >25k 字符尾部可检索
+        long_content = ("# 章节\n\n前序技术内容段落。\n\n" * 900) + "\n## 末尾定理\nOMEGA_TAIL_PROOF_7788 成立。"
+        ing = ingest_inbox_knowledge(db, title="长论文", content=long_content, kb_mode="sidecar", sync_index=True)
+        doc_id = str(ing["doc_id"])
+        assert len(hybrid_search(db, "OMEGA_TAIL_PROOF_7788", unit_kinds=("inbox_chunk",), lex_top_k=5)) == 1
+        steady = CascadeIndexer.sync_inbox_documents(db)
+        assert steady["upserted"] == 0 and steady["deleted"] == 0
+        set_knowledge_document_mode(db, doc_id, "off", sync_index=True)
+        assert len(hybrid_search(db, "OMEGA_TAIL_PROOF_7788", unit_kinds=("inbox_chunk",), lex_top_k=5)) == 0
+    finally:
+        app.state.db.close()
+
+
+def test_iter4_workspace_search_cards_and_isolation(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from server.agent_service import ingest_inbox_knowledge
+    from server.main import create_app
+    from server.thinking_graph import create_checkpoint, create_thinking_board
+
+    app = create_app(db_path=tmp_path / "iter4_search.db", auth_password="pw")
+    try:
+        db = app.state.db
+        board = create_thinking_board(db, title="分布式存储选型", body="评估共识延迟与吞吐。")
+        ck1 = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=None,
+            diary_body_snapshot="第一版",
+            graph={
+                "nodes": [
+                    {
+                        "id": "n_root",
+                        "kind": "issue",
+                        "label": "跨区共识延迟瓶颈",
+                        "parent_id": None,
+                    },
+                    {
+                        "id": "n_formula",
+                        "kind": "formula",
+                        "label": "吞吐上限推演",
+                        "parent_id": "n_root",
+                        "latex": r"T_{max} = \frac{W}{RTT_{p99}}",
+                        "note": "RAFT_QUORUM_BOUND_991",
+                    },
+                ],
+                "edges": [{"id": "e1", "from": "n_root", "to": "n_formula", "relation": "推导"}],
+            },
+        )
+        ck2 = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=ck1["ckpt_id"],
+            diary_body_snapshot="第二版（随后回退）",
+            graph={
+                "nodes": [
+                    {
+                        "id": "n_obsolete",
+                        "kind": "conclusion",
+                        "label": "OBSOLETE_ROLLED_BACK_TOKEN_442",
+                        "parent_id": None,
+                    }
+                ],
+                "edges": [],
+            },
+        )
+        assert ck2["ckpt_id"]
+        ingest_inbox_knowledge(
+            db,
+            title="Paxos Made Live 读书摘录",
+            content="# Snapshot\nPAXOS_DISK_CORRUPTION_GUARD 校验机制。",
+            kb_mode="sidecar",
+            sync_index=True,
+        )
+
+        with TestClient(app) as client:
+            assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+            rb = client.post(
+                "/api/thinking/rollback",
+                json={"diary_id": board["board_id"], "target_ckpt_id": ck1["ckpt_id"]},
+            )
+            assert rb.status_code == 200
+            # 1. 检索活跃检查点中的公式/备注语义卡片，返回精确带 ?focus_node= 的跨画板直达路由
+            r_card = client.get("/api/thinking/workspace-search?q=RAFT_QUORUM_BOUND_991")
+            assert r_card.status_code == 200
+            hits = r_card.json()["hits"]
+            assert any(
+                h["kind"] == "card"
+                and h["node_id"] == "n_formula"
+                and f"board={board['board_id']}" in h["route"]
+                and "focus_node=n_formula" in h["route"]
+                for h in hits
+            )
+
+            # 1b. LaTeX 反斜杠公式片段（JSON 转义为 \\frac）同样能命中公式卡片
+            r_latex = client.get(r"/api/thinking/workspace-search?q=\frac{W}{RTT")
+            assert r_latex.status_code == 200
+            assert any(h["kind"] == "card" and h["node_id"] == "n_formula" for h in r_latex.json()["hits"])
+
+            # 2. 已回退归档（archived=1）的历史检查点废卡绝不泄漏到全局检索结果中
+            r_obs = client.get("/api/thinking/workspace-search?q=OBSOLETE_ROLLED_BACK_TOKEN_442")
+            assert r_obs.status_code == 200
+            assert r_obs.json()["hits"] == []
+
+            # 3. 检索资料库文献
+            r_doc = client.get("/api/thinking/workspace-search?q=PAXOS_DISK_CORRUPTION_GUARD")
+            assert r_doc.status_code == 200
+            assert any(h["kind"] == "inbox" for h in r_doc.json()["hits"])
+    finally:
+        app.state.db.close()
+
+
+def test_iter5_plugin_coding_companion_offline_sync_and_layout_only(tmp_path: Path):
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from server.lite_sync import sync_lite_stores_to_db
+    from server.main import create_app
+    from server.thinking_graph import list_checkpoints
+    from tools.pensieve_lite_store import LiteBoardStore
+
+    # 1. 离线副库：dev_status 流转、10 次 layout_only 拖拽零检查点膨胀、收件箱暂存与离线检索
+    lite_db = tmp_path / "lite" / "plugin-boards.db"
+    store = LiteBoardStore(lite_db)
+    pushed = store.push_cards(
+        title="并发排障因果树",
+        ops=[
+            {
+                "op": "upsert_node",
+                "id": "root",
+                "kind": "issue",
+                "dev_status": "investigating",
+                "label": "SQLite 写锁竞争",
+                "parent_id": None,
+            },
+            {
+                "op": "upsert_node",
+                "id": "pit1",
+                "kind": "con",
+                "dev_status": "pitfall",
+                "label": "LIKE 未转义下划线",
+                "parent_id": "root",
+                "note": "定位 server/plugins/thinking.py:1445",
+            },
+        ],
+    )
+    bid = pushed["board"]["board_id"]
+    for step in range(10):
+        g = store.get_board(bid)["graph"]
+        g["nodes"][0]["pinned"] = True
+        g["nodes"][0]["x"] = float(100 + step * 12)
+        g["nodes"][0]["y"] = 220.0
+        store.save_board(board_id=bid, graph=g, create_ckpt=False)
+
+    with store._connect() as conn:
+        ckpt_rows = conn.execute("SELECT ckpt_id, graph_json FROM checkpoints WHERE board_id = ?", (bid,)).fetchall()
+    assert len(ckpt_rows) == 1
+    assert json.loads(ckpt_rows[0]["graph_json"])["nodes"][0]["x"] == 208.0
+
+    inbox_res = store.add_inbox(
+        title="【排障沉淀】SQLite LIKE 下划线转义",
+        content="# 踩坑复盘\n必须显式声明 ESCAPE 反斜杠。",
+        kb_mode="sidecar",
+        source_path="/Users/alice/code/server/plugins/thinking.py",
+    )
+    assert inbox_res["added"] == 1
+    assert len(store.search_knowledge("thinking.py:1445")["hits"]) >= 1
+    assert len(store.search_knowledge("ESCAPE 反斜杠")["hits"]) >= 1
+
+    # 2. 在线桌面端：/api/thinking/lite-sync 一键合入离线画板与 inbox_staging（零日记污染 + 路径脱敏）
+    app, client, headers = _make_app_client(tmp_path)
+    try:
+        db = app.state.db
+        direct_sync = sync_lite_stores_to_db(
+            db,
+            store_paths=[lite_db],
+            state_path=tmp_path / "lite-sync-state.json",
+        )
+        assert direct_sync["boards_created"] == 1
+        assert direct_sync["inbox_imported"] == 1
+        # 验证个人日记与个人数据条目零静默污染
+        assert db._conn.execute("SELECT COUNT(*) FROM diaries").fetchone()[0] == 0
+        assert db._conn.execute("SELECT COUNT(*) FROM dataset_items").fetchone()[0] == 0
+        ingested_doc = db._conn.execute("SELECT title, source_path FROM inbox_documents LIMIT 1").fetchone()
+        assert ingested_doc is not None
+        assert "alice" not in str(ingested_doc["source_path"] or "")
+
+        # 3. Agent 省流视图 view=outline / open_blockers 与在线 layout_only 零检查点膨胀
+        r_full = client.post(
+            "/api/agent/v1/mcp/call",
+            headers=headers,
+            json={"name": "pensieve_read_board", "arguments": {"board_id": bid, "view": "full"}},
+        )
+        r_blockers = client.post(
+            "/api/agent/v1/mcp/call",
+            headers=headers,
+            json={"name": "pensieve_read_board", "arguments": {"board_id": bid, "view": "open_blockers"}},
+        )
+        r_outline = client.post(
+            "/api/agent/v1/mcp/call",
+            headers=headers,
+            json={"name": "pensieve_read_board", "arguments": {"board_id": bid, "view": "outline"}},
+        )
+        assert r_full.status_code == 200 and r_blockers.status_code == 200 and r_outline.status_code == 200
+        blockers = r_blockers.json()["structured_content"]["open_blockers"]
+        assert any(b["id"] == "pit1" and b["dev_status"] == "pitfall" and b["ancestor_path"] == ["SQLite 写锁竞争"] for b in blockers)
+        assert "pit1" in (r_outline.json()["structured_content"]["outline_markdown"] or "")
+
+        # 非法 dev_status 显式 422 拒绝
+        r_bad_ds = client.post(
+            "/api/agent/v1/boards/push-cards",
+            headers=headers,
+            json={
+                "board_id": bid,
+                "ops": [{"op": "upsert_node", "id": "bad", "kind": "fact", "label": "x", "dev_status": "invalid_st"}],
+            },
+        )
+        assert r_bad_ds.status_code == 422
+
+        # 在线 layout_only 连续保存 5 次不增加检查点数量
+        before_ckpts = len(list_checkpoints(db, bid)[0])
+        cur_graph = r_full.json()["structured_content"]["graph"]
+        for i in range(5):
+            cur_graph["nodes"][0]["pinned"] = True
+            cur_graph["nodes"][0]["x"] = float(300 + i * 10)
+            cur_graph["nodes"][0]["y"] = 180.0
+            rs = client.post(
+                "/api/agent/v1/mcp/call",
+                headers=headers,
+                json={
+                    "name": "pensieve_app_save_graph",
+                    "arguments": {"board_id": bid, "graph": cur_graph, "layout_only": True},
+                },
+            )
+            assert rs.status_code == 200 and rs.json()["ok"] is True
+        after_ckpts = len(list_checkpoints(db, bid)[0])
+        assert after_ckpts == before_ckpts
+
+        # 在线 pensieve_search_knowledge 与 pensieve_app_save_to_inbox
+        r_save_inbox = client.post(
+            "/api/agent/v1/mcp/call",
+            headers=headers,
+            json={
+                "name": "pensieve_app_save_to_inbox",
+                "arguments": {
+                    "title": "RadixAttention 学习沉淀",
+                    "content": "分段前缀锚点 RADIX_SEG_ANCHOR_551 保障 KV Cache 命中率。",
+                    "kb_mode": "sidecar",
+                },
+            },
+        )
+        assert r_save_inbox.status_code == 200 and r_save_inbox.json()["ok"] is True
+        r_search = client.post(
+            "/api/agent/v1/mcp/call",
+            headers=headers,
+            json={"name": "pensieve_search_knowledge", "arguments": {"query": "RADIX_SEG_ANCHOR_551"}},
+        )
+        assert r_search.status_code == 200
+        assert any(h["kind"] == "inbox" for h in r_search.json()["structured_content"]["hits"])
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_iter7_lean_bundle_budget_counts_only_and_gzip(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from server.inbox import find_or_ingest_document
+    from server.main import create_app
+    from server.memory.index.embedder import probe_onnx_embedding_availability
+    from server.memory.profile_kb import set_knowledge_document_mode
+
+    # 1. MCP App 单文件体积预算门禁：剥离 5.4MB ComputeEngine 与 .woff/.ttf 后必须 < 2.5 MiB 且不含旧字体 Base64
+    mcp_html_path = Path(__file__).resolve().parents[1] / "tools" / "mcp-app" / "pensieve-app.html"
+    assert mcp_html_path.is_file()
+    mcp_size = mcp_html_path.stat().st_size
+    assert mcp_size < 2_600_000, f"MCP App 单文件包回归膨胀：{mcp_size} bytes"
+    mcp_text = mcp_html_path.read_text(encoding="utf-8")
+    assert 'format("truetype")' not in mcp_text
+    assert 'format("woff")' not in mcp_text
+    assert 'format("woff2")' in mcp_text
+
+    # 2. probe_onnx_embedding_availability 不抛错且与不存在路径优雅回退一致
+    avail, mid = probe_onnx_embedding_availability(model_path=tmp_path / "nonexistent-onnx")
+    assert avail is False and mid == "none"
+
+    # 3. counts_only=true 与全量查询 counts 100% 一致且返回空 documents，GZip 压缩生效且不压缩 SSE
+    app = create_app(db_path=tmp_path / "iter7.db", auth_password="pw")
+    try:
+        db = app.state.db
+        d1 = find_or_ingest_document(db, title="Doc1", content="A" * 1600, source_kind="paste")
+        d2 = find_or_ingest_document(db, title="Doc2", content="B" * 1600, source_kind="paste")
+        d3 = find_or_ingest_document(db, title="Doc3", content="C" * 1600, source_kind="paste")
+        set_knowledge_document_mode(db, str(d2["doc_id"]), "sidecar")
+        set_knowledge_document_mode(db, str(d3["doc_id"]), "off")
+        assert d1["doc_id"]
+
+        with TestClient(app) as client:
+            assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+            r_full = client.get("/api/thinking/knowledge", headers={"Accept-Encoding": "gzip"})
+            r_cnt = client.get("/api/thinking/knowledge?counts_only=true")
+            assert r_full.status_code == 200 and r_cnt.status_code == 200
+            assert r_full.headers.get("content-encoding") == "gzip"
+            assert r_cnt.json()["documents"] == []
+            assert r_cnt.json()["counts"] == {"context": 1, "sidecar": 1, "off": 1}
+            assert r_full.json()["counts"] == r_cnt.json()["counts"]
+    finally:
+        app.state.db.close()

@@ -118,9 +118,11 @@ def test_mcp_stdio_protocol_and_cli_end_to_end(tmp_path):
         assert {
             "pensieve_open_board",
             "pensieve_push_cards",
+            "pensieve_triage_diagnostic",
             "pensieve_attach_reference",
             "pensieve_get_context",
             "pensieve_read_board",
+            "pensieve_search_knowledge",
             "pensieve_upsert_board",
             "pensieve_add_inbox",
             "pensieve_append_diary",
@@ -131,11 +133,18 @@ def test_mcp_stdio_protocol_and_cli_end_to_end(tmp_path):
             "pensieve_app_list_boards",
             "pensieve_app_read_board",
             "pensieve_app_save_graph",
+            "pensieve_app_save_to_inbox",
+            "pensieve_app_triage_diagnostic",
             "pensieve_app_import_board",
             "pensieve_app_export_board",
+            "pensieve_app_search_knowledge",
+            "pensieve_app_read_reference",
         } == tool_names
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
+        # 仅 pensieve_open_board 绑定 aux_pane 副栏 UI，读写/查询工具不声明内联 ui.resourceUri
+        ui_tools = [t["name"] for t in tools if ((t.get("_meta") or {}).get("ui") or {}).get("resourceUri")]
+        assert ui_tools == ["pensieve_open_board"]
 
         assert by_id[4]["result"]["isError"] is False
         assert by_id[4]["result"]["structuredContent"]["token_label"] == "MCP Test"
@@ -974,3 +983,148 @@ def test_offline_lite_store_auto_merges_into_desktop_on_startup(tmp_path, monkey
         assert row is None
     finally:
         reopened_db.close()
+
+
+def test_offline_diagnostic_triage_pitfall_recall_connected_blockers_and_batch_ops(tmp_path):
+    """验证离线 LiteBoardStore O(V+E+M) 批量合入、零模型堆栈/Diff 拆树、历史踩坑召回与 open_blockers 连通祖先子树。"""
+    from tools.pensieve_lite_store import LiteBoardStore, apply_lite_graph_ops_batch
+
+    store = LiteBoardStore(tmp_path / "triage-lite.db")
+
+    # 1. 先沉淀一张历史踩坑画板与一条旁路收件箱经验
+    store.push_cards(
+        title="SQLite 符号检索踩坑复盘",
+        ops=[
+            {
+                "op": "upsert_node",
+                "id": "hist_root",
+                "kind": "issue",
+                "dev_status": "verified",
+                "label": "workspace-search 检索带下划线的函数名漏召回",
+                "parent_id": None,
+            },
+            {
+                "op": "upsert_node",
+                "id": "hist_pitfall",
+                "kind": "con",
+                "dev_status": "pitfall",
+                "label": "SQLite LIKE 查询必须显式声明 ESCAPE 转义 % 与 _",
+                "parent_id": "hist_root",
+                "note": "见 server/plugins/thinking.py:1445，避免 OperationalError 与通配符误匹配",
+            },
+        ],
+    )
+    store.add_inbox(
+        title="lite_sync 双端并发写锁排查笔记",
+        content="在 server/lite_sync.py:348 中处理 OperationalError database is locked 时需使用单事务快照。",
+    )
+
+    # 2. 离线零模型拆解 Python Traceback 并自动召回历史踩坑虚线候选
+    tb_text = (
+        'Traceback (most recent call last):\n'
+        '  File "server/plugins/agent_api.py", line 623, in agent_search_knowledge\n'
+        '    return search_workspace_knowledge(request=request, q=q)\n'
+        '  File "server/plugins/thinking.py", line 1445, in search_workspace_knowledge\n'
+        '    rows = conn.execute(sql_query, params).fetchall()\n'
+        'sqlite3.OperationalError: incomplete input near "ESCAPE"\n'
+    )
+    triage_tb = store.triage_diagnostic(raw_text=tb_text)
+    assert triage_tb["ok"] is True
+    assert triage_tb["diagnostic_kind"] == "python_traceback"
+    assert any(a["canonical"] == "server/plugins/thinking.py:1445" for a in triage_tb["anchors"])
+    assert len(triage_tb["recalled_pitfalls"]) >= 1
+    tb_nodes = {n["id"]: n for n in triage_tb["graph"]["nodes"]}
+    cand_nodes = [n for n in tb_nodes.values() if n.get("stage") == "candidate"]
+    assert len(cand_nodes) >= 1
+    assert cand_nodes[0]["origin"] == "reference"
+
+    # 3. 在同一画板上增量拆解 Git Diff，自动检出 SQL LIKE 与显式 any 风险点
+    diff_text = (
+        "diff --git a/server/plugins/thinking.py b/server/plugins/thinking.py\n"
+        "--- a/server/plugins/thinking.py\n"
+        "+++ b/server/plugins/thinking.py\n"
+        "@@ -1440,3 +1440,4 @@ def search_workspace_knowledge(q: str):\n"
+        "+    rows = conn.execute('SELECT * FROM thinking_boards WHERE title LIKE ?', (q,))\n"
+        "diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx\n"
+        "@@ -12,2 +12,3 @@\n"
+        "+const badVal: any = window;\n"
+    )
+    triage_diff = store.triage_diagnostic(
+        raw_text=diff_text,
+        board_id=triage_tb["board"]["board_id"],
+        parent_node_id=triage_tb["root_node_id"],
+    )
+    assert triage_diff["diagnostic_kind"] == "git_diff"
+    assert triage_diff["risk_count"] >= 2
+
+    # 4. 通过 CLI 与 MCP 验证 workspace_root 透传及 open_blockers 连通祖先因果边
+    env = {
+        **os.environ,
+        "PENSIEVE_AGENT_TOKEN": "",
+        "PENSIEVE_API_URL": "",
+        "PENSIEVE_ENDPOINT_FILE": str(tmp_path / "no-endpoint.json"),
+        "PENSIEVE_PLUGIN_DATA": str(tmp_path),
+        "PENSIEVE_WORKSPACE_ROOT": "/workspace/demo-repo",
+    }
+    # Rename triage-lite.db to plugin-boards.db so default_lite_db_path(tmp_path) picks it up
+    (tmp_path / "triage-lite.db").replace(tmp_path / "plugin-boards.db")
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_open_board",
+                "arguments": {"board_id": triage_tb["board"]["board_id"]},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_read_board",
+                "arguments": {"board_id": triage_tb["board"]["board_id"], "view": "open_blockers"},
+            },
+        },
+    ]
+    proc = subprocess.run(
+        [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(tmp_path)],
+        input="\n".join(json.dumps(r, ensure_ascii=False) for r in reqs) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    by_id = {m["id"]: m for m in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+    opened_sc = by_id[2]["result"]["structuredContent"]
+    assert opened_sc["workspace_root"] == "/workspace/demo-repo"
+
+    blockers_sc = by_id[3]["result"]["structuredContent"]
+    proj_nodes = {n["id"]: n for n in blockers_sc["graph"]["nodes"]}
+    proj_edges = blockers_sc["graph"]["edges"]
+    # Git diff 下的风险叶子 pitfall 节点父卡是位于中间层的 located 文件变更卡，必须一并保留以确保树连通
+    assert len(proj_edges) >= 2
+    for node in proj_nodes.values():
+        if node.get("parent_id") is not None:
+            assert node["parent_id"] in proj_nodes
+
+    # 5. apply_lite_graph_ops_batch 批量更新、清空字段与级联删除契约一致性
+    batch_graph, batch_count = apply_lite_graph_ops_batch(
+        {"nodes": [], "edges": []},
+        [
+            {"op": "upsert_node", "id": "a", "kind": "issue", "label": "根", "tag": "初始", "dev_status": "open"},
+            {"op": "upsert_node", "id": "b", "kind": "fact", "label": "子", "parent_id": "a", "note": "x.py:10"},
+            {"op": "upsert_node", "id": "c", "kind": "action", "label": "孙", "parent_id": "b"},
+            {"op": "upsert_node", "id": "a", "kind": "issue", "label": "根更新", "tag": "", "dev_status": ""},
+            {"op": "remove_node", "id": "b", "cascade": True},
+        ],
+    )
+    assert batch_count == 5
+    assert [n["id"] for n in batch_graph["nodes"]] == ["a"]
+    assert "tag" not in batch_graph["nodes"][0]
+    assert "dev_status" not in batch_graph["nodes"][0]
+    assert batch_graph["edges"] == []
