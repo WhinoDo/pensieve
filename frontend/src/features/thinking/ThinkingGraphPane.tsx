@@ -65,6 +65,16 @@ import {
 } from './NodeActionWheel';
 import { DotRoamOverlay } from './DotRoamOverlay';
 import { EdgePortalOverlay } from './EdgePortalOverlay';
+import { CanvasCognitiveNavigator } from './CanvasCognitiveNavigator';
+import { CanvasRadarMinimap } from './CanvasRadarMinimap';
+import {
+  collectCollapsedAncestorsToUnfold,
+  computeCollapsedIdsForMaxDepth,
+  computeLineageSpotlight,
+  computeSoloBranchCollapsedIds,
+  filterAndSearchGraphNodes,
+  type CanvasFilterPreset,
+} from './graphNavigation';
 import { ZoomControlBar } from './ZoomControlBar';
 import {
   computeDistributedEdgeAnchors,
@@ -78,9 +88,10 @@ import {
 } from './zoomControl';
 import {
   collectFormulaChildPairs,
-  evaluateGraphFormulaEquivalences,
+  evaluateLightweightFormulaEquivalences,
+  type BranchNodeDiffInfo,
   type FormulaEquivalenceStatus,
-} from './formulaCompute';
+} from './types';
 import {
   ThinkingCardNode,
   type OutgoingPortSide,
@@ -93,7 +104,7 @@ import {
   type ThinkingFlowEdge,
 } from './ThinkingEdge';
 import {
-  getCardMeta,
+  getCardDisplayMeta,
   computeDeleteNodeImpact,
   countSolidDescendants,
   EFFORT_LABELS,
@@ -101,6 +112,7 @@ import {
   MOVE_LABELS,
   TOPOLOGY_LABELS,
   resolveGhostPromptInBody,
+  resolveSemanticZoomLod,
   verifyCodePointEvidenceFromPoints,
   type CardKind,
   type DivergeMode,
@@ -112,6 +124,7 @@ import {
   type Point2D,
   type RagHintItem,
   type ReasoningEffort,
+  type SemanticZoomLod,
   type ThinkingCapabilities,
   type ThinkingGraphState,
   type ThinkingNode,
@@ -279,7 +292,9 @@ export interface ThinkingGraphPaneProps {
   onTourUserPan?: () => void;
   tourHudSlot?: ReactNode;
   onOpenReference?: (docId: string, highlight?: { start: number; end: number; quote: string }) => void;
+  onNavigateBoardPortal?: (route: string) => void;
   onToggleCollapse?: (nodeId: string) => void;
+  onSetCollapsedNodes?: (nextCollapsed: Set<string>) => void;
   onAddManualNode?: (input: ManualAddNodeInput) => Promise<unknown> | void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
   onCandidateAction?: (node: ThinkingNode, intent: CandidateActionIntent) => void;
@@ -294,6 +309,8 @@ export interface ThinkingGraphPaneProps {
   headerExtraSlot?: ReactNode;
   previewDimmedNodeIds?: ReadonlySet<string>;
   previewTargetNodeIds?: ReadonlySet<string>;
+  branchDiffByNodeId?: ReadonlyMap<string, BranchNodeDiffInfo>;
+  branchDiffHudSlot?: ReactNode;
   collapsingNodes?: CollapsingNodePhantom[];
   sidecarHints?: RagHintItem[];
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
@@ -309,6 +326,11 @@ export interface ThinkingGraphPaneProps {
   fullScreenStage?: boolean;
   safeViewportInsets?: ViewportSafeInsets;
   fitViewNonce?: number;
+  hideTelemetryRow?: boolean;
+  externalFocusRequest?: { nodeId: string; nonce: number } | null;
+  onEvaluateFormulaEquivalences?: (
+    graph: ThinkingGraphState,
+  ) => Promise<Record<string, FormulaEquivalenceStatus>>;
   windowActive?: boolean;
   reducedMotion?: boolean;
 }
@@ -353,25 +375,38 @@ interface InnerCanvasProps {
   onPeekNodeChange: (nodeId: string | null) => void;
   zoomBus: ZoomControlBus;
   onRequestFitView: () => void;
+  onLodChange?: (lod: SemanticZoomLod) => void;
+  radarNodes: readonly ThinkingNode[];
+  radarHighlightedIds?: ReadonlySet<string>;
 }
 
 const FlowZoomBridge = memo(function FlowZoomBridge({
   bus,
+  nodeCount,
   onRequestFitView,
   onTourUserPan,
+  onLodChange,
   reducedMotion,
 }: {
   bus: ZoomControlBus;
+  nodeCount: number;
   onRequestFitView: () => void;
   onTourUserPan?: () => void;
+  onLodChange?: (lod: SemanticZoomLod) => void;
   reducedMotion: boolean;
 }) {
   const zoom = useViewportStore((state) => state.transform[2]);
   const { zoomTo } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
+  const lodRef = useRef<SemanticZoomLod>('detail');
 
   useEffect(() => {
     bus.setZoom(zoom);
-  }, [bus, zoom]);
+    const nextLod = resolveSemanticZoomLod(zoom, lodRef.current, nodeCount);
+    if (nextLod !== lodRef.current) {
+      lodRef.current = nextLod;
+      onLodChange?.(nextLod);
+    }
+  }, [bus, zoom, nodeCount, onLodChange]);
 
   useEffect(() => {
     bus.bindActions({
@@ -434,6 +469,9 @@ function FlowViewport({
   onPeekNodeChange,
   zoomBus,
   onRequestFitView,
+  onLodChange,
+  radarNodes,
+  radarHighlightedIds,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -785,15 +823,28 @@ function FlowViewport({
       zoomOnDoubleClick={false}
       minZoom={CANVAS_MIN_ZOOM}
       maxZoom={CANVAS_MAX_ZOOM}
+      onlyRenderVisibleElements={flowNodes.length >= 80}
       fitViewOptions={initialFitOptions}
       proOptions={{ hideAttribution: true }}
     >
       <FlowZoomBridge
         bus={zoomBus}
+        nodeCount={nodeCount}
         onRequestFitView={onRequestFitView}
         onTourUserPan={onTourUserPan}
+        onLodChange={onLodChange}
         reducedMotion={reducedMotion}
       />
+      {radarNodes.length >= 12 ? (
+        <CanvasRadarMinimap
+          nodes={radarNodes}
+          positions={targetPositions}
+          measuredSizes={measuredSizes}
+          selectedNodeId={selectedNodeId}
+          highlightedIds={radarHighlightedIds}
+          canvasWrapRef={canvasWrapRef}
+        />
+      ) : null}
       <Background
         variant={BackgroundVariant.Dots}
         gap={20}
@@ -875,7 +926,9 @@ export function ThinkingGraphPane({
   onTourUserPan,
   tourHudSlot,
   onOpenReference,
+  onNavigateBoardPortal,
   onToggleCollapse,
+  onSetCollapsedNodes,
   onAddManualNode,
   onAdoptCandidate,
   onCandidateAction,
@@ -890,6 +943,8 @@ export function ThinkingGraphPane({
   headerExtraSlot,
   previewDimmedNodeIds,
   previewTargetNodeIds,
+  branchDiffByNodeId,
+  branchDiffHudSlot,
   collapsingNodes = [],
   sidecarHints = [],
   renderSidecarBadge,
@@ -905,6 +960,9 @@ export function ThinkingGraphPane({
   fullScreenStage = false,
   safeViewportInsets,
   fitViewNonce = 0,
+  hideTelemetryRow = false,
+  externalFocusRequest = null,
+  onEvaluateFormulaEquivalences,
   windowActive = true,
   reducedMotion: reducedMotionProp,
 }: ThinkingGraphPaneProps) {
@@ -965,6 +1023,12 @@ export function ThinkingGraphPane({
   const handleRequestFitView = useCallback(() => {
     setLocalFitNonce((v) => v + 1);
   }, []);
+
+  useEffect(() => {
+    if (externalFocusRequest && externalFocusRequest.nodeId) {
+      setFocusNodeRequest(externalFocusRequest);
+    }
+  }, [externalFocusRequest]);
   const handleAutoArrange = useCallback(() => {
     if (graph.nodes.length === 0) return;
     playUiSound('pill');
@@ -997,8 +1061,12 @@ export function ThinkingGraphPane({
       setFormulaEquivalenceMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
+    if (!onEvaluateFormulaEquivalences) {
+      setFormulaEquivalenceMap(evaluateLightweightFormulaEquivalences(graph));
+      return;
+    }
     let cancelled = false;
-    evaluateGraphFormulaEquivalences(graph)
+    onEvaluateFormulaEquivalences(graph)
       .then((res) => {
         if (!cancelled) setFormulaEquivalenceMap(res);
       })
@@ -1008,7 +1076,7 @@ export function ThinkingGraphPane({
     return () => {
       cancelled = true;
     };
-  }, [formulaPairsKey]);
+  }, [formulaPairsKey, onEvaluateFormulaEquivalences]);
   const [osReducedMotion, setOsReducedMotion] = useState(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -1374,8 +1442,76 @@ export function ThinkingGraphPane({
     };
   }, [graph, wheelPreview]);
 
+  const [lodLevel, setLodLevel] = useState<SemanticZoomLod>('detail');
+  const [navOpen, setNavOpen] = useState(false);
+  const [navQuery, setNavQuery] = useState('');
+  const [navPreset, setNavPreset] = useState<CanvasFilterPreset>('all');
+  const [navMatchIdx, setNavMatchIdx] = useState(0);
+  const [lineageSpotlightOn, setLineageSpotlightOn] = useState(false);
+
+  const navHasFilter = Boolean(navQuery.trim()) || navPreset !== 'all';
+  const navMatches = useMemo(
+    () => (navHasFilter ? filterAndSearchGraphNodes(graph, navQuery, navPreset) : []),
+    [graph, navQuery, navPreset, navHasFilter],
+  );
+  const clampedNavMatchIdx = navMatches.length > 0 ? Math.min(navMatchIdx, navMatches.length - 1) : 0;
+
+  const lineageSpotlight = useMemo(
+    () =>
+      lineageSpotlightOn
+        ? computeLineageSpotlight(graph, selectedNodeId ?? focusedNodeId ?? null)
+        : null,
+    [lineageSpotlightOn, graph, selectedNodeId, focusedNodeId],
+  );
+
+  const { effectivePreviewDimmedIds, effectivePreviewTargetIds } = useMemo(() => {
+    if (previewDimmedNodeIds && previewDimmedNodeIds.size > 0) {
+      return {
+        effectivePreviewDimmedIds: previewDimmedNodeIds,
+        effectivePreviewTargetIds: previewTargetNodeIds,
+      };
+    }
+    const targetSet = new Set<string>();
+    let activeMask = false;
+    if (navHasFilter) {
+      activeMask = true;
+      for (const m of navMatches) targetSet.add(m.id);
+    }
+    if (lineageSpotlight) {
+      if (!activeMask) {
+        activeMask = true;
+        for (const id of lineageSpotlight.nodeIds) targetSet.add(id);
+      } else {
+        for (const id of Array.from(targetSet)) {
+          if (!lineageSpotlight.nodeIds.has(id)) targetSet.delete(id);
+        }
+      }
+    }
+    if (!activeMask) {
+      return {
+        effectivePreviewDimmedIds: previewDimmedNodeIds,
+        effectivePreviewTargetIds: previewTargetNodeIds,
+      };
+    }
+    const dimmed = new Set<string>();
+    for (const node of graph.nodes) {
+      if (!targetSet.has(node.id)) dimmed.add(node.id);
+    }
+    return {
+      effectivePreviewDimmedIds: dimmed,
+      effectivePreviewTargetIds: targetSet,
+    };
+  }, [previewDimmedNodeIds, previewTargetNodeIds, navHasFilter, navMatches, lineageSpotlight, graph.nodes]);
+  const prevVerifiedSetRef = useRef<ReadonlySet<string>>(new Set());
+  const prevSeededGhostSetRef = useRef<ReadonlySet<string>>(new Set());
+
   const verifiedNodeIds = useMemo<ReadonlySet<string>>(() => {
-    if (!rawText || graph.nodes.length === 0) return new Set();
+    if (!rawText || graph.nodes.length === 0) {
+      if (prevVerifiedSetRef.current.size === 0) return prevVerifiedSetRef.current;
+      const empty = new Set<string>();
+      prevVerifiedSetRef.current = empty;
+      return empty;
+    }
     const chars = Array.from(rawText);
     const verified = new Set<string>();
     for (const node of graph.nodes) {
@@ -1383,17 +1519,46 @@ export function ThinkingGraphPane({
         verified.add(node.id);
       }
     }
+    const prev = prevVerifiedSetRef.current;
+    if (prev.size === verified.size) {
+      let same = true;
+      for (const id of verified) {
+        if (!prev.has(id)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevVerifiedSetRef.current = verified;
     return verified;
   }, [graph.nodes, rawText]);
 
   const seededGhostNodeIds = useMemo<ReadonlySet<string>>(() => {
-    if (!rawText || graph.nodes.length === 0) return new Set();
+    if (!rawText || graph.nodes.length === 0) {
+      if (prevSeededGhostSetRef.current.size === 0) return prevSeededGhostSetRef.current;
+      const empty = new Set<string>();
+      prevSeededGhostSetRef.current = empty;
+      return empty;
+    }
     const seeded = new Set<string>();
     for (const node of graph.nodes) {
       if (node.kind === 'ghost_question' && resolveGhostPromptInBody(rawText, node).seeded) {
         seeded.add(node.id);
       }
     }
+    const prev = prevSeededGhostSetRef.current;
+    if (prev.size === seeded.size) {
+      let same = true;
+      for (const id of seeded) {
+        if (!prev.has(id)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevSeededGhostSetRef.current = seeded;
     return seeded;
   }, [graph.nodes, rawText]);
 
@@ -1755,6 +1920,23 @@ export function ThinkingGraphPane({
 
       if (
         (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'f' &&
+        graph.nodes.length > 0
+      ) {
+        event.preventDefault();
+        setNavOpen(true);
+        requestAnimationFrame(() => {
+          paneRef.current
+            ?.querySelector<HTMLInputElement>('[data-testid="tg-cognitive-nav"] input')
+            ?.focus();
+        });
+        return;
+      }
+
+      if (
+        (event.metaKey || event.ctrlKey) &&
         event.shiftKey &&
         !event.altKey &&
         event.key.toLowerCase() === 'l' &&
@@ -1771,6 +1953,13 @@ export function ThinkingGraphPane({
           event.preventDefault();
           playUiSound('pill');
           setDotRoamActive(false);
+          return;
+        }
+        if (navOpen) {
+          event.preventDefault();
+          setNavOpen(false);
+          setNavQuery('');
+          setNavPreset('all');
           return;
         }
         if (focusedNodeId && onExitFocusNode) {
@@ -2133,6 +2322,7 @@ export function ThinkingGraphPane({
       const candidateData: ThinkingCardNodeData = {
         node,
         layoutMode,
+        lodLevel,
         isPinned: Boolean(pinnedPositions[node.id]),
         isHovered: hoveredNodeId === node.id,
         isSelected: selectedNodeId === node.id,
@@ -2144,8 +2334,8 @@ export function ThinkingGraphPane({
         isWheelTarget: wheelTargetId === node.id,
         isCursorLinked:
           cursorMatchedNodeId === node.id || Boolean(highlightedNodeIds?.has(node.id)),
-        isPreviewDimmed: Boolean(previewDimmedNodeIds?.has(node.id)),
-        isPreviewTarget: Boolean(previewTargetNodeIds?.has(node.id)),
+        isPreviewDimmed: Boolean(effectivePreviewDimmedIds?.has(node.id)),
+        isPreviewTarget: Boolean(effectivePreviewTargetIds?.has(node.id)),
         isDeletePreview: deletePreviewIds.has(node.id),
         isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
         isPromotePreview: promotePreviewIds.has(node.id),
@@ -2153,6 +2343,7 @@ export function ThinkingGraphPane({
         isGhostSeeded: seededGhostNodeIds.has(node.id),
         isTourFocus: Boolean(tourHighlightedNodeIds?.has(node.id)),
         isPeekTarget: peekNodeId === node.id,
+        branchDiff: branchDiffByNodeId?.get(node.id),
         hasVerifiedEvidence: verifiedNodeIds.has(node.id),
         formulaEquivalence: formulaEquivalenceMap[node.id],
         hasChildren: (childrenCountByNode.get(node.id) ?? 0) > 0,
@@ -2169,6 +2360,7 @@ export function ThinkingGraphPane({
         onAcceptGhost,
         onFocusDiverge,
         onOpenReference,
+        onNavigateBoardPortal,
         onToggleCollapse: collapseHandler,
         onQuickAddChild: quickAddHandler,
         onOpenActionWheel: handleOpenActionWheel,
@@ -2195,6 +2387,7 @@ export function ThinkingGraphPane({
   }, [
     visibleGraph.nodes,
     layoutMode,
+    lodLevel,
     pinnedPositions,
     hoveredNodeId,
     selectedNodeId,
@@ -2205,8 +2398,8 @@ export function ThinkingGraphPane({
     wheelTargetId,
     cursorMatchedNodeId,
     highlightedNodeIds,
-    previewDimmedNodeIds,
-    previewTargetNodeIds,
+    effectivePreviewDimmedIds,
+    effectivePreviewTargetIds,
     deletePreviewIds,
     deleteBranchPreviewIds,
     promotePreviewIds,
@@ -2229,7 +2422,9 @@ export function ThinkingGraphPane({
     onFocusDiverge,
     tourHighlightedNodeIds,
     peekNodeId,
+    branchDiffByNodeId,
     onOpenReference,
+    onNavigateBoardPortal,
     onToggleCollapse,
     handleToggleCollapseWithFocus,
     onAddManualNode,
@@ -2353,6 +2548,7 @@ export function ThinkingGraphPane({
           targetSide: distributed?.target.side,
           bowApex: distributed?.bowApex,
           isHighlighted:
+            Boolean(lineageSpotlight?.edgeIds.has(edge.id)) ||
             hoveredNodeId === edge.from ||
             hoveredNodeId === edge.to ||
             selectedNodeId === edge.from ||
@@ -2365,8 +2561,8 @@ export function ThinkingGraphPane({
               (activeGeneratingNodeId === edge.from || activeGeneratingNodeId === edge.to),
           ),
           isPreviewDimmed: Boolean(
-            previewDimmedNodeIds?.has(edge.from) ||
-              previewDimmedNodeIds?.has(edge.to),
+            effectivePreviewDimmedIds?.has(edge.from) ||
+              effectivePreviewDimmedIds?.has(edge.to),
           ),
           isFoldingOut,
           bornAt: edge.bornAt,
@@ -2875,6 +3071,7 @@ export function ThinkingGraphPane({
     onInsertNodeToBody,
     onDeleteNode,
     onOpenReference,
+    onNavigateBoardPortal,
     onToggleCollapse,
   ]);
 
@@ -3118,13 +3315,14 @@ export function ThinkingGraphPane({
 
   const isCanvasInteracting = viewportMoving || draggingId !== null || springsMoving;
   const showTelemetryRow =
-    hasNodes ||
-    telemetry.phase !== 'idle' ||
-    telemetry.gateMs !== null ||
-    telemetry.tokPerSec !== null ||
-    telemetry.cacheHit ||
-    telemetry.profileActive ||
-    telemetry.activeKb.length > 0;
+    !hideTelemetryRow &&
+    (hasNodes ||
+      telemetry.phase !== 'idle' ||
+      telemetry.gateMs !== null ||
+      telemetry.tokPerSec !== null ||
+      telemetry.cacheHit ||
+      telemetry.profileActive ||
+      telemetry.activeKb.length > 0);
 
   return (
     <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
@@ -3316,6 +3514,20 @@ export function ThinkingGraphPane({
               {hasNodes ? (
                 <button
                   type="button"
+                  className={`tg-icon-btn${navOpen || navHasFilter || lineageSpotlightOn ? ' is-configured' : ''}`}
+                  data-testid="tg-open-cognitive-nav-btn"
+                  title="打开图谱检索、语义筛选、因果聚光与批量收放台（⌘/Ctrl+F）"
+                  aria-label="图谱检索与聚焦"
+                  aria-expanded={navOpen}
+                  onClick={() => setNavOpen((prev) => !prev)}
+                >
+                  <span>⌕ 寻卡</span>
+                </button>
+              ) : null}
+
+              {hasNodes ? (
+                <button
+                  type="button"
                   className="tg-icon-btn"
                   title="适配全部卡片视野"
                   aria-label="适配全部卡片视野"
@@ -3442,7 +3654,79 @@ export function ThinkingGraphPane({
           ) : null}
         </header>
 
+        {hasNodes ? (
+          <CanvasCognitiveNavigator
+            open={navOpen}
+            query={navQuery}
+            preset={navPreset}
+            matchCount={navMatches.length}
+            activeMatchIndex={clampedNavMatchIdx}
+            hasFilter={navHasFilter}
+            lineageActive={lineageSpotlightOn}
+            hasSelectedNode={Boolean(selectedNodeId || focusedNodeId)}
+            hasCollapsibleBranches={Boolean((onSetCollapsedNodes || onToggleCollapse) && childrenCountByNode.size > 1)}
+            hasAnyCollapsed={effectiveCollapsed.size > 0}
+            onQueryChange={(q) => {
+              setNavQuery(q);
+              setNavMatchIdx(0);
+            }}
+            onPresetChange={(p) => {
+              setNavPreset(p);
+              setNavMatchIdx(0);
+            }}
+            onStepMatch={(delta) => {
+              if (navMatches.length === 0) return;
+              const nextIdx = (clampedNavMatchIdx + delta + navMatches.length) % navMatches.length;
+              setNavMatchIdx(nextIdx);
+              const target = navMatches[nextIdx];
+              if (!target) return;
+              const unfold = collectCollapsedAncestorsToUnfold(graph, target.id, effectiveCollapsed);
+              if (unfold.length > 0) {
+                if (onSetCollapsedNodes) {
+                  const nextCol = new Set(effectiveCollapsed);
+                  for (const id of unfold) nextCol.delete(id);
+                  onSetCollapsedNodes(nextCol);
+                } else if (onToggleCollapse) {
+                  for (const id of unfold) onToggleCollapse(id);
+                }
+              }
+              onSelectNode(target);
+              setFocusNodeRequest((prev) => ({ nodeId: target.id, nonce: (prev?.nonce ?? 0) + 1 }));
+            }}
+            onToggleLineage={() => setLineageSpotlightOn((prev) => !prev)}
+            onCollapseToDepth={(maxDepth) => {
+              const nextCol = computeCollapsedIdsForMaxDepth(graph, maxDepth);
+              if (onSetCollapsedNodes) {
+                onSetCollapsedNodes(nextCol);
+              } else if (onToggleCollapse) {
+                for (const id of nextCol) {
+                  if (!effectiveCollapsed.has(id)) onToggleCollapse(id);
+                }
+              }
+            }}
+            onSoloSelectedBranch={() => {
+              const anchorId = selectedNodeId ?? focusedNodeId;
+              if (!anchorId) return;
+              const nextCol = computeSoloBranchCollapsedIds(graph, anchorId);
+              if (onSetCollapsedNodes) {
+                onSetCollapsedNodes(nextCol);
+              }
+            }}
+            onExpandAll={() => {
+              if (onSetCollapsedNodes) {
+                onSetCollapsedNodes(new Set());
+              } else if (onToggleCollapse) {
+                for (const id of effectiveCollapsed) onToggleCollapse(id);
+              }
+            }}
+            onClose={() => {
+              setNavOpen(false);
+            }}
+          />
+        ) : null}
+
         {timelineSlot}
+        {branchDiffHudSlot}
         </div>
 
         <div
@@ -3534,6 +3818,9 @@ export function ThinkingGraphPane({
                 onPeekNodeChange={setPeekNodeId}
                 zoomBus={zoomBus}
                 onRequestFitView={handleRequestFitView}
+                onLodChange={setLodLevel}
+                radarNodes={postCollapseProjection.graph.nodes}
+                radarHighlightedIds={effectivePreviewTargetIds}
               />
             </ReactFlowProvider>
           )}
@@ -3565,7 +3852,7 @@ export function ThinkingGraphPane({
                       delay: idx * 0.03,
                     }}
                   >
-                    <span>{getCardMeta(item.kind).icon}</span>
+                    <span>{getCardDisplayMeta(item).icon}</span>
                     <span>{item.label.slice(0, 22)}</span>
                   </motion.div>
                 ))}

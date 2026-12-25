@@ -43,6 +43,7 @@ Thumbs.db
 
 # Local-only AI agent overrides
 /.licenses/
+/demo/
 CLAUDE.local.md
 AGENTS.override.md
 .claude/settings.local.json

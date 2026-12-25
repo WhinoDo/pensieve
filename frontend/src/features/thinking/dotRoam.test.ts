@@ -6,10 +6,16 @@ import {
   CARD_CORNER_RADIUS,
   clampPointInsideCard,
   computeFreeFlightEdgePanViewport,
+  computeOrbSurfaceVisual,
   computeRailTravelDurationMs,
   computeRoamArrivalViewport,
+  computeWaterRippleRings,
   createInitialDotRoamState,
   DOT_CONFINEMENT_INSET,
+  DOT_EMERGE_DURATION_MS,
+  DOT_EMERGE_PORT_GRACE_MS,
+  DOT_IDLE_SUBMERGE_DELAY_MS,
+  DOT_SUBMERGE_DURATION_MS,
   evalCubicBezier,
   PORT_NORMAL_DEPTH,
   resolveRailTravelDirection,
@@ -370,4 +376,205 @@ test('镜头牵引与自由漫游边缘跟移严格避让左侧悬浮写作舱�
   const panned = computeFreeFlightEdgePanViewport(farRightWorld, vp, container, insets);
   assert.ok(panned !== null);
   assert.ok(panned.x < vp.x);
+});
+
+test('静止停留自动水波沉入与方向键水波浮出：完整沉浸显隐生命周期、涟漪扩散与随卡锚定', () => {
+  const nodes: ThinkingNode[] = [makeNode('solo', null, 'issue')];
+  const scene = buildDotRoamScene(nodes, [], { solo: { x: 120, y: 180 } }, undefined, 'vertical');
+  const card = scene.cardsById.get('solo')!;
+
+  let st = createInitialDotRoamState({ x: card.centerX, y: card.centerY }, 'solo');
+  assert.equal(st.presence, 'awake');
+  assert.equal(st.visibility, 1);
+
+  // 1) 持续按住方向键顶在无端口内壁上时属于主动操控，绝不误判为静止沉入
+  let now = 1000;
+  for (let i = 0; i < 160; i += 1) {
+    now += 20;
+    st = stepDotRoamPhysics(st, { x: -1, y: 0 }, scene, 0.02, now, 1).state;
+  }
+  assert.equal(st.presence, 'awake');
+  assert.equal(st.idleMs, 0);
+
+  // 2) 松开方向键静置阅读超过 DOT_IDLE_SUBMERGE_DELAY_MS -> 触发 dot_submerge 并进入水波沉入
+  let submergeTriggered = false;
+  let sawMultiRingSubmerge = false;
+  const maxWaitFrames = Math.ceil((DOT_IDLE_SUBMERGE_DELAY_MS + DOT_SUBMERGE_DURATION_MS + 200) / 20);
+  for (let i = 0; i < maxWaitFrames; i += 1) {
+    now += 20;
+    const step = stepDotRoamPhysics(st, { x: 0, y: 0 }, scene, 0.02, now, 1);
+    st = step.state;
+    if (step.events.some((ev) => ev.type === 'dot_submerge')) {
+      submergeTriggered = true;
+      assert.equal(st.presence, 'submerging');
+    }
+    if (st.presence === 'submerging') {
+      const rings = computeWaterRippleRings(st.waterRipple);
+      if (rings.length >= 2) {
+        sawMultiRingSubmerge = true;
+      }
+      const vis = computeOrbSurfaceVisual(st);
+      assert.ok(vis.bodyScale <= 1 && vis.bodyScale >= 0.28 - 1e-4);
+      assert.ok(vis.haloScale >= 1 && vis.haloScale <= 1.38 + 1e-4);
+    }
+    if (st.presence === 'submerged') break;
+  }
+
+  assert.equal(submergeTriggered, true);
+  assert.equal(sawMultiRingSubmerge, true);
+  assert.equal(st.presence, 'submerged');
+  assert.equal(st.visibility, 0);
+  assert.equal(st.waterRipple, null);
+  assert.deepEqual(computeOrbSurfaceVisual(st), {
+    orbOpacity: 0,
+    bodyScale: 0.28,
+    haloScale: 1.38,
+    haloOpacity: 0,
+    ambientOpacity: 0,
+  });
+
+  // 3) 沉入隐去期间若卡片因布局平移，沉睡光点静默跟随卡片保持相同卡内相对位置
+  const offsetBeforeX = st.pos.x - card.centerX;
+  const movedScene = buildDotRoamScene(nodes, [], { solo: { x: 320, y: 420 } }, undefined, 'vertical');
+  const movedCard = movedScene.cardsById.get('solo')!;
+  now += 20;
+  st = stepDotRoamPhysics(st, { x: 0, y: 0 }, movedScene, 0.02, now, 1).state;
+  assert.equal(st.presence, 'submerged');
+  assert.ok(Math.abs(st.pos.x - (movedCard.centerX + offsetBeforeX)) < 0.5);
+
+  // 4) 下次用户轻敲一下方向键（仅按 1 帧即松手），光点仍完整经历如水波般破水浮出并微移
+  const breachOrigin = { ...st.pos };
+  now += 20;
+  const wakeStep = stepDotRoamPhysics(st, { x: 1, y: 0 }, movedScene, 0.02, now, 1);
+  st = wakeStep.state;
+  assert.equal(
+    wakeStep.events.some((ev) => ev.type === 'dot_emerge'),
+    true,
+  );
+  assert.equal(st.presence, 'emerging');
+  assert.equal(st.waterRipple?.mode, 'emerge');
+  assert.ok(Math.abs(st.waterRipple!.origin.x - breachOrigin.x) < 0.5);
+
+  let maxBuoyantScale = 0;
+  let sawMultiRingEmerge = false;
+  const emergeFrames = Math.ceil((DOT_EMERGE_DURATION_MS + 120) / 20);
+  for (let i = 0; i < emergeFrames; i += 1) {
+    now += 20;
+    // 模拟用户仅轻点一下方向键后即松手，浮出水波动画依旧平滑走完至完全显形
+    st = stepDotRoamPhysics(st, { x: 0, y: 0 }, movedScene, 0.02, now, 1).state;
+    const vis = computeOrbSurfaceVisual(st);
+    if (vis.bodyScale > maxBuoyantScale) {
+      maxBuoyantScale = vis.bodyScale;
+    }
+    const rings = computeWaterRippleRings(st.waterRipple);
+    if (rings.length >= 2) {
+      sawMultiRingEmerge = true;
+    }
+    if (st.presence === 'awake' && !st.waterRipple) break;
+  }
+
+  assert.equal(sawMultiRingEmerge, true);
+  // 破水瞬间具有轻微表面张力浮力回弹（> 1.03）并最终精确收敛至 1.0
+  assert.ok(maxBuoyantScale > 1.03, `expected buoyant crest > 1.03, got ${maxBuoyantScale}`);
+  assert.equal(st.presence, 'awake');
+  assert.equal(st.visibility, 1);
+  assert.ok(st.pos.x > breachOrigin.x);
+});
+
+test('沉入中途按键平滑反转浮出且端口唤醒保护防止单帧盲飞出卡，reducedMotion 零膨胀涟漪', () => {
+  const nodes: ThinkingNode[] = [makeNode('root', null, 'issue'), makeNode('child', 'root', 'option')];
+  const edges: ThinkingEdge[] = [makeEdge('e_rc', 'root', 'child')];
+  const scene = buildDotRoamScene(
+    nodes,
+    edges,
+    { root: { x: 0, y: 0 }, child: { x: 0, y: 156 } },
+    undefined,
+    'vertical',
+  );
+  const rootCard = scene.cardsById.get('root')!;
+
+  // 1) 光点停在紧贴底边端口处沉入隐去
+  let st = createInitialDotRoamState(
+    { x: rootCard.centerX, y: rootCard.y + rootCard.height - DOT_CONFINEMENT_INSET },
+    'root',
+    { x: rootCard.centerX, y: rootCard.centerY },
+  );
+  let now = 500;
+  st = stepDotRoamPhysics(st, { x: 0, y: 0 }, scene, 0.02, now, 1, {
+    idleSubmergeDelayMs: 10,
+  }).state;
+  assert.equal(st.presence, 'submerging');
+
+  // 推进到沉入一半时按方向键 -> 显隐度连续无跳变地反转为 emerging
+  for (let i = 0; i < 14; i += 1) {
+    now += 20;
+    st = stepDotRoamPhysics(st, { x: 0, y: 0 }, scene, 0.02, now, 1).state;
+  }
+  assert.equal(st.presence, 'submerging');
+  const visBeforeInterrupt = st.visibility;
+  now += 16;
+  const reverseStep = stepDotRoamPhysics(st, { x: 0, y: -1 }, scene, 0.016, now, 1);
+  assert.equal(reverseStep.state.presence, 'emerging');
+  assert.ok(Math.abs(reverseStep.state.visibility - visBeforeInterrupt) < 1e-4);
+
+  // 2) 完全沉入在端口旁时：首帧轻按向下先在当前卡浮现（不立即盲飞），持续按住越过保护窗后顺畅入轨穿梭
+  let nearPortSubmerged = createInitialDotRoamState(
+    { x: rootCard.centerX, y: rootCard.y + rootCard.height - DOT_CONFINEMENT_INSET },
+    'root',
+    { x: rootCard.centerX, y: rootCard.centerY },
+  );
+  now = 2000;
+  nearPortSubmerged = stepDotRoamPhysics(nearPortSubmerged, { x: 0, y: 0 }, scene, 0.02, now, 1, {
+    idleSubmergeDelayMs: 10,
+  }).state;
+  for (let i = 0; i < 40; i += 1) {
+    now += 20;
+    nearPortSubmerged = stepDotRoamPhysics(
+      nearPortSubmerged,
+      { x: 0, y: 0 },
+      scene,
+      0.02,
+      now,
+      1,
+    ).state;
+  }
+  assert.equal(nearPortSubmerged.presence, 'submerged');
+
+  now += 16;
+  const firstWake = stepDotRoamPhysics(nearPortSubmerged, { x: 0, y: 1 }, scene, 0.016, now, 1);
+  assert.equal(firstWake.state.phase, 'free');
+  assert.equal(firstWake.state.presence, 'emerging');
+  assert.equal(firstWake.state.activeCardId, 'root');
+
+  let stateHold = firstWake.state;
+  let enteredRail = false;
+  const holdFrames = Math.ceil((DOT_EMERGE_PORT_GRACE_MS + 120) / 16);
+  for (let i = 0; i < holdFrames; i += 1) {
+    now += 16;
+    const res = stepDotRoamPhysics(stateHold, { x: 0, y: 1 }, scene, 0.016, now, 1);
+    stateHold = res.state;
+    if (res.events.some((ev) => ev.type === 'rail_enter')) {
+      enteredRail = true;
+      break;
+    }
+  }
+  assert.equal(enteredRail, true);
+  assert.equal(stateHold.presence, 'awake');
+  assert.equal(stateHold.visibility, 1);
+
+  // 3) reducedMotion 下静置超时直接无水波隐去，按键直接显形
+  let rmState = createInitialDotRoamState({ x: rootCard.centerX, y: rootCard.centerY }, 'root');
+  rmState = stepDotRoamPhysics(rmState, { x: 0, y: 0 }, scene, 0.02, 5000, 1, {
+    reducedMotion: true,
+    idleSubmergeDelayMs: 10,
+  }).state;
+  assert.equal(rmState.presence, 'submerged');
+  assert.equal(rmState.visibility, 0);
+  assert.equal(computeWaterRippleRings(rmState.waterRipple, true).length, 0);
+
+  rmState = stepDotRoamPhysics(rmState, { x: 1, y: 0 }, scene, 0.02, 5020, 1, {
+    reducedMotion: true,
+  }).state;
+  assert.equal(rmState.presence, 'awake');
+  assert.equal(rmState.visibility, 1);
 });

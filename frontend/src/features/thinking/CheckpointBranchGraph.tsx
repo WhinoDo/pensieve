@@ -12,7 +12,11 @@ import {
   type BranchGraphEdge,
   type BranchGraphRow,
 } from './checkpointBranches';
-import { getCardMeta, type CheckpointRecord } from './types';
+import {
+  getCardDisplayMeta,
+  getCheckpointNodeCount,
+  type CheckpointRecord,
+} from './types';
 
 export interface CheckpointBranchGraphProps {
   checkpoints: CheckpointRecord[];
@@ -21,9 +25,11 @@ export interface CheckpointBranchGraphProps {
   byId: ReadonlyMap<string, CheckpointRecord>;
   rollingBack: boolean;
   reducedMotion: boolean;
+  compareTargetCkptId?: string | null;
   onPreviewChange: (ckptId: string | null) => void;
   onHoverForkChange: (forkCkptId: string | null) => void;
   onRestoreCheckpoint: (ckptId: string) => void;
+  onCompareCheckpoint?: (ckptId: string) => void;
 }
 
 const ROW_HEIGHT = 34;
@@ -93,9 +99,11 @@ export function CheckpointBranchGraph({
   byId,
   rollingBack,
   reducedMotion,
+  compareTargetCkptId = null,
   onPreviewChange,
   onHoverForkChange,
   onRestoreCheckpoint,
+  onCompareCheckpoint,
 }: CheckpointBranchGraphProps) {
   const topology = useMemo(
     () => buildBranchGraphTopology(checkpoints, activeChain, archivedGroups, byId),
@@ -103,6 +111,7 @@ export function CheckpointBranchGraph({
   );
 
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const [pinnedCkptId, setPinnedCkptId] = useState<string | null>(null);
   const [inspectDirection, setInspectDirection] = useState(1);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
 
@@ -218,9 +227,22 @@ export function CheckpointBranchGraph({
                   tabIndex={isSelected ? 0 : -1}
                   className={`tg-branch-graph-row${isSelected ? ' is-active' : ''}${row.isHead ? ' is-head' : ''}`}
                   style={{ height: ROW_HEIGHT, paddingLeft: graphWidth + 6 }}
-                  onMouseEnter={() => selectInspectRow(row.rowIndex)}
-                  onFocus={() => selectInspectRow(row.rowIndex)}
-                  onClick={() => selectInspectRow(row.rowIndex)}
+                  onMouseEnter={() => {
+                    if (!pinnedCkptId) {
+                      selectInspectRow(row.rowIndex);
+                    }
+                  }}
+                  onFocus={() => {
+                    if (!pinnedCkptId) {
+                      selectInspectRow(row.rowIndex);
+                    }
+                  }}
+                  onClick={() => {
+                    selectInspectRow(row.rowIndex);
+                    setPinnedCkptId((prev) =>
+                      prev === row.ckpt.ckpt_id ? null : row.ckpt.ckpt_id,
+                    );
+                  }}
                   onKeyDown={(e) => handleRowKeyDown(e, row.rowIndex)}
                 >
                   {row.branchTag ? (
@@ -294,7 +316,7 @@ export function CheckpointBranchGraph({
                 <div className="tg-archived-tags">
                   {activeRow.delta.addedNodes.slice(0, 3).map((node) => (
                     <span key={node.id} className="tg-archived-tag tg-archived-tag--added">
-                      <strong>+</strong> {getCardMeta(node.kind).icon} {node.label.slice(0, 18)}
+                      <strong>+</strong> {getCardDisplayMeta(node).icon} {node.label.slice(0, 18)}
                     </span>
                   ))}
                   {activeRow.delta.removedNodeCount > 0 ? (
@@ -307,18 +329,29 @@ export function CheckpointBranchGraph({
 
               <div className="tg-bg-inspector-foot">
                 <span className="tg-bg-inspector-stats">
-                  共 {activeRow.ckpt.graph.nodes.length} 张卡片
+                  共 {getCheckpointNodeCount(activeRow.ckpt)} 张卡片
                   {activeRow.isHead ? ' · 当前活跃主线' : ''}
                 </span>
                 {!activeRow.isHead ? (
-                  <button
-                    type="button"
-                    className="tg-archived-restore-btn"
-                    disabled={rollingBack}
-                    onClick={() => onRestoreCheckpoint(activeRow.ckpt.ckpt_id)}
-                  >
-                    切回此步
-                  </button>
+                  <div className="tg-archived-action-group">
+                    {onCompareCheckpoint ? (
+                      <button
+                        type="button"
+                        className={`tg-archived-compare-btn${compareTargetCkptId === activeRow.ckpt.ckpt_id ? ' is-active' : ''}`}
+                        onClick={() => onCompareCheckpoint(activeRow.ckpt.ckpt_id)}
+                      >
+                        {compareTargetCkptId === activeRow.ckpt.ckpt_id ? '退出对比' : '⇄ 画布对比'}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="tg-archived-restore-btn"
+                      disabled={rollingBack}
+                      onClick={() => onRestoreCheckpoint(activeRow.ckpt.ckpt_id)}
+                    >
+                      切回此步
+                    </button>
+                  </div>
                 ) : null}
               </div>
             </motion.div>

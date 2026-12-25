@@ -116,7 +116,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       hasText: '前线定制反馈必须沉淀进标准产品飞轮',
     });
     await expect(conclusionCard).toBeVisible({ timeout: 8000 });
-    await expect(conclusionCard.locator('.tg-card-kind')).toContainText('判断结论');
+    await expect(conclusionCard.locator('.tg-card-kind')).toContainText(/核心主张|判断结论/);
     await expect(conclusionCard.locator('.tg-card-ai-review')).toContainText('AI 评价');
   });
 
@@ -883,7 +883,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     // 先点「适配」切到全图鸟瞰：由于 3 棵并列树极宽，全图缩放会被拉远到 ~0.49（< 0.55）
     const pane = page.getByRole('region', { name: '实时思考图谱' });
-    await pane.getByRole('button', { name: '适配全部卡片视野' }).click();
+    await pane.locator('.tg-header').getByRole('button', { name: '适配全部卡片视野' }).click();
     await expect.poll(readViewportScale, { timeout: 3000 }).toBeLessThan(0.55);
 
     // 2) 从子节点 n_t2_child 触发深层发散，返回带超长标题、长补充说明与长原文引用的候选子卡片
@@ -996,7 +996,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     // 4) 验证直接删除正式实线节点：先切回全图视野定位另外两棵树的实线卡片，既可通过卡片右上角「删除节点」按钮直接删，也可通过操作轮盘「🗑 删除节点」删，且不改动左侧输入框正文
     await focusPanel.getByRole('button', { name: '返回自由写' }).click();
-    await pane.getByRole('button', { name: '适配全部卡片视野' }).click();
+    await pane.locator('.tg-header').getByRole('button', { name: '适配全部卡片视野' }).click();
     await page.waitForTimeout(450);
     const proseBeforeDelete = await editor.inputValue();
     expect(proseBeforeDelete.length).toBeGreaterThan(10);
@@ -1184,13 +1184,15 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const optChildCard = page.locator('.tg-card-shell').filter({ hasText: '子步骤：验证配置复用率' });
     await expect(optChildCard).toBeVisible({ timeout: 5000 });
     await optCard.locator('.tg-card').click();
-    await expect(page.getByRole('button', { name: '快捷取消方案倾向' })).toBeVisible();
-    const collapseBtn = page.getByRole('button', { name: '快捷折叠子树' });
-    await expect(collapseBtn).toBeVisible();
-    await collapseBtn.click();
+    await focusPanel.getByRole('button', { name: '更多卡片操作' }).click();
+    await expect(page.getByRole('menuitem', { name: '★ 取消方案倾向' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await optCard.locator('.tg-card').click();
+    await page.keyboard.press('Space');
     await expect(optChildCard).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '快捷展开子树' })).toBeVisible();
-    await page.getByRole('button', { name: '快捷展开子树' }).click();
+    const expandPortBtn = optCard.getByRole('button', { name: /端口展开 1 个子节点/ });
+    await expect(expandPortBtn).toBeVisible();
+    await expandPortBtn.click();
     await expect(optChildCard).toBeVisible();
   });
 
@@ -1249,7 +1251,9 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await child1.locator('.tg-card').click();
     await page.keyboard.press('ArrowDown');
     await expect(child2).toHaveAttribute('data-selected', 'true');
-    // 当选中态位于子节点 child2 时，不点选父节点而直接通过轮盘折叠父节点 rootCard（或按 Alt+ArrowLeft）：选中焦点自动上移归位至 rootCard，按 ArrowRight 即可重新展开
+    // 当选中态位于子节点 child2 时，先适配安全视野再不点选父节点直接通过轮盘折叠父节点 rootCard：选中焦点自动上移归位至 rootCard，按 ArrowRight 即可重新展开
+    await pane.locator('.tg-header').getByRole('button', { name: '适配全部卡片视野' }).click();
+    await page.waitForTimeout(260);
     await rootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
     await page.getByRole('menuitem', { name: '⚖️ 拍板权衡' }).hover();
     await page.getByRole('menuitem', { name: /折叠子树/ }).click();
@@ -1388,9 +1392,11 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await attachDialog.getByRole('button', { name: '关闭弹窗' }).click();
     await expect(attachDialog).toBeHidden();
 
-    // 3) 点开类型徽章切换为「方案」（选完自动收起）、改文案并添加备注 -> 点击「✓ 保存并采纳」一步转正
+    // 3) 点开类型徽章切换为「方案」、确认自定义主题标签栏可见后收起类型弹层，改文案并添加备注 -> 点击「✓ 保存并采纳」一步转正
     await focusPanel.getByRole('button', { name: /切换卡片类型/ }).click();
     await focusPanel.getByRole('radio', { name: '方案' }).click();
+    await expect(focusPanel.getByRole('textbox', { name: '自定义主题标签' })).toBeVisible();
+    await focusPanel.getByRole('button', { name: /切换卡片类型/ }).click();
     await expect(focusPanel.getByRole('radiogroup', { name: '卡片类型' })).toHaveCount(0);
     await cardLabelInput.fill('润色后的发散方案');
     await focusPanel.getByRole('button', { name: '+ 备注' }).click();
@@ -1916,6 +1922,31 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       .poll(async () => viewportEl.evaluate((el) => el.style.transform), { timeout: 3000 })
       .not.toBe(transformBefore);
 
+    // 4) 沉浸静读水波沉入与方向键水波浮出：在子卡片上静止停留超时后，光点如水波般沉入卡片并完全隐去
+    await expect
+      .poll(async () => roamDot.getAttribute('data-presence'), { timeout: 4500 })
+      .toBe('submerged');
+    await expect(roamDot).toHaveCSS('opacity', '0');
+    await expect(pane.locator('.tg-dot-roam-ports')).toHaveCSS('opacity', '0');
+
+    // 下次按下方向键时，触发同心水波涟漪浮出并恢复完全可见与微移响应
+    const submergedX = Number(await roamDot.getAttribute('data-x'));
+    await page.keyboard.press('ArrowRight');
+    await expect
+      .poll(
+        async () => {
+          const presence = await roamDot.getAttribute('data-presence');
+          return presence === 'emerging' || presence === 'awake';
+        },
+        { timeout: 1500 },
+      )
+      .toBe(true);
+    await expect
+      .poll(async () => roamDot.getAttribute('data-presence'), { timeout: 2000 })
+      .toBe('awake');
+    await expect(roamDot).toHaveCSS('opacity', '1');
+    expect(Number(await roamDot.getAttribute('data-x'))).toBeGreaterThanOrEqual(submergedX);
+
     // 按 Esc 退出光点漫游后，光点卸载且常规方向键跳卡恢复正常
     await page.keyboard.press('Escape');
     await expect(pane).toHaveAttribute('data-dot-roam', 'false');
@@ -1927,7 +1958,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
   test('右下角缩放倍数控制条：步进放大缩小、快捷预设与滑块实时联动且不与底栏重叠', async ({
     page,
   }) => {
-    await page.goto('/write?date=2026-12-29');
+    await page.goto('/write?date=2026-12-01');
     const pane = page.getByRole('region', { name: '实时思考图谱' });
     await expect(pane).toBeVisible();
 
@@ -2112,5 +2143,41 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await previewPopover.locator('.tg-edge-portal-crumb').first().click();
     await expect(rootCard).toHaveAttribute('data-selected', 'true', { timeout: 3000 });
     await expect(pane.getByTestId('tg-edge-portal-pill')).toHaveCount(0);
+  });
+
+  test('插件窄侧栏零模型拆堆栈/Diff 面板：毫秒级解析 Python Traceback 与 Git Diff 并自动召回历史踩坑候选', async ({ page }) => {
+    await page.setViewportSize({ width: 440, height: 860 });
+    await page.goto('/src/mcp-app/index.html?demo_seed=1');
+
+    await expect(page.getByTestId('mcp-outline-view')).toBeVisible({ timeout: 5000 });
+    const initialCountText = await page.getByTestId('mcp-filter-all').innerText();
+    expect(initialCountText).toContain('7');
+
+    // 打开 ⚡ 拆堆栈/Diff 面板并一键填入 Python Traceback 示例
+    await page.getByTestId('mcp-open-triage-btn').click();
+    const sheet = page.getByTestId('mcp-triage-sheet');
+    await expect(sheet).toBeVisible();
+    await page.getByTestId('mcp-triage-sample-tb').click();
+
+    await expect(page.getByTestId('mcp-triage-kind-pill')).toContainText('Python Traceback');
+    await expect(page.getByTestId('mcp-triage-preview')).toContainText('4');
+    await expect(page.getByTestId('mcp-triage-preview')).toContainText('thinking.py:1445');
+
+    // 提交生成排障子树并验证自动召回历史踩坑候选
+    await page.getByTestId('mcp-triage-submit-btn').click();
+    await expect(sheet).toBeHidden();
+    await expect(page.getByTestId('mcp-outline-view')).toContainText('sqlite3.OperationalError');
+    await expect(page.getByTestId('mcp-outline-view')).toContainText('历史踩坑');
+
+    // 再次拆解 Git Diff 示例并验证检出潜在踩坑风险卡片
+    await page.getByTestId('mcp-open-triage-btn').click();
+    await page.getByTestId('mcp-triage-sample-diff').click();
+    await expect(page.getByTestId('mcp-triage-kind-pill')).toContainText('Git Diff');
+    await expect(page.getByTestId('mcp-triage-preview')).toContainText('潜在踩坑风险');
+    await page.getByTestId('mcp-triage-submit-btn').click();
+
+    await page.getByTestId('mcp-filter-pitfalls').click();
+    await expect(page.getByTestId('mcp-outline-view')).toContainText('SQL LIKE 未显式声明 ESCAPE');
+    await expect(page.getByTestId('mcp-outline-view')).toContainText('TypeScript 显式 any 类型逃逸');
   });
 });

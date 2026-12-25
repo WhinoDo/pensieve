@@ -1,15 +1,22 @@
 import './writing-scene.css';
 import { errorMessage } from '../../ui/errors';
-import { JudgmentAnimation } from './JudgmentAnimation';
 import { apiURL, isApiAvailable } from '../../api/base';
 import { judgmentDraftKey } from './storageKeys';
 import { isObject } from '../../types/guards';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { capture, insights, JudgmentBatchReadError, type Capture, type Captured, type Insights, type Judgment } from './api';
 import { collectJudgmentCases, isReconcileConflict, type BatchCollection, type BatchIdentity } from './judgmentBatch';
 import { fetchRoutingCases } from '../thinking/api';
 import type { RoutingCaseItem, RoutingCaseSummary } from '../thinking/types';
-import { RoutingCalibrationSection } from '../dataset/RoutingCalibrationSection';
+
+const JudgmentAnimation = lazy(() =>
+  import('./JudgmentAnimation').then((m) => ({ default: m.JudgmentAnimation })),
+);
+const RoutingCalibrationSection = lazy(() =>
+  import('../dataset/RoutingCalibrationSection').then((m) => ({
+    default: m.RoutingCalibrationSection,
+  })),
+);
 
 type Saved = { diary: string; request: Capture; receipt?: Captured };
 
@@ -446,26 +453,28 @@ function DateJudgmentPanel({
     {showDrawerBody && (
       <div className="judgment-drawer-body">
         {hasRoutingContent ? (
-          <RoutingCalibrationSection
-            cases={routingCases}
-            summary={routingSummary}
-            loading={routingLoading}
-            error={routingError}
-            compact
-            reducedMotion={reducedMotion}
-            onRefresh={() => void loadRoutingCases()}
-            onCaseUpdated={(updated) => {
-              setRoutingCases((prev) =>
-                prev.map((c) => (c.case_id === updated.case_id ? updated : c)),
-              );
-              void loadRoutingCases();
-            }}
-            onBatchUpdated={(updatedList) => {
-              const byId = new Map(updatedList.map((u) => [u.case_id, u]));
-              setRoutingCases((prev) => prev.map((c) => byId.get(c.case_id) ?? c));
-              void loadRoutingCases();
-            }}
-          />
+          <Suspense fallback={null}>
+            <RoutingCalibrationSection
+              cases={routingCases}
+              summary={routingSummary}
+              loading={routingLoading}
+              error={routingError}
+              compact
+              reducedMotion={reducedMotion}
+              onRefresh={() => void loadRoutingCases()}
+              onCaseUpdated={(updated) => {
+                setRoutingCases((prev) =>
+                  prev.map((c) => (c.case_id === updated.case_id ? updated : c)),
+                );
+                void loadRoutingCases();
+              }}
+              onBatchUpdated={(updatedList) => {
+                const byId = new Map(updatedList.map((u) => [u.case_id, u]));
+                setRoutingCases((prev) => prev.map((c) => byId.get(c.case_id) ?? c));
+                void loadRoutingCases();
+              }}
+            />
+          </Suspense>
         ) : null}
         {hasRoutingContent && hasJudgmentContent ? <hr className="rc-drawer-divider" /> : null}
         {error && <p role="alert">{error}</p>}
@@ -500,8 +509,8 @@ function DateJudgmentPanel({
           finally { if (commandIsCurrent(ticket)) { activeCommand.current = null; setBusy(false); } }
         }}>重试整理</button>}
         {!error && !collecting && !needsRefresh && result?.processing.state === 'preview_ready' && cases.length === 0 && <p>这次没有可生成选择题的事件，不需要补造选项。</p>}
-        {cases.length > 0 && saved?.receipt && <JudgmentAnimation key={saved.receipt.processing.run_id} raw={saved.request.body}
-          revision={saved.receipt.revision_id} cases={cases} autoPlay={animateNext} onChange={item => { setAnimateNext(false); setCases(all => all.map(c => c.case_id === item.case_id ? item : c)); }} />}
+        {cases.length > 0 && saved?.receipt && <Suspense fallback={null}><JudgmentAnimation key={saved.receipt.processing.run_id} raw={saved.request.body}
+          revision={saved.receipt.revision_id} cases={cases} autoPlay={animateNext} onChange={item => { setAnimateNext(false); setCases(all => all.map(c => c.case_id === item.case_id ? item : c)); }} /></Suspense>}
         {cases.some(c => !['approved', 'rejected', 'revoked'].includes(c.status)) && result?.unknowns.length ? <ul>{result.unknowns.map(u => <li key={u}>{u}</li>)}</ul> : null}
       </div>
     )}

@@ -174,26 +174,33 @@ export function computeCellSpans(cells: readonly ThinkingCell[]): ThinkingCellSp
   return spans;
 }
 
-/** 按全局 UTF-16 偏移定位所属思考格（落入分隔符空隙时吸附到上一格末尾）。 */
+/** 按全局 UTF-16 偏移二分定位所属思考格（落入分隔符空隙时吸附到上一格末尾，O(log C)）。 */
 export function findCellSpanForUtf16Offset(
   spans: readonly ThinkingCellSpan[],
   utf16Offset: number,
 ): ThinkingCellSpan | null {
   if (spans.length === 0) return null;
   const clamped = Math.max(0, utf16Offset);
-  for (let i = 0; i < spans.length; i += 1) {
-    const span = spans[i]!;
-    if (clamped >= span.utf16Start && clamped <= span.utf16End) {
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const span = spans[mid]!;
+    if (clamped < span.utf16Start) {
+      hi = mid - 1;
+    } else if (clamped > span.utf16End) {
+      lo = mid + 1;
+    } else {
       return span;
     }
-    if (clamped < span.utf16Start) {
-      return i > 0 ? spans[i - 1]! : span;
-    }
   }
-  return spans[spans.length - 1] ?? null;
+  if (hi >= 0) {
+    return spans[hi] ?? null;
+  }
+  return spans[0] ?? null;
 }
 
-/** 判断某正文节点证据切片最匹配哪个思考格。 */
+/** 判断某正文节点证据切片最匹配哪个思考格（优先 O(log C) 二分定位完全包含区间）。 */
 function findBestSpanForEvidence(
   spans: readonly ThinkingCellSpan[],
   evidence: EvidenceSpan,
@@ -201,14 +208,29 @@ function findBestSpanForEvidence(
   if (evidence.source_type === 'inbox_doc' || spans.length === 0) {
     return null;
   }
-  for (const span of spans) {
-    if (evidence.start >= span.cpStart && evidence.end <= span.cpEnd && span.cpEnd > span.cpStart) {
-      return span;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const span = spans[mid]!;
+    if (evidence.start < span.cpStart) {
+      hi = mid - 1;
+    } else if (evidence.start > span.cpEnd) {
+      lo = mid + 1;
+    } else {
+      if (evidence.end <= span.cpEnd && span.cpEnd > span.cpStart) {
+        return span;
+      }
+      break;
     }
   }
+
   let bestSpan: ThinkingCellSpan | null = null;
   let bestOverlap = 0;
-  for (const span of spans) {
+  const scanStart = Math.max(0, hi - 1);
+  for (let i = scanStart; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    if (span.cpStart > evidence.end && bestSpan) break;
     const overlapStart = Math.max(evidence.start, span.cpStart);
     const overlapEnd = Math.min(evidence.end, span.cpEnd);
     const overlap = overlapEnd - overlapStart;
@@ -218,11 +240,12 @@ function findBestSpanForEvidence(
     }
   }
   if (bestSpan) return bestSpan;
-  // 若证据恰好落在空白分隔符或轻微越界，优先匹配包含 start 的格
-  for (const span of spans) {
+  for (let i = scanStart; i < spans.length; i += 1) {
+    const span = spans[i]!;
     if (evidence.start >= span.cpStart && evidence.start <= span.cpEnd) {
       return span;
     }
+    if (span.cpStart > evidence.start) break;
   }
   return null;
 }
@@ -239,9 +262,10 @@ export function resolveNodeCellId(
   spans: readonly ThinkingCellSpan[],
   nodesById: ReadonlyMap<string, ThinkingNode>,
   cellOwnerMap: ReadonlyMap<string, string>,
+  precomputedAliveCellIds?: ReadonlySet<string>,
 ): string | null {
   if (spans.length === 0 || isNonBodyOriginNode(node)) return null;
-  const aliveCellIds = new Set(spans.map((s) => s.id));
+  const aliveCellIds = precomputedAliveCellIds ?? new Set(spans.map((s) => s.id));
 
   if (node.kind !== 'ghost_question' && node.evidence && node.evidence.source_type !== 'inbox_doc') {
     const hit = findBestSpanForEvidence(spans, node.evidence);
@@ -284,15 +308,17 @@ export function buildCellNodeIndex(
 } {
   const nodeIdsByCellId = new Map<string, string[]>();
   const cellIdByNodeId = new Map<string, string>();
+  const aliveCellIds = new Set<string>();
   for (const span of spans) {
     nodeIdsByCellId.set(span.id, []);
+    aliveCellIds.add(span.id);
   }
   if (graph.nodes.length === 0 || spans.length === 0) {
     return { nodeIdsByCellId, cellIdByNodeId };
   }
   const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
   for (const node of graph.nodes) {
-    const cid = resolveNodeCellId(node, spans, nodesById, cellOwnerMap);
+    const cid = resolveNodeCellId(node, spans, nodesById, cellOwnerMap, aliveCellIds);
     if (!cid) continue;
     cellIdByNodeId.set(node.id, cid);
     const bucket = nodeIdsByCellId.get(cid);
@@ -301,54 +327,93 @@ export function buildCellNodeIndex(
   return { nodeIdsByCellId, cellIdByNodeId };
 }
 
-/** 在指定思考格对应的全文区间内精确重锚 evidence.quote。 */
+/** 在局部思考格文本内按局部 Code Point 区间高速校验 evidence.quote（避免从全文下标 0 线性扫描数万字）。 */
+function verifyEvidenceWithinCellSpan(
+  span: ThinkingCellSpan,
+  globalStart: number,
+  globalEnd: number,
+  quote: string,
+): boolean {
+  if (globalStart < span.cpStart || globalEnd > span.cpEnd || globalEnd <= globalStart) {
+    return false;
+  }
+  const localEv: EvidenceSpan = {
+    start: globalStart - span.cpStart,
+    end: globalEnd - span.cpStart,
+    quote,
+  };
+  return verifyCodePointEvidence(span.text, localEv) !== null;
+}
+
+/** 在指定思考格对应的区间内优先使用局部码点重锚 evidence.quote，局部未命中才回退全文。 */
 function reanchorEvidenceInRange(
   nextBody: string,
   evidence: EvidenceSpan,
   preferredSpan: ThinkingCellSpan | null,
 ): EvidenceSpan {
   if (evidence.source_type === 'inbox_doc') return evidence;
-  if (verifyCodePointEvidence(nextBody, evidence) !== null) {
+  if (
+    preferredSpan &&
+    verifyEvidenceWithinCellSpan(preferredSpan, evidence.start, evidence.end, evidence.quote)
+  ) {
     return evidence;
   }
   const { quote } = evidence;
   if (!quote) return evidence;
 
-  const searchWithin = (utf16Min: number, utf16Max: number): EvidenceSpan | null => {
-    const lo = Math.max(0, utf16Min);
-    const hi = Math.min(nextBody.length, utf16Max);
-    if (hi - lo < quote.length) return null;
-    let cursor = lo;
-    let bestCpStart = -1;
+  if (preferredSpan && preferredSpan.text.length >= quote.length) {
+    let localCursor = 0;
+    let bestGlobalCpStart = -1;
     let bestDist = Number.POSITIVE_INFINITY;
-    while (cursor <= hi - quote.length) {
-      const idx = nextBody.indexOf(quote, cursor);
-      if (idx < 0 || idx + quote.length > hi) break;
-      const cpStart = utf16OffsetToCodePoint(nextBody, idx);
-      const dist = Math.abs(cpStart - evidence.start);
+    while (localCursor <= preferredSpan.text.length - quote.length) {
+      const idx = preferredSpan.text.indexOf(quote, localCursor);
+      if (idx < 0) break;
+      const globalCpStart = preferredSpan.cpStart + utf16OffsetToCodePoint(preferredSpan.text, idx);
+      const dist = Math.abs(globalCpStart - evidence.start);
       if (dist < bestDist) {
         bestDist = dist;
-        bestCpStart = cpStart;
+        bestGlobalCpStart = globalCpStart;
       }
-      cursor = idx + Math.max(1, quote.length);
+      localCursor = idx + Math.max(1, quote.length);
     }
-    if (bestCpStart < 0) return null;
-    return {
-      ...evidence,
-      start: bestCpStart,
-      end: bestCpStart + countCodePoints(quote),
-      quote,
-    };
-  };
-
-  if (preferredSpan) {
-    const hitInCell = searchWithin(preferredSpan.utf16Start, preferredSpan.utf16End);
-    if (hitInCell) return hitInCell;
+    if (bestGlobalCpStart >= 0) {
+      return {
+        ...evidence,
+        start: bestGlobalCpStart,
+        end: bestGlobalCpStart + countCodePoints(quote),
+        quote,
+      };
+    }
   }
-  return searchWithin(0, nextBody.length) ?? evidence;
+
+  if (verifyCodePointEvidence(nextBody, evidence) !== null) {
+    return evidence;
+  }
+
+  let cursor = 0;
+  let bestCpStart = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  while (cursor <= nextBody.length - quote.length) {
+    const idx = nextBody.indexOf(quote, cursor);
+    if (idx < 0) break;
+    const cpStart = utf16OffsetToCodePoint(nextBody, idx);
+    const dist = Math.abs(cpStart - evidence.start);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestCpStart = cpStart;
+    }
+    cursor = idx + Math.max(1, quote.length);
+  }
+  if (bestCpStart < 0) return evidence;
+  return {
+    ...evidence,
+    start: bestCpStart,
+    end: bestCpStart + countCodePoints(quote),
+    quote,
+  };
 }
 
-/** 将平移后的 Code Point 偏移与原 quote 对齐校验，失配时安全回退重锚。 */
+/** 将平移后的 Code Point 偏移优先在目标格局部文本内校验，失配时安全回退重锚。 */
 function shiftOrReanchorEvidence(
   nextBody: string,
   evidence: EvidenceSpan,
@@ -362,12 +427,29 @@ function shiftOrReanchorEvidence(
   const shiftedStart = evidence.start + deltaCp;
   const shiftedEnd = evidence.end + deltaCp;
   if (shiftedStart >= 0 && shiftedEnd > shiftedStart) {
+    if (
+      preferredNextSpan &&
+      verifyEvidenceWithinCellSpan(preferredNextSpan, shiftedStart, shiftedEnd, evidence.quote)
+    ) {
+      return {
+        ...evidence,
+        start: shiftedStart,
+        end: shiftedEnd,
+      };
+    }
     const candidate: EvidenceSpan = {
       ...evidence,
       start: shiftedStart,
       end: shiftedEnd,
     };
-    if (verifyCodePointEvidence(nextBody, candidate) !== null) {
+    if (!preferredNextSpan && verifyCodePointEvidence(nextBody, candidate) !== null) {
+      return candidate;
+    }
+    if (
+      preferredNextSpan &&
+      (shiftedStart < preferredNextSpan.cpStart || shiftedEnd > preferredNextSpan.cpEnd) &&
+      verifyCodePointEvidence(nextBody, candidate) !== null
+    ) {
       return candidate;
     }
   }
@@ -389,7 +471,12 @@ export function shiftGraphEvidenceForCellEdit(params: {
   if (graph.nodes.length === 0 || prevSpans.length === 0 || nextSpans.length === 0) {
     return { graph, changed: false };
   }
-  const prevById = new Map(prevSpans.map((s) => [s.id, s]));
+  const prevById = new Map<string, ThinkingCellSpan>();
+  const prevAliveIds = new Set<string>();
+  for (const s of prevSpans) {
+    prevById.set(s.id, s);
+    prevAliveIds.add(s.id);
+  }
   const nextById = new Map(nextSpans.map((s) => [s.id, s]));
   const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
 
@@ -398,12 +485,15 @@ export function shiftGraphEvidenceForCellEdit(params: {
     if (isNonBodyOriginNode(node) || !node.evidence || node.evidence.source_type === 'inbox_doc') {
       return node;
     }
-    const cid = resolveNodeCellId(node, prevSpans, nodesById, cellOwnerMap);
+    const cid = resolveNodeCellId(node, prevSpans, nodesById, cellOwnerMap, prevAliveIds);
     if (!cid) return node;
     const prevSpan = prevById.get(cid);
     const nextSpan = nextById.get(cid);
     if (!prevSpan || !nextSpan) return node;
     const deltaCp = nextSpan.cpStart - prevSpan.cpStart;
+    if (deltaCp === 0 && prevSpan.text === nextSpan.text) {
+      return node;
+    }
     const nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, deltaCp, nextSpan);
     if (
       nextEv.start !== node.evidence.start ||

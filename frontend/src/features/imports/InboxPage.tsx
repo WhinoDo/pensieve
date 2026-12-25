@@ -15,7 +15,11 @@ import {
   type InboxItem,
   type InboxPreview,
 } from './api';
-import { fetchKnowledgeDocuments, updateKnowledgeMode } from '../thinking/api';
+import {
+  batchUpdateKnowledgeMode,
+  fetchKnowledgeDocuments,
+  updateKnowledgeMode,
+} from '../thinking/api';
 import type { KbMode } from '../thinking/types';
 import {
   characterCount,
@@ -93,7 +97,13 @@ export function InboxPage() {
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState('');
   const [query, setQuery] = useState('');
+  const [serverHits, setServerHits] = useState<Record<string, string> | null>(null);
+  const [searchingFullText, setSearchingFullText] = useState(false);
   const [kbFilter, setKbFilter] = useState<KbFilter>('all');
+  const [importKbMode, setImportKbMode] = useState<KbMode>('context');
+  const [batchManageMode, setBatchManageMode] = useState(false);
+  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
+  const [batchUpdatingKb, setBatchUpdatingKb] = useState(false);
   const [original, setOriginal] = useState<Original | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState('');
@@ -150,8 +160,67 @@ export function InboxPage() {
   }, []);
 
   useEffect(() => {
+    const cleanQ = query.trim();
+    if (cleanQ.length < 2) {
+      setServerHits(null);
+      setSearchingFullText(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingFullText(true);
+    const timer = window.setTimeout(() => {
+      void loadInbox(cleanQ)
+        .then((res) => {
+          if (cancelled) return;
+          const hitMap: Record<string, string> = {};
+          for (const doc of res.documents) {
+            hitMap[doc.id] = doc.match_snippet || doc.preview || '';
+          }
+          setServerHits(hitMap);
+        })
+        .catch(() => {
+          if (!cancelled) setServerHits(null);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingFullText(false);
+        });
+    }, 160);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
+  useEffect(() => {
     if (showPaste) pasteInput.current?.focus();
   }, [showPaste]);
+
+  async function batchChangeSelectedKbMode(targetMode: KbMode) {
+    if (selectedDocIds.size === 0 || batchUpdatingKb) return;
+    setBatchUpdatingKb(true);
+    setError('');
+    try {
+      const targetIds = Array.from(selectedDocIds);
+      const res = await batchUpdateKnowledgeMode(targetIds, targetMode);
+      setKbModes((prev) => {
+        const next = { ...prev };
+        for (const doc of res.documents) {
+          next[doc.id] = { mode: doc.kb_mode, chunks: doc.chunk_count };
+        }
+        for (const id of targetIds) {
+          if (!next[id]) next[id] = { mode: targetMode, chunks: 1 };
+        }
+        return next;
+      });
+      setSelectedDocIds(new Set());
+      const modeLabel = KB_MODES.find((m) => m.value === targetMode)?.label ?? targetMode;
+      setMessage(`已将 ${res.updated} 份资料批量切换为「${modeLabel}」`);
+    } catch (cause) {
+      setError(messageOf(cause));
+    } finally {
+      setBatchUpdatingKb(false);
+    }
+  }
 
   function invalidate() {
     setPreview(null);
@@ -259,7 +328,7 @@ export function InboxPage() {
     setBusy('正在保存原文…');
     setError('');
     try {
-      const result = await applyInbox(documents, preview.content_hash, indices);
+      const result = await applyInbox(documents, preview.content_hash, indices, importKbMode);
       const unfinished = new Set(
         preview.items
           .filter(
@@ -393,11 +462,14 @@ export function InboxPage() {
       const mode = kbModes[item.id]?.mode ?? 'context';
       if (kbFilter !== 'all' && mode !== kbFilter) return false;
       if (!normalizedQuery) return true;
+      if (serverHits !== null) {
+        return Object.prototype.hasOwnProperty.call(serverHits, item.id);
+      }
       return `${item.title}\n${item.source_path || ''}\n${item.preview}`
         .toLocaleLowerCase()
         .includes(normalizedQuery);
     });
-  }, [inventory, kbModes, kbFilter, normalizedQuery]);
+  }, [inventory, kbModes, kbFilter, normalizedQuery, serverHits]);
 
   const activeStep = preview ? 2 : documents.length > 0 ? 1 : 0;
 
@@ -425,8 +497,8 @@ export function InboxPage() {
       <div className="inbox-workspace">
         {/* 左侧主栏：已收集知识库 */}
         <section className="inbox-main-col" aria-labelledby="inbox-library-heading">
-          <div className="ps-toolbar" style={{ marginBottom: 12 }}>
-            <div className="ps-toolbar-left">
+          <div className="ps-toolbar" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+            <div className="ps-toolbar-left" style={{ flexWrap: 'wrap' }}>
               <h2 id="inbox-library-heading" className="sr-only">
                 已收集原文
               </h2>
@@ -436,7 +508,7 @@ export function InboxPage() {
                 aria-label="筛选资料"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="筛选标题、来源或摘要…"
+                placeholder="全文检索标题、来源或正文内容…"
               />
               <SegmentedPill
                 size="sm"
@@ -452,15 +524,96 @@ export function InboxPage() {
                 ]}
               />
             </div>
-            <button
-              type="button"
-              className="ps-btn ps-btn--ghost ps-btn--sm"
-              disabled={loading || Boolean(busy)}
-              onClick={() => void refresh()}
-            >
-              {loading ? '读取中…' : '刷新列表'}
-            </button>
+            <div className="ps-focus-secondary-actions" style={{ flexWrap: 'wrap' }}>
+              {searchingFullText ? (
+                <span className="muted" style={{ fontSize: '11.5px' }}>
+                  全文检索中…
+                </span>
+              ) : null}
+              {inventory.length > 0 ? (
+                <button
+                  type="button"
+                  className={`ps-btn ps-btn--sm${batchManageMode ? ' ps-btn--soft' : ' ps-btn--ghost'}`}
+                  data-testid="inbox-batch-toggle-btn"
+                  disabled={loading || Boolean(busy)}
+                  onClick={() => {
+                    setBatchManageMode((prev) => {
+                      if (prev) setSelectedDocIds(new Set());
+                      return !prev;
+                    });
+                  }}
+                >
+                  {batchManageMode ? '完成批量' : '批量模式'}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                disabled={loading || Boolean(busy)}
+                onClick={() => void refresh()}
+              >
+                {loading ? '读取中…' : '刷新列表'}
+              </button>
+            </div>
           </div>
+
+          {batchManageMode && visibleInventory.length > 0 ? (
+            <div
+              className="ps-card-muted ps-toolbar"
+              data-testid="inbox-batch-bar"
+              style={{ marginBottom: 12, padding: '8px 12px', flexWrap: 'wrap', gap: 8 }}
+            >
+              <div className="ps-focus-secondary-actions" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--ghost ps-btn--sm"
+                  data-testid="inbox-batch-select-all"
+                  disabled={batchUpdatingKb}
+                  onClick={() =>
+                    setSelectedDocIds((prev) =>
+                      prev.size === visibleInventory.length
+                        ? new Set()
+                        : new Set(visibleInventory.map((d) => d.id)),
+                    )
+                  }
+                >
+                  {selectedDocIds.size === visibleInventory.length ? '取消全选' : `全选当前（${visibleInventory.length}）`}
+                </button>
+                <span className="muted" style={{ fontSize: '12px' }}>
+                  已选 {selectedDocIds.size} 份
+                </span>
+              </div>
+              <div className="ps-focus-secondary-actions" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--sm"
+                  data-testid="inbox-batch-set-context"
+                  disabled={selectedDocIds.size === 0 || batchUpdatingKb}
+                  onClick={() => void batchChangeSelectedKbMode('context')}
+                >
+                  设为注入
+                </button>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--soft ps-btn--sm"
+                  data-testid="inbox-batch-set-sidecar"
+                  disabled={selectedDocIds.size === 0 || batchUpdatingKb}
+                  onClick={() => void batchChangeSelectedKbMode('sidecar')}
+                >
+                  设为仅旁路
+                </button>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--ghost ps-btn--sm"
+                  data-testid="inbox-batch-set-off"
+                  disabled={selectedDocIds.size === 0 || batchUpdatingKb}
+                  onClick={() => void batchChangeSelectedKbMode('off')}
+                >
+                  设为停用
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {listError ? (
             <div className="ps-banner ps-banner--error" role="alert" style={{ marginBottom: 12 }}>
@@ -489,6 +642,8 @@ export function InboxPage() {
             <ul className="inbox-doc-grid">
               {visibleInventory.map((item) => {
                 const kbInfo = kbModes[item.id] ?? { mode: 'context' as KbMode, chunks: 1 };
+                const hitSnippet = serverHits?.[item.id];
+                const isDocSelected = selectedDocIds.has(item.id);
                 return (
                   <li key={item.id}>
                     <article
@@ -508,7 +663,11 @@ export function InboxPage() {
                             {item.chars.toLocaleString()} 字 · {kbInfo.chunks} 段
                           </span>
                         </div>
-                        <p className="inbox-doc-excerpt">{item.preview || '空白原文'}</p>
+                        <p className="inbox-doc-excerpt">
+                          {hitSnippet && normalizedQuery
+                            ? `🔍 全文命中：${hitSnippet}`
+                            : item.preview || '空白原文'}
+                        </p>
                         <div className="inbox-doc-meta">
                           <span>{item.source_path || '粘贴文本'}</span>
                           <span>·</span>
@@ -516,8 +675,31 @@ export function InboxPage() {
                         </div>
                       </button>
                       <div className="inbox-doc-footer">
-                        <span className="inbox-doc-modified">
-                          修改：{formatTime(item.source_modified_at)}
+                        <span className="inbox-doc-modified" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          {batchManageMode ? (
+                            <label
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid={`inbox-select-doc-${item.id}`}
+                                aria-label={`勾选资料 ${item.title}`}
+                                checked={isDocSelected}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setSelectedDocIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (checked) next.add(item.id);
+                                    else next.delete(item.id);
+                                    return next;
+                                  });
+                                }}
+                              />
+                              <span>选择</span>
+                            </label>
+                          ) : null}
+                          <span>修改：{formatTime(item.source_modified_at)}</span>
                         </span>
                         <div className="ps-focus-secondary-actions">
                           <button
@@ -877,7 +1059,32 @@ export function InboxPage() {
                   </ul>
                   {preview.counts.new === 0 ? (
                     <p className="inbox-drop-hint">没有可新增的原文，重复资料不会再次保存。</p>
-                  ) : null}
+                  ) : (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        marginBottom: 8,
+                      }}
+                      data-testid="inbox-import-kb-mode"
+                    >
+                      <span className="muted" style={{ fontSize: '12px' }}>
+                        导入后参与模式：
+                      </span>
+                      <SegmentedPill
+                        size="sm"
+                        layoutId="inbox-import-kb-pill"
+                        ariaLabel="导入后知识库参与方式"
+                        value={importKbMode}
+                        disabled={Boolean(busy)}
+                        options={KB_MODES}
+                        onChange={setImportKbMode}
+                      />
+                    </div>
+                  )}
                   <div className="inbox-compose-footer">
                     <button
                       type="button"

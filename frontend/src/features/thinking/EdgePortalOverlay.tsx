@@ -28,7 +28,7 @@ import type { ThinkingFlowNode } from './ThinkingCardNode';
 import type { ThinkingFlowEdge } from './ThinkingEdge';
 import type { ViewportSafeInsets } from './ThinkingGraphPane';
 import {
-  getCardMeta,
+  getCardDisplayMeta,
   type LayoutMode,
   type NodeSize,
   type Point2D,
@@ -97,7 +97,7 @@ function truncateText(raw: string, maxChars: number): string {
   return `${chars.slice(0, maxChars).join('')}…`;
 }
 
-function EdgePortalOverlayComponent({
+function EdgePortalOverlayActive({
   graph,
   flowNodes,
   targetPositions,
@@ -456,7 +456,7 @@ function EdgePortalOverlayComponent({
 
   const popoverPlacement = useMemo(() => {
     if (!hoveredPortal || !safeRect) return null;
-    const hasFormula = hoveredPortal.sourceNode.kind === 'formula' && Boolean(hoveredPortal.sourceNode.latex?.trim());
+    const hasFormula = Boolean(hoveredPortal.sourceNode.latex?.trim());
     const hasNote = Boolean(hoveredPortal.sourceNode.note?.trim());
     const estimatedHeight =
       148 +
@@ -482,11 +482,15 @@ function EdgePortalOverlayComponent({
     >
       <AnimatePresence initial={false}>
         {displayPortals.map((portal) => {
-          const meta = getCardMeta(portal.sourceNode.kind);
+          const meta = getCardDisplayMeta(portal.sourceNode);
           const isPeekingThis = peekState?.portal.id === portal.id;
           const isHovered = hoveredPortal?.id === portal.id;
           const slide = getSlideOffset(portal.side);
-          const rolePrefix = portal.isReferenceLink ? '引用源' : '父卡片';
+          const rolePrefix = portal.isOutgoingRef
+            ? '关联引用'
+            : portal.isReferenceLink
+              ? '引用源'
+              : '父卡片';
           const depthText =
             !portal.isReferenceLink && portal.ancestorDepth >= 2
               ? `${portal.ancestorDepth}层`
@@ -613,7 +617,7 @@ function EdgePortalOverlayComponent({
               left: `${popoverPlacement.left}px`,
               top: `${popoverPlacement.top}px`,
               width: `${popoverPlacement.width}px`,
-              '--portal-accent': getCardMeta(hoveredPortal.sourceNode.kind).accentVar,
+              '--portal-accent': getCardDisplayMeta(hoveredPortal.sourceNode).accentVar,
             } as CSSProperties}
             initial={reducedMotion || !windowActive ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -636,7 +640,7 @@ function EdgePortalOverlayComponent({
                 </div>
                 <div className="tg-edge-portal-crumb-list">
                   {hoveredPortal.ancestors.map((anc, idx) => {
-                    const ancMeta = getCardMeta(anc.kind);
+                    const ancMeta = getCardDisplayMeta(anc);
                     const isDirectSource = idx === hoveredPortal.ancestors.length - 1;
                     return (
                       <span key={anc.id} className="tg-edge-portal-crumb-wrap">
@@ -666,8 +670,8 @@ function EdgePortalOverlayComponent({
             <div className="tg-edge-portal-summary">
               <div className="tg-edge-portal-summary-head">
                 <span className={`tg-card-kind tg-card-kind--${hoveredPortal.sourceNode.kind}`}>
-                  <span aria-hidden="true">{getCardMeta(hoveredPortal.sourceNode.kind).icon}</span>
-                  <span>{getCardMeta(hoveredPortal.sourceNode.kind).badge}</span>
+                  <span aria-hidden="true">{getCardDisplayMeta(hoveredPortal.sourceNode).icon}</span>
+                  <span>{getCardDisplayMeta(hoveredPortal.sourceNode).badge}</span>
                 </span>
                 {hoveredPortal.relation ? (
                   <span className="tg-edge-portal-rel-badge">
@@ -678,7 +682,7 @@ function EdgePortalOverlayComponent({
 
               <p className="tg-edge-portal-summary-title">{hoveredPortal.sourceNode.label}</p>
 
-              {hoveredPortal.sourceNode.kind === 'formula' && hoveredPortal.sourceNode.latex?.trim() ? (
+              {hoveredPortal.sourceNode.latex?.trim() ? (
                 <div className="tg-edge-portal-summary-formula">
                   <FormulaRenderer
                     latex={hoveredPortal.sourceNode.latex}
@@ -740,7 +744,7 @@ function EdgePortalOverlayComponent({
             style={{
               left: `${safeRect.centerX}px`,
               top: `${peekState.portal.side === 'top' ? Math.max(safeRect.top + 42, safeRect.bottom - 38) : safeRect.top + 6}px`,
-              '--portal-accent': getCardMeta(peekState.targetNode.kind).accentVar,
+              '--portal-accent': getCardDisplayMeta(peekState.targetNode).accentVar,
             } as CSSProperties}
             initial={reducedMotion || !windowActive ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -758,4 +762,12 @@ function EdgePortalOverlayComponent({
   );
 }
 
-export const EdgePortalOverlay = memo(EdgePortalOverlayComponent);
+function EdgePortalOverlayGate(props: EdgePortalOverlayProps) {
+  // 无选中/聚焦节点或被禁用时不订阅 useViewportStore，消除平移/缩放期间每帧 60~120Hz 空转重渲染
+  if (props.disabled || !props.activeNodeId) {
+    return null;
+  }
+  return <EdgePortalOverlayActive {...props} />;
+}
+
+export const EdgePortalOverlay = memo(EdgePortalOverlayGate);

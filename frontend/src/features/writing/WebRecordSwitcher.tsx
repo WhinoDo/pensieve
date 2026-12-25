@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { isApiAvailable } from '../../api/base';
@@ -7,22 +7,21 @@ import type { DiarySummary } from '../../types/diary';
 import {
   createThinkingBoard,
   fetchThinkingBoards,
+  searchWorkspaceKnowledge,
   type ThinkingBoardSummary,
+  type WorkspaceSearchHit,
 } from '../thinking/api';
 import { isValidIsoCalendarDate, recordLastEditedThinkingRoute } from './storageKeys';
 
+const KnowledgeAtlasModal = lazy(() =>
+  import('../thinking/KnowledgeAtlasModal').then((m) => ({
+    default: m.KnowledgeAtlasModal,
+  })),
+);
+
 type SwitcherEntry =
   | {
-      kind: 'board';
-      key: string;
-      title: string;
-      subtitle: string;
-      badge: string;
-      to: string;
-      sortKey: string;
-    }
-  | {
-      kind: 'diary';
+      kind: 'board' | 'diary' | 'remote';
       key: string;
       title: string;
       subtitle: string;
@@ -47,7 +46,9 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [atlasOpen, setAtlasOpen] = useState(false);
   const [error, setError] = useState('');
+  const [remoteHits, setRemoteHits] = useState<WorkspaceSearchHit[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -138,6 +139,10 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
         event.preventDefault();
         if (open) closeModal(true);
         else openModal();
+      } else if (key === 'g' && event.shiftKey) {
+        event.preventDefault();
+        if (open) closeModal(false);
+        setAtlasOpen((prev) => !prev);
       } else if (key === 'n' && event.shiftKey && !open) {
         event.preventDefault();
         void handleCreateBoard();
@@ -154,8 +159,39 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
     [boards, diaries],
   );
 
+  useEffect(() => {
+    const q = query.trim();
+    if (!open || !isApiAvailable() || q.length < 2) {
+      setRemoteHits([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchWorkspaceKnowledge(q, controller.signal, { limit: 24 })
+        .then((hits) => {
+          if (!controller.signal.aborted) setRemoteHits(hits);
+        })
+        .catch(() => {});
+    }, 110);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query]);
+
   const entries = useMemo<SwitcherEntry[]>(() => {
     const q = query.trim().toLocaleLowerCase();
+    const remoteCardEntries: SwitcherEntry[] = remoteHits
+      .filter((h) => h.kind === 'card')
+      .map((h) => ({
+        kind: 'remote',
+        key: `remote:card:${h.id}`,
+        title: h.title,
+        subtitle: h.snippet,
+        badge: h.badge,
+        to: h.route,
+        sortKey: '9999-99-99',
+      }));
     const boardEntries: SwitcherEntry[] = boards
       .filter((b) => showArchived || !b.archived_at)
       .filter((b) => !q || `${b.title} ${b.preview}`.toLocaleLowerCase().includes(q))
@@ -180,9 +216,29 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
         to: `/write?date=${encodeURIComponent(d.diary_date)}`,
         sortKey: d.updated_at || d.diary_date,
       }));
-    const combined = [...boardEntries, ...diaryEntries].sort((a, b) =>
-      b.sortKey.localeCompare(a.sortKey),
-    );
+    const seenBoardIds = new Set(boards.filter((b) => !q || `${b.title} ${b.preview}`.toLocaleLowerCase().includes(q)).map((b) => b.board_id));
+    const seenDiaryDates = new Set(diaries.filter((d) => !q || `${d.diary_date} ${d.content_preview}`.toLocaleLowerCase().includes(q)).map((d) => d.diary_date));
+    const remoteDocEntries: SwitcherEntry[] = remoteHits
+      .filter((h) => {
+        if (h.kind === 'card') return false;
+        if (h.kind === 'board' && h.board_id && seenBoardIds.has(h.board_id)) return false;
+        if (h.kind === 'diary' && h.diary_date && seenDiaryDates.has(h.diary_date)) return false;
+        return true;
+      })
+      .map((h) => ({
+        kind: 'remote',
+        key: `remote:${h.kind}:${h.id}`,
+        title: h.title,
+        subtitle: h.snippet,
+        badge: h.badge,
+        to: h.route,
+        sortKey: '0000-00-00',
+      }));
+    const combined = [
+      ...remoteCardEntries,
+      ...[...boardEntries, ...diaryEntries].sort((a, b) => b.sortKey.localeCompare(a.sortKey)),
+      ...remoteDocEntries,
+    ];
     if (isValidIsoCalendarDate(q) && !diaries.some((d) => d.diary_date === q)) {
       combined.push({
         kind: 'diary',
@@ -195,7 +251,7 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
       });
     }
     return combined;
-  }, [boards, diaries, query, showArchived]);
+  }, [boards, diaries, query, showArchived, remoteHits]);
 
   const visibleEntries = useMemo(() => entries.slice(0, 40), [entries]);
   const activeIdx = Math.min(selected, Math.max(0, visibleEntries.length - 1));
@@ -218,6 +274,16 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
 
   return (
     <>
+      <button
+        type="button"
+        className="ps-btn ps-btn--ghost ps-btn--sm"
+        data-testid="web-open-atlas-btn"
+        aria-label="打开跨画板知识谱系"
+        title={`跨画板知识谱系与共引文献网络（${isMac ? '⌘⇧G' : 'Ctrl+Shift+G'}）`}
+        onClick={() => setAtlasOpen(true)}
+      >
+        <span>⬡ 知识谱系</span>
+      </button>
       <button
         ref={triggerRef}
         type="button"
@@ -288,6 +354,16 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
             <div className="web-switcher-head">
               <h2 id="web-switcher-title">切换思考画板与日记</h2>
               <div className="ps-focus-secondary-actions">
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--ghost ps-btn--sm"
+                  onClick={() => {
+                    closeModal(false);
+                    setAtlasOpen(true);
+                  }}
+                >
+                  ⬡ 知识谱系
+                </button>
                 {archivedCount > 0 ? (
                   <button
                     type="button"
@@ -326,7 +402,7 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
                 type="search"
                 className="ps-input"
                 aria-label="搜索思考画板或日记"
-                placeholder="输入画板标题、日期（YYYY-MM-DD）或关键词筛选…"
+                placeholder="输入关键词检索语义卡片、画板、日记全文、资料库或日期…"
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -380,6 +456,23 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
             document.body,
           )
         : null}
+
+      {atlasOpen ? (
+        <Suspense fallback={null}>
+          <KnowledgeAtlasModal
+            open={atlasOpen}
+            activeBoardId={activeBoardId}
+            activeDiaryDate={activeDate}
+            onClose={() => setAtlasOpen(false)}
+            onNavigateRoute={(route) => {
+              if (route.startsWith('/write')) {
+                recordLastEditedThinkingRoute(route.split('&focus_node=')[0] ?? route);
+              }
+              navigate(route);
+            }}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }

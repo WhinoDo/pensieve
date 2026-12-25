@@ -12,6 +12,15 @@ import { FormulaFieldEditor } from './FormulaFieldEditor';
 import { IbisWeighingStrip } from './IbisWeighingStrip';
 import { findWeighableIssueContext, isPersonalEligibleNode } from './routingSampling';
 import {
+  extractBoardPortalLinks,
+  inspectSubtreeStats,
+} from './subtreePortal';
+import {
+  MAX_ICON_LENGTH,
+  MAX_TAG_LENGTH,
+  cleanCardIcon,
+  cleanCardTag,
+  getCardDisplayMeta,
   getCardMeta,
   normalizeLatexInput,
   type CardKind,
@@ -33,6 +42,8 @@ export interface CardEditDraft {
   note: string;
   latex: string;
   kind: CardKind;
+  tag?: string;
+  icon?: string;
 }
 
 const EDITABLE_CARD_KINDS: ReadonlyArray<{ kind: CardKind; label: string }> = [
@@ -62,6 +73,8 @@ export interface NodeFocusBarProps {
     note?: string | null;
     latex?: string | null;
     kind?: CardKind;
+    tag?: string | null;
+    icon?: string | null;
     adoptIfCandidate?: boolean;
   }) => Promise<{ updated: boolean; adopted: boolean }> | void;
   onDeriveChildFormula?: (options: {
@@ -83,6 +96,13 @@ export interface NodeFocusBarProps {
   onAttachReference: (node: ThinkingNode) => void;
   onAskNode?: (node: ThinkingNode) => void;
   onOpenReference: (docId: string) => void;
+  onNavigateBoardPortal?: (route: string) => void;
+  onSplitSubtree?: (options: {
+    rootNodeId: string;
+    title: string;
+    replaceWithPortal: boolean;
+    enterAfterSplit: boolean;
+  }) => Promise<void>;
   onAdoptAllCandidates: (candidateIds: string[]) => Promise<void>;
   onDismissAllCandidates: (candidateIds: string[]) => void;
   weighedIssueSelections?: Record<string, WeighedIssueSelection>;
@@ -116,6 +136,8 @@ export function NodeFocusBar({
   onAttachReference,
   onAskNode,
   onOpenReference,
+  onNavigateBoardPortal,
+  onSplitSubtree,
   onAdoptAllCandidates,
   onDismissAllCandidates,
   weighedIssueSelections,
@@ -147,6 +169,8 @@ export function NodeFocusBar({
       note: focusedNode.note ?? '',
       latex: focusedNode.latex ?? '',
       kind: focusedNode.kind,
+      tag: focusedNode.tag ?? '',
+      icon: focusedNode.icon ?? '',
     };
   };
 
@@ -159,6 +183,8 @@ export function NodeFocusBar({
   const [editNote, setEditNote] = useState(() => initialDraft().note);
   const [editLatex, setEditLatex] = useState(() => initialDraft().latex);
   const [editKind, setEditKind] = useState<CardKind>(() => initialDraft().kind);
+  const [editTag, setEditTag] = useState(() => initialDraft().tag ?? '');
+  const [editIcon, setEditIcon] = useState(() => initialDraft().icon ?? '');
   const [noteOpen, setNoteOpen] = useState(() => Boolean(initialDraft().note));
   const [kindPickerOpen, setKindPickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -167,6 +193,20 @@ export function NodeFocusBar({
   const [savingCard, setSavingCard] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saved' | 'empty'>('idle');
   const [parentFormulaEquiv, setParentFormulaEquiv] = useState<FormulaEquivalenceStatus | undefined>(undefined);
+  const [splitPanelOpen, setSplitPanelOpen] = useState(false);
+  const [splitTitleDraft, setSplitTitleDraft] = useState(() => focusedNode.label.slice(0, 80));
+  const [splitReplacePortal, setSplitReplacePortal] = useState(true);
+  const [splittingSubtree, setSplittingSubtree] = useState(false);
+  const [splitError, setSplitError] = useState('');
+
+  const subtreeStats = useMemo(
+    () => inspectSubtreeStats(graph, focusedNode.id, nodeReferences),
+    [focusedNode.id, graph, nodeReferences],
+  );
+  const portalLinks = useMemo(
+    () => extractBoardPortalLinks(focusedNode.note),
+    [focusedNode.note],
+  );
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editLabelRef = useRef<HTMLTextAreaElement>(null);
@@ -178,14 +218,19 @@ export function NodeFocusBar({
   const prevStageRef = useRef<NodeStage>(focusedNode.stage ?? 'committed');
 
   const renderedForCurrentNode = prevNodeIdRef.current === focusedNode.id;
-  const effectiveEditKind = kindLocked ? focusedNode.kind : editKind;
-  const normalizedEditLatex = effectiveEditKind === 'formula' ? normalizeLatexInput(editLatex) : '';
-  const normalizedSavedLatex = focusedNode.kind === 'formula' ? normalizeLatexInput(focusedNode.latex ?? '') : '';
+  const normalizedEditLatex = normalizeLatexInput(editLatex);
+  const normalizedSavedLatex = normalizeLatexInput(focusedNode.latex ?? '');
+  const normalizedEditTag = cleanCardTag(editTag);
+  const normalizedSavedTag = cleanCardTag(focusedNode.tag);
+  const normalizedEditIcon = cleanCardIcon(editIcon);
+  const normalizedSavedIcon = cleanCardIcon(focusedNode.icon);
   const isDirty =
     renderedForCurrentNode &&
     (editLabel.trim() !== focusedNode.label.trim() ||
       editNote.trim() !== (focusedNode.note ?? '').trim() ||
       normalizedEditLatex !== normalizedSavedLatex ||
+      normalizedEditTag !== normalizedSavedTag ||
+      normalizedEditIcon !== normalizedSavedIcon ||
       (!kindLocked && editKind !== focusedNode.kind));
 
   const draftRef = useRef<{
@@ -196,6 +241,8 @@ export function NodeFocusBar({
     note: string;
     latex: string;
     kind: CardKind;
+    tag: string;
+    icon: string;
     dirty: boolean;
   }>({
     nodeId: focusedNode.id,
@@ -205,6 +252,8 @@ export function NodeFocusBar({
     note: editNote,
     latex: editLatex,
     kind: editKind,
+    tag: editTag,
+    icon: editIcon,
     dirty: isDirty,
   });
   // 切换卡片的过渡渲染帧严禁把上一张卡的本地草稿误写到新卡 nodeId 上
@@ -217,6 +266,8 @@ export function NodeFocusBar({
       note: editNote,
       latex: editLatex,
       kind: editKind,
+      tag: editTag,
+      icon: editIcon,
       dirty: isDirty,
     };
   }
@@ -235,6 +286,8 @@ export function NodeFocusBar({
         note: snap.note,
         latex: snap.latex,
         kind: snap.kind,
+        tag: snap.tag,
+        icon: snap.icon,
       });
       return;
     }
@@ -245,8 +298,10 @@ export function NodeFocusBar({
       nodeId: snap.nodeId,
       label: cleanLabel,
       note: snap.note,
-      latex: snap.kind === 'formula' ? snap.latex : null,
+      latex: snap.latex.trim() ? snap.latex : null,
       kind: snap.kindLocked ? undefined : snap.kind,
+      tag: cleanCardTag(snap.tag) || null,
+      icon: cleanCardIcon(snap.icon) || null,
     });
   }, []);
 
@@ -278,8 +333,9 @@ export function NodeFocusBar({
       const nextNote = savedDraft ? savedDraft.note : (focusedNode.note ?? '');
       const nextLatex = savedDraft ? savedDraft.latex : (focusedNode.latex ?? '');
       const nextKind = savedDraft ? savedDraft.kind : focusedNode.kind;
+      const nextTag = savedDraft ? (savedDraft.tag ?? '') : (focusedNode.tag ?? '');
+      const nextIcon = savedDraft ? (savedDraft.icon ?? '') : (focusedNode.icon ?? '');
       const nextKindLocked = focusedNode.kind === 'source' || focusedNode.kind === 'ghost_question';
-      const effNextKind = nextKindLocked ? focusedNode.kind : nextKind;
       draftRef.current = {
         nodeId: focusedNode.id,
         stage: nextStage,
@@ -288,21 +344,30 @@ export function NodeFocusBar({
         note: nextNote,
         latex: nextLatex,
         kind: nextKind,
+        tag: nextTag,
+        icon: nextIcon,
         dirty:
           nextLabel.trim() !== focusedNode.label.trim() ||
           nextNote.trim() !== (focusedNode.note ?? '').trim() ||
-          (effNextKind === 'formula' ? normalizeLatexInput(nextLatex) : '') !==
-            (focusedNode.kind === 'formula' ? normalizeLatexInput(focusedNode.latex ?? '') : '') ||
+          normalizeLatexInput(nextLatex) !== normalizeLatexInput(focusedNode.latex ?? '') ||
+          cleanCardTag(nextTag) !== cleanCardTag(focusedNode.tag) ||
+          cleanCardIcon(nextIcon) !== cleanCardIcon(focusedNode.icon) ||
           (!nextKindLocked && nextKind !== focusedNode.kind),
       };
       setEditLabel(nextLabel);
       setEditNote(nextNote);
       setEditLatex(nextLatex);
       setEditKind(nextKind);
+      setEditTag(nextTag);
+      setEditIcon(nextIcon);
       setNoteOpen(Boolean(nextNote));
       setKindPickerOpen(false);
       setMoreMenuOpen(false);
       setPromptOpen(false);
+      setSplitPanelOpen(false);
+      setSplitTitleDraft(focusedNode.label.slice(0, 80));
+      setSplitReplacePortal(true);
+      setSplitError('');
       setSaveFeedback('idle');
       setMode(resolveFocusNodeKindConfig(focusedNode.kind).defaultMode);
       return;
@@ -319,12 +384,16 @@ export function NodeFocusBar({
         note: focusedNode.note ?? '',
         latex: focusedNode.latex ?? '',
         kind: focusedNode.kind,
+        tag: focusedNode.tag ?? '',
+        icon: focusedNode.icon ?? '',
         dirty: false,
       };
       setEditLabel(focusedNode.label);
       setEditNote(focusedNode.note ?? '');
       setEditLatex(focusedNode.latex ?? '');
       setEditKind(focusedNode.kind);
+      setEditTag(focusedNode.tag ?? '');
+      setEditIcon(focusedNode.icon ?? '');
       setNoteOpen(Boolean(focusedNode.note));
       setSaveFeedback('idle');
       return;
@@ -336,11 +405,15 @@ export function NodeFocusBar({
       setEditNote(focusedNode.note ?? '');
       setEditLatex(focusedNode.latex ?? '');
       setEditKind(focusedNode.kind);
+      setEditTag(focusedNode.tag ?? '');
+      setEditIcon(focusedNode.icon ?? '');
       if (focusedNode.note) setNoteOpen(true);
     }
   }, [
     focusedNode.id,
     focusedNode.kind,
+    focusedNode.tag,
+    focusedNode.icon,
     focusedNode.label,
     focusedNode.note,
     focusedNode.latex,
@@ -446,8 +519,10 @@ export function NodeFocusBar({
         nodeId: focusedNode.id,
         label: cleanLabel,
         note: editNote,
-        latex: effectiveEditKind === 'formula' ? editLatex : null,
+        latex: editLatex.trim() ? editLatex : null,
         kind: kindLocked ? undefined : editKind,
+        tag: cleanCardTag(editTag) || null,
+        icon: cleanCardIcon(editIcon) || null,
         adoptIfCandidate: isCandidate,
       });
       if (!isCandidate) {
@@ -463,7 +538,7 @@ export function NodeFocusBar({
     } finally {
       setSavingCard(false);
     }
-  }, [onUpdateNode, savingCard, editLabel, editNote, editLatex, editKind, effectiveEditKind, kindLocked, isCandidate, focusedNode.id]);
+  }, [onUpdateNode, savingCard, editLabel, editNote, editLatex, editKind, editTag, editIcon, kindLocked, isCandidate, focusedNode.id]);
 
   const handleRevertCard = useCallback(() => {
     draftsMapRef.current.delete(focusedNode.id);
@@ -472,9 +547,11 @@ export function NodeFocusBar({
     setEditNote(focusedNode.note ?? '');
     setEditLatex(focusedNode.latex ?? '');
     setEditKind(focusedNode.kind);
+    setEditTag(focusedNode.tag ?? '');
+    setEditIcon(focusedNode.icon ?? '');
     setNoteOpen(Boolean(focusedNode.note));
     setSaveFeedback('idle');
-  }, [focusedNode.id, focusedNode.label, focusedNode.note, focusedNode.latex, focusedNode.kind]);
+  }, [focusedNode.id, focusedNode.label, focusedNode.note, focusedNode.latex, focusedNode.kind, focusedNode.tag, focusedNode.icon]);
 
   // 计算根 → 当前聚焦节点的祖先路径
   const ancestorPath = useMemo(() => {
@@ -518,17 +595,16 @@ export function NodeFocusBar({
     [graph, focusedNode],
   );
 
-  // 若当前卡片及父节点均为 formula，异步比对两者代数等价性（仅此时按需加载 Compute Engine）
+  // 若当前卡片及父节点均含 latex 公式，异步比对两者代数等价性（仅此时按需加载 Compute Engine）
   const parentFormulaNode = useMemo(() => {
     if (!focusedNode.parent_id) return null;
     const parent = graph.nodes.find((n) => n.id === focusedNode.parent_id);
-    if (!parent || parent.kind !== 'formula' || !parent.latex?.trim()) return null;
+    if (!parent || !parent.latex?.trim()) return null;
     return parent;
   }, [graph.nodes, focusedNode.parent_id]);
 
   useEffect(() => {
-    const curKind = kindLocked ? focusedNode.kind : editKind;
-    const curLatex = curKind === 'formula' ? normalizeLatexInput(editLatex) : '';
+    const curLatex = normalizeLatexInput(editLatex);
     const parentLatex = parentFormulaNode?.latex?.trim() ?? '';
     if (!curLatex || !parentLatex) {
       setParentFormulaEquiv(undefined);
@@ -545,7 +621,7 @@ export function NodeFocusBar({
     return () => {
       cancelled = true;
     };
-  }, [focusedNode.kind, kindLocked, editKind, editLatex, parentFormulaNode?.latex]);
+  }, [editLatex, parentFormulaNode?.latex]);
 
   const handleRunDiverge = async (autoCommit: boolean) => {
     if (diverging) return;
@@ -569,11 +645,14 @@ export function NodeFocusBar({
     }
   };
 
-  const meta = getCardMeta(focusedNode.kind);
+  const meta = getCardDisplayMeta(focusedNode);
   const activeKind: CardKind = kindLocked ? focusedNode.kind : editKind;
   const activeMeta = getCardMeta(activeKind);
+  const activeDisplayIcon = normalizedEditIcon || activeMeta.icon;
   const activeKindShortLabel =
-    EDITABLE_CARD_KINDS.find((item) => item.kind === activeKind)?.label ?? activeMeta.badge;
+    normalizedEditTag ||
+    EDITABLE_CARD_KINDS.find((item) => item.kind === activeKind)?.label ||
+    activeMeta.badge;
   const parentPath = useMemo(() => ancestorPath.slice(0, -1), [ancestorPath]);
   const primaryDocId =
     (focusedNode.evidence?.source_type === 'inbox_doc' ? focusedNode.evidence.source_id : undefined) ??
@@ -673,6 +752,26 @@ export function NodeFocusBar({
         ) : null}
       </div>
 
+      {portalLinks.length > 0 && onNavigateBoardPortal ? (
+        <div className="tg-focus-portal-banner" data-testid="tg-focus-portal-banner">
+          <span className="tg-focus-portal-kicker">跨画板双向传送门</span>
+          <div className="tg-focus-portal-actions">
+            {portalLinks.map((portal) => (
+              <button
+                key={portal.route}
+                type="button"
+                className={`tg-board-portal-pill tg-board-portal-pill--${portal.direction}`}
+                data-testid={`tg-focus-portal-${portal.direction}`}
+                onClick={() => onNavigateBoardPortal(portal.route)}
+              >
+                <span aria-hidden="true">{portal.direction === 'to_child' ? '🧭' : '↖'}</span>
+                <span>{portal.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       {weighableContext && onCaptureIbisWeighing ? (
         <IbisWeighingStrip
           context={weighableContext}
@@ -716,7 +815,7 @@ export function NodeFocusBar({
                 onClick={() => setKindPickerOpen((prev) => !prev)}
               >
                 <span className="tg-focus-kind-trigger-icon" aria-hidden="true">
-                  {activeMeta.icon}
+                  {activeDisplayIcon}
                 </span>
                 <span>{activeKindShortLabel}</span>
                 <span className="tg-focus-kind-chevron" aria-hidden="true">
@@ -774,6 +873,28 @@ export function NodeFocusBar({
             >
               + 文献
             </button>
+            {onSplitSubtree && !isCandidate && focusedNode.kind !== 'ghost_question' ? (
+              <button
+                type="button"
+                className={`tg-focus-ghost-btn${splitPanelOpen ? ' is-active' : ''}`}
+                data-testid="tg-open-split-subtree-btn"
+                aria-expanded={splitPanelOpen}
+                title="将当前节点及其子孙分支模块化拆分为独立专题子画板，并可在原画板折叠为单张穿梭传送门卡"
+                onClick={() => {
+                  setSplitPanelOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setSplitTitleDraft(focusedNode.label.slice(0, 80));
+                      setSplitReplacePortal(true);
+                      setSplitError('');
+                    }
+                    return next;
+                  });
+                }}
+              >
+                🌿 拆分子板{subtreeStats.descendantCount > 0 ? ` (${subtreeStats.nodeCount})` : ''}
+              </button>
+            ) : null}
             {hasUtilityAction ? (
               <div ref={moreMenuRef} className="tg-focus-more-wrap">
                 <button
@@ -842,28 +963,192 @@ export function NodeFocusBar({
           </div>
         </div>
 
+        {splitPanelOpen && onSplitSubtree ? (
+          <div className="tg-split-subtree-panel" data-testid="tg-split-subtree-panel">
+            <div className="tg-split-subtree-head">
+              <strong>🌿 拆分当前分支为独立专题子画板</strong>
+              <span className="tg-split-subtree-stats" data-testid="tg-split-subtree-stats">
+                收纳 {subtreeStats.nodeCount} 张卡片（子孙 {subtreeStats.descendantCount} 张） ·{' '}
+                {subtreeStats.edgeCount} 条推演连线
+                {subtreeStats.formulaCount > 0 ? ` · ${subtreeStats.formulaCount} 条公式` : ''}
+                {subtreeStats.refDocCount > 0 ? ` · ${subtreeStats.refDocCount} 篇文献` : ''}
+              </span>
+            </div>
+            <div className="tg-split-subtree-field">
+              <label htmlFor="tg-split-title-input">新专题子画板标题</label>
+              <input
+                id="tg-split-title-input"
+                type="text"
+                className="tg-split-title-input"
+                data-testid="tg-split-subtree-title-input"
+                maxLength={120}
+                value={splitTitleDraft}
+                onChange={(e) => setSplitTitleDraft(e.target.value)}
+                placeholder="输入独立专题子画板标题…"
+              />
+            </div>
+            <label className="tg-split-portal-toggle">
+              <input
+                type="checkbox"
+                data-testid="tg-split-replace-portal-checkbox"
+                checked={splitReplacePortal}
+                onChange={(e) => setSplitReplacePortal(e.target.checked)}
+              />
+              <span>
+                🧭 在原画板折叠为<strong>双向穿梭传送门卡</strong>
+                {subtreeStats.descendantCount > 0
+                  ? `（当场为原画板瘦身 ${subtreeStats.descendantCount} 张子孙卡）`
+                  : '（保留一键跳转子画板入口）'}
+              </span>
+            </label>
+            {splitError ? (
+              <div className="tg-split-error" role="alert">
+                {splitError}
+              </div>
+            ) : null}
+            <div className="tg-split-subtree-actions">
+              <button
+                type="button"
+                className="tg-focus-ghost-btn"
+                disabled={splittingSubtree}
+                onClick={() => setSplitPanelOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="tg-focus-ghost-btn"
+                data-testid="tg-split-and-stay-btn"
+                disabled={splittingSubtree}
+                onClick={() => {
+                  setSplittingSubtree(true);
+                  setSplitError('');
+                  void onSplitSubtree({
+                    rootNodeId: focusedNode.id,
+                    title: splitTitleDraft.trim() || focusedNode.label.slice(0, 80),
+                    replaceWithPortal: splitReplacePortal,
+                    enterAfterSplit: false,
+                  })
+                    .then(() => {
+                      setSplitPanelOpen(false);
+                    })
+                    .catch((err: unknown) => {
+                      setSplitError(err instanceof Error ? err.message : '拆分子画板失败');
+                    })
+                    .finally(() => {
+                      setSplittingSubtree(false);
+                    });
+                }}
+              >
+                拆分并留在本板
+              </button>
+              <button
+                type="button"
+                className="tg-split-primary-btn"
+                data-testid="tg-split-and-enter-btn"
+                disabled={splittingSubtree}
+                onClick={() => {
+                  setSplittingSubtree(true);
+                  setSplitError('');
+                  void onSplitSubtree({
+                    rootNodeId: focusedNode.id,
+                    title: splitTitleDraft.trim() || focusedNode.label.slice(0, 80),
+                    replaceWithPortal: splitReplacePortal,
+                    enterAfterSplit: true,
+                  })
+                    .then(() => {
+                      setSplitPanelOpen(false);
+                    })
+                    .catch((err: unknown) => {
+                      setSplitError(err instanceof Error ? err.message : '拆分子画板失败');
+                    })
+                    .finally(() => {
+                      setSplittingSubtree(false);
+                    });
+                }}
+              >
+                {splittingSubtree ? '拆分中…' : '🌿 拆分并进入子画板 ↗'}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {onUpdateNode && !kindLocked && kindPickerOpen ? (
-          <div className="tg-focus-kind-row" role="radiogroup" aria-label="卡片类型">
-            {EDITABLE_CARD_KINDS.map((opt) => {
-              const active = editKind === opt.kind;
-              return (
+          <div className="tg-focus-kind-popover-panel">
+            <div className="tg-focus-kind-row" role="radiogroup" aria-label="卡片类型">
+              {EDITABLE_CARD_KINDS.map((opt) => {
+                const active = editKind === opt.kind;
+                return (
+                  <button
+                    key={opt.kind}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`tg-focus-kind-chip${active ? ' is-active' : ''}`}
+                    style={active ? ({ '--chip-accent': getCardMeta(opt.kind).accentVar } as CSSProperties) : undefined}
+                    onClick={() => {
+                      if (opt.kind !== editKind) {
+                        if (editTag === (focusedNode.tag ?? '')) {
+                          setEditTag('');
+                        }
+                        if (editIcon === (focusedNode.icon ?? '')) {
+                          setEditIcon('');
+                        }
+                      }
+                      setEditKind(opt.kind);
+                      setSaveFeedback('idle');
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="tg-focus-custom-tag-row">
+              <input
+                type="text"
+                className="tg-focus-icon-input"
+                aria-label="自定义卡片图标"
+                maxLength={MAX_ICON_LENGTH}
+                value={editIcon}
+                placeholder={activeMeta.icon}
+                title="输入单个 Emoji 或学科符号（留空回退默认图标）"
+                onChange={(e) => {
+                  setEditIcon(e.target.value);
+                  if (saveFeedback !== 'idle') setSaveFeedback('idle');
+                }}
+                onCompositionStart={() => setEditComposing(true)}
+                onCompositionEnd={() => setEditComposing(false)}
+              />
+              <input
+                type="text"
+                className="tg-focus-tag-input"
+                aria-label="自定义主题标签"
+                maxLength={MAX_TAG_LENGTH}
+                value={editTag}
+                placeholder={`主题标签（默认：${activeMeta.badge}）`}
+                onChange={(e) => {
+                  setEditTag(e.target.value);
+                  if (saveFeedback !== 'idle') setSaveFeedback('idle');
+                }}
+                onCompositionStart={() => setEditComposing(true)}
+                onCompositionEnd={() => setEditComposing(false)}
+              />
+              {editTag.trim() || editIcon.trim() ? (
                 <button
-                  key={opt.kind}
                   type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`tg-focus-kind-chip${active ? ' is-active' : ''}`}
-                  style={active ? ({ '--chip-accent': getCardMeta(opt.kind).accentVar } as CSSProperties) : undefined}
+                  className="tg-focus-tag-reset"
+                  title="清空自定义图标与标签，恢复默认徽标"
                   onClick={() => {
-                    setEditKind(opt.kind);
-                    setKindPickerOpen(false);
-                    setSaveFeedback('idle');
+                    setEditIcon('');
+                    setEditTag('');
+                    if (saveFeedback !== 'idle') setSaveFeedback('idle');
                   }}
                 >
-                  {opt.label}
+                  默认
                 </button>
-              );
-            })}
+              ) : null}
+            </div>
           </div>
         ) : null}
 
@@ -887,7 +1172,7 @@ export function NodeFocusBar({
           <p className="tg-focus-card-readonly">{focusedNode.label}</p>
         )}
 
-        {onUpdateNode && activeKind === 'formula' ? (
+        {onUpdateNode && (activeKind === 'formula' || Boolean(editLatex.trim()) || Boolean(focusedNode.latex?.trim())) ? (
           <FormulaFieldEditor
             value={editLatex}
             disabled={savingCard}
@@ -900,7 +1185,7 @@ export function NodeFocusBar({
           />
         ) : null}
 
-        {activeKind === 'formula' && (editLatex.trim() || focusedNode.latex?.trim()) ? (
+        {editLatex.trim() || focusedNode.latex?.trim() ? (
           <FormulaComputePanel
             latex={onUpdateNode ? editLatex : (focusedNode.latex ?? '')}
             parentEquivalence={parentFormulaEquiv}

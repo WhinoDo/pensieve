@@ -1,5 +1,15 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { defineConfig } from '@playwright/test';
 import { AUTH_STATE, E2E_PASSWORD } from './e2e/constants';
+
+const E2E_PLUGIN_DATA =
+  process.env.PENSIEVE_PLUGIN_DATA ??
+  fs.mkdtempSync(path.join(os.tmpdir(), 'pensieve-e2e-plugin-'));
+const E2E_LITE_REGISTRY = path.join(E2E_PLUGIN_DATA, 'lite-stores.json');
+process.env.PENSIEVE_PLUGIN_DATA = E2E_PLUGIN_DATA;
+process.env.PENSIEVE_LITE_REGISTRY_PATH = E2E_LITE_REGISTRY;
 
 /**
  * E2E：一次性后端（临时 SQLite，:8096）+ Vite dev（:5175，/api 代理到 8096）。
@@ -51,6 +61,8 @@ export default defineConfig({
       timeout: 30_000,
       env: {
         PENSIEVE_AUTH_PASSWORD: E2E_PASSWORD,
+        PENSIEVE_PLUGIN_DATA: E2E_PLUGIN_DATA,
+        PENSIEVE_LITE_REGISTRY_PATH: E2E_LITE_REGISTRY,
       },
     },
     {

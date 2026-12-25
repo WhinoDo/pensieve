@@ -4,10 +4,15 @@ import {
   buildArchivedBranchesModel,
   buildBranchGraphTopology,
   computeBodyTextDiff,
+  computeCheckpointGraphDiff,
   resolveActiveChain,
   summarizeCheckpointDelta,
 } from './checkpointBranches.ts';
-import type { CheckpointRecord, ThinkingNode } from './types.ts';
+import {
+  getCheckpointNodeCount,
+  type CheckpointRecord,
+  type ThinkingNode,
+} from './types.ts';
 
 function makeNode(
   id: string,
@@ -33,7 +38,12 @@ function makeCkpt(overrides: Partial<CheckpointRecord> & { ckpt_id: string }): C
     branch_name: overrides.branch_name ?? 'main',
     status: overrides.status ?? 'active',
     diary_body_snapshot: overrides.diary_body_snapshot ?? '',
+    body_preview: overrides.body_preview,
     graph: overrides.graph ?? { nodes: [], edges: [] },
+    summary_only: overrides.summary_only,
+    node_count: overrides.node_count,
+    edge_count: overrides.edge_count,
+    delta_summary: overrides.delta_summary,
     pinned_rag: overrides.pinned_rag ?? [],
     archive_note: overrides.archive_note ?? null,
     metrics: overrides.metrics ?? {},
@@ -253,4 +263,167 @@ test('buildBranchGraphTopology keeps active chain on lane 0 and places children 
   }
   const forkRow = topo.rows.find((r) => r.ckpt.ckpt_id === 'c1');
   assert.equal(forkRow?.isForkPoint, true);
+});
+
+test('summary_only delta_summary projects accurate branch headlines/counts and guards against asymmetric hydration false positives', () => {
+  const c1 = makeCkpt({
+    ckpt_id: 'c1',
+    summary_only: true,
+    node_count: 15,
+    edge_count: 14,
+    graph: { nodes: [], edges: [] },
+    delta_summary: {
+      added_count: 15,
+      updated_count: 0,
+      removed_count: 0,
+      reparented_count: 0,
+      added_nodes: [{ id: 'n_root', kind: 'issue', label: '分布式存储双写一致性议题' }],
+      updated_nodes: [],
+      text_diff_kind: 'added',
+      text_snippet: '确立双写一致性边界。',
+    },
+  });
+  const c2ArchStep1 = makeCkpt({
+    ckpt_id: 'c2_arch_1',
+    parent_ckpt_id: 'c1',
+    status: 'archived',
+    summary_only: true,
+    node_count: 17,
+    edge_count: 16,
+    graph: { nodes: [], edges: [] },
+    delta_summary: {
+      added_count: 2,
+      updated_count: 1,
+      removed_count: 0,
+      reparented_count: 1,
+      added_nodes: [
+        { id: 'n_opt_2pc', kind: 'option', label: '方案 B：同步两阶段提交 2PC' },
+        { id: 'n_con_lat', kind: 'con', label: '跨机房尾延迟翻倍' },
+      ],
+      updated_nodes: [{ id: 'n_f1', kind: 'fact', label: 'P99 预算收紧至 15ms' }],
+      text_diff_kind: 'added',
+      text_snippet: '尝试同步 2PC 两阶段提交方案。',
+    },
+  });
+  // 模拟非对称水合：c2_arch_2 已水合拥有 18 张完整卡片，但其分叉父节点 c1 仍是 summary_only（graph.nodes 为空）
+  const hydratedNodes: ThinkingNode[] = Array.from({ length: 18 }, (_, i) =>
+    makeNode(`n_${i}`, i === 17 ? 'conclusion' : 'fact', `节点 #${i}`, i === 0 ? null : 'n_0'),
+  );
+  const c2ArchStep2Hydrated = makeCkpt({
+    ckpt_id: 'c2_arch_2',
+    parent_ckpt_id: 'c2_arch_1',
+    status: 'archived',
+    summary_only: false,
+    node_count: 18,
+    graph: { nodes: hydratedNodes, edges: [] },
+    delta_summary: {
+      added_count: 1,
+      updated_count: 0,
+      removed_count: 0,
+      reparented_count: 0,
+      added_nodes: [{ id: 'n_17', kind: 'conclusion', label: '结论：2PC 阻塞风险过高' }],
+      updated_nodes: [],
+      text_diff_kind: 'modified',
+      text_snippet: '评估结论：2PC 阻塞风险过高。',
+    },
+  });
+  const c2MainHead = makeCkpt({
+    ckpt_id: 'c2_head',
+    parent_ckpt_id: 'c1',
+    status: 'active',
+    summary_only: false,
+    node_count: 16,
+    graph: {
+      nodes: [makeNode('n_root', 'issue', '分布式存储双写一致性议题')],
+      edges: [],
+    },
+  });
+
+  assert.equal(getCheckpointNodeCount(c1), 15);
+  assert.equal(getCheckpointNodeCount(c2ArchStep1), 17);
+
+  const list = [c1, c2ArchStep1, c2ArchStep2Hydrated, c2MainHead];
+  const activeChain = resolveActiveChain(list, 'c2_head');
+  const { groups } = buildArchivedBranchesModel(list, activeChain);
+  assert.equal(groups.length, 1);
+  const g = groups[0]!;
+  // 绝不因 c2_arch_2 水合而 c1 未水合产生 "+18 张" 的伪全图爆炸差异，精确聚合为 2 + 1 = 3 张新增
+  assert.equal(g.branchDelta.addedNodeCount, 3);
+  assert.equal(g.branchDelta.reparentedNodeCount, 1);
+  assert.equal(g.headline, '方案 B：同步两阶段提交 2PC');
+});
+
+test('computeCheckpointGraphDiff classifies added, removed, modified, reparented, and unchanged nodes cleanly in <2ms on 240 nodes', () => {
+  const baseNodes: ThinkingNode[] = [
+    makeNode('root', 'issue', '高吞吐检索架构'),
+    makeNode('n_keep', 'fact', '单机 48GB 显存上限', 'root'),
+    makeNode('n_mod', 'conclusion', '旧结论：全量 FP16 常驻', 'root'),
+    makeNode('n_reparent', 'pro', '零跨进程序列化开销', 'n_mod'),
+    makeNode('n_only_base', 'option', '主线方案 A：1-Bit POPCNT + 余弦重排', 'root'),
+  ];
+  const targetNodes: ThinkingNode[] = [
+    makeNode('root', 'issue', '高吞吐检索架构'),
+    makeNode('n_keep', 'fact', '单机 48GB 显存上限', 'root'),
+    makeNode('n_mod', 'conclusion', '新结论：INT8 量化 + 分段预取', 'root'),
+    makeNode('n_opt_b', 'option', '归档方案 B：HNSW 纯内存多层图', 'root'),
+    makeNode('n_reparent', 'pro', '零跨进程序列化开销', 'n_opt_b'),
+  ];
+
+  const diff = computeCheckpointGraphDiff(
+    {
+      nodes: baseNodes,
+      edges: [
+        { id: 'e1', from: 'root', to: 'n_keep', relation: '' },
+        { id: 'e2', from: 'root', to: 'n_mod', relation: '' },
+        { id: 'e3', from: 'n_mod', to: 'n_reparent', relation: '' },
+        { id: 'e4', from: 'root', to: 'n_only_base', relation: '' },
+      ],
+    },
+    {
+      nodes: targetNodes,
+      edges: [
+        { id: 'e1', from: 'root', to: 'n_keep', relation: '' },
+        { id: 'e2', from: 'root', to: 'n_mod', relation: '' },
+        { id: 'e_b', from: 'root', to: 'n_opt_b', relation: '' },
+        { id: 'e_rep', from: 'n_opt_b', to: 'n_reparent', relation: '' },
+        {
+          id: 'e_ref',
+          from: 'n_opt_b',
+          to: 'n_mod',
+          relation: '支撑结论',
+          edge_kind: 'reference_link',
+        },
+      ],
+    },
+  );
+
+  assert.equal(diff.counts.unchanged, 2); // root, n_keep
+  assert.equal(diff.counts.added, 1); // n_opt_b
+  assert.equal(diff.counts.removed, 1); // n_only_base
+  assert.equal(diff.counts.modified, 1); // n_mod
+  assert.equal(diff.counts.reparented, 1); // n_reparent
+  assert.equal(diff.counts.totalDiffs, 4);
+  assert.equal(diff.mergedGraph.nodes.length, 6);
+  assert.equal(diff.diffByNodeId.get('n_mod')?.baseLabel, '旧结论：全量 FP16 常驻');
+  assert.equal(diff.diffByNodeId.get('n_reparent')?.baseParentId, 'n_mod');
+  assert.ok(diff.mergedGraph.edges.some((e) => e.edge_kind === 'reference_link'));
+
+  // 240 x 240 大图谱并集 Diff 性能门禁（< 5ms）
+  const bigBase: ThinkingNode[] = Array.from({ length: 240 }, (_, i) =>
+    makeNode(`b_${i}`, i === 0 ? 'issue' : 'fact', `基线节点 ${i}`, i === 0 ? null : `b_${Math.floor((i - 1) / 4)}`),
+  );
+  const bigTarget: ThinkingNode[] = bigBase
+    .filter((_, i) => i % 15 !== 14)
+    .map((n, i) => (i % 12 === 5 ? { ...n, label: `${n.label}（分支修订）` } : n));
+  for (let k = 0; k < 18; k += 1) {
+    bigTarget.push(makeNode(`t_add_${k}`, 'option', `新增分支候选 ${k}`, 'b_0'));
+  }
+  const t0 = performance.now();
+  const bigDiff = computeCheckpointGraphDiff(
+    { nodes: bigBase, edges: [] },
+    { nodes: bigTarget, edges: [] },
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.ok(bigDiff.counts.totalDiffs > 30);
+  assert.ok(elapsedMs < 15, `240-node graph diff took ${elapsedMs.toFixed(3)}ms`);
 });

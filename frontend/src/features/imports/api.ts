@@ -7,6 +7,7 @@ export type InboxInput = {
 };
 export type InboxItem = Omit<InboxInput, 'content'> & {
   id: string; batch_id: string; created_at: string; chars: number; preview: string;
+  match_snippet?: string;
 };
 export type InboxDocument = InboxItem & { content: string };
 export type InboxBatch = { id: string; created_at: string; document_count: number; undone_at: string | null };
@@ -70,8 +71,10 @@ function isInboxItem(value: unknown): value is InboxItem {
     nullableString(value.source_path) && nullableString(value.source_modified_at);
 }
 
-export async function loadInbox(): Promise<{ documents: InboxItem[]; batches: InboxBatch[] }> {
-  const data = await request('/api/inbox');
+export async function loadInbox(query?: string): Promise<{ documents: InboxItem[]; batches: InboxBatch[] }> {
+  const cleanQ = (query ?? '').trim();
+  const path = cleanQ ? `/api/inbox?q=${encodeURIComponent(cleanQ)}` : '/api/inbox';
+  const data = await request(path);
   if (!Array.isArray(data.documents) || !data.documents.every(isInboxItem) ||
       !Array.isArray(data.batches) || !data.batches.every((batch: unknown) => isObject(batch) &&
         typeof batch.id === 'string' && typeof batch.created_at === 'string' &&
@@ -99,8 +102,18 @@ async function apply(path: string, body: unknown): Promise<ApplyResult> {
   if (data.ok !== true || !['added', 'skipped', 'total'].every(key => typeof data[key] === 'number')) throw malformed();
   return data as unknown as ApplyResult;
 }
-export const applyInbox = (documents: InboxInput[], content_hash: string, accept_indices: number[]) =>
-  apply('/api/inbox/apply', { documents, content_hash, accept_indices });
+export const applyInbox = (
+  documents: InboxInput[],
+  content_hash: string,
+  accept_indices: number[],
+  kb_mode?: 'context' | 'sidecar' | 'off',
+) =>
+  apply('/api/inbox/apply', {
+    documents,
+    content_hash,
+    accept_indices,
+    ...(kb_mode && kb_mode !== 'context' ? { kb_mode } : {}),
+  });
 export const undoBatch = (id: string) => request(`/api/inbox/batches/${encodeURIComponent(id)}/undo`, { confirm: true });
 
 export async function previewJsonl(content: string): Promise<JsonlPreview> {

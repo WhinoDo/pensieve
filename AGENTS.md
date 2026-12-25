@@ -94,3 +94,5 @@
 | `ui-styling` | 在 React 中使用 Tailwind / 组件样式编写界面 |
 | `web-design-guidelines` | 按 Web 界面规范审查现有页面 |
 | `vercel-react-best-practices` | React 性能与写法最佳实践 |
+
+- **前端风格参考**：[UI 风格图鉴 · 38 种界面风格参考](https://ui.nite07.com/)。平时不主动抓取；当用户要求寻找、对比或模仿不同 UI 设计风格时，再访问该站查看具体风格的实现代码并据此模仿。

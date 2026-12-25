@@ -1,16 +1,28 @@
 import { ViewportPortal, useReactFlow } from '@xyflow/react';
-import { useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type RefObject,
+} from 'react';
 import {
   playDotArriveCardSound,
+  playDotEmergeSound,
   playDotRailSnapSound,
 } from '../../ui/sound';
 import type { ThinkingFlowNode } from './ThinkingCardNode';
 import type { ThinkingFlowEdge } from './ThinkingEdge';
 import type { ViewportSafeInsets } from './ThinkingGraphPane';
 import {
+  CARD_CORNER_RADIUS,
+  WATER_RIPPLE_RING_COUNT,
   buildDotRoamScene,
   computeFreeFlightEdgePanViewport,
+  computeOrbSurfaceVisual,
   computeRoamArrivalViewport,
+  computeWaterRippleRings,
   createInitialDotRoamState,
   evalCubicBezierTangent,
   stepDotRoamPhysics,
@@ -87,15 +99,23 @@ export function DotRoamOverlay({
   onArriveNode,
 }: DotRoamOverlayProps) {
   const { getViewport, setViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
+  const rawClipId = useId();
+  const cardClipId = `tg-dot-roam-card-clip-${rawClipId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const orbGroupRef = useRef<SVGGElement>(null);
+  const orbHaloWrapRef = useRef<SVGGElement>(null);
+  const orbBodyWrapRef = useRef<SVGGElement>(null);
   const chevronRef = useRef<SVGPathElement>(null);
   const trailRef = useRef<SVGPolylineElement>(null);
   const tetherRef = useRef<SVGLineElement>(null);
   const railPathRef = useRef<SVGPathElement>(null);
   const rippleRef = useRef<SVGCircleElement>(null);
+  const cardClipRectRef = useRef<SVGRectElement>(null);
+  const waterRippleRefs = useRef<Array<SVGCircleElement | null>>([]);
+  const portsGroupRef = useRef<SVGGElement>(null);
   const portMarkerRefs = useRef<Array<SVGCircleElement | null>>([]);
   const lastPortsKeyRef = useRef('');
+  const lastClipKeyRef = useRef('');
 
   const livePositions = useMemo<Record<string, Point2D>>(() => {
     const map: Record<string, Point2D> = { ...targetPositions };
@@ -131,12 +151,15 @@ export function DotRoamOverlay({
   reducedMotionRef.current = reducedMotion;
 
   const pressedArrowsRef = useRef<Set<ArrowDirectionKey>>(new Set());
+  /** 锁存小于单帧时长（<16ms）的极短点按方向键脉冲，确保沉入隐去态下轻敲一下方向键也必定唤醒浮出 */
+  const latchedArrowsRef = useRef<Set<ArrowDirectionKey>>(new Set());
   const shiftBoostRef = useRef(false);
   const trailPointsRef = useRef<Point2D[]>([]);
   const cameraPullUntilRef = useRef(0);
   const railFadeStartRef = useRef<number | null>(null);
   const rippleStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const syncedNodeIdRef = useRef<string | null>(null);
+  const submergedIdleKeyRef = useRef<string | null>(null);
 
   const physicsRef = useRef<DotRoamPhysicsState>(
     createInitialDotRoamState({ x: 0, y: 0 }, null),
@@ -144,6 +167,8 @@ export function DotRoamOverlay({
   const initializedRef = useRef(false);
 
   const syncDomFromState = (st: DotRoamPhysicsState, now: number) => {
+    const surfaceVisual = computeOrbSurfaceVisual(st, reducedMotionRef.current);
+
     const orb = orbGroupRef.current;
     if (orb) {
       const rx = Math.round(st.pos.x * 10) / 10;
@@ -152,9 +177,67 @@ export function DotRoamOverlay({
       orb.setAttribute('data-x', String(Math.round(st.pos.x)));
       orb.setAttribute('data-y', String(Math.round(st.pos.y)));
       orb.setAttribute('data-phase', st.phase);
+      orb.setAttribute('data-presence', st.presence);
       orb.setAttribute('data-active-card-id', st.activeCardId ?? '');
       orb.setAttribute('data-last-node-id', st.lastVisitedNodeId ?? '');
       orb.setAttribute('data-rail-edge-id', st.rail?.edgeId ?? '');
+      orb.style.opacity = surfaceVisual.orbOpacity.toFixed(3);
+    }
+
+    const haloWrap = orbHaloWrapRef.current;
+    if (haloWrap) {
+      const hs = Math.round(surfaceVisual.haloScale * 1000) / 1000;
+      haloWrap.setAttribute('transform', hs === 1 ? '' : `scale(${hs})`);
+      haloWrap.style.opacity = surfaceVisual.haloOpacity.toFixed(3);
+    }
+
+    const bodyWrap = orbBodyWrapRef.current;
+    if (bodyWrap) {
+      const bs = Math.round(surfaceVisual.bodyScale * 1000) / 1000;
+      bodyWrap.setAttribute('transform', bs === 1 ? '' : `scale(${bs})`);
+    }
+
+    // 同步当前驻留卡片圆角矩形裁剪框，使沉入/浮出水波自然止于卡片边缘而不外溢至画布空白区
+    const clipCardId = st.activeCardId ?? st.lastVisitedNodeId;
+    const clipCard = clipCardId ? sceneRef.current.cardsById.get(clipCardId) : undefined;
+    const clipRectEl = cardClipRectRef.current;
+    if (clipRectEl && clipCard) {
+      const cx = Math.round(clipCard.x * 10) / 10;
+      const cy = Math.round(clipCard.y * 10) / 10;
+      const cw = Math.round(clipCard.width * 10) / 10;
+      const ch = Math.round(clipCard.height * 10) / 10;
+      const clipKey = `${cx},${cy},${cw},${ch}`;
+      if (clipKey !== lastClipKeyRef.current) {
+        lastClipKeyRef.current = clipKey;
+        clipRectEl.setAttribute('x', String(cx));
+        clipRectEl.setAttribute('y', String(cy));
+        clipRectEl.setAttribute('width', String(cw));
+        clipRectEl.setAttribute('height', String(ch));
+      }
+    }
+
+    // 渲染三道错峰同心水波涟漪（沉入与浮出阶段激活，其余时刻零开销静默）
+    const waterRings = computeWaterRippleRings(st.waterRipple, reducedMotionRef.current);
+    const rippleMode = st.waterRipple?.mode ?? '';
+    for (let i = 0; i < WATER_RIPPLE_RING_COUNT; i += 1) {
+      const ringEl = waterRippleRefs.current[i];
+      if (!ringEl) continue;
+      const ring = waterRings[i];
+      if (!ring) {
+        ringEl.style.opacity = '0';
+        continue;
+      }
+      ringEl.setAttribute('cx', String(ring.cx));
+      ringEl.setAttribute('cy', String(ring.cy));
+      ringEl.setAttribute('r', ring.radius.toFixed(1));
+      ringEl.setAttribute('data-mode', rippleMode);
+      ringEl.style.strokeWidth = `${ring.strokeWidth.toFixed(2)}px`;
+      ringEl.style.opacity = ring.opacity.toFixed(3);
+    }
+
+    const portsGroup = portsGroupRef.current;
+    if (portsGroup) {
+      portsGroup.style.opacity = surfaceVisual.ambientOpacity.toFixed(3);
     }
 
     // 在当前卡片边框的连线连接处渲染去重后的轻光端口标记（零额外 DOM 分配）
@@ -221,24 +304,35 @@ export function DotRoamOverlay({
 
     const trailEl = trailRef.current;
     if (trailEl) {
-      if (reducedMotionRef.current || trailPointsRef.current.length < 2) {
+      if (
+        reducedMotionRef.current ||
+        st.presence === 'submerged' ||
+        trailPointsRef.current.length < 2
+      ) {
         trailEl.setAttribute('points', '');
+        trailEl.style.opacity = '0';
       } else {
         const pts = trailPointsRef.current
           .map((p) => `${Math.round(p.x * 10) / 10},${Math.round(p.y * 10) / 10}`)
           .join(' ');
         trailEl.setAttribute('points', pts);
+        trailEl.style.opacity = surfaceVisual.ambientOpacity.toFixed(3);
       }
     }
 
     const tetherEl = tetherRef.current;
     if (tetherEl) {
-      if (!reducedMotionRef.current && st.tether && st.phase === 'free') {
+      if (
+        !reducedMotionRef.current &&
+        st.tether &&
+        st.phase === 'free' &&
+        surfaceVisual.ambientOpacity > 0.01
+      ) {
         tetherEl.setAttribute('x1', String(Math.round(st.pos.x * 10) / 10));
         tetherEl.setAttribute('y1', String(Math.round(st.pos.y * 10) / 10));
         tetherEl.setAttribute('x2', String(Math.round(st.tether.point.x * 10) / 10));
         tetherEl.setAttribute('y2', String(Math.round(st.tether.point.y * 10) / 10));
-        tetherEl.style.opacity = '0.72';
+        tetherEl.style.opacity = (0.72 * surfaceVisual.ambientOpacity).toFixed(3);
       } else {
         tetherEl.style.opacity = '0';
       }
@@ -313,6 +407,7 @@ export function DotRoamOverlay({
   useEffect(() => {
     if (paused || !windowActive) {
       pressedArrowsRef.current.clear();
+      latchedArrowsRef.current.clear();
       shiftBoostRef.current = false;
     }
   }, [paused, windowActive]);
@@ -327,8 +422,13 @@ export function DotRoamOverlay({
           tag === 'INPUT' ||
           tag === 'TEXTAREA' ||
           tag === 'SELECT' ||
+          tag === 'MATH-FIELD' ||
           target.isContentEditable ||
-          Boolean(target.closest('.tg-ref-reader-drawer, .tg-qa-panel, .tg-tour-hud'))
+          Boolean(
+            target.closest(
+              'math-field, .tg-formula-mathfield, .tg-focus-bar, .tg-ref-reader-drawer, .tg-qa-panel, .tg-tour-hud',
+            ),
+          )
         ) {
           return true;
         }
@@ -341,6 +441,7 @@ export function DotRoamOverlay({
       if (event.defaultPrevented || event.isComposing) return;
       if (shouldIgnoreTarget(event.target)) {
         pressedArrowsRef.current.clear();
+        latchedArrowsRef.current.clear();
         shiftBoostRef.current = false;
         return;
       }
@@ -357,6 +458,7 @@ export function DotRoamOverlay({
         event.preventDefault();
         event.stopPropagation();
         pressedArrowsRef.current.add(event.key);
+        latchedArrowsRef.current.add(event.key);
         shiftBoostRef.current = event.shiftKey;
       }
     };
@@ -374,6 +476,7 @@ export function DotRoamOverlay({
 
     const onBlur = () => {
       pressedArrowsRef.current.clear();
+      latchedArrowsRef.current.clear();
       shiftBoostRef.current = false;
     };
 
@@ -398,11 +501,18 @@ export function DotRoamOverlay({
       lastNow = now;
 
       const keys = pressedArrowsRef.current;
+      const latched = latchedArrowsRef.current;
+      const hasRight = keys.has('ArrowRight') || latched.has('ArrowRight');
+      const hasLeft = keys.has('ArrowLeft') || latched.has('ArrowLeft');
+      const hasDown = keys.has('ArrowDown') || latched.has('ArrowDown');
+      const hasUp = keys.has('ArrowUp') || latched.has('ArrowUp');
+      latched.clear();
+
       const inputVec: Point2D = paused
         ? { x: 0, y: 0 }
         : {
-            x: (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0),
-            y: (keys.has('ArrowDown') ? 1 : 0) - (keys.has('ArrowUp') ? 1 : 0),
+            x: (hasRight ? 1 : 0) - (hasLeft ? 1 : 0),
+            y: (hasDown ? 1 : 0) - (hasUp ? 1 : 0),
           };
 
       const currentVp = getViewport();
@@ -416,24 +526,33 @@ export function DotRoamOverlay({
         {
           boost: shiftBoostRef.current,
           reducedMotion: reducedMotionRef.current,
+          paused,
         },
       );
       physicsRef.current = step.state;
 
-      // 更新彗星拖尾采样缓冲
+      // 更新彗星拖尾采样缓冲（完全沉入隐去时清空残尾，防止下次浮出残留旧折线）
       const trail = trailPointsRef.current;
-      const lastPt = trail[trail.length - 1];
-      if (!lastPt || Math.hypot(step.state.pos.x - lastPt.x, step.state.pos.y - lastPt.y) >= 1.8) {
+      if (step.state.presence === 'submerged') {
+        trail.length = 0;
         trail.push({ x: step.state.pos.x, y: step.state.pos.y });
-        if (trail.length > TRAIL_CAPACITY) {
+      } else {
+        const lastPt = trail[trail.length - 1];
+        if (
+          !lastPt ||
+          Math.hypot(step.state.pos.x - lastPt.x, step.state.pos.y - lastPt.y) >= 1.8
+        ) {
+          trail.push({ x: step.state.pos.x, y: step.state.pos.y });
+          if (trail.length > TRAIL_CAPACITY) {
+            trail.shift();
+          }
+        } else if (
+          step.state.phase === 'free' &&
+          Math.hypot(step.state.vel.x, step.state.vel.y) < 2 &&
+          trail.length > 1
+        ) {
           trail.shift();
         }
-      } else if (
-        step.state.phase === 'free' &&
-        Math.hypot(step.state.vel.x, step.state.vel.y) < 2 &&
-        trail.length > 1
-      ) {
-        trail.shift();
       }
 
       const wrapEl = canvasWrapRef.current;
@@ -477,6 +596,8 @@ export function DotRoamOverlay({
           };
           syncedNodeIdRef.current = ev.targetNodeId;
           onArriveNodeRef.current(ev.targetNodeId);
+        } else if (ev.type === 'dot_emerge') {
+          playDotEmergeSound();
         }
       }
 
@@ -498,7 +619,22 @@ export function DotRoamOverlay({
         }
       }
 
-      syncDomFromState(step.state, now);
+      // 完全沉入隐去且无任何残余滑索/水波退场动画时短路每帧 SVG 属性覆写
+      if (
+        step.state.presence === 'submerged' &&
+        step.state.waterRipple === null &&
+        railFadeStartRef.current === null &&
+        rippleStartRef.current === null
+      ) {
+        const idleKey = `${Math.round(step.state.pos.x * 10)},${Math.round(step.state.pos.y * 10)},${step.state.activeCardId ?? ''}`;
+        if (submergedIdleKeyRef.current !== idleKey) {
+          submergedIdleKeyRef.current = idleKey;
+          syncDomFromState(step.state, now);
+        }
+      } else {
+        submergedIdleKeyRef.current = null;
+        syncDomFromState(step.state, now);
+      }
       rafId = requestAnimationFrame(frame);
     };
 
@@ -514,13 +650,26 @@ export function DotRoamOverlay({
         height="1"
         aria-hidden="true"
       >
+        <defs>
+          <clipPath id={cardClipId}>
+            <rect
+              ref={cardClipRectRef}
+              x="0"
+              y="0"
+              width="0"
+              height="0"
+              rx={CARD_CORNER_RADIUS}
+              ry={CARD_CORNER_RADIUS}
+            />
+          </clipPath>
+        </defs>
         <path
           ref={railPathRef}
           className="tg-dot-roam-rail"
           fill="none"
           style={{ opacity: 0 }}
         />
-        <g className="tg-dot-roam-ports">
+        <g ref={portsGroupRef} className="tg-dot-roam-ports">
           {Array.from({ length: PORT_MARKER_POOL_SIZE }, (_, idx) => (
             <circle
               key={idx}
@@ -551,20 +700,43 @@ export function DotRoamOverlay({
           style={{ opacity: 0 }}
         />
         <g
+          className="tg-dot-roam-water-ripples"
+          clipPath={`url(#${cardClipId})`}
+        >
+          {Array.from({ length: WATER_RIPPLE_RING_COUNT }, (_, idx) => (
+            <circle
+              key={idx}
+              ref={(el) => {
+                waterRippleRefs.current[idx] = el;
+              }}
+              className="tg-dot-roam-water-ripple"
+              data-ring={idx}
+              r="6"
+              fill="none"
+              style={{ opacity: 0 }}
+            />
+          ))}
+        </g>
+        <g
           ref={orbGroupRef}
           className="tg-dot-roam-orb"
           data-testid="tg-roam-dot"
           data-phase="free"
+          data-presence="awake"
         >
-          <circle r="13.5" className="tg-dot-roam-halo" />
-          <circle r="7.5" className="tg-dot-roam-ring" />
-          <path
-            ref={chevronRef}
-            d="M 10.5 0 L 6.2 -3.1 L 7.4 0 L 6.2 3.1 Z"
-            className="tg-dot-roam-chevron"
-            style={{ opacity: 0 }}
-          />
-          <circle r="4.6" className="tg-dot-roam-core" />
+          <g ref={orbHaloWrapRef}>
+            <circle r="13.5" className="tg-dot-roam-halo" />
+          </g>
+          <g ref={orbBodyWrapRef}>
+            <circle r="7.5" className="tg-dot-roam-ring" />
+            <path
+              ref={chevronRef}
+              d="M 10.5 0 L 6.2 -3.1 L 7.4 0 L 6.2 3.1 Z"
+              className="tg-dot-roam-chevron"
+              style={{ opacity: 0 }}
+            />
+            <circle r="4.6" className="tg-dot-roam-core" />
+          </g>
         </g>
       </svg>
     </ViewportPortal>

@@ -4,6 +4,7 @@ import {
   adoptThinkingNodes,
   attachNodeReference,
   captureRoutingCase,
+  fetchCheckpointDetail,
   fetchCheckpoints,
   fetchNodeReferences,
   fetchThinkingCapabilities,
@@ -91,7 +92,10 @@ export interface UseThinkingSessionParams {
 
 function computeGraphSignature(graph: ThinkingGraphState): string {
   const nodeSigs = graph.nodes
-    .map((n) => `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.label}|${n.latex ?? ''}`)
+    .map(
+      (n) =>
+        `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.tag ?? ''}|${n.icon ?? ''}|${n.label}|${n.latex ?? ''}|${n.note ?? ''}`,
+    )
     .sort()
     .join(';');
   const edgeSigs = graph.edges
@@ -546,7 +550,7 @@ export function useThinkingSession({
         if (!controller.signal.aborted) setNodeReferences(res.references);
       })
       .catch(() => {});
-    void fetchCheckpoints(diaryId, controller.signal)
+    void fetchCheckpoints(diaryId, controller.signal, { summaryOnly: true })
       .then((res) => {
         if (controller.signal.aborted) return;
         setCheckpoints(res.checkpoints);
@@ -2063,6 +2067,7 @@ export function useThinkingSession({
       const willCollapse = !next.has(nodeId);
       if (willCollapse) next.add(nodeId);
       else next.delete(nodeId);
+      collapsedRef.current = next;
       setGraph((g) => ({
         ...g,
         nodes: g.nodes.map((n) =>
@@ -2071,6 +2076,20 @@ export function useThinkingSession({
       }));
       return next;
     });
+  }, []);
+
+  const setBatchCollapsedNodes = useCallback((nextCollapsedInput: ReadonlySet<string>) => {
+    const next = new Set<string>(nextCollapsedInput);
+    collapsedRef.current = next;
+    setCollapsedNodeIds(next);
+    setGraph((g) => ({
+      ...g,
+      nodes: g.nodes.map((n) => {
+        const shouldCollapse = next.has(n.id);
+        if (Boolean(n.collapsed) === shouldCollapse) return n;
+        return { ...n, collapsed: shouldCollapse || undefined };
+      }),
+    }));
   }, []);
 
   const divergeNode = useCallback(
@@ -2673,15 +2692,20 @@ export function useThinkingSession({
       parentNodeId: string | null;
       label: string;
       kind?: CardKind;
+      tag?: string;
+      icon?: string;
       note?: string;
       latex?: string;
       relation?: string;
+      stage?: 'candidate' | 'committed';
+      personalEligible?: boolean;
     }): Promise<string | null> => {
       const cleanLabel = options.label.trim();
       if (!cleanLabel) return null;
       const cleanNote = options.note?.trim() || undefined;
       const kind: CardKind = options.kind ?? 'fact';
-      const cleanLatex = kind === 'formula' ? options.latex?.trim() || undefined : undefined;
+      const cleanLatex = options.latex?.trim() || undefined;
+      const effectiveStage: 'candidate' | 'committed' = options.stage ?? 'committed';
       const nodeId = `n_manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
       if (options.parentNodeId) {
@@ -2698,10 +2722,15 @@ export function useThinkingSession({
         op: 'upsert_node',
         id: nodeId,
         kind,
+        tag: options.tag,
+        icon: options.icon,
         label: cleanLabel,
         parent_id: options.parentNodeId,
         origin: 'node_input',
-        stage: 'committed',
+        stage: effectiveStage,
+        ...(typeof options.personalEligible === 'boolean'
+          ? { personal_eligible: options.personalEligible }
+          : {}),
         note: cleanNote,
         latex: cleanLatex,
       });
@@ -2720,17 +2749,19 @@ export function useThinkingSession({
       graphRef.current = nextGraph;
       setGraph(nextGraph);
       playUiSound('card_spawn');
-      const createdNode = nextGraph.nodes.find((n) => n.id === nodeId) ?? null;
-      const issueIdForRetract = createdNode
-        ? resolveRootIssueId(nextGraph, createdNode)
-        : options.parentNodeId;
-      retractMatchingNoisePrunes('manual_create', {
-        quote: cleanLabel,
-        nodeId,
-        parentNodeId: options.parentNodeId,
-        issueNodeId: issueIdForRetract,
-        notifyServer: true,
-      });
+      if (effectiveStage === 'committed') {
+        const createdNode = nextGraph.nodes.find((n) => n.id === nodeId) ?? null;
+        const issueIdForRetract = createdNode
+          ? resolveRootIssueId(nextGraph, createdNode)
+          : options.parentNodeId;
+        retractMatchingNoisePrunes('manual_create', {
+          quote: cleanLabel,
+          nodeId,
+          parentNodeId: options.parentNodeId,
+          issueNodeId: issueIdForRetract,
+          notifyServer: true,
+        });
+      }
 
       const manualBatchId = (generationBatchRef.current += 1);
       emitGenerationFocus({
@@ -2784,6 +2815,8 @@ export function useThinkingSession({
       note?: string | null;
       latex?: string | null;
       kind?: CardKind;
+      tag?: string | null;
+      icon?: string | null;
       adoptIfCandidate?: boolean;
     }): Promise<{ updated: boolean; adopted: boolean }> => {
       const prevNode = graphRef.current.nodes.find((n) => n.id === options.nodeId);
@@ -2807,6 +2840,8 @@ export function useThinkingSession({
         note: options.note,
         latex: options.latex,
         kind: nextKind,
+        tag: options.tag,
+        icon: options.icon,
       });
       const prevOrigin = prevNode.origin ?? 'body';
       const promotedOrigin =
@@ -2817,6 +2852,8 @@ export function useThinkingSession({
         note: options.note,
         latex: options.latex,
         kind: nextKind,
+        tag: options.tag,
+        icon: options.icon,
         origin: promotedOrigin,
         stage: shouldAdopt ? 'committed' : undefined,
       });
@@ -3026,11 +3063,127 @@ export function useThinkingSession({
     [weighedIssueSelections, captureIbisWeighing],
   );
 
+  const hydratedCkptLruRef = useRef<Map<string, CheckpointRecord>>(new Map());
+  const hydratingCkptPromisesRef = useRef<Map<string, Promise<CheckpointRecord | null>>>(new Map());
+
+  const ensureCheckpointHydrated = useCallback(
+    async (ckptId: string | null | undefined): Promise<CheckpointRecord | null> => {
+      if (!ckptId || !diaryId || !isApiAvailable()) return null;
+      const existing = checkpoints.find((c) => c.ckpt_id === ckptId);
+      if (existing && !existing.summary_only) {
+        return existing;
+      }
+      const cached = hydratedCkptLruRef.current.get(ckptId);
+      if (cached) {
+        setCheckpoints((prev) =>
+          prev.map((c) => (c.ckpt_id === ckptId && c.summary_only ? cached : c)),
+        );
+        return cached;
+      }
+      const inflight = hydratingCkptPromisesRef.current.get(ckptId);
+      if (inflight) return inflight;
+
+      const targetDiaryId = diaryId;
+      const promise = fetchCheckpointDetail(ckptId, targetDiaryId)
+        .then((full) => {
+          if (diaryIdRef.current !== targetDiaryId) return full;
+          const lru = hydratedCkptLruRef.current;
+          lru.delete(ckptId);
+          lru.set(ckptId, full);
+          while (lru.size > 32) {
+            const oldestKey = lru.keys().next().value;
+            if (oldestKey !== undefined) lru.delete(oldestKey);
+            else break;
+          }
+          setCheckpoints((prev) =>
+            prev.map((c) =>
+              c.ckpt_id === ckptId
+                ? { ...full, delta_summary: full.delta_summary ?? c.delta_summary }
+                : c,
+            ),
+          );
+          const ancestorsToPrefetch = new Set<string>();
+          if (full.parent_ckpt_id) {
+            ancestorsToPrefetch.add(full.parent_ckpt_id);
+          }
+          // 若为多步归档分支末端，同步预取其连接回主线的首个分叉父检查点，确保整条分支精确做差
+          if (full.status === 'archived') {
+            let cursorPid = full.parent_ckpt_id;
+            let guard = 0;
+            while (cursorPid && guard < 16) {
+              guard += 1;
+              const pItem = checkpoints.find((c) => c.ckpt_id === cursorPid);
+              if (!pItem) break;
+              if (pItem.status === 'active') {
+                ancestorsToPrefetch.add(pItem.ckpt_id);
+                break;
+              }
+              cursorPid = pItem.parent_ckpt_id;
+            }
+          }
+          for (const ancId of ancestorsToPrefetch) {
+            if (lru.has(ancId)) continue;
+            const ancInList = checkpoints.find((c) => c.ckpt_id === ancId);
+            if (ancInList?.summary_only && !hydratingCkptPromisesRef.current.has(ancId)) {
+              void fetchCheckpointDetail(ancId, targetDiaryId)
+                .then((ancFull) => {
+                  if (diaryIdRef.current !== targetDiaryId) return;
+                  lru.set(ancFull.ckpt_id, ancFull);
+                  setCheckpoints((prev) =>
+                    prev.map((c) =>
+                      c.ckpt_id === ancFull.ckpt_id
+                        ? { ...ancFull, delta_summary: ancFull.delta_summary ?? c.delta_summary }
+                        : c,
+                    ),
+                  );
+                })
+                .catch(() => {});
+            }
+          }
+          return full;
+        })
+        .catch(() => null)
+        .finally(() => {
+          hydratingCkptPromisesRef.current.delete(ckptId);
+        });
+      hydratingCkptPromisesRef.current.set(ckptId, promise);
+      return promise;
+    },
+    [diaryId, checkpoints],
+  );
+
+  const applyExternalCheckpoint = useCallback((ckpt: CheckpointRecord) => {
+    const nextPins = extractPinnedPositions(ckpt.graph);
+    const aliveIds = new Set(ckpt.graph.nodes.map((n) => n.id));
+    graphRef.current = ckpt.graph;
+    setGraph(ckpt.graph);
+    pinnedRef.current = nextPins;
+    setPinnedPositions(nextPins);
+    activeCkptRef.current = ckpt.ckpt_id;
+    setActiveCkptId(ckpt.ckpt_id);
+    setCheckpoints((prev) => {
+      const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+      return [...filtered, ckpt];
+    });
+    setCollapsedNodeIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (aliveIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+    lastStreamedBodyRef.current = textRef.current;
+    lastSyncedBodyRef.current = textRef.current;
+  }, []);
+
   return {
     graph,
     pinnedPositions,
     checkpoints,
     activeCkptId,
+    ensureCheckpointHydrated,
+    applyExternalCheckpoint,
     sidecarHints: visibleHints,
     pinnedRefIds,
     pinnedRelations,
@@ -3063,6 +3216,7 @@ export function useThinkingSession({
     rollbackTo,
     reanalyzeWithFreshProfile,
     toggleCollapseNode,
+    setBatchCollapsedNodes,
     divergeNode,
     adoptCandidateNodes,
     dismissCandidateNode,

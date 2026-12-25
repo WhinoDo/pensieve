@@ -102,7 +102,7 @@ async function proxyLocalRequest(request, service) {
   if (origin && origin !== 'pensieve://app') return new Response('Forbidden', { status: 403 });
   const url = new URL(request.url);
   const headers = new Headers(request.headers);
-  for (const name of ['host', 'cookie', 'authorization', 'origin', 'referer', 'connection']) headers.delete(name);
+  for (const name of ['host', 'cookie', 'authorization', 'origin', 'referer', 'connection', 'accept-encoding']) headers.delete(name);
   headers.set('x-pensieve-desktop-token', service.token);
   try {
     const response = await fetch(`${service.base}${url.pathname}${url.search}`, {

@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { fetchReferenceDetail } from './api';
 import {
+  buildDesktopExcerptPayload,
+  extractLatexFromSelection,
+  findActiveOutlineHeading,
+  resolveExactSelectionCodePointSpan,
+  type DesktopStudySpawnKind,
+} from './desktopStudyExcerpt';
+import {
   codePointToUtf16Offset,
-  utf16OffsetToCodePoint,
   type ReferenceDetailRecord,
 } from './types';
 
@@ -13,10 +19,17 @@ export interface ReferenceHighlightSpan {
   quote: string;
 }
 
+export interface ReferenceReaderDocOption {
+  docId: string;
+  title: string;
+}
+
 export interface ReferenceReaderDrawerProps {
   docId: string | null;
   highlight: ReferenceHighlightSpan | null;
   parentNodeId: string | null;
+  availableReferences?: ReadonlyArray<ReferenceReaderDocOption>;
+  onSelectDoc?: (docId: string) => void;
   onClose: () => void;
   onSpawnFromSelection: (params: {
     docId: string;
@@ -25,13 +38,31 @@ export interface ReferenceReaderDrawerProps {
     start: number;
     end: number;
     parentNodeId: string | null;
+    targetKind?: DesktopStudySpawnKind;
+    spawnLabel?: string;
+    spawnTag?: string;
+    spawnLatex?: string;
   }) => Promise<void>;
 }
+
+const DISTILL_BUTTONS: ReadonlyArray<{
+  kind: DesktopStudySpawnKind;
+  label: string;
+  title: string;
+}> = [
+  { kind: 'fact', label: '+ 📖 事实要点', title: '提炼为带精确原文切片的事实卡片（严守外部文献隔离）' },
+  { kind: 'formula', label: '+ ∑ 核心公式', title: '自动抽取段落内 LaTeX 数学公式并生成公式卡片' },
+  { kind: 'conclusion', label: '+ 💡 精读结论', title: '提炼为已验证的文献结论卡片' },
+  { kind: 'con', label: '+ 🕳️ 边界风险', title: '提炼为前提约束或潜在踩坑卡片' },
+  { kind: 'source', label: '🌱 子源节点', title: '生成传统文献源节点以便继续向深层定向发散' },
+];
 
 export function ReferenceReaderDrawer({
   docId,
   highlight,
   parentNodeId,
+  availableReferences,
+  onSelectDoc,
   onClose,
   onSpawnFromSelection,
 }: ReferenceReaderDrawerProps) {
@@ -43,21 +74,32 @@ export function ReferenceReaderDrawer({
     start: number;
     end: number;
   } | null>(null);
-  const [spawning, setSpawning] = useState(false);
+  const [spawningKind, setSpawningKind] = useState<DesktopStudySpawnKind | null>(null);
+  const [spawnNotice, setSpawnNotice] = useState<string | null>(null);
   const [activeOutlineIdx, setActiveOutlineIdx] = useState<number | null>(null);
+  const [drawerQuery, setDrawerQuery] = useState('');
+  const [drawerMatchIdx, setDrawerMatchIdx] = useState(0);
+  const [showFullLongDoc, setShowFullLongDoc] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  const preRef = useRef<HTMLPreElement>(null);
   const markRef = useRef<HTMLElement>(null);
+  const currentWinStartRef = useRef(0);
 
   useEffect(() => {
     if (!docId) {
       setDetail(null);
       setSelectionQuote(null);
+      setSpawnNotice(null);
       return;
     }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     setSelectionQuote(null);
+    setSpawnNotice(null);
+    setDrawerQuery('');
+    setDrawerMatchIdx(0);
+    setShowFullLongDoc(false);
     void fetchReferenceDetail(docId, controller.signal)
       .then((res) => {
         if (!controller.signal.aborted) setDetail(res);
@@ -75,24 +117,46 @@ export function ReferenceReaderDrawer({
 
   useEscapeLayer(Boolean(docId), onClose);
 
+  const effectiveHighlight = useMemo<ReferenceHighlightSpan | null>(() => {
+    if (!highlight) return null;
+    if (highlight.start >= 0 && highlight.end > highlight.start) {
+      return highlight;
+    }
+    if (detail && highlight.quote.trim().length >= 4) {
+      const cleaned = highlight.quote
+        .replace(/^…|…$/g, '')
+        .replace(/\s*\n\s*/g, ' ')
+        .trim();
+      const direct = resolveExactSelectionCodePointSpan(detail.content, cleaned, 0, 400);
+      if (direct) return direct;
+      // 若摘录经过空白折叠，截取前 28 字核心短语定位段落
+      const shortProbe = Array.from(cleaned).slice(0, 28).join('').trim();
+      if (shortProbe.length >= 4) {
+        return resolveExactSelectionCodePointSpan(detail.content, shortProbe, 0, 240);
+      }
+    }
+    return null;
+  }, [highlight, detail]);
+
   useEffect(() => {
     setActiveOutlineIdx(null);
     if (markRef.current) {
       markRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [detail, highlight]);
-
-  if (!docId) return null;
+  }, [detail, effectiveHighlight]);
 
   const scrollToCharOffset = (charOffset: number, outlineIdx: number) => {
     setActiveOutlineIdx(outlineIdx);
     const container = contentRef.current;
-    if (!container) return;
-    const preEl = container.querySelector('.tg-ref-reader-pre');
-    if (!preEl) return;
+    const preEl = preRef.current;
+    if (!container || !preEl) return;
 
     const walker = document.createTreeWalker(preEl, NodeFilter.SHOW_TEXT);
-    let remaining = codePointToUtf16Offset(detail?.content ?? '', Math.max(0, charOffset));
+    let remaining = Math.max(
+      0,
+      codePointToUtf16Offset(detail?.content ?? '', Math.max(0, charOffset)) -
+        currentWinStartRef.current,
+    );
     let current = walker.nextNode();
     while (current) {
       const len = current.textContent?.length ?? 0;
@@ -116,16 +180,21 @@ export function ReferenceReaderDrawer({
     }
   };
 
+  const computeDomRangeUtf16Offset = (range: Range): number => {
+    const preEl = preRef.current;
+    if (!preEl || !preEl.contains(range.startContainer)) {
+      return currentWinStartRef.current;
+    }
+    const prefixRange = document.createRange();
+    prefixRange.selectNodeContents(preEl);
+    prefixRange.setEnd(range.startContainer, range.startOffset);
+    return currentWinStartRef.current + prefixRange.toString().length;
+  };
+
   const handleTextMouseUp = () => {
     if (!detail) return;
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) {
-      setSelectionQuote(null);
-      return;
-    }
-    const selectedText = sel.toString().trim();
-    const selectedPoints = Array.from(selectedText);
-    if (selectedPoints.length < 6) {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       setSelectionQuote(null);
       return;
     }
@@ -136,47 +205,145 @@ export function ReferenceReaderDrawer({
     ) {
       return;
     }
-    const clippedPoints = selectedPoints.slice(0, 400);
-    const clippedQuote = clippedPoints.join('');
-    const exactUtf16Idx = detail.content.indexOf(clippedQuote);
-    if (exactUtf16Idx < 0) {
-      setSelectionQuote(null);
-      return;
-    }
-    const cpStart = utf16OffsetToCodePoint(detail.content, exactUtf16Idx);
-    setSelectionQuote({
-      quote: clippedQuote,
-      start: cpStart,
-      end: cpStart + clippedPoints.length,
-    });
+    const approxUtf16 = computeDomRangeUtf16Offset(sel.getRangeAt(0));
+    const exactSpan = resolveExactSelectionCodePointSpan(
+      detail.content,
+      sel.toString(),
+      approxUtf16,
+      400,
+    );
+    setSelectionQuote(exactSpan);
+    if (exactSpan) setSpawnNotice(null);
   };
 
-  const handleSpawnClick = async () => {
-    if (!detail || !selectionQuote || spawning) return;
-    setSpawning(true);
+  // 支持对用户新划选段落或当前定位高亮引用段落一键提炼五类结构化卡片
+  const activeDistillSpan = useMemo<{
+    quote: string;
+    start: number;
+    end: number;
+    fromHighlight: boolean;
+  } | null>(() => {
+    if (selectionQuote) {
+      return { ...selectionQuote, fromHighlight: false };
+    }
+    if (detail && effectiveHighlight && effectiveHighlight.end > effectiveHighlight.start && effectiveHighlight.start >= 0) {
+      const cps = Array.from(detail.content);
+      if (effectiveHighlight.end <= cps.length) {
+        const sliced = cps.slice(effectiveHighlight.start, Math.min(effectiveHighlight.end, effectiveHighlight.start + 400)).join('');
+        if (sliced.trim().length >= 4) {
+          return {
+            quote: sliced,
+            start: effectiveHighlight.start,
+            end: effectiveHighlight.start + Array.from(sliced).length,
+            fromHighlight: true,
+          };
+        }
+      }
+    }
+    return null;
+  }, [selectionQuote, detail, effectiveHighlight]);
+
+  const detectedLatex = useMemo(
+    () => (activeDistillSpan ? extractLatexFromSelection(activeDistillSpan.quote) : ''),
+    [activeDistillSpan],
+  );
+
+  const handleSpawnClick = async (targetKind: DesktopStudySpawnKind) => {
+    if (!detail || !activeDistillSpan || spawningKind !== null) return;
+    setSpawningKind(targetKind);
+    setSpawnNotice(null);
     try {
+      const heading = findActiveOutlineHeading(detail.outline, activeDistillSpan.start);
+      const spec = buildDesktopExcerptPayload({
+        quote: activeDistillSpan.quote,
+        docTitle: detail.title,
+        heading,
+        targetKind,
+      });
       await onSpawnFromSelection({
         docId: detail.doc_id,
         title: detail.title,
-        quote: selectionQuote.quote,
-        start: selectionQuote.start,
-        end: selectionQuote.end,
+        quote: activeDistillSpan.quote,
+        start: activeDistillSpan.start,
+        end: activeDistillSpan.end,
         parentNodeId,
+        targetKind: spec.spawnCardKind,
+        spawnLabel: spec.spawnLabel,
+        spawnTag: spec.spawnTag,
+        spawnLatex: spec.spawnLatex,
       });
       setSelectionQuote(null);
       window.getSelection()?.removeAllRanges();
+      setSpawnNotice(`✓ 已提炼「${spec.spawnLabel.slice(0, 24)}」入图（第 ${activeDistillSpan.start + 1}–${activeDistillSpan.end} 字）`);
     } finally {
-      setSpawning(false);
+      setSpawningKind(null);
     }
   };
 
+  const drawerMatches = useMemo<number[]>(() => {
+    const q = drawerQuery.trim().toLocaleLowerCase();
+    if (!detail || !q) return [];
+    const lower = detail.content.toLocaleLowerCase();
+    const offsets: number[] = [];
+    let pos = 0;
+    while (pos < lower.length && offsets.length < 200) {
+      const hit = lower.indexOf(q, pos);
+      if (hit < 0) break;
+      offsets.push(hit);
+      pos = hit + Math.max(1, q.length);
+    }
+    return offsets;
+  }, [detail, drawerQuery]);
+
+  const activeDrawerUtf16Match =
+    drawerMatches.length > 0
+      ? drawerMatches[Math.min(drawerMatchIdx, drawerMatches.length - 1)] ?? null
+      : null;
+
+  useEffect(() => {
+    if (activeDrawerUtf16Match === null || !detail) return;
+    if (!showFullLongDoc && detail.content.length > 100_000) {
+      setShowFullLongDoc(true);
+    }
+    const raf = requestAnimationFrame(() => {
+      markRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeDrawerUtf16Match, detail, showFullLongDoc]);
+
+  if (!docId) return null;
+
   const renderDocumentBody = () => {
     if (!detail) return null;
-    const text = detail.content;
-    if (highlight && highlight.start >= 0 && highlight.end > highlight.start) {
-      const utf16Start = codePointToUtf16Offset(text, highlight.start);
-      const utf16End = codePointToUtf16Offset(text, highlight.end);
-      if (utf16End > utf16Start && utf16End <= text.length) {
+    const fullText = detail.content;
+    const isUltraLong = !showFullLongDoc && fullText.length > 100_000 && activeDrawerUtf16Match === null;
+    const winStart = isUltraLong && effectiveHighlight
+      ? Math.max(0, codePointToUtf16Offset(fullText, Math.max(0, effectiveHighlight.start - 25_000)))
+      : 0;
+    currentWinStartRef.current = winStart;
+    const winEnd = isUltraLong ? Math.min(fullText.length, winStart + 70_000) : fullText.length;
+    const text = isUltraLong ? fullText.slice(winStart, winEnd) : fullText;
+
+    if (activeDrawerUtf16Match !== null && drawerQuery.trim()) {
+      const mStart = activeDrawerUtf16Match - winStart;
+      const mEnd = mStart + drawerQuery.trim().length;
+      if (mStart >= 0 && mEnd <= text.length) {
+        return (
+          <>
+            {text.slice(0, mStart)}
+            <mark ref={markRef} className="tg-ref-reader-mark">
+              {text.slice(mStart, mEnd)}
+            </mark>
+            {text.slice(mEnd)}
+          </>
+        );
+      }
+    }
+
+    if (effectiveHighlight && effectiveHighlight.start >= 0 && effectiveHighlight.end > effectiveHighlight.start) {
+      const utf16Start = codePointToUtf16Offset(fullText, effectiveHighlight.start) - winStart;
+      const utf16End = codePointToUtf16Offset(fullText, effectiveHighlight.end) - winStart;
+      if (utf16Start >= 0 && utf16End > utf16Start && utf16End <= text.length) {
         return (
           <>
             {text.slice(0, utf16Start)}
@@ -216,7 +383,7 @@ export function ReferenceReaderDrawer({
           <h3>{detail?.title ?? '正在加载…'}</h3>
           {detail ? (
             <p className="tg-ref-reader-meta">
-              {detail.chars.toLocaleString()} 字 · {detail.chunks.length} 个检索块 · 划选任意段落可新建子源节点深挖
+              {detail.chars.toLocaleString()} 字 · {detail.chunks.length} 个检索块 · 划选段落或直接基于引用块提炼结构化知识卡
             </p>
           ) : null}
         </div>
@@ -230,20 +397,103 @@ export function ReferenceReaderDrawer({
         </button>
       </div>
 
-      {selectionQuote ? (
-        <div className="tg-ref-selection-bar" role="status">
-          <span className="tg-ref-selection-preview">
-            已划选：“{selectionQuote.quote.slice(0, 34)}
-            {selectionQuote.quote.length > 34 ? '…' : ''}”
-          </span>
-          <button
-            type="button"
-            className="tg-focus-btn-primary"
-            disabled={spawning}
-            onClick={() => void handleSpawnClick()}
-          >
-            {spawning ? '正在生成源节点…' : '🌱 作为子源节点深挖'}
-          </button>
+      {availableReferences && availableReferences.length > 1 && onSelectDoc ? (
+        <div className="tg-ref-outline-strip" role="tablist" aria-label="切换已挂载参考文献">
+          {availableReferences.map((ref) => {
+            const active = ref.docId === docId;
+            return (
+              <button
+                key={ref.docId}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`tg-ref-outline-chip${active ? ' is-active' : ''}`}
+                title={`切换精读《${ref.title}》`}
+                onClick={() => {
+                  if (!active) onSelectDoc(ref.docId);
+                }}
+              >
+                📄 {ref.title.length > 20 ? `${ref.title.slice(0, 19)}…` : ref.title}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {activeDistillSpan ? (
+        <div className="tg-ref-selection-bar tg-ref-selection-bar--rich" role="region" aria-label="从文献段落提炼知识卡">
+          <div className="tg-ref-selection-top">
+            <span className="tg-ref-selection-preview">
+              {activeDistillSpan.fromHighlight ? '引用段落' : '已划选'}（第 {activeDistillSpan.start + 1}–{activeDistillSpan.end} 字）：“
+              {activeDistillSpan.quote.replace(/\s+/g, ' ').slice(0, 36)}
+              {activeDistillSpan.quote.length > 36 ? '…' : ''}”
+            </span>
+            {detectedLatex ? (
+              <span className="tg-ref-latex-pill" title={`已识别公式：${detectedLatex}`}>
+                ∑ 含 LaTeX 公式
+              </span>
+            ) : null}
+          </div>
+          <div className="tg-ref-distill-actions" role="group" aria-label="选择提炼卡片类型">
+            {DISTILL_BUTTONS.map((btn) => (
+              <button
+                key={btn.kind}
+                type="button"
+                className={`tg-ref-distill-btn${btn.kind === 'formula' && detectedLatex ? ' is-highlight' : ''}`}
+                title={btn.title}
+                disabled={spawningKind !== null}
+                onClick={() => void handleSpawnClick(btn.kind)}
+              >
+                {spawningKind === btn.kind ? '提炼中…' : btn.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {spawnNotice ? (
+        <div className="tg-ref-spawn-notice" role="status">
+          {spawnNotice}
+        </div>
+      ) : null}
+
+      {detail ? (
+        <div className="tg-ref-outline-strip" aria-label="文献内关键词定位">
+          <input
+            type="search"
+            className="tg-cognitive-search-input"
+            placeholder="在文献内查找关键词…"
+            aria-label="在文献内查找关键词"
+            value={drawerQuery}
+            onChange={(e) => {
+              setDrawerQuery(e.target.value);
+              setDrawerMatchIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && drawerMatches.length > 0) {
+                e.preventDefault();
+                setDrawerMatchIdx((prev) =>
+                  (prev + (e.shiftKey ? -1 : 1) + drawerMatches.length) % drawerMatches.length,
+                );
+              }
+            }}
+          />
+          {drawerQuery.trim() ? (
+            <span className="tg-cognitive-match-counter">
+              {drawerMatches.length > 0
+                ? `${Math.min(drawerMatchIdx, drawerMatches.length - 1) + 1} / ${drawerMatches.length}`
+                : '0 处'}
+            </span>
+          ) : null}
+          {!showFullLongDoc && detail.content.length > 100_000 ? (
+            <button
+              type="button"
+              className="tg-ref-outline-chip"
+              onClick={() => setShowFullLongDoc(true)}
+            >
+              展开全文 ({detail.chars.toLocaleString()} 字)
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -275,7 +525,9 @@ export function ReferenceReaderDrawer({
             {error}
           </p>
         ) : (
-          <pre className="tg-ref-reader-pre">{renderDocumentBody()}</pre>
+          <pre ref={preRef} className="tg-ref-reader-pre">
+            {renderDocumentBody()}
+          </pre>
         )}
       </div>
     </aside>

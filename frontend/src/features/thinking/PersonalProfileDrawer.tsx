@@ -6,12 +6,20 @@ import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
+  batchUpdateKnowledgeMode,
   fetchKnowledgeDocuments,
+  fetchMemoryRecallPreview,
   fetchPersonalProfile,
   quickAddKnowledge,
   savePersonalProfileApi,
   updateKnowledgeMode,
 } from './api';
+import {
+  compileLiveProfilePreview,
+  inspectSidecarProvenance,
+  type MemoryRecallPreviewResult,
+  type MemorySidecarPreviewItem,
+} from './memoryGovernance';
 import type {
   ActiveKbItem,
   GlossaryEntry,
@@ -25,12 +33,17 @@ export interface PersonalProfileDrawerProps {
   onClose: () => void;
   hasDiaryText: boolean;
   activeKb: ActiveKbItem[];
+  defaultPreviewTopic?: string;
+  currentDiaryId?: string | null;
+  currentDiaryDate?: string | null;
   reducedMotion?: boolean;
   onProfileSummaryChange?: (summary: { profileEnabled: boolean; contextKbCount: number }) => void;
   onApplyToCurrentDiary?: () => void;
+  onOpenSourceDoc?: (docId: string, highlightQuote?: string) => void;
+  onSpawnRecalledCandidate?: (item: MemorySidecarPreviewItem) => Promise<void> | void;
 }
 
-type DrawerTab = 'profile' | 'knowledge';
+type DrawerTab = 'profile' | 'knowledge' | 'sandbox';
 type KbFilter = 'all' | KbMode;
 
 const KB_MODE_OPTIONS: ReadonlyArray<{ value: KbMode; label: string; title: string }> = [
@@ -167,9 +180,14 @@ export function PersonalProfileDrawer({
   onClose,
   hasDiaryText,
   activeKb,
+  defaultPreviewTopic = '',
+  currentDiaryId = null,
+  currentDiaryDate = null,
   reducedMotion = false,
   onProfileSummaryChange,
   onApplyToCurrentDiary,
+  onOpenSourceDoc,
+  onSpawnRecalledCandidate,
 }: PersonalProfileDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>('profile');
   const [loading, setLoading] = useState(false);
@@ -194,11 +212,19 @@ export function PersonalProfileDrawer({
   const [kbFilter, setKbFilter] = useState<KbFilter>('all');
   const [kbSearch, setKbSearch] = useState('');
   const [updatingDocId, setUpdatingDocId] = useState<string | null>(null);
+  const [batchUpdatingMode, setBatchUpdatingMode] = useState<KbMode | null>(null);
   const [showQuickAdd, setShowQuickAdd] = useState(false);
   const [quickTitle, setQuickTitle] = useState('');
   const [quickContent, setQuickContent] = useState('');
   const [quickMode, setQuickMode] = useState<KbMode>('context');
   const [addingQuick, setAddingQuick] = useState(false);
+
+  // 召回预演沙盒状态
+  const [previewQuery, setPreviewQuery] = useState('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewResult, setPreviewResult] = useState<MemoryRecallPreviewResult | null>(null);
+  const [spawnedRefIds, setSpawnedRefIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [spawningRefId, setSpawningRefId] = useState<string | null>(null);
 
   const loadAll = useCallback(
     async (signal?: AbortSignal) => {
@@ -236,10 +262,49 @@ export function PersonalProfileDrawer({
     if (!open) return;
     setNotice(null);
     setError(null);
+    if (!previewQuery.trim() && defaultPreviewTopic.trim()) {
+      setPreviewQuery(defaultPreviewTopic.trim().slice(0, 160));
+    }
     const controller = new AbortController();
     void loadAll(controller.signal);
     return () => controller.abort();
-  }, [open, loadAll]);
+  }, [open, loadAll, defaultPreviewTopic]);
+
+  const liveCompilation = useMemo(
+    () =>
+      compileLiveProfilePreview({
+        enabled,
+        roleContext,
+        glossary,
+        splittingPrefs,
+        autoMergeMemories,
+        confirmedMemories: profileMeta?.confirmed_memories ?? [],
+      }),
+    [enabled, roleContext, glossary, splittingPrefs, autoMergeMemories, profileMeta?.confirmed_memories],
+  );
+
+  const runRecallPreview = useCallback(
+    async (explicitQuery?: string) => {
+      const targetQ = (explicitQuery ?? previewQuery).trim();
+      if (!targetQ) return;
+      setPreviewLoading(true);
+      setError(null);
+      try {
+        const res = await fetchMemoryRecallPreview({
+          q: targetQ,
+          excludeDiaryId: currentDiaryId,
+          excludeDate: currentDiaryDate,
+          limit: 6,
+        });
+        setPreviewResult(res);
+      } catch (cause: unknown) {
+        setError(cause instanceof Error ? cause.message : '预演记忆召回失败');
+      } finally {
+        setPreviewLoading(false);
+      }
+    },
+    [previewQuery, currentDiaryId, currentDiaryDate],
+  );
 
   useEffect(() => {
     const idx = pendingFocusTermIndexRef.current;
@@ -394,6 +459,48 @@ export function PersonalProfileDrawer({
     }
   };
 
+  const handleBatchChangeFilteredMode = async (nextMode: KbMode) => {
+    const targetIds = filteredKbDocs
+      .filter((doc) => doc.kb_mode !== nextMode)
+      .map((doc) => doc.id);
+    if (targetIds.length === 0 || batchUpdatingMode !== null) return;
+    setBatchUpdatingMode(nextMode);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await batchUpdateKnowledgeMode(targetIds, nextMode);
+      const updatedMap = new Map(res.documents.map((d) => [d.id, d]));
+      const nextDocs = kbDocs.map((doc) => updatedMap.get(doc.id) ?? doc);
+      setKbDocs(nextDocs);
+      setKbCounts(res.counts);
+      const modeName = nextMode === 'context' ? '背景注入' : nextMode === 'sidecar' ? '仅旁路' : '停用';
+      setNotice(`✓ 已批量将 ${res.updated} 篇资料设为「${modeName}」`);
+      onProfileSummaryChange?.({
+        profileEnabled: Boolean(profileMeta?.enabled && profileMeta?.compiled_preview),
+        contextKbCount: res.counts.context,
+      });
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : '批量切换知识库模式失败');
+    } finally {
+      setBatchUpdatingMode(null);
+    }
+  };
+
+  const handleSpawnCandidate = async (item: MemorySidecarPreviewItem) => {
+    if (!onSpawnRecalledCandidate || spawningRefId || spawnedRefIds.has(item.ref_id)) return;
+    setSpawningRefId(item.ref_id);
+    try {
+      await onSpawnRecalledCandidate(item);
+      setSpawnedRefIds((prev) => {
+        const next = new Set(prev);
+        next.add(item.ref_id);
+        return next;
+      });
+    } finally {
+      setSpawningRefId(null);
+    }
+  };
+
   const handleQuickAdd = async () => {
     if (!quickTitle.trim() || !quickContent.trim()) return;
     setAddingQuick(true);
@@ -536,6 +643,26 @@ export function PersonalProfileDrawer({
                   <span className="tg-drawer-tab-count" title="背景注入数 / 全部文档数">
                     {kbBadgeText}
                   </span>
+                </button>
+                <button
+                  ref={(el) => tabCapsule.setItemRef('sandbox', el)}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'sandbox'}
+                  className={tab === 'sandbox' ? 'is-active' : ''}
+                  onClick={() => {
+                    if (tab !== 'sandbox') {
+                      playUiSound('pill');
+                      setTab('sandbox');
+                      if (!previewResult && (previewQuery.trim() || defaultPreviewTopic.trim())) {
+                        const seed = previewQuery.trim() || defaultPreviewTopic.trim().slice(0, 160);
+                        if (!previewQuery.trim()) setPreviewQuery(seed);
+                        void runRecallPreview(seed);
+                      }
+                    }
+                  }}
+                >
+                  <span>召回预演</span>
                 </button>
               </div>
             </div>
@@ -724,14 +851,35 @@ export function PersonalProfileDrawer({
                     </details>
                   ) : null}
 
-                  {profileMeta?.compiled_preview ? (
+                  <div className={`tg-profile-budget-bar${liveCompilation.truncated ? ' is-truncated' : ''}`}>
+                    <div className="tg-profile-budget-head">
+                      <span>
+                        {enabled
+                          ? liveCompilation.truncated
+                            ? `前缀预算超出 ${liveCompilation.rawChars - liveCompilation.budgetMax} 字（保存时自动截断至 ${liveCompilation.budgetMax} 字）`
+                            : 'RadixAttention 会话固定前缀预算'
+                          : '会话前缀注入已暂停'}
+                      </span>
+                      <strong>
+                        {liveCompilation.usedChars}/{liveCompilation.budgetMax} 字
+                      </strong>
+                    </div>
+                    <div className="tg-profile-budget-track" aria-hidden="true">
+                      <span
+                        className="tg-profile-budget-fill"
+                        style={{ width: `${Math.round(liveCompilation.usageRatio * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {liveCompilation.compiled ? (
                     <details className="tg-drawer-details">
-                      <summary>查看编译后的前缀预览（{profileMeta.compiled_preview.length} 字）</summary>
-                      <pre>{profileMeta.compiled_preview}</pre>
+                      <summary>查看实时编译前缀预览（{liveCompilation.usedChars} 字）</summary>
+                      <pre>{liveCompilation.compiled}</pre>
                     </details>
                   ) : null}
                 </div>
-              ) : (
+              ) : tab === 'knowledge' ? (
                 <div className="tg-drawer-section">
                   <div className="tg-kb-toolbar">
                     <button
@@ -822,6 +970,32 @@ export function PersonalProfileDrawer({
                     />
                   ) : null}
 
+                  {totalKbCount > 1 && filteredKbDocs.length > 1 ? (
+                    <div className="tg-kb-batch-bar" role="group" aria-label="批量切换当前列表文档召回模式">
+                      <span className="tg-kb-batch-label">
+                        当前 {filteredKbDocs.length} 篇批量分流：
+                      </span>
+                      <div className="tg-kb-batch-btns">
+                        {KB_MODE_OPTIONS.map((opt) => {
+                          const diffCount = filteredKbDocs.filter((d) => d.kb_mode !== opt.value).length;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className="tg-kb-batch-btn"
+                              disabled={diffCount === 0 || batchUpdatingMode !== null}
+                              onClick={() => void handleBatchChangeFilteredMode(opt.value)}
+                            >
+                              {batchUpdatingMode === opt.value
+                                ? '切换中…'
+                                : `全设为${opt.label}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
                   {notice && tab === 'knowledge' ? (
                     <p className="tg-drawer-inline-notice" role="status">
                       {notice}
@@ -872,11 +1046,195 @@ export function PersonalProfileDrawer({
                                 reducedMotion={reducedMotion}
                                 onChange={(mode) => void handleChangeDocMode(doc.id, mode)}
                               />
+                              {onOpenSourceDoc ? (
+                                <button
+                                  type="button"
+                                  className="tg-kb-read-doc-btn"
+                                  onClick={() => {
+                                    onClose();
+                                    onOpenSourceDoc(doc.id);
+                                  }}
+                                >
+                                  📖 原文
+                                </button>
+                              ) : null}
                             </div>
                           </li>
                         );
                       })}
                     </ul>
+                  )}
+                </div>
+              ) : (
+                <div className="tg-drawer-section tg-recall-sandbox">
+                  <p className="tg-kb-mode-legend">
+                    输入任意思考话题，零副作用实时验证 <strong>当轮背景注入块</strong> 与 <strong>📎 三源旁路长期记忆</strong> 的分流召回结果。
+                  </p>
+                  <div className="tg-recall-query-row">
+                    <input
+                      type="search"
+                      className="tg-kb-search-input"
+                      aria-label="预演记忆召回话题"
+                      placeholder="输入思考话题或技术关键词（如 RadixAttention 前缀对齐）…"
+                      value={previewQuery}
+                      onChange={(event) => setPreviewQuery(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === 'Enter' && previewQuery.trim()) {
+                          event.preventDefault();
+                          void runRecallPreview();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="tg-drawer-primary tg-drawer-btn--sm"
+                      disabled={previewLoading || !previewQuery.trim()}
+                      onClick={() => void runRecallPreview()}
+                    >
+                      {previewLoading ? '检索中…' : '立即预演'}
+                    </button>
+                  </div>
+
+                  {previewResult ? (
+                    <div className="tg-recall-tracks">
+                      <div className="tg-recall-track">
+                        <div className="tg-recall-track-head">
+                          <strong>✦ 当轮背景注入块（LIVE_TURN）</strong>
+                          <small>{previewResult.context_chunks.length} 段命中</small>
+                        </div>
+                        {previewResult.context_chunks.length === 0 ? (
+                          <p className="tg-recall-empty">
+                            未命中「背景注入」模式的资料段落（仅旁路与已停用资料不会自动进入主提示词）。
+                          </p>
+                        ) : (
+                          <ul className="tg-recall-list">
+                            {previewResult.context_chunks.map((chunk, idx) => (
+                              <li key={`${chunk.doc_id}-${idx}`} className="tg-recall-card is-context">
+                                <div className="tg-recall-card-top">
+                                  <span className="tg-recall-badge is-context">背景注入</span>
+                                  <small>相关度 {chunk.score.toFixed(2)}</small>
+                                </div>
+                                <div className="tg-recall-card-title">
+                                  {chunk.title}
+                                  {chunk.heading && chunk.heading !== chunk.title ? ` · ${chunk.heading}` : ''}
+                                </div>
+                                <p className="tg-recall-card-snippet">{chunk.snippet}</p>
+                                {onOpenSourceDoc ? (
+                                  <div className="tg-recall-card-actions">
+                                    <button
+                                      type="button"
+                                      className="tg-kb-read-doc-btn"
+                                      onClick={() => {
+                                        onClose();
+                                        onOpenSourceDoc(chunk.doc_id, chunk.snippet);
+                                      }}
+                                    >
+                                      📖 阅读原文段落
+                                    </button>
+                                  </div>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+
+                      <div className="tg-recall-track">
+                        <div className="tg-recall-track-head">
+                          <strong>📎 旁路长期记忆候选（未引入不进主链）</strong>
+                          <small>{previewResult.sidecar_items.length} 条命中</small>
+                        </div>
+                        {previewResult.sidecar_items.length === 0 ? (
+                          <p className="tg-recall-empty">
+                            未命中历史日记、已确认个人条目或旁路资料。
+                          </p>
+                        ) : (
+                          <ul className="tg-recall-list">
+                            {previewResult.sidecar_items.map((item) => {
+                              const prov = inspectSidecarProvenance({
+                                source_type: item.source_type,
+                                source_id: item.source_id,
+                                snippet: item.snippet,
+                                full_excerpt: item.full_excerpt,
+                                metadata: {
+                                  diary_date: item.diary_date,
+                                  kb_mode: item.kb_mode,
+                                  heading: item.heading,
+                                },
+                              });
+                              const srcLabel =
+                                item.source_type === 'dataset_item'
+                                  ? '个人条目'
+                                  : item.source_type === 'diary_revision'
+                                    ? '历史日记'
+                                    : `收集资料${prov.kbModeLabel ? ` · ${prov.kbModeLabel}` : ''}`;
+                              const alreadySpawned = spawnedRefIds.has(item.ref_id);
+                              return (
+                                <li key={item.ref_id} className="tg-recall-card">
+                                  <div className="tg-recall-card-top">
+                                    <span className="tg-recall-badge">{srcLabel}</span>
+                                    <small>相关度 {item.score.toFixed(2)}</small>
+                                  </div>
+                                  <div className="tg-recall-card-title">
+                                    {item.title}
+                                    {item.heading && item.heading !== item.title ? ` · ${item.heading}` : ''}
+                                  </div>
+                                  <p className="tg-recall-card-snippet">{item.full_excerpt}</p>
+                                  <div className="tg-recall-card-actions">
+                                    {prov.action ? (
+                                      prov.action.kind === 'reader' ? (
+                                        onOpenSourceDoc ? (
+                                          <button
+                                            type="button"
+                                            className="tg-kb-read-doc-btn"
+                                            onClick={() => {
+                                              const act = prov.action;
+                                              if (act && act.kind === 'reader') {
+                                                onClose();
+                                                onOpenSourceDoc(act.docId, act.highlightQuote);
+                                              }
+                                            }}
+                                          >
+                                            {prov.action.label}
+                                          </button>
+                                        ) : null
+                                      ) : (
+                                        <Link
+                                          to={prov.action.route}
+                                          className="tg-kb-read-doc-btn"
+                                          onClick={onClose}
+                                        >
+                                          {prov.action.label}
+                                        </Link>
+                                      )
+                                    ) : null}
+                                    {onSpawnRecalledCandidate ? (
+                                      <button
+                                        type="button"
+                                        className={`tg-recall-spawn-btn${alreadySpawned ? ' is-done' : ''}`}
+                                        disabled={alreadySpawned || spawningRefId === item.ref_id}
+                                        onClick={() => void handleSpawnCandidate(item)}
+                                      >
+                                        {alreadySpawned
+                                          ? '✓ 已引为候选卡'
+                                          : spawningRefId === item.ref_id
+                                            ? '引入中…'
+                                            : '+ 引为候选卡'}
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="tg-drawer-empty">
+                      <p>点击「立即预演」检视当前话题将触发哪些背景段落与过往长期记忆。</p>
+                    </div>
                   )}
                 </div>
               )}

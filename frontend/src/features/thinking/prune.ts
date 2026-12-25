@@ -65,10 +65,35 @@ export interface RestoreTombstonesResult {
   changed: boolean;
 }
 
-/** 统计非空白 Unicode Code Point 长度，避免纯空格/换行抖动误判为删减。 */
+function isUnicodeWhitespaceCodePoint(cp: number): boolean {
+  if (cp <= 0x20) {
+    return cp === 0x20 || cp === 0x0a || cp === 0x0d || cp === 0x09 || cp === 0x0b || cp === 0x0c;
+  }
+  return (
+    cp === 0x00a0 ||
+    cp === 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200a) ||
+    cp === 0x2028 ||
+    cp === 0x2029 ||
+    cp === 0x202f ||
+    cp === 0x205f ||
+    cp === 0x3000 ||
+    cp === 0xfeff
+  );
+}
+
+/** 统计非空白 Unicode Code Point 长度（零正则副本与零数组分配），避免纯空格/换行抖动误判为删减。 */
 export function nonWhitespaceLength(text: string): number {
   if (!text) return 0;
-  return Array.from(text.replace(/\s+/g, '')).length;
+  let count = 0;
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const cp = text.codePointAt(i)!;
+    if (!isUnicodeWhitespaceCodePoint(cp)) count += 1;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return count;
 }
 
 /** 去除空白与标点符号并转小写，用于抗标点/空格改动的引用片段匹配。 */
@@ -108,20 +133,19 @@ function computeLcsLength(a: readonly string[], b: readonly string[]): number {
  * 同时覆盖「纯删减」与「选中覆盖改写（删 A 写 B 等长/变长替换）」。
  */
 export function detectTextDeletion(prevText: string, currText: string): TextDeletionDiff {
-  const prevLen = nonWhitespaceLength(prevText);
-  const currLen = nonWhitespaceLength(currText);
-  const netRemovedChars = Math.max(0, prevLen - currLen);
   if (!prevText || prevText === currText) {
+    const currLen = !prevText ? nonWhitespaceLength(currText) : 0;
     return {
       hasRemovalOrEdit: false,
       hasSubstantialRemoval: false,
       pureDeletion: false,
-      netRemovedChars,
+      netRemovedChars: 0,
       removedChars: 0,
-      addedChars: !prevText ? currLen : 0,
+      addedChars: currLen,
     };
   }
   if (!currText.trim()) {
+    const prevLen = nonWhitespaceLength(prevText);
     return {
       hasRemovalOrEdit: prevLen > 0,
       hasSubstantialRemoval: prevLen > 0,
@@ -132,36 +156,59 @@ export function detectTextDeletion(prevText: string, currText: string): TextDele
     };
   }
 
-  const prevChars = Array.from(prevText);
-  const currChars = Array.from(currText);
-  let start = 0;
-  const limit = Math.min(prevChars.length, currChars.length);
-  while (start < limit && prevChars[start] === currChars[start]) {
-    start += 1;
+  // 在 UTF-16 整数层直接剥离公共前后缀（回退半个代理对防止切碎 Emoji），避免对数万字全文执行 Array.from 堆分配
+  let uStart = 0;
+  const uLimit = Math.min(prevText.length, currText.length);
+  while (uStart < uLimit && prevText.charCodeAt(uStart) === currText.charCodeAt(uStart)) {
+    uStart += 1;
   }
-  let endPrev = prevChars.length;
-  let endCurr = currChars.length;
-  while (
-    endPrev > start &&
-    endCurr > start &&
-    prevChars[endPrev - 1] === currChars[endCurr - 1]
-  ) {
-    endPrev -= 1;
-    endCurr -= 1;
+  if (uStart > 0) {
+    const prevLead = prevText.charCodeAt(uStart - 1);
+    if (prevLead >= 0xd800 && prevLead <= 0xdbff) {
+      uStart -= 1;
+    }
   }
 
-  const prevMidNonWs = prevChars.slice(start, endPrev).filter((ch) => !/\s/.test(ch));
-  const currMidNonWs = currChars.slice(start, endCurr).filter((ch) => !/\s/.test(ch));
+  let uEndPrev = prevText.length;
+  let uEndCurr = currText.length;
+  while (
+    uEndPrev > uStart &&
+    uEndCurr > uStart &&
+    prevText.charCodeAt(uEndPrev - 1) === currText.charCodeAt(uEndCurr - 1)
+  ) {
+    uEndPrev -= 1;
+    uEndCurr -= 1;
+  }
+  if (uEndPrev < prevText.length) {
+    const trail = prevText.charCodeAt(uEndPrev);
+    if (trail >= 0xdc00 && trail <= 0xdfff) {
+      uEndPrev += 1;
+      uEndCurr += 1;
+    }
+  }
+
+  const prevMidNonWs: string[] = [];
+  for (const ch of prevText.slice(uStart, uEndPrev)) {
+    if (!isUnicodeWhitespaceCodePoint(ch.codePointAt(0)!)) prevMidNonWs.push(ch);
+  }
+  const currMidNonWs: string[] = [];
+  for (const ch of currText.slice(uStart, uEndCurr)) {
+    if (!isUnicodeWhitespaceCodePoint(ch.codePointAt(0)!)) currMidNonWs.push(ch);
+  }
+  const netRemovedChars = Math.max(0, prevMidNonWs.length - currMidNonWs.length);
+
   if (prevMidNonWs.length === 0) {
     return {
       hasRemovalOrEdit: false,
       hasSubstantialRemoval: false,
       pureDeletion: false,
-      netRemovedChars,
+      netRemovedChars: 0,
       removedChars: 0,
       addedChars: currMidNonWs.length,
     };
   }
+
+  const prevLen = nonWhitespaceLength(prevText);
   if (currMidNonWs.length === 0) {
     const removedChars = prevMidNonWs.length;
     const hasSubstantialRemoval =

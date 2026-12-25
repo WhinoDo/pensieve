@@ -249,3 +249,30 @@ test('原文弹窗打开时后退不会让写作页失去焦点，返回收件�
   await expect(page.getByRole('region', { name: '资料导入预览' })).toContainText('路由往返');
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
+
+test('资料导入预设旁路模式、服务端长文深层检索命中片段与多选批量切换知识库模式', async ({ page }) => {
+  await page.goto('/inbox');
+  const deepDoc = `${'首段导语说明文字。'.repeat(35)}\n深水区关键标记：radix_deep_hit_token_77 在长文尾部出现。`;
+  await page.getByLabel('选择资料文件', { exact: true }).setInputFiles([
+    { name: '前缀缓存长文.md', mimeType: 'text/markdown', buffer: Buffer.from(deepDoc) },
+    { name: '副库对账说明.md', mimeType: 'text/markdown', buffer: Buffer.from('独立副库增量对账与分支保护说明。') },
+  ]);
+  await page.getByRole('button', { name: '预览资料', exact: true }).click();
+  const modePicker = page.getByTestId('inbox-import-kb-mode');
+  await expect(modePicker).toBeVisible();
+  await modePicker.getByRole('button', { name: '仅旁路' }).click();
+  await page.getByRole('button', { name: '确认收集（2 条）', exact: true }).click();
+  await expect(page.getByRole('button', { name: '打开原文 前缀缓存长文', exact: true })).toBeVisible();
+
+  // 搜索位于 160 字预览之后的深层标识符，验证服务端全文检索返回命中片段
+  await page.getByRole('searchbox', { name: '筛选资料' }).fill('radix_deep_hit_token_77');
+  await expect(page.locator('.inbox-doc-excerpt').first()).toContainText('全文命中', { timeout: 5000 });
+  await expect(page.locator('.inbox-doc-excerpt').first()).toContainText('radix_deep_hit_token_77');
+  await page.getByRole('searchbox', { name: '筛选资料' }).fill('');
+
+  // 开启批量模式将收集的资料一次性切换为「停用」
+  await page.getByTestId('inbox-batch-toggle-btn').click();
+  await page.getByTestId('inbox-batch-select-all').click();
+  await page.getByTestId('inbox-batch-set-off').click();
+  await expect(page.getByRole('status')).toContainText('已将');
+});

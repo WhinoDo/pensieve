@@ -7,7 +7,12 @@ import { errorMessage } from '../../ui/errors';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { PayloadEditor } from '../data/PayloadEditor';
 import { JudgmentReview } from '../dataset/JudgmentReview';
-import { JUDGMENT_PAGE_SIZE, listJudgments, type Judgment } from '../writing/api';
+import {
+  JUDGMENT_PAGE_SIZE,
+  listJudgments,
+  type Judgment,
+  type JudgmentStatusCounts,
+} from '../writing/api';
 
 type Candidate = {
   id: string;
@@ -20,6 +25,9 @@ type Candidate = {
   evidence: Array<{ block: string | null; quote: string | null }>;
   /** 服务端同步版本：审核/批量审核必须回传，过期即 409（T13 版本围栏）。 */
   entity_version: number;
+  /** 与已沉淀 approved 条目内容相同时的提示计数（跨日防重提醒）。 */
+  similar_settled_count?: number;
+  similar_settled_text?: string | null;
 };
 
 type Question = {
@@ -153,14 +161,17 @@ export function AnswerPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [sessionDone, setSessionDone] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [selectedCandidateIds, setSelectedCandidateIds] = useState<Set<string>>(() => new Set());
+  const [lastApprovedUndo, setLastApprovedUndo] = useState<{ itemId: string; text: string } | null>(null);
   const [exitDir, setExitDir] = useState<ExitDirection>('confirm');
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<SettledItem | null>(null);
 
-  // 判断选择（支持跨分页全量待核对统计与筛选，保持单页 10 条分页浏览）
+  // 判断选择（由服务端单次只读快照窗口函数直接下发全量状态计数与筛选分页，零并发请求瀑布）
   const [judgmentRows, setJudgmentRows] = useState<JudgmentRow[]>([]);
-  const [allJudgmentRows, setAllJudgmentRows] = useState<JudgmentRow[] | null>(null);
   const [judgmentTotal, setJudgmentTotal] = useState(0);
+  const [judgmentFilteredTotal, setJudgmentFilteredTotal] = useState(0);
+  const [judgmentCounts, setJudgmentCounts] = useState<JudgmentStatusCounts | null>(null);
   const [judgmentOffset, setJudgmentOffset] = useState(0);
   const [judgmentFilter, setJudgmentFilter] = useState<JudgmentFilter>('all');
   const [judgmentLoading, setJudgmentLoading] = useState(false);
@@ -199,6 +210,15 @@ export function AnswerPage() {
       setQuestion(qData.question);
       setRemainingQuestions(qData.remaining);
       setCandidates(cData.candidates);
+      setSelectedCandidateIds((prev) => {
+        if (prev.size === 0) return prev;
+        const validIds = new Set(cData.candidates.map((c) => c.id));
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id);
+        }
+        return next;
+      });
       setActiveCandidateId((prev) =>
         prev && cData.candidates.some((c) => c.id === prev) ? prev : (cData.candidates[0]?.id ?? null),
       );
@@ -210,29 +230,18 @@ export function AnswerPage() {
     }
   }, []);
 
-  const loadJudgments = useCallback(async (nextOffset: number) => {
+  const loadJudgments = useCallback(async (nextOffset: number, filter: JudgmentFilter) => {
     const seq = ++latestJudgmentSeq.current;
     setJudgmentLoading(true);
     setJudgmentError('');
     try {
-      const data = await listJudgments(nextOffset);
+      const data = await listJudgments(nextOffset, filter);
       if (seq !== latestJudgmentSeq.current) return;
       setJudgmentRows(data.cases);
       setJudgmentTotal(data.total);
-      if (data.total <= JUDGMENT_PAGE_SIZE) {
-        setAllJudgmentRows(nextOffset === 0 ? data.cases : null);
-      } else {
-        // 后台有界拉取全部分页摘要（上限 20 页 = 200 条），避免第 2 页以后的待核对案例被隐藏
-        const maxTotal = Math.min(data.total, JUDGMENT_PAGE_SIZE * 20);
-        const offsets: number[] = [];
-        for (let off = 0; off < maxTotal; off += JUDGMENT_PAGE_SIZE) {
-          offsets.push(off);
-        }
-        const pages = await Promise.all(
-          offsets.map((off) => (off === nextOffset ? Promise.resolve(data) : listJudgments(off))),
-        );
-        if (seq !== latestJudgmentSeq.current) return;
-        setAllJudgmentRows(pages.flatMap((p) => p.cases));
+      setJudgmentFilteredTotal(data.filtered_total ?? data.total);
+      if (data.status_counts) {
+        setJudgmentCounts(data.status_counts);
       }
     } catch (cause) {
       if (seq === latestJudgmentSeq.current) setJudgmentError(errorMessage(cause));
@@ -260,8 +269,8 @@ export function AnswerPage() {
   }, [loadPending, loadSettled]);
 
   useEffect(() => {
-    void loadJudgments(judgmentOffset);
-  }, [loadJudgments, judgmentOffset]);
+    void loadJudgments(judgmentOffset, judgmentFilter);
+  }, [loadJudgments, judgmentOffset, judgmentFilter]);
 
   const activeCandidate = useMemo(() => {
     if (!candidates.length) return null;
@@ -310,18 +319,35 @@ export function AnswerPage() {
       setFeedback(null);
       try {
         const target = candidates.find((c) => c.id === id);
-        await fetchJSON(ENDPOINTS.candidateReview(id), {
-          method: 'POST',
-          body: JSON.stringify({
-            action,
-            payload,
-            ...(target ? { expected_entity_version: target.entity_version } : {}),
-          }),
-        });
+        const res = await fetchJSON<{ ok: boolean; status: string; item_id?: string }>(
+          ENDPOINTS.candidateReview(id),
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              action,
+              payload,
+              ...(target ? { expected_entity_version: target.entity_version } : {}),
+            }),
+          },
+        );
         const labels = { approve: '已确认进入个人数据集', reject: '已标记为不准确', skip: '已跳过' };
         setSessionDone((n) => n + 1);
+        if (action === 'approve' && res.item_id) {
+          setLastApprovedUndo({
+            itemId: res.item_id,
+            text: (target?.display_text ?? '').slice(0, 28) || '刚确认的记录',
+          });
+        } else {
+          setLastApprovedUndo(null);
+        }
         setFeedback({ text: labels[action], tone: 'success' });
         setEditingCandidateId(null);
+        setSelectedCandidateIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
         setCandidates((prev) => {
           const idx = prev.findIndex((c) => c.id === id);
           const next = prev.filter((c) => c.id !== id);
@@ -340,33 +366,78 @@ export function AnswerPage() {
     [busy, candidates, loadSettled],
   );
 
-  const batchApprove = useCallback(async () => {
-    if (busy !== null || !candidates.length) return;
-    setExitDir('confirm');
-    setBusy('batch');
-    setFeedback(null);
+  const undoLastApproved = useCallback(async () => {
+    if (!lastApprovedUndo || busy !== null) return;
+    setBusy(lastApprovedUndo.itemId);
     try {
-      const result = await fetchJSON<{ approved: number; errors: number }>(ENDPOINTS.batchReview, {
+      await fetchJSON(ENDPOINTS.revokeItem(lastApprovedUndo.itemId), {
         method: 'POST',
         body: JSON.stringify({
-          action: 'approve',
-          candidate_ids: candidates.map((c) => c.id),
-          items: candidates.map((c) => ({ id: c.id, expected_entity_version: c.entity_version })),
+          expected_item_version: 1,
+          reason: '核对页误点一步撤回',
         }),
       });
-      setSessionDone((n) => n + result.approved);
-      setFeedback({
-        text: `已批量确认 ${result.approved} 条${result.errors ? `，另有 ${result.errors} 条需逐条更正` : ''}`,
-        tone: result.errors ? 'info' : 'success',
-      });
-      await Promise.all([loadPending({ silent: true }), loadSettled()]);
+      setLastApprovedUndo(null);
+      setSessionDone((n) => Math.max(0, n - 1));
+      setFeedback({ text: '已撤回刚确认的条目，它已退出个人数据集', tone: 'info' });
+      await loadSettled();
     } catch (cause) {
-      setFeedback({ text: cause instanceof Error ? cause.message : '批量确认失败', tone: 'error' });
-      await loadPending({ silent: true });
+      setLastApprovedUndo(null);
+      setFeedback({ text: errorMessage(cause), tone: 'error' });
     } finally {
       setBusy(null);
     }
-  }, [busy, candidates, loadPending, loadSettled]);
+  }, [busy, lastApprovedUndo, loadSettled]);
+
+  const batchReviewSelected = useCallback(
+    async (action: 'approve' | 'reject', explicitTargets?: Candidate[]) => {
+      const targets =
+        explicitTargets ?? candidates.filter((c) => selectedCandidateIds.has(c.id));
+      if (busy !== null || !targets.length) return;
+      setExitDir(action === 'approve' ? 'confirm' : 'skip');
+      setBusy('batch');
+      setLastApprovedUndo(null);
+      setFeedback(null);
+      try {
+        const result = await fetchJSON<{ approved: number; rejected: number; errors: number }>(
+          ENDPOINTS.batchReview,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              action,
+              candidate_ids: targets.map((c) => c.id),
+              items: targets.map((c) => ({ id: c.id, expected_entity_version: c.entity_version })),
+            }),
+          },
+        );
+        const doneCount = action === 'approve' ? result.approved : result.rejected;
+        setSessionDone((n) => n + doneCount);
+        setSelectedCandidateIds(new Set());
+        setFeedback({
+          text:
+            action === 'approve'
+              ? `已批量确认 ${result.approved} 条${result.errors ? `，另有 ${result.errors} 条需逐条更正` : ''}`
+              : `已批量标记 ${result.rejected} 条为不准确${result.errors ? `（${result.errors} 条冲突）` : ''}`,
+          tone: result.errors ? 'info' : 'success',
+        });
+        await Promise.all([
+          loadPending({ silent: true }),
+          ...(action === 'approve' ? [loadSettled()] : []),
+        ]);
+      } catch (cause) {
+        setFeedback({ text: cause instanceof Error ? cause.message : '批量处理失败', tone: 'error' });
+        await loadPending({ silent: true });
+      } finally {
+        setBusy(null);
+      }
+    },
+    [busy, candidates, loadPending, loadSettled, selectedCandidateIds],
+  );
+
+  const batchApprove = useCallback(
+    () => batchReviewSelected('approve', candidates),
+    [batchReviewSelected, candidates],
+  );
 
   const confirmRevokeSettled = useCallback(async () => {
     const item = revokeTarget;
@@ -405,6 +476,12 @@ export function AnswerPage() {
       // 焦点在按钮等控件上时，Enter / 空格交给控件自身（例如聚焦「不准确」按 Enter 必须是驳回而不是接受）
       if ((event.key === 'Enter' || event.key === ' ') && isInteractiveElement(event.target)) return;
 
+      if (event.key.toLowerCase() === 'z' && lastApprovedUndo) {
+        event.preventDefault();
+        void undoLastApproved();
+        return;
+      }
+
       if (question) {
         if (question.options && question.options.length > 0) {
           const digit = Number(event.key);
@@ -417,6 +494,10 @@ export function AnswerPage() {
           event.preventDefault();
           void answerQuestion('answer', '是');
           return;
+        } else if (event.key.toLowerCase() === 'n') {
+          event.preventDefault();
+          void answerQuestion('answer', '否');
+          return;
         }
         if (event.key.toLowerCase() === 's') {
           event.preventDefault();
@@ -426,45 +507,70 @@ export function AnswerPage() {
       }
 
       if (activeCandidate) {
+        const lowerKey = event.key.toLowerCase();
         if (event.key === 'Enter') {
           event.preventDefault();
           void reviewCandidate(activeCandidate.id, 'approve');
-        } else if (event.key.toLowerCase() === 'e') {
+        } else if (lowerKey === 'e') {
           event.preventDefault();
           setEditingCandidateId(activeCandidate.id);
-        } else if (event.key.toLowerCase() === 's') {
+        } else if (lowerKey === 's') {
           event.preventDefault();
           void reviewCandidate(activeCandidate.id, 'skip');
-        } else if (event.key.toLowerCase() === 'x') {
+        } else if (lowerKey === 'x') {
           event.preventDefault();
           void reviewCandidate(activeCandidate.id, 'reject');
+        } else if (lowerKey === 'q' && candidates.length > 1) {
+          event.preventDefault();
+          setQueueOpen((open) => !open);
+        } else if ((lowerKey === 'j' || event.key === ']') && candidates.length > 1) {
+          event.preventDefault();
+          const nextIdx = (activeCandidateIndex + 1) % candidates.length;
+          setEditingCandidateId(null);
+          setActiveCandidateId(candidates[nextIdx]?.id ?? null);
+        } else if ((lowerKey === 'k' || event.key === '[') && candidates.length > 1) {
+          event.preventDefault();
+          const prevIdx = (activeCandidateIndex - 1 + candidates.length) % candidates.length;
+          setEditingCandidateId(null);
+          setActiveCandidateId(candidates[prevIdx]?.id ?? null);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, state, busy, editingCandidateId, batchConfirmOpen, question, activeCandidate, answerQuestion, reviewCandidate]);
+  }, [
+    activeTab,
+    state,
+    busy,
+    editingCandidateId,
+    batchConfirmOpen,
+    question,
+    activeCandidate,
+    activeCandidateIndex,
+    candidates,
+    lastApprovedUndo,
+    answerQuestion,
+    reviewCandidate,
+    undoLastApproved,
+  ]);
 
   const pendingTotal = remainingQuestions + candidates.length;
-  const judgmentSourceRows = allJudgmentRows ?? judgmentRows;
   const todoJudgmentsCount = useMemo(
-    () => judgmentSourceRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected').length,
-    [judgmentSourceRows],
+    () =>
+      judgmentCounts
+        ? judgmentCounts.todo
+        : judgmentRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected').length,
+    [judgmentCounts, judgmentRows],
   );
   const approvedJudgmentsCount = useMemo(
-    () => judgmentSourceRows.filter((r) => r.case.status === 'approved').length,
-    [judgmentSourceRows],
+    () =>
+      judgmentCounts
+        ? judgmentCounts.approved
+        : judgmentRows.filter((r) => r.case.status === 'approved').length,
+    [judgmentCounts, judgmentRows],
   );
 
-  const visibleJudgments = useMemo(() => {
-    if (judgmentFilter === 'todo') {
-      return judgmentSourceRows.filter((r) => r.case.status !== 'approved' && r.case.status !== 'rejected');
-    }
-    if (judgmentFilter === 'approved') {
-      return judgmentSourceRows.filter((r) => r.case.status === 'approved');
-    }
-    return judgmentRows;
-  }, [judgmentRows, judgmentSourceRows, judgmentFilter]);
+  const visibleJudgments = judgmentRows;
 
   const visibleSettled = useMemo(() => {
     const q = settledQuery.trim().toLocaleLowerCase();
@@ -553,13 +659,29 @@ export function AnswerPage() {
             transition={{ duration: 0.14 }}
           >
             <span>{feedback.text}</span>
-            <button
-              type="button"
-              className="ps-btn ps-btn--ghost ps-btn--sm"
-              onClick={() => setFeedback(null)}
-            >
-              知道了
-            </button>
+            <div className="ps-focus-secondary-actions">
+              {lastApprovedUndo ? (
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--sm"
+                  data-testid="review-undo-approve-btn"
+                  disabled={busy !== null}
+                  onClick={() => void undoLastApproved()}
+                >
+                  撤回刚确认条目 (Z)
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                onClick={() => {
+                  setFeedback(null);
+                  setLastApprovedUndo(null);
+                }}
+              >
+                知道了
+              </button>
+            </div>
           </motion.div>
         ) : null}
       </AnimatePresence>
@@ -760,6 +882,15 @@ export function AnswerPage() {
                             <span className="ps-badge">
                               {STATEMENT_LABELS[activeCandidate.statement_type] ?? activeCandidate.statement_type}
                             </span>
+                            {(activeCandidate.similar_settled_count ?? 0) > 0 ? (
+                              <span
+                                className="ps-badge ps-badge--con"
+                                data-testid="review-similar-settled-badge"
+                                title={`已沉淀相似记录：${activeCandidate.similar_settled_text ?? '相同陈述'}`}
+                              >
+                                ⚠ 已沉淀相似记录（{activeCandidate.similar_settled_count}）
+                              </span>
+                            ) : null}
                           </div>
                           {activeCandidate.diary_date ? (
                             <Link
@@ -870,51 +1001,131 @@ export function AnswerPage() {
 
                 {!question && candidates.length > 1 ? (
                   <div className="ps-queue-drawer">
-                    <button
-                      type="button"
-                      className="ps-queue-toggle"
-                      aria-expanded={queueOpen}
-                      onClick={() => setQueueOpen((open) => !open)}
-                    >
-                      <span>待确认队列概览（{candidates.length} 条）</span>
-                      <span>{queueOpen ? '收起 ▴' : '展开选择 ▾'}</span>
-                    </button>
+                    <div className="ps-toolbar" style={{ padding: '6px 10px', flexWrap: 'wrap', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="ps-queue-toggle"
+                        style={{ flex: 1, padding: 0 }}
+                        aria-expanded={queueOpen}
+                        data-testid="review-queue-toggle"
+                        onClick={() => setQueueOpen((open) => !open)}
+                      >
+                        <span>
+                          待确认队列多选分流（{candidates.length} 条
+                          {selectedCandidateIds.size > 0 ? ` · 已选 ${selectedCandidateIds.size}` : ''}）
+                        </span>
+                        <span>{queueOpen ? '收起 (Q) ▴' : '展开多选 (Q) ▾'}</span>
+                      </button>
+                    </div>
                     <AnimatePresence initial={false}>
                       {queueOpen ? (
-                        <motion.ul
-                          className="ps-queue-list"
+                        <motion.div
                           initial={reduced ? false : { opacity: 0, height: 0 }}
                           animate={{ opacity: 1, height: 'auto' }}
                           exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
                           transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                          style={{ overflow: 'hidden' }}
                         >
-                          {candidates.map((item) => {
-                            const isCurrent = item.id === activeCandidate?.id;
-                            const tone = KIND_TONES[item.kind]?.badge ?? 'ps-badge--issue';
-                            return (
-                              <li key={item.id}>
-                                <button
-                                  type="button"
-                                  className={`ps-queue-item${isCurrent ? ' is-current' : ''}`}
-                                  onClick={() => {
-                                    setEditingCandidateId(null);
-                                    setActiveCandidateId(item.id);
-                                  }}
+                          <div
+                            className="ps-toolbar"
+                            style={{
+                              padding: '6px 12px 8px',
+                              borderBottom: '1px solid var(--line)',
+                              flexWrap: 'wrap',
+                              gap: 6,
+                            }}
+                          >
+                            <div className="ps-focus-secondary-actions">
+                              <button
+                                type="button"
+                                className="ps-btn ps-btn--ghost ps-btn--sm"
+                                data-testid="queue-select-all-btn"
+                                disabled={busy !== null}
+                                onClick={() =>
+                                  setSelectedCandidateIds((prev) =>
+                                    prev.size === candidates.length
+                                      ? new Set()
+                                      : new Set(candidates.map((c) => c.id)),
+                                  )
+                                }
+                              >
+                                {selectedCandidateIds.size === candidates.length ? '取消全选' : '全选队列'}
+                              </button>
+                            </div>
+                            <div className="ps-focus-secondary-actions">
+                              <button
+                                type="button"
+                                className="ps-btn ps-btn--primary ps-btn--sm"
+                                data-testid="queue-batch-approve-btn"
+                                disabled={busy !== null || selectedCandidateIds.size === 0}
+                                onClick={() => void batchReviewSelected('approve')}
+                              >
+                                确认已选（{selectedCandidateIds.size}）
+                              </button>
+                              <button
+                                type="button"
+                                className="ps-btn ps-btn--danger ps-btn--sm"
+                                data-testid="queue-batch-reject-btn"
+                                disabled={busy !== null || selectedCandidateIds.size === 0}
+                                onClick={() => void batchReviewSelected('reject')}
+                              >
+                                批量不准确（{selectedCandidateIds.size}）
+                              </button>
+                            </div>
+                          </div>
+                          <ul className="ps-queue-list">
+                            {candidates.map((item) => {
+                              const isCurrent = item.id === activeCandidate?.id;
+                              const isChecked = selectedCandidateIds.has(item.id);
+                              const tone = KIND_TONES[item.kind]?.badge ?? 'ps-badge--issue';
+                              return (
+                                <li
+                                  key={item.id}
+                                  style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 10 }}
                                 >
-                                  <span className={`ps-badge ${tone}`}>
-                                    {KIND_LABELS[item.kind] ?? item.kind}
-                                  </span>
-                                  <span className="ps-queue-item-text">
-                                    {item.display_text ?? JSON.stringify(item.payload)}
-                                  </span>
-                                  {item.diary_date ? (
-                                    <span className="ps-progress-label">{item.diary_date}</span>
-                                  ) : null}
-                                </button>
-                              </li>
-                            );
-                          })}
-                        </motion.ul>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`勾选候选 ${item.display_text ?? item.id}`}
+                                    data-testid={`queue-select-${item.id}`}
+                                    checked={isChecked}
+                                    disabled={busy !== null}
+                                    onChange={(e) => {
+                                      const checked = e.target.checked;
+                                      setSelectedCandidateIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (checked) next.add(item.id);
+                                        else next.delete(item.id);
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    style={{ flex: 1, minWidth: 0 }}
+                                    className={`ps-queue-item${isCurrent ? ' is-current' : ''}`}
+                                    onClick={() => {
+                                      setEditingCandidateId(null);
+                                      setActiveCandidateId(item.id);
+                                    }}
+                                  >
+                                    <span className={`ps-badge ${tone}`}>
+                                      {KIND_LABELS[item.kind] ?? item.kind}
+                                    </span>
+                                    <span className="ps-queue-item-text">
+                                      {item.display_text ?? JSON.stringify(item.payload)}
+                                    </span>
+                                    {(item.similar_settled_count ?? 0) > 0 ? (
+                                      <span className="ps-badge ps-badge--con">重复提醒</span>
+                                    ) : null}
+                                    {item.diary_date ? (
+                                      <span className="ps-progress-label">{item.diary_date}</span>
+                                    ) : null}
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </motion.div>
                       ) : null}
                     </AnimatePresence>
                   </div>
@@ -938,7 +1149,10 @@ export function AnswerPage() {
                 layoutId="judgment-filter-pill"
                 ariaLabel="判断案例筛选"
                 value={judgmentFilter}
-                onChange={setJudgmentFilter}
+                onChange={(next) => {
+                  setJudgmentFilter(next);
+                  setJudgmentOffset(0);
+                }}
                 options={[
                   { value: 'all', label: '全部', count: judgmentTotal || judgmentRows.length },
                   { value: 'todo', label: '待核对', count: todoJudgmentsCount },
@@ -953,7 +1167,7 @@ export function AnswerPage() {
                 type="button"
                 className="ps-btn ps-btn--ghost ps-btn--sm"
                 disabled={judgmentLoading}
-                onClick={() => void loadJudgments(judgmentOffset)}
+                onClick={() => void loadJudgments(judgmentOffset, judgmentFilter)}
               >
                 {judgmentLoading ? '正在刷新…' : '刷新列表'}
               </button>
@@ -1024,11 +1238,7 @@ export function AnswerPage() {
                           setJudgmentRows((all) =>
                             all.map((r) => (r.case.case_id === updated.case_id ? { ...r, case: updated } : r)),
                           );
-                          setAllJudgmentRows((all) =>
-                            all
-                              ? all.map((r) => (r.case.case_id === updated.case_id ? { ...r, case: updated } : r))
-                              : null,
-                          );
+                          void loadJudgments(judgmentOffset, judgmentFilter);
                         }}
                       />
                     ) : (
@@ -1041,7 +1251,7 @@ export function AnswerPage() {
               </div>
             )}
 
-            {judgmentFilter === 'all' && judgmentTotal > JUDGMENT_PAGE_SIZE ? (
+            {judgmentFilteredTotal > JUDGMENT_PAGE_SIZE ? (
               <div className="ps-pagination">
                 <button
                   type="button"
@@ -1052,13 +1262,13 @@ export function AnswerPage() {
                   上一页
                 </button>
                 <span>
-                  {judgmentTotal ? judgmentOffset + 1 : 0}–
-                  {Math.min(judgmentOffset + JUDGMENT_PAGE_SIZE, judgmentTotal)} / {judgmentTotal}
+                  {judgmentFilteredTotal ? judgmentOffset + 1 : 0}–
+                  {Math.min(judgmentOffset + JUDGMENT_PAGE_SIZE, judgmentFilteredTotal)} / {judgmentFilteredTotal}
                 </span>
                 <button
                   type="button"
                   className="ps-btn ps-btn--sm"
-                  disabled={judgmentOffset + JUDGMENT_PAGE_SIZE >= judgmentTotal || judgmentLoading}
+                  disabled={judgmentOffset + JUDGMENT_PAGE_SIZE >= judgmentFilteredTotal || judgmentLoading}
                   onClick={() => setJudgmentOffset((v) => v + JUDGMENT_PAGE_SIZE)}
                 >
                   下一页

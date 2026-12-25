@@ -55,7 +55,7 @@ test('桌面搜索覆盖全部摘要、键盘选择、焦点约束与关闭恢�
   await expect(dialog.getByRole('option')).toHaveCount(1);
   await expect(dialog.getByRole('option')).toContainText('2025-01-01');
   await input.fill('没有这篇日记');
-  await expect(dialog.getByRole('status')).toHaveText('没有找到匹配的日记');
+  await expect(dialog.getByRole('status')).toHaveText('没有找到匹配的卡片、画板、日记或资料');
   await input.fill('2025-01-2');
   await expect(dialog.getByRole('option')).toHaveCount(5);
   await page.keyboard.press('ArrowDown');

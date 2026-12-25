@@ -689,15 +689,29 @@ function projectRadialTree(
     const radialStepX = ((prevW + curW) / 2 + RADIAL_RING_CLEARANCE) / ellipseAspect;
     let r = prevR + Math.max(RADIAL_RING_MIN_STEP, radialStepY, radialStepX);
 
-    // 校验同环任意两张卡片在椭圆投影上的精确最小清障半径
+    // 校验同环近邻卡片在椭圆投影上的精确最小清障半径（环已按 theta 升序排列，超大图仅检查前后窗口 k=18 达真 O(N)）
     const ring = rings.get(depth) ?? [];
-    for (let i = 0; i < ring.length; i += 1) {
-      const a = ring[i]!;
-      for (let j = i + 1; j < ring.length; j += 1) {
-        const b = ring[j]!;
-        const gap = a.parentId === b.parentId ? RADIAL_SIBLING_GAP : RADIAL_SIBLING_GAP + 8;
-        const needed = radialPairMinRadius(a, b, ellipseAspect, gap);
-        if (needed > r) r = needed;
+    if (ring.length <= 36) {
+      for (let i = 0; i < ring.length; i += 1) {
+        const a = ring[i]!;
+        for (let j = i + 1; j < ring.length; j += 1) {
+          const b = ring[j]!;
+          const gap = a.parentId === b.parentId ? RADIAL_SIBLING_GAP : RADIAL_SIBLING_GAP + 8;
+          const needed = radialPairMinRadius(a, b, ellipseAspect, gap);
+          if (needed > r) r = needed;
+        }
+      }
+    } else {
+      const WINDOW_K = 18;
+      const nRing = ring.length;
+      for (let i = 0; i < nRing; i += 1) {
+        const a = ring[i]!;
+        for (let step = 1; step <= WINDOW_K; step += 1) {
+          const b = ring[(i + step) % nRing]!;
+          const gap = a.parentId === b.parentId ? RADIAL_SIBLING_GAP : RADIAL_SIBLING_GAP + 8;
+          const needed = radialPairMinRadius(a, b, ellipseAspect, gap);
+          if (needed > r) r = needed;
+        }
       }
     }
     radiusByDepth.set(depth, r);
@@ -710,64 +724,106 @@ function projectRadialTree(
     item.cy = item.depth === 0 ? 0 : r * Math.sin(item.theta);
   }
 
-  // 第 3 层：确定性 AABB 碰撞消解兜底（优先径向微推外层节点，确保极端高卡/跨层对角零重叠）
+  // 第 3 层：确定性 AABB 碰撞消解兜底（大画布采用 X 轴 Sweep-and-Prune 剪枝，消除 O(N^2) 全对扫描）
+  const resolveCollisionPair = (i: number, j: number): boolean => {
+    const a = placements[i]!;
+    const b = placements[j]!;
+    const dx = b.cx - a.cx;
+    const dy = b.cy - a.cy;
+    const overlapX = (a.width + b.width) / 2 + RADIAL_COLLISION_GAP - Math.abs(dx);
+    const overlapY = (a.height + b.height) / 2 + RADIAL_COLLISION_GAP - Math.abs(dy);
+    if (overlapX <= 0.25 || overlapY <= 0.25) return false;
+
+    if (a.depth !== b.depth) {
+      const outer = b.depth > a.depth ? b : a;
+      const inner = b.depth > a.depth ? a : b;
+      const relX = outer.cx - inner.cx;
+      const relY = outer.cy - inner.cy;
+      const rayLen = Math.hypot(outer.cx, outer.cy);
+      const ux = rayLen > 1e-4 ? outer.cx / rayLen : Math.cos(outer.theta);
+      const uy = rayLen > 1e-4 ? outer.cy / rayLen : Math.sin(outer.theta);
+      const tByX =
+        Math.abs(ux) > 0.18 && (relX === 0 || relX * ux > 0)
+          ? overlapX / Math.abs(ux)
+          : Number.POSITIVE_INFINITY;
+      const tByY =
+        Math.abs(uy) > 0.18 && (relY === 0 || relY * uy > 0)
+          ? overlapY / Math.abs(uy)
+          : Number.POSITIVE_INFINITY;
+      const radialPush = Math.min(tByX, tByY);
+      const minAxisPush = Math.min(overlapX, overlapY);
+      if (Number.isFinite(radialPush) && radialPush <= minAxisPush * 2.2) {
+        outer.cx += ux * radialPush;
+        outer.cy += uy * radialPush;
+      } else if (overlapX < overlapY) {
+        const signX = relX === 0 ? (ux >= 0 ? 1 : -1) : Math.sign(relX);
+        outer.cx += signX * overlapX;
+      } else {
+        const signY = relY === 0 ? (uy >= 0 ? 1 : -1) : Math.sign(relY);
+        outer.cy += signY * overlapY;
+      }
+      return true;
+    }
+
+    if (overlapX < overlapY) {
+      const signX = dx === 0 ? (j > i ? 1 : -1) : Math.sign(dx);
+      const half = overlapX / 2;
+      a.cx -= signX * half;
+      b.cx += signX * half;
+    } else {
+      const signY = dy === 0 ? (j > i ? 1 : -1) : Math.sign(dy);
+      const half = overlapY / 2;
+      a.cy -= signY * half;
+      b.cy += signY * half;
+    }
+    return true;
+  };
+
+  const useSweepAndPrune = placements.length >= 120;
+  let maxCardSpanX = CARD_WIDTH + RADIAL_COLLISION_GAP;
+  const order: number[] = useSweepAndPrune
+    ? Array.from({ length: placements.length }, (_, idx) => idx)
+    : [];
+  if (useSweepAndPrune) {
+    let maxW = CARD_WIDTH;
+    for (let idx = 0; idx < placements.length; idx += 1) {
+      const w = placements[idx]!.width;
+      if (w > maxW) maxW = w;
+    }
+    maxCardSpanX = maxW + RADIAL_COLLISION_GAP;
+    order.sort((ia, ib) => placements[ia]!.cx - placements[ib]!.cx);
+  }
+
   for (let iter = 0; iter < RADIAL_COLLISION_MAX_ITERS; iter += 1) {
     let anyOverlap = false;
-    for (let i = 0; i < placements.length; i += 1) {
-      const a = placements[i]!;
-      for (let j = i + 1; j < placements.length; j += 1) {
-        const b = placements[j]!;
-        const dx = b.cx - a.cx;
-        const dy = b.cy - a.cy;
-        const overlapX = (a.width + b.width) / 2 + RADIAL_COLLISION_GAP - Math.abs(dx);
-        const overlapY = (a.height + b.height) / 2 + RADIAL_COLLISION_GAP - Math.abs(dy);
-        if (overlapX <= 0.25 || overlapY <= 0.25) continue;
-
-        anyOverlap = true;
-
-        // 优先由较外层节点沿径向向外避让（根节点固定在原点绝不移动）
-        if (a.depth !== b.depth) {
-          const outer = b.depth > a.depth ? b : a;
-          const inner = b.depth > a.depth ? a : b;
-          const relX = outer.cx - inner.cx;
-          const relY = outer.cy - inner.cy;
-          const rayLen = Math.hypot(outer.cx, outer.cy);
-          const ux = rayLen > 1e-4 ? outer.cx / rayLen : Math.cos(outer.theta);
-          const uy = rayLen > 1e-4 ? outer.cy / rayLen : Math.sin(outer.theta);
-          const tByX =
-            Math.abs(ux) > 0.18 && (relX === 0 || relX * ux > 0)
-              ? overlapX / Math.abs(ux)
-              : Number.POSITIVE_INFINITY;
-          const tByY =
-            Math.abs(uy) > 0.18 && (relY === 0 || relY * uy > 0)
-              ? overlapY / Math.abs(uy)
-              : Number.POSITIVE_INFINITY;
-          const radialPush = Math.min(tByX, tByY);
-          const minAxisPush = Math.min(overlapX, overlapY);
-          if (Number.isFinite(radialPush) && radialPush <= minAxisPush * 2.2) {
-            outer.cx += ux * radialPush;
-            outer.cy += uy * radialPush;
-          } else if (overlapX < overlapY) {
-            const signX = relX === 0 ? (ux >= 0 ? 1 : -1) : Math.sign(relX);
-            outer.cx += signX * overlapX;
-          } else {
-            const signY = relY === 0 ? (uy >= 0 ? 1 : -1) : Math.sign(relY);
-            outer.cy += signY * overlapY;
-          }
-          continue;
+    if (!useSweepAndPrune) {
+      for (let i = 0; i < placements.length; i += 1) {
+        for (let j = i + 1; j < placements.length; j += 1) {
+          if (resolveCollisionPair(i, j)) anyOverlap = true;
         }
-
-        // 同层碰撞：沿最小穿透轴对称微推
-        if (overlapX < overlapY) {
-          const signX = dx === 0 ? (j > i ? 1 : -1) : Math.sign(dx);
-          const half = overlapX / 2;
-          a.cx -= signX * half;
-          b.cx += signX * half;
-        } else {
-          const signY = dy === 0 ? (j > i ? 1 : -1) : Math.sign(dy);
-          const half = overlapY / 2;
-          a.cy -= signY * half;
-          b.cy += signY * half;
+      }
+    } else {
+      if (iter > 0) {
+        for (let k = 1; k < order.length; k += 1) {
+          const curIdx = order[k]!;
+          const curCx = placements[curIdx]!.cx;
+          let p = k - 1;
+          while (p >= 0 && placements[order[p]!]!.cx > curCx) {
+            order[p + 1] = order[p]!;
+            p -= 1;
+          }
+          order[p + 1] = curIdx;
+        }
+      }
+      for (let oi = 0; oi < order.length; oi += 1) {
+        const i = order[oi]!;
+        const startCx = placements[i]!.cx;
+        for (let oj = oi + 1; oj < order.length; oj += 1) {
+          const j = order[oj]!;
+          if (placements[j]!.cx - startCx >= maxCardSpanX) break;
+          const lo = i < j ? i : j;
+          const hi = i < j ? j : i;
+          if (resolveCollisionPair(lo, hi)) anyOverlap = true;
         }
       }
     }

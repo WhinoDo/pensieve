@@ -1,6 +1,26 @@
 export type CardKind = 'issue' | 'conclusion' | 'formula' | 'fact' | 'action' | 'option' | 'pro' | 'con' | 'ghost_question' | 'source';
 export type NodeOrigin = 'body' | 'node_input' | 'reference' | 'ai_diverged';
 export type NodeStage = 'committed' | 'candidate';
+export type DevStatus = 'open' | 'investigating' | 'located' | 'verified' | 'pitfall';
+
+export const DEV_STATUS_ORDER: readonly DevStatus[] = [
+  'open',
+  'investigating',
+  'located',
+  'verified',
+  'pitfall',
+];
+
+export const DEV_STATUS_META: Record<
+  DevStatus,
+  { label: string; shortLabel: string; icon: string }
+> = {
+  open: { label: '待排查', shortLabel: '待查', icon: '🔴' },
+  investigating: { label: '排查中', shortLabel: '排查中', icon: '🟠' },
+  located: { label: '已定位', shortLabel: '已定位', icon: '🔵' },
+  verified: { label: '已验证', shortLabel: '已验证', icon: '🟢' },
+  pitfall: { label: '踩坑点', shortLabel: '踩坑', icon: '🕳️' },
+};
 export type DivergeMode = 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore';
 export type EngineTier = 'local' | 'deep_api' | 'auto';
 export type EdgeKind = 'tree' | 'reference_link';
@@ -21,6 +41,33 @@ export type ThinkingMove = 'framing' | 'branching' | 'weighing' | 'concluding';
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
 export type RagRelation = 'similar_case' | 'view_shift' | 'archived_attempt';
 export type LayoutMode = 'vertical' | 'horizontal' | 'radial';
+export type SemanticZoomLod = 'macro' | 'compact' | 'detail';
+
+/**
+ * 三级语义缩放 LOD 带回差量化器（仅在节点数 >= 24 的大画布启用，跨越阈值带回差防闪烁）：
+ * - macro (< 0.34，退出 > 0.37)：宏观星图概览，大字号标题与子树计数，卸载次要 DOM 与 ResizeObserver；
+ * - compact (0.34 ~ 0.56，退出 > 0.60)：中距紧凑概览；
+ * - detail (>= 0.56)：近距完整语义交互卡。
+ */
+export function resolveSemanticZoomLod(
+  zoom: number,
+  prevLod: SemanticZoomLod,
+  nodeCount: number,
+): SemanticZoomLod {
+  if (nodeCount < 24 || !Number.isFinite(zoom)) return 'detail';
+  if (prevLod === 'macro') {
+    if (zoom <= 0.37) return 'macro';
+    return zoom < 0.58 ? 'compact' : 'detail';
+  }
+  if (prevLod === 'compact') {
+    if (zoom < 0.32) return 'macro';
+    if (zoom <= 0.60) return 'compact';
+    return 'detail';
+  }
+  if (zoom < 0.33) return 'macro';
+  if (zoom < 0.55) return 'compact';
+  return 'detail';
+}
 export type KbMode = 'context' | 'sidecar' | 'off';
 export type CheckpointTriggerKind = 'text_milestone' | 'node_diverge' | 'ref_attach' | 'manual';
 
@@ -87,6 +134,8 @@ export interface EvidenceSpan {
 export interface ThinkingNode {
   id: string;
   kind: CardKind;
+  tag?: string;
+  icon?: string;
   label: string;
   parent_id: string | null;
   evidence?: EvidenceSpan;
@@ -97,6 +146,7 @@ export interface ThinkingNode {
   bornAt?: number;
   origin?: NodeOrigin;
   stage?: NodeStage;
+  dev_status?: DevStatus;
   collapsed?: boolean;
   note?: string;
   ai_review?: string;
@@ -124,12 +174,15 @@ export type GraphOp =
       op: 'upsert_node';
       id: string;
       kind: CardKind;
+      tag?: string;
+      icon?: string;
       label: string;
       parent_id: string | null;
       evidence?: EvidenceSpan;
       insert_skeleton?: string;
       origin?: NodeOrigin;
       stage?: NodeStage;
+      dev_status?: DevStatus | null;
       note?: string;
       ai_review?: string;
       latex?: string;
@@ -284,6 +337,50 @@ export interface CheckpointMetrics {
   generator_model?: string | null;
 }
 
+export interface CheckpointDeltaNodeDigest {
+  id: string;
+  kind: CardKind;
+  label: string;
+  tag?: string | null;
+  icon?: string | null;
+  stage?: ThinkingNode['stage'] | null;
+}
+
+export interface CheckpointDeltaSummary {
+  added_count: number;
+  updated_count: number;
+  removed_count: number;
+  reparented_count: number;
+  added_nodes: CheckpointDeltaNodeDigest[];
+  updated_nodes: CheckpointDeltaNodeDigest[];
+  text_diff_kind: 'unchanged' | 'added' | 'modified' | 'deleted';
+  text_snippet: string;
+}
+
+export type BranchDiffStatus =
+  | 'added'
+  | 'removed'
+  | 'modified'
+  | 'reparented'
+  | 'unchanged';
+
+export type BranchDiffField =
+  | 'label'
+  | 'formula'
+  | 'kind'
+  | 'stage'
+  | 'note'
+  | 'parent';
+
+export interface BranchNodeDiffInfo {
+  nodeId: string;
+  status: BranchDiffStatus;
+  changedFields: BranchDiffField[];
+  baseLabel?: string;
+  baseLatex?: string;
+  baseParentId?: string | null;
+}
+
 export interface CheckpointRecord {
   ckpt_id: string;
   diary_id: string;
@@ -291,13 +388,34 @@ export interface CheckpointRecord {
   branch_name: string;
   status: 'active' | 'archived';
   diary_body_snapshot: string;
+  body_preview?: string | null;
   graph: ThinkingGraphState;
+  summary_only?: boolean;
+  node_count?: number | null;
+  edge_count?: number | null;
+  delta_summary?: CheckpointDeltaSummary | null;
   pinned_rag: PinnedReference[];
   archive_note: string | null;
   metrics: CheckpointMetrics;
   trigger_kind?: CheckpointTriggerKind;
   focus_node_id?: string | null;
   created_at: string;
+}
+
+export function getCheckpointNodeCount(
+  ckpt: Pick<CheckpointRecord, 'node_count' | 'graph'>,
+): number {
+  return typeof ckpt.node_count === 'number'
+    ? ckpt.node_count
+    : ckpt.graph.nodes.length;
+}
+
+export function getCheckpointEdgeCount(
+  ckpt: Pick<CheckpointRecord, 'edge_count' | 'graph'>,
+): number {
+  return typeof ckpt.edge_count === 'number'
+    ? ckpt.edge_count
+    : ckpt.graph.edges.length;
 }
 
 export interface DoneEventPayload {
@@ -378,6 +496,8 @@ export interface RoutingCaseItem {
   workflow: RoutingWorkflow;
   signal_kind: RoutingSignalKind;
   title: string;
+  source_title?: string | null;
+  source_route?: string | null;
   source_node_ids: string[];
   evidence: Array<Record<string, unknown>>;
   state: Record<string, unknown>;
@@ -573,9 +693,16 @@ export interface PatchRoutingCasePayload {
   prune_resolution?: PruneResolution | null;
 }
 
+export type BatchRoutingReviewAction =
+  | 'approve'
+  | 'reject'
+  | 'revoke'
+  | 'authorize_training'
+  | 'revoke_training';
+
 export interface BatchReviewRoutingCasesPayload {
   case_ids: string[];
-  action: 'approve' | 'reject' | 'revoke';
+  action: BatchRoutingReviewAction;
   training_authorized?: boolean;
   expected_versions?: Record<string, number>;
   include_noise_prune?: boolean;
@@ -583,7 +710,7 @@ export interface BatchReviewRoutingCasesPayload {
 
 export interface BatchReviewRoutingCasesResponse {
   updated_count: number;
-  action: 'approve' | 'reject' | 'revoke';
+  action: BatchRoutingReviewAction;
   training_authorized: boolean;
   cases: RoutingCaseItem[];
   summary: RoutingCaseSummary;
@@ -681,12 +808,150 @@ export const CARD_META: Record<CardKind, CardMeta> = {
   ghost_question: { icon: '💭', badge: '待思考盲点', accentVar: 'var(--tg-ghost)' },
 };
 
-/** 安全读取卡片元信息；历史脏数据或未知 kind 一律回退至 fact，防止运行时 TypeError 白屏。 */
+export const MAX_TAG_LENGTH = 12;
+export const MAX_ICON_LENGTH = 8;
+
+const GENERIC_EMPTY_CARD_TAGS = new Set([
+  '卡片',
+  '节点',
+  '语义卡片',
+  '思考卡片',
+  '内容',
+  '条目',
+  '标签',
+  'card',
+  'node',
+  'tag',
+  'null',
+  'none',
+  'n/a',
+]);
+
+const CJK_OR_KANA_HANGUL_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/u;
+const TAG_WRAP_EDGE_RE = /^[\s[\]【】「」『』（）()<>《》:：·\-—_]+|[\s[\]【】「」『』（）()<>《》:：·\-—_]+$/gu;
+const TAG_ALLOWED_CHAR_RE = /[\p{L}\p{N}\s\-/+&·]/u;
+const CONTROL_ONLY_CHAR_RE = /^\p{C}+$/u;
+
+function isRegionalIndicatorCp(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+function isIconContinuationChar(ch: string): boolean {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp === 0xfe0e || cp === 0xfe0f || cp === 0x20e3) return true;
+  if (cp >= 0x1f3fb && cp <= 0x1f3ff) return true;
+  if (cp >= 0xe0020 && cp <= 0xe007f) return true;
+  return /\p{M}/u.test(ch);
+}
+
+/**
+ * 提取并校验单个视觉图标（Emoji 或学科符号，如 🩺 / ∑ / ⚡）；
+ * 若误填普通英文单词、汉字或超长乱码，安全回退为空字符串。
+ */
+export function cleanCardIcon(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const firstToken = trimmed.split(/\s+/u)[0] ?? '';
+  if (!firstToken) return '';
+
+  const cps = Array.from(firstToken);
+  if (cps.length === 0) return '';
+  let end = 1;
+  const firstCp = cps[0]!.codePointAt(0) ?? 0;
+  const secondCp = cps.length >= 2 ? (cps[1]!.codePointAt(0) ?? 0) : 0;
+  if (isRegionalIndicatorCp(firstCp) && cps.length >= 2 && isRegionalIndicatorCp(secondCp)) {
+    end = 2;
+  } else {
+    while (end < cps.length) {
+      const ch = cps[end]!;
+      const cp = ch.codePointAt(0) ?? 0;
+      if (isIconContinuationChar(ch)) {
+        end += 1;
+        continue;
+      }
+      if (cp === 0x200d && end + 1 < cps.length) {
+        end += 2;
+        continue;
+      }
+      break;
+    }
+  }
+
+  const clusterCps = cps.slice(0, end);
+  if (clusterCps.length === 0 || clusterCps.length > MAX_ICON_LENGTH) return '';
+  const cluster = clusterCps.join('');
+  if (CJK_OR_KANA_HANGUL_RE.test(cluster)) return '';
+  const hasKeycap = cluster.includes('\u20e3');
+  if (
+    !hasKeycap &&
+    clusterCps.some((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp >= 0x21 && cp <= 0x7e;
+    })
+  ) {
+    return '';
+  }
+  if (CONTROL_ONLY_CHAR_RE.test(cluster)) return '';
+  return cluster;
+}
+
+/**
+ * 清洗动态卡片主题标签（剥离外层括号、混入的前导 Emoji 与泛化废词，上限 12 个 Unicode 字符）。
+ */
+export function cleanCardTag(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw.replace(/\s+/gu, ' ').trim().replace(TAG_WRAP_EDGE_RE, '');
+  if (!text) return '';
+  const leadingIcon = cleanCardIcon(text);
+  if (leadingIcon && text.startsWith(leadingIcon)) {
+    const rest = text.slice(leadingIcon.length).replace(TAG_WRAP_EDGE_RE, '');
+    if (!rest) return '';
+    text = rest;
+  }
+  const kept: string[] = [];
+  for (const ch of Array.from(text)) {
+    if (TAG_ALLOWED_CHAR_RE.test(ch)) {
+      kept.push(ch);
+    }
+  }
+  const normalized = kept
+    .join('')
+    .replace(/\s+/gu, ' ')
+    .replace(/^[\s\-/+&·]+|[\s\-/+&·]+$/gu, '');
+  if (!normalized) return '';
+  const clamped = Array.from(normalized).slice(0, MAX_TAG_LENGTH).join('').trim();
+  if (!clamped || GENERIC_EMPTY_CARD_TAGS.has(clamped.toLowerCase())) {
+    return '';
+  }
+  return clamped;
+}
+
+/** 安全读取卡片底层原型元信息；历史脏数据或未知 kind 一律回退至 fact，防止运行时 TypeError 白屏。 */
 export function getCardMeta(kind: unknown): CardMeta {
   if (typeof kind === 'string' && Object.hasOwn(CARD_META, kind)) {
     return CARD_META[kind as CardKind];
   }
   return CARD_META.fact;
+}
+
+/**
+ * 读取卡片面向用户展示的元信息：
+ * 底层色系 accentVar 锚定在 kind 原型，图标与角色标签优先展示模型直出或用户自定义的 icon / tag，缺省平滑回退。
+ */
+export function getCardDisplayMeta(
+  node: Pick<ThinkingNode, 'kind' | 'tag' | 'icon'> | null | undefined,
+): CardMeta {
+  const base = getCardMeta(node?.kind);
+  if (!node) return base;
+  const customIcon = cleanCardIcon(node.icon);
+  const customTag = cleanCardTag(node.tag);
+  if (!customIcon && !customTag) return base;
+  return {
+    icon: customIcon || base.icon,
+    badge: customTag || base.badge,
+    accentVar: base.accentVar,
+  };
 }
 
 export const DIVERGE_MODE_LABELS: Record<DivergeMode, { label: string; hint: string }> = {
@@ -946,11 +1211,40 @@ export function applyGraphOpClient(
     );
     const existingIndex = nodes.findIndex((n) => n.id === op.id);
     const existing = nodes[existingIndex];
+    const hasExplicitTag = Object.hasOwn(op, 'tag');
+    const cleanedOpTag = hasExplicitTag ? cleanCardTag(op.tag) : '';
+    const hasExplicitIcon = Object.hasOwn(op, 'icon');
+    const cleanedOpIcon = hasExplicitIcon ? cleanCardIcon(op.icon) : '';
+    const hasExplicitLatex = Object.hasOwn(op, 'latex');
+    const cleanedOpLatex =
+      typeof op.latex === 'string' ? normalizeLatexInput(op.latex) : '';
+    const hasExplicitDevStatus = Object.hasOwn(op, 'dev_status');
+    const cleanedDevStatus =
+      op.dev_status && op.dev_status in DEV_STATUS_META ? op.dev_status : undefined;
     if (existingIndex >= 0 && existing) {
+      const sameKind = existing.kind === op.kind;
+      const nextTag = hasExplicitTag
+        ? cleanedOpTag || undefined
+        : sameKind
+          ? existing.tag
+          : undefined;
+      const nextIcon = hasExplicitIcon
+        ? cleanedOpIcon || undefined
+        : sameKind
+          ? existing.icon
+          : undefined;
+      const nextLatex = hasExplicitLatex
+        ? cleanedOpLatex || undefined
+        : sameKind
+          ? existing.latex
+          : undefined;
+      const nextDevStatus = hasExplicitDevStatus ? cleanedDevStatus : existing.dev_status;
       nodes[existingIndex] = {
         ...existing,
         id: op.id,
         kind: op.kind,
+        tag: nextTag,
+        icon: nextIcon,
         label: op.label,
         parent_id: op.parent_id,
         evidence: op.evidence ?? existing.evidence,
@@ -960,30 +1254,29 @@ export function applyGraphOpClient(
             : undefined,
         origin: op.origin ?? existing.origin,
         stage: op.stage ?? existing.stage,
+        dev_status: nextDevStatus,
         note: op.note ?? existing.note,
         ai_review:
-          op.kind === 'conclusion'
-            ? (op.ai_review ?? existing.ai_review)
-            : op.ai_review,
-        latex:
-          op.kind === 'formula'
-            ? (op.latex ?? existing.latex)
-            : undefined,
+          op.ai_review ?? (sameKind ? existing.ai_review : undefined),
+        latex: nextLatex,
         ref_doc_ids: op.ref_doc_ids ?? existing.ref_doc_ids,
       };
     } else {
       nodes.push({
         id: op.id,
         kind: op.kind,
+        ...(cleanedOpTag ? { tag: cleanedOpTag } : {}),
+        ...(cleanedOpIcon ? { icon: cleanedOpIcon } : {}),
         label: op.label,
         parent_id: op.parent_id,
         evidence: op.evidence,
         insert_skeleton: op.insert_skeleton,
         origin: op.origin,
         stage: op.stage,
+        ...(cleanedDevStatus ? { dev_status: cleanedDevStatus } : {}),
         note: op.note,
         ai_review: op.ai_review,
-        latex: op.kind === 'formula' ? op.latex : undefined,
+        latex: cleanedOpLatex || undefined,
         ref_doc_ids: op.ref_doc_ids,
         bornAt: nowMs,
       });
@@ -1163,6 +1456,8 @@ export function normalizeLatexInput(raw: string): string {
 export interface UpdateNodeFieldsPatch {
   label?: string;
   kind?: CardKind;
+  tag?: string | null;
+  icon?: string | null;
   note?: string | null;
   latex?: string | null;
   origin?: NodeOrigin;
@@ -1212,6 +1507,18 @@ export function updateNodeFieldsClient(
       ? patch.kind
       : existing.kind;
 
+  let nextTag = existing.tag ? cleanCardTag(existing.tag) || undefined : undefined;
+  if (patch.tag !== undefined) {
+    const cleanedTag = patch.tag === null ? '' : cleanCardTag(patch.tag);
+    nextTag = cleanedTag || undefined;
+  }
+
+  let nextIcon = existing.icon ? cleanCardIcon(existing.icon) || undefined : undefined;
+  if (patch.icon !== undefined) {
+    const cleanedIcon = patch.icon === null ? '' : cleanCardIcon(patch.icon);
+    nextIcon = cleanedIcon || undefined;
+  }
+
   let nextNote = existing.note;
   if (patch.note !== undefined) {
     const cleanedNote =
@@ -1219,8 +1526,8 @@ export function updateNodeFieldsClient(
     nextNote = cleanedNote ? cleanedNote : undefined;
   }
 
-  let nextLatex = nextKind === 'formula' ? existing.latex : undefined;
-  if (nextKind === 'formula' && patch.latex !== undefined) {
+  let nextLatex = existing.latex;
+  if (patch.latex !== undefined) {
     const cleanedLatex = patch.latex === null ? '' : normalizeLatexInput(patch.latex);
     nextLatex = cleanedLatex ? cleanedLatex : undefined;
   }
@@ -1231,6 +1538,8 @@ export function updateNodeFieldsClient(
   const changed =
     nextLabel !== existing.label ||
     nextKind !== existing.kind ||
+    nextTag !== existing.tag ||
+    nextIcon !== existing.icon ||
     nextNote !== existing.note ||
     nextLatex !== existing.latex ||
     nextOrigin !== existing.origin ||
@@ -1243,11 +1552,15 @@ export function updateNodeFieldsClient(
   const updatedNode: ThinkingNode = { ...existing };
   updatedNode.label = nextLabel;
   updatedNode.kind = nextKind;
+  if (nextTag !== undefined) updatedNode.tag = nextTag;
+  else delete updatedNode.tag;
+  if (nextIcon !== undefined) updatedNode.icon = nextIcon;
+  else delete updatedNode.icon;
   if (nextNote !== undefined) updatedNode.note = nextNote;
   else delete updatedNode.note;
   if (nextLatex !== undefined) updatedNode.latex = nextLatex;
   else delete updatedNode.latex;
-  if (nextKind !== 'conclusion') {
+  if (existing.kind === 'conclusion' && nextKind !== 'conclusion') {
     delete updatedNode.ai_review;
   }
   if (nextOrigin !== undefined) updatedNode.origin = nextOrigin;
@@ -1667,6 +1980,10 @@ export function serializeGraphForWire(
   graph: ThinkingGraphState,
   pinnedPositions: PinnedPositionMap,
 ): ThinkingGraphState {
+  const nodesById = new Map<string, ThinkingNode>();
+  for (const node of graph.nodes) {
+    nodesById.set(node.id, node);
+  }
   return {
     nodes: graph.nodes.map((node) => {
       const pinned = pinnedPositions[node.id];
@@ -1676,10 +1993,17 @@ export function serializeGraphForWire(
         label: node.label,
         parent_id: node.parent_id,
       };
+      const cleanTag = cleanCardTag(node.tag);
+      if (cleanTag) base.tag = cleanTag;
+      const cleanIcon = cleanCardIcon(node.icon);
+      if (cleanIcon) base.icon = cleanIcon;
       if (node.evidence) base.evidence = node.evidence;
       if (node.insert_skeleton) base.insert_skeleton = node.insert_skeleton;
       if (node.origin) base.origin = node.origin;
       if (node.stage) base.stage = node.stage;
+      if (node.dev_status && node.dev_status in DEV_STATUS_META) {
+        base.dev_status = node.dev_status;
+      }
       if (node.collapsed) base.collapsed = true;
       if (node.note) base.note = node.note;
       if (node.ai_review) base.ai_review = node.ai_review;
@@ -1696,7 +2020,7 @@ export function serializeGraphForWire(
     edges: graph.edges
       .filter((edge) => {
         if (edge.edge_kind === 'reference_link') return true;
-        const dstNode = graph.nodes.find((n) => n.id === edge.to);
+        const dstNode = nodesById.get(edge.to);
         if (!dstNode) return false;
         if (dstNode.parent_id !== edge.from) {
           return false;
@@ -1890,6 +2214,17 @@ export interface CardChatTurn {
   content: string;
 }
 
+export interface CardChatCitation {
+  chunk_id: string;
+  doc_id: string;
+  doc_title: string;
+  heading: string;
+  char_start: number;
+  char_end: number;
+  snippet: string;
+  score: number;
+}
+
 export interface CardChatMetaPayload {
   seq: number;
   target_node_id: string;
@@ -1898,6 +2233,7 @@ export interface CardChatMetaPayload {
   effort: ReasoningEffort;
   ref_count: number;
   chunk_hits: number;
+  citations?: CardChatCitation[];
   read_only: boolean;
 }
 
@@ -1926,6 +2262,47 @@ export interface CardChatMessage {
     tierUsed: 'local' | 'deep_api';
     fallback: boolean;
     chunkHits: number;
+    citations?: CardChatCitation[];
     tokPerSec: number | null;
   };
+}
+
+export type FormulaEquivalenceStatus = 'equivalent' | 'different' | 'unknown';
+
+/**
+ * 提取图谱中所有「父子双方均携带非空 latex 公式」的节点对（纯数据结构零重依赖）。
+ */
+export function collectFormulaChildPairs(
+  graph: ThinkingGraphState,
+): Array<{ childId: string; parentLatex: string; childLatex: string }> {
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const pairs: Array<{ childId: string; parentLatex: string; childLatex: string }> = [];
+  for (const node of graph.nodes) {
+    if (!node.parent_id || !node.latex?.trim()) continue;
+    const parent = byId.get(node.parent_id);
+    if (!parent || !parent.latex?.trim()) continue;
+    pairs.push({
+      childId: node.id,
+      parentLatex: parent.latex,
+      childLatex: node.latex,
+    });
+  }
+  return pairs;
+}
+
+/**
+ * 零依赖轻量规范化公式比对（供未挂载 5.4MB 符号代数引擎的窄副栏插件兜底识别完全恒等式）。
+ */
+export function evaluateLightweightFormulaEquivalences(
+  graph: ThinkingGraphState,
+): Record<string, FormulaEquivalenceStatus> {
+  const pairs = collectFormulaChildPairs(graph);
+  if (pairs.length === 0) return {};
+  const result: Record<string, FormulaEquivalenceStatus> = {};
+  for (const pair of pairs) {
+    const pNorm = normalizeLatexInput(pair.parentLatex).replace(/\s+/g, '');
+    const cNorm = normalizeLatexInput(pair.childLatex).replace(/\s+/g, '');
+    result[pair.childId] = pNorm && pNorm === cNorm ? 'equivalent' : 'unknown';
+  }
+  return result;
 }

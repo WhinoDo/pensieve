@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { getCardMeta, normalizeLatexInput, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
+import { getCardDisplayMeta, normalizeLatexInput, type CardKind, type Point2D, type ThinkingNode } from './types.ts';
 import { FormulaRenderer } from './FormulaRenderer.tsx';
 import { playUiSound, playWheelHoverSound } from '../../ui/sound.ts';
 import {
@@ -1456,7 +1456,7 @@ export function ManualNodePopover({
   const boxH = kind === 'formula' ? 276 : 178;
   const left = Math.max(12, Math.min(maxW - boxW - 12, draft.anchorX - boxW / 2));
   const top = Math.max(14, Math.min(maxH - boxH - 14, draft.anchorY - 36));
-  const parentMeta = draft.parentNode ? getCardMeta(draft.parentNode.kind) : null;
+  const parentMeta = draft.parentNode ? getCardDisplayMeta(draft.parentNode) : null;
   const kindOptions = draft.parentNode ? MANUAL_KIND_OPTIONS : ROOT_MANUAL_KIND_OPTIONS;
 
   const submitCurrent = (keepOpen: boolean) => {

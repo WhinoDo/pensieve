@@ -1,10 +1,18 @@
-import type {
-  CardKind,
-  CheckpointRecord,
-  CheckpointTriggerKind,
-  PinnedReference,
-  ThinkingNode,
-} from './types';
+import {
+  CARD_META,
+  getCheckpointNodeCount,
+  type BranchDiffField,
+  type BranchDiffStatus,
+  type BranchNodeDiffInfo,
+  type CardKind,
+  type CheckpointDeltaNodeDigest,
+  type CheckpointRecord,
+  type CheckpointTriggerKind,
+  type PinnedReference,
+  type ThinkingEdge,
+  type ThinkingGraphState,
+  type ThinkingNode,
+} from './types.ts';
 
 export const CHECKPOINT_TRIGGER_LABELS: Record<CheckpointTriggerKind, string> = {
   text_milestone: '写作推进',
@@ -29,7 +37,10 @@ const NODE_KIND_PRIORITY: Record<CardKind, number> = {
 export interface CheckpointStepDelta {
   addedNodes: ThinkingNode[];
   updatedNodes: ThinkingNode[];
+  addedNodeCount: number;
+  updatedNodeCount: number;
   removedNodeCount: number;
+  reparentedNodeCount: number;
   addedPinnedRefs: PinnedReference[];
   textDiffKind: 'unchanged' | 'added' | 'modified' | 'deleted';
   textSnippet: string;
@@ -135,22 +146,105 @@ export function computeBodyTextDiff(
   return { kind: 'unchanged', snippet: '' };
 }
 
+function digestToPreviewNode(digest: CheckpointDeltaNodeDigest): ThinkingNode {
+  const safeKind: CardKind = Object.prototype.hasOwnProperty.call(CARD_META, digest.kind)
+    ? digest.kind
+    : 'fact';
+  return {
+    id: digest.id,
+    kind: safeKind,
+    label: digest.label,
+    parent_id: null,
+    tag: digest.tag ?? undefined,
+    icon: digest.icon ?? undefined,
+    stage: digest.stage ?? 'committed',
+  };
+}
+
 export function summarizeCheckpointDelta(
   item: CheckpointRecord,
   parent: CheckpointRecord | null,
 ): CheckpointStepDelta {
+  const triggerKind: CheckpointTriggerKind = item.trigger_kind ?? 'text_milestone';
+  const triggerLabel = CHECKPOINT_TRIGGER_LABELS[triggerKind] ?? '写作推进';
+  const parentRefIds = new Set((parent?.pinned_rag ?? []).map((r) => r.ref_id));
+  const addedPinnedRefs = (item.pinned_rag ?? []).filter((r) => !parentRefIds.has(r.ref_id));
+
+  const itemSummaryOnly = Boolean(item.summary_only);
+  const parentSummaryOnly = Boolean(parent?.summary_only);
+
+  // 当任一端仍处于 summary_only 时，严禁将已水合图谱与空数组直接做差（避免产生 +180 张卡的伪爆炸差异）
+  if (itemSummaryOnly || parentSummaryOnly) {
+    const isDirectParent = (parent?.ckpt_id ?? null) === (item.parent_ckpt_id ?? null);
+    const ds = isDirectParent ? item.delta_summary : null;
+    if (ds) {
+      const addedNodes = sortHighlightNodes(
+        ds.added_nodes.map(digestToPreviewNode),
+        item.focus_node_id,
+      );
+      const updatedNodes = sortHighlightNodes(
+        ds.updated_nodes.map(digestToPreviewNode),
+        item.focus_node_id,
+      );
+      return {
+        addedNodes,
+        updatedNodes,
+        addedNodeCount: Math.max(addedNodes.length, ds.added_count ?? 0),
+        updatedNodeCount: Math.max(updatedNodes.length, ds.updated_count ?? 0),
+        removedNodeCount: Math.max(0, ds.removed_count ?? 0),
+        reparentedNodeCount: Math.max(0, ds.reparented_count ?? 0),
+        addedPinnedRefs,
+        textDiffKind: ds.text_diff_kind ?? 'unchanged',
+        textSnippet: ds.text_snippet ?? '',
+        triggerLabel,
+      };
+    }
+
+    const currCount = getCheckpointNodeCount(item);
+    const prevCount = parent ? getCheckpointNodeCount(parent) : 0;
+    const netAdded = Math.max(0, currCount - prevCount);
+    const netRemoved = Math.max(0, prevCount - currCount);
+    const previewSnippet = truncateText(item.body_preview ?? '', 108);
+    return {
+      addedNodes: [],
+      updatedNodes: [],
+      addedNodeCount: netAdded,
+      updatedNodeCount: 0,
+      removedNodeCount: netRemoved,
+      reparentedNodeCount: 0,
+      addedPinnedRefs,
+      textDiffKind: !parent && previewSnippet ? 'added' : 'unchanged',
+      textSnippet: !parent ? previewSnippet : '',
+      triggerLabel,
+    };
+  }
+
   const parentNodes = parent?.graph.nodes ?? [];
   const parentNodeById = new Map(parentNodes.map((n) => [n.id, n]));
   const currNodeIds = new Set(item.graph.nodes.map((n) => n.id));
 
   const addedRaw: ThinkingNode[] = [];
   const updatedRaw: ThinkingNode[] = [];
+  let reparentedNodeCount = 0;
   for (const node of item.graph.nodes) {
     const prev = parentNodeById.get(node.id);
     if (!prev) {
       addedRaw.push(node);
-    } else if (prev.label !== node.label || prev.kind !== node.kind || prev.stage !== node.stage) {
-      updatedRaw.push(node);
+    } else {
+      const contentChanged =
+        prev.label !== node.label ||
+        prev.kind !== node.kind ||
+        prev.stage !== node.stage ||
+        (prev.tag ?? '') !== (node.tag ?? '') ||
+        (prev.icon ?? '') !== (node.icon ?? '') ||
+        (prev.latex ?? '') !== (node.latex ?? '');
+      const parentChanged = (prev.parent_id ?? null) !== (node.parent_id ?? null);
+      if (parentChanged) {
+        reparentedNodeCount += 1;
+      }
+      if (contentChanged || parentChanged) {
+        updatedRaw.push(node);
+      }
     }
   }
 
@@ -160,9 +254,6 @@ export function summarizeCheckpointDelta(
       removedNodeCount += 1;
     }
   }
-
-  const parentRefIds = new Set((parent?.pinned_rag ?? []).map((r) => r.ref_id));
-  const addedPinnedRefs = (item.pinned_rag ?? []).filter((r) => !parentRefIds.has(r.ref_id));
 
   const addedNodes = sortHighlightNodes(addedRaw, item.focus_node_id);
   const updatedNodes = sortHighlightNodes(updatedRaw, item.focus_node_id);
@@ -174,16 +265,78 @@ export function summarizeCheckpointDelta(
         snippet: truncateText(item.diary_body_snapshot ?? '', 108),
       };
 
-  const triggerKind: CheckpointTriggerKind = item.trigger_kind ?? 'text_milestone';
+  return {
+    addedNodes,
+    updatedNodes,
+    addedNodeCount: addedNodes.length,
+    updatedNodeCount: updatedNodes.length,
+    removedNodeCount,
+    reparentedNodeCount,
+    addedPinnedRefs,
+    textDiffKind: textDiff.kind,
+    textSnippet: textDiff.snippet,
+    triggerLabel,
+  };
+}
+
+function summarizeBranchDeltaAcrossSteps(
+  steps: ArchivedStepView[],
+  tip: CheckpointRecord,
+  forkParent: CheckpointRecord | null,
+): CheckpointStepDelta {
+  if (!tip.summary_only && (!forkParent || !forkParent.summary_only)) {
+    return summarizeCheckpointDelta(tip, forkParent);
+  }
+  if (steps.length === 1 && steps[0]) {
+    return steps[0].delta;
+  }
+  const addedMap = new Map<string, ThinkingNode>();
+  const updatedMap = new Map<string, ThinkingNode>();
+  let totalAdded = 0;
+  let totalUpdated = 0;
+  let totalRemoved = 0;
+  let totalReparented = 0;
+  let latestTextKind: CheckpointStepDelta['textDiffKind'] = 'unchanged';
+  let latestTextSnippet = '';
+
+  for (const step of steps) {
+    const d = step.delta;
+    totalAdded += d.addedNodeCount;
+    totalUpdated += d.updatedNodeCount;
+    totalRemoved += d.removedNodeCount;
+    totalReparented += d.reparentedNodeCount;
+    for (const n of d.addedNodes) {
+      addedMap.set(n.id, n);
+      updatedMap.delete(n.id);
+    }
+    for (const n of d.updatedNodes) {
+      if (!addedMap.has(n.id)) {
+        updatedMap.set(n.id, n);
+      }
+    }
+    if (d.textDiffKind !== 'unchanged' && d.textSnippet) {
+      latestTextKind = d.textDiffKind;
+      latestTextSnippet = d.textSnippet;
+    }
+  }
+
+  const parentRefIds = new Set((forkParent?.pinned_rag ?? []).map((r) => r.ref_id));
+  const addedPinnedRefs = (tip.pinned_rag ?? []).filter((r) => !parentRefIds.has(r.ref_id));
+  const triggerKind: CheckpointTriggerKind = tip.trigger_kind ?? 'text_milestone';
   const triggerLabel = CHECKPOINT_TRIGGER_LABELS[triggerKind] ?? '写作推进';
+  const addedNodes = sortHighlightNodes(Array.from(addedMap.values()), tip.focus_node_id);
+  const updatedNodes = sortHighlightNodes(Array.from(updatedMap.values()), tip.focus_node_id);
 
   return {
     addedNodes,
     updatedNodes,
-    removedNodeCount,
+    addedNodeCount: Math.max(addedNodes.length, totalAdded),
+    updatedNodeCount: Math.max(updatedNodes.length, totalUpdated),
+    removedNodeCount: totalRemoved,
+    reparentedNodeCount: totalReparented,
     addedPinnedRefs,
-    textDiffKind: textDiff.kind,
-    textSnippet: textDiff.snippet,
+    textDiffKind: latestTextKind,
+    textSnippet: latestTextSnippet,
     triggerLabel,
   };
 }
@@ -405,7 +558,7 @@ export function buildArchivedBranchesModel(
       };
     });
 
-    const branchDelta = summarizeCheckpointDelta(tip, forkParent);
+    const branchDelta = summarizeBranchDeltaAcrossSteps(steps, tip, forkParent);
     const latestNote =
       [...chain.items].reverse().find((i) => i.archive_note?.trim())?.archive_note?.trim() ??
       null;
@@ -676,5 +829,222 @@ export function buildBranchGraphTopology(
     edges,
     laneCount: Math.max(1, laneIntervals.length),
     branchCount: archivedGroups.length + (activeChain.length > 0 ? 1 : 0),
+  };
+}
+
+export interface CheckpointGraphDiffSummaryCounts {
+  totalDiffs: number;
+  added: number;
+  removed: number;
+  modified: number;
+  reparented: number;
+  unchanged: number;
+}
+
+export interface CheckpointGraphDiffResult {
+  mergedGraph: ThinkingGraphState;
+  diffByNodeId: ReadonlyMap<string, BranchNodeDiffInfo>;
+  orderedDiffNodeIds: string[];
+  counts: CheckpointGraphDiffSummaryCounts;
+}
+
+const DIFF_STATUS_SORT_RANK: Record<Exclude<BranchDiffStatus, 'unchanged'>, number> = {
+  added: 1,
+  modified: 2,
+  reparented: 3,
+  removed: 4,
+};
+
+/**
+ * 计算任意两条分支/检查点图谱 (Base A ↔ Target B) 的只读结构并集 Diff：
+ * - `added`：仅存在于目标分支 B 的新卡，按其在 B 中的父节点并入同一棵布局树，与主线同父分支并排对照；
+ * - `removed`：仅存在于基线 A（如当前主线）而在 B 中缺失的卡片，原位保留并标为基线独有；
+ * - `modified`：A 与 B 均存在但文案、公式、类型、阶段或批注发生演进的卡片（展示 B 新值并附带 A 原值摘要）；
+ * - `reparented`：文案内容一致但挂载父节点发生迁移的卡片；
+ * - `unchanged`：A 与 B 完全一致的公共骨架卡。
+ */
+export function computeCheckpointGraphDiff(
+  baseGraph: ThinkingGraphState,
+  targetGraph: ThinkingGraphState,
+): CheckpointGraphDiffResult {
+  const baseById = new Map<string, ThinkingNode>();
+  for (const n of baseGraph.nodes) {
+    baseById.set(n.id, n);
+  }
+  const targetById = new Map<string, ThinkingNode>();
+  for (const n of targetGraph.nodes) {
+    targetById.set(n.id, n);
+  }
+
+  const allAllowedIds = new Set<string>([...baseById.keys(), ...targetById.keys()]);
+  const mergedNodes: ThinkingNode[] = [];
+  const emittedIds = new Set<string>();
+  const diffByNodeId = new Map<string, BranchNodeDiffInfo>();
+
+  const counts: CheckpointGraphDiffSummaryCounts = {
+    totalDiffs: 0,
+    added: 0,
+    removed: 0,
+    modified: 0,
+    reparented: 0,
+    unchanged: 0,
+  };
+
+  const sanitizeParent = (pid: string | null | undefined, selfId: string): string | null => {
+    if (!pid || pid === selfId) return null;
+    return allAllowedIds.has(pid) ? pid : null;
+  };
+
+  // 先保持基线节点顺序以最小化进入对比视图时的画布视觉跳动，再追加目标分支新增节点
+  for (const baseNode of baseGraph.nodes) {
+    const targetNode = targetById.get(baseNode.id);
+    emittedIds.add(baseNode.id);
+    if (!targetNode) {
+      const cleanParent = sanitizeParent(baseNode.parent_id, baseNode.id);
+      mergedNodes.push({
+        ...baseNode,
+        parent_id: cleanParent,
+        collapsed: false,
+      });
+      diffByNodeId.set(baseNode.id, {
+        nodeId: baseNode.id,
+        status: 'removed',
+        changedFields: [],
+      });
+      counts.removed += 1;
+      counts.totalDiffs += 1;
+      continue;
+    }
+
+    const changedFields: BranchDiffField[] = [];
+    if (baseNode.label !== targetNode.label) changedFields.push('label');
+    if ((baseNode.latex ?? '') !== (targetNode.latex ?? '')) changedFields.push('formula');
+    if (baseNode.kind !== targetNode.kind) changedFields.push('kind');
+    if ((baseNode.stage ?? 'committed') !== (targetNode.stage ?? 'committed')) {
+      changedFields.push('stage');
+    }
+    if ((baseNode.note ?? '') !== (targetNode.note ?? '')) changedFields.push('note');
+    const basePid = baseNode.parent_id ?? null;
+    const targetPid = targetNode.parent_id ?? null;
+    if (basePid !== targetPid) {
+      changedFields.push('parent');
+    }
+
+    let status: BranchDiffStatus = 'unchanged';
+    const hasContentChange = changedFields.some((f) => f !== 'parent');
+    if (hasContentChange) {
+      status = 'modified';
+      counts.modified += 1;
+      counts.totalDiffs += 1;
+    } else if (basePid !== targetPid) {
+      status = 'reparented';
+      counts.reparented += 1;
+      counts.totalDiffs += 1;
+    } else {
+      counts.unchanged += 1;
+    }
+
+    const cleanTargetParent = sanitizeParent(targetNode.parent_id, targetNode.id);
+    mergedNodes.push({
+      ...targetNode,
+      parent_id: cleanTargetParent,
+      collapsed: false,
+    });
+    diffByNodeId.set(targetNode.id, {
+      nodeId: targetNode.id,
+      status,
+      changedFields,
+      baseLabel: baseNode.label !== targetNode.label ? baseNode.label : undefined,
+      baseLatex:
+        (baseNode.latex ?? '') !== (targetNode.latex ?? '')
+          ? (baseNode.latex ?? '')
+          : undefined,
+      baseParentId: basePid !== targetPid ? basePid : undefined,
+    });
+  }
+
+  for (const targetNode of targetGraph.nodes) {
+    if (emittedIds.has(targetNode.id)) continue;
+    emittedIds.add(targetNode.id);
+    const cleanParent = sanitizeParent(targetNode.parent_id, targetNode.id);
+    mergedNodes.push({
+      ...targetNode,
+      parent_id: cleanParent,
+      collapsed: false,
+    });
+    diffByNodeId.set(targetNode.id, {
+      nodeId: targetNode.id,
+      status: 'added',
+      changedFields: [],
+    });
+    counts.added += 1;
+    counts.totalDiffs += 1;
+  }
+
+  // 构建合并边集：确保每个存在 parent_id 的节点拥有唯一树边，并保留双端跨分支 reference_link
+  const mergedEdges: ThinkingEdge[] = [];
+  const treeEdgeChildren = new Set<string>();
+  const refEdgePairs = new Set<string>();
+
+  const tryPushEdge = (edge: ThinkingEdge) => {
+    if (!emittedIds.has(edge.from) || !emittedIds.has(edge.to) || edge.from === edge.to) {
+      return;
+    }
+    const isRef = edge.edge_kind === 'reference_link';
+    if (isRef) {
+      const pairKey = `${edge.from}->${edge.to}:${edge.relation ?? ''}`;
+      if (refEdgePairs.has(pairKey)) return;
+      refEdgePairs.add(pairKey);
+      mergedEdges.push(edge);
+      return;
+    }
+    const childNode = mergedNodes.find((n) => n.id === edge.to);
+    if (!childNode || childNode.parent_id !== edge.from) return;
+    if (treeEdgeChildren.has(edge.to)) return;
+    treeEdgeChildren.add(edge.to);
+    mergedEdges.push(edge);
+  };
+
+  for (const edge of targetGraph.edges) {
+    tryPushEdge(edge);
+  }
+  for (const edge of baseGraph.edges) {
+    tryPushEdge(edge);
+  }
+  // 兜底补齐任何因重挂而缺省显式边记录的父子树边，保证布局树 100% 连通
+  for (const node of mergedNodes) {
+    if (node.parent_id && !treeEdgeChildren.has(node.id) && emittedIds.has(node.parent_id)) {
+      treeEdgeChildren.add(node.id);
+      mergedEdges.push({
+        id: `diff_tree_${node.parent_id}_${node.id}`,
+        from: node.parent_id,
+        to: node.id,
+        relation: '',
+        edge_kind: 'tree',
+      });
+    }
+  }
+
+  const nodeById = new Map(mergedNodes.map((n) => [n.id, n]));
+  const diffCandidates = mergedNodes.filter((n) => {
+    const info = diffByNodeId.get(n.id);
+    return Boolean(info && info.status !== 'unchanged');
+  });
+  diffCandidates.sort((a, b) => {
+    const da = diffByNodeId.get(a.id)!;
+    const db = diffByNodeId.get(b.id)!;
+    const rankA = DIFF_STATUS_SORT_RANK[da.status as Exclude<BranchDiffStatus, 'unchanged'>] ?? 9;
+    const rankB = DIFF_STATUS_SORT_RANK[db.status as Exclude<BranchDiffStatus, 'unchanged'>] ?? 9;
+    if (rankA !== rankB) return rankA - rankB;
+    const prioA = NODE_KIND_PRIORITY[nodeById.get(a.id)?.kind ?? 'fact'] ?? 99;
+    const prioB = NODE_KIND_PRIORITY[nodeById.get(b.id)?.kind ?? 'fact'] ?? 99;
+    return prioA - prioB;
+  });
+
+  return {
+    mergedGraph: { nodes: mergedNodes, edges: mergedEdges },
+    diffByNodeId,
+    orderedDiffNodeIds: diffCandidates.map((n) => n.id),
+    counts,
   };
 }

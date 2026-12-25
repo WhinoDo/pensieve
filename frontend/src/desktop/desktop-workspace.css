@@ -1071,6 +1071,25 @@ body:has(.desktop-workspace)::after { display: none; }
 .desktop-search button[aria-selected='true'] { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 .desktop-search button[role='option'] strong { font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .desktop-search button[role='option'] span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink-secondary); font-size: 12px; }
+.desktop-section-label-actions { display: inline-flex; align-items: center; gap: 6px; }
+.desktop-atlas-mini-btn {
+  min-height: 20px !important;
+  min-width: 0 !important;
+  padding: 1px 6px !important;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  color: var(--ink-secondary);
+  font-size: 10.5px !important;
+  font-weight: 560;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.desktop-atlas-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
 @media (forced-colors: active) {
   .desktop-search { background: Canvas; color: CanvasText; border-color: CanvasText; }
   .desktop-search button[aria-selected='true'] { outline: 1px solid Highlight; }

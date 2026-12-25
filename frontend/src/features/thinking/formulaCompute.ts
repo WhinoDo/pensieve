@@ -1,10 +1,16 @@
 import type { ComputeEngine, Expression } from '@cortex-js/compute-engine';
-import { normalizeLatexInput, type ThinkingGraphState } from './types.ts';
+import {
+  collectFormulaChildPairs,
+  normalizeLatexInput,
+  type FormulaEquivalenceStatus,
+  type ThinkingGraphState,
+} from './types.ts';
+
+export { collectFormulaChildPairs, type FormulaEquivalenceStatus };
 
 type ComputeEngineModule = typeof import('@cortex-js/compute-engine');
 
 export type FormulaTransformMode = 'simplify' | 'expand';
-export type FormulaEquivalenceStatus = 'equivalent' | 'different' | 'unknown';
 
 export interface FormulaAnalysis {
   valid: boolean;
@@ -465,28 +471,6 @@ export async function checkFormulaEquivalence(
   } catch {
     return cacheEquivalence(cacheKey, 'unknown');
   }
-}
-
-/**
- * 批量校验图谱中所有「父子均为 formula 且双方 latex 非空」的节点，
- * 返回 nodeId -> equivalenceStatus；无此类节点时不触发引擎加载。
- */
-export function collectFormulaChildPairs(
-  graph: ThinkingGraphState,
-): Array<{ childId: string; parentLatex: string; childLatex: string }> {
-  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
-  const pairs: Array<{ childId: string; parentLatex: string; childLatex: string }> = [];
-  for (const node of graph.nodes) {
-    if (node.kind !== 'formula' || !node.parent_id || !node.latex?.trim()) continue;
-    const parent = byId.get(node.parent_id);
-    if (!parent || parent.kind !== 'formula' || !parent.latex?.trim()) continue;
-    pairs.push({
-      childId: node.id,
-      parentLatex: parent.latex,
-      childLatex: node.latex,
-    });
-  }
-  return pairs;
 }
 
 export async function evaluateGraphFormulaEquivalences(

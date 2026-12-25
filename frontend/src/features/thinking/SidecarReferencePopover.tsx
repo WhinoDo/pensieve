@@ -1,9 +1,11 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Link } from 'react-router-dom';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
+import { inspectSidecarProvenance } from './memoryGovernance';
 import {
   RAG_RELATION_LABELS,
   RAG_RELATION_ORDER,
@@ -18,6 +20,7 @@ export interface SidecarReferenceBadgeProps {
   pinnedRelations?: ReadonlyMap<string, RagRelation>;
   onDismiss: (hint: RagHintItem) => void;
   onPin: (hint: RagHintItem, relation?: RagRelation) => Promise<void>;
+  onOpenSourceDoc?: (docId: string, highlightQuote?: string) => void;
   reducedMotion?: boolean;
 }
 
@@ -93,6 +96,7 @@ export function SidecarReferencePopover({
   pinnedRelations,
   onDismiss,
   onPin,
+  onOpenSourceDoc,
   reducedMotion = false,
 }: SidecarReferenceBadgeProps) {
   const badgeRef = useRef<HTMLButtonElement>(null);
@@ -103,6 +107,7 @@ export function SidecarReferencePopover({
   const [pinningId, setPinningId] = useState<string | null>(null);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const [localRelations, setLocalRelations] = useState<Record<string, RagRelation>>({});
+  const [expandedExcerpts, setExpandedExcerpts] = useState<Record<string, boolean>>({});
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
 
   const open = hoverOpen || clickLockedOpen;
@@ -248,6 +253,10 @@ export function SidecarReferencePopover({
                       hint.relation;
                     const relationOverridden = isPinned && activeRelation !== hint.relation;
 
+                    const provenance = inspectSidecarProvenance(hint);
+                    const isExpanded = Boolean(expandedExcerpts[hint.ref_id]);
+                    const displayedText = isExpanded ? provenance.fullExcerpt : hint.snippet;
+
                     return (
                       <motion.li
                         key={hint.ref_id}
@@ -275,11 +284,69 @@ export function SidecarReferencePopover({
                             </span>
                           </span>
                           <span className="tg-rag-src">
-                            {SOURCE_LABELS[hint.source_type] ?? '本地记录'} · {hint.snippet.length}字
+                            {SOURCE_LABELS[hint.source_type] ?? '本地记录'}
+                            {provenance.kbModeLabel ? ` · ${provenance.kbModeLabel}` : ''}
                           </span>
                         </div>
-                        <div className="tg-rag-title">{hint.title}</div>
-                        <p className="tg-rag-snippet">{hint.snippet}</p>
+                        <div className="tg-rag-title">
+                          {hint.title}
+                          {provenance.heading && provenance.heading !== hint.title ? (
+                            <span className="tg-rag-heading-sub"> · {provenance.heading}</span>
+                          ) : null}
+                        </div>
+                        <p className="tg-rag-snippet">{displayedText}</p>
+
+                        {provenance.hasExtendedExcerpt || provenance.action ? (
+                          <div className="tg-rag-provenance-row">
+                            {provenance.hasExtendedExcerpt ? (
+                              <button
+                                type="button"
+                                className="tg-rag-prov-btn"
+                                onClick={() =>
+                                  setExpandedExcerpts((prev) => ({
+                                    ...prev,
+                                    [hint.ref_id]: !prev[hint.ref_id],
+                                  }))
+                                }
+                              >
+                                {isExpanded ? '收起语境' : '展开完整语境'}
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                            {provenance.action ? (
+                              provenance.action.kind === 'reader' ? (
+                                onOpenSourceDoc ? (
+                                  <button
+                                    type="button"
+                                    className="tg-rag-prov-link"
+                                    onClick={() => {
+                                      const act = provenance.action;
+                                      if (act && act.kind === 'reader') {
+                                        setHoverOpen(false);
+                                        setClickLockedOpen(false);
+                                        onOpenSourceDoc(act.docId, act.highlightQuote);
+                                      }
+                                    }}
+                                  >
+                                    {provenance.action.label}
+                                  </button>
+                                ) : null
+                              ) : (
+                                <Link
+                                  to={provenance.action.route}
+                                  className="tg-rag-prov-link"
+                                  onClick={() => {
+                                    setHoverOpen(false);
+                                    setClickLockedOpen(false);
+                                  }}
+                                >
+                                  {provenance.action.label}
+                                </Link>
+                              )
+                            ) : null}
+                          </div>
+                        ) : null}
 
                         {isPinned ? (
                           <div className="tg-rag-rel-switcher" role="group" aria-label="修正历史参考关系类型">

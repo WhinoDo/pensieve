@@ -581,3 +581,39 @@ export function playDotArriveCardSound(): void {
     // 忽略音频调度异常。
   }
 }
+
+/** 光点从卡面沉入静默态受方向键唤醒破水浮出时的轻柔水滴上扬泛音（自动沉入保持完全静音不扰读）。 */
+export function playDotEmergeSound(): void {
+  if (!isSoundEnabled()) return;
+  if (!checkSoundCooldown('dot_emerge', 120)) return;
+  const activeRig = ensureAudioRig(true);
+  if (!activeRig) return;
+
+  try {
+    const t = activeRig.ctx.currentTime + 0.001;
+    schedulePartial(activeRig, {
+      t,
+      fStart: 392.0,
+      fEnd: 523.25,
+      fSweepDur: 0.052,
+      dur: 0.095,
+      attack: 0.008,
+      gain: 0.11,
+      type: 'sine',
+      lpFreq: 1250,
+    });
+    schedulePartial(activeRig, {
+      t: t + 0.018,
+      fStart: 587.33,
+      fEnd: 698.46,
+      fSweepDur: 0.048,
+      dur: 0.075,
+      attack: 0.006,
+      gain: 0.06,
+      type: 'triangle',
+      lpFreq: 1450,
+    });
+  } catch {
+    // 忽略音频调度异常。
+  }
+}

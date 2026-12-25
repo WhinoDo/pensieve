@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit",
     "check:no-any": "node scripts/check-no-any.mjs",
     "check": "npm run typecheck && npm run check:no-any",
+    "test": "node --test 'src/**/*.test.ts'",
     "e2e": "playwright test"
   },
   "dependencies": {

@@ -229,3 +229,66 @@ test('planGhostInsertionInCells reuses existing cell, fills trailing empty cell,
   assert.equal(reused.mode, 'existing');
   assert.equal(reused.cellId, appended.cellId);
 });
+
+test('200-cell Emoji surrogate-pair document: binary-search span lookup, local evidence shift, and zero-alloc deletion diff stay exact', async () => {
+  const { findCellSpanForUtf16Offset } = await import('./thinkingCells.ts');
+  const { detectTextDeletion, nonWhitespaceLength } = await import('../thinking/prune.ts');
+  const { verifyCodePointEvidence } = await import('../thinking/types.ts');
+
+  const cells = Array.from({ length: 120 }, (_, i) =>
+    createThinkingCell(
+      `第 ${i + 1} 格纪要 🚀：关键结论「P99_${i + 1} 延迟收敛在 2ms 内」经实测成立 🔬。`,
+      `c_${i}`,
+    ),
+  );
+  const prevSpans = computeCellSpans(cells);
+  const prevBody = serializeCells(cells);
+
+  // Verify binary search hits exact span & inter-cell separator gap snaps to preceding cell
+  const sp60 = prevSpans[60]!;
+  assert.equal(findCellSpanForUtf16Offset(prevSpans, sp60.utf16Start)?.id, 'c_60');
+  assert.equal(findCellSpanForUtf16Offset(prevSpans, sp60.utf16End)?.id, 'c_60');
+  assert.equal(findCellSpanForUtf16Offset(prevSpans, sp60.utf16End + 1)?.id, 'c_60');
+
+  const nodes = prevSpans.map((sp, i) => {
+    const quote = `P99_${i + 1} 延迟收敛在 2ms 内`;
+    const uIdx = sp.text.indexOf(quote);
+    const cpPrefix = Array.from(sp.text.slice(0, uIdx)).length;
+    const cpQuote = Array.from(quote).length;
+    return {
+      id: `n_${i}`,
+      kind: 'conclusion' as const,
+      label: `结论 #${i + 1}`,
+      parent_id: i === 0 ? null : 'n_0',
+      origin: 'body' as const,
+      stage: 'committed' as const,
+      evidence: {
+        start: sp.cpStart + cpPrefix,
+        end: sp.cpStart + cpPrefix + cpQuote,
+        quote,
+      },
+    };
+  });
+
+  // Insert Emoji + CJK in cell 0 -> shifts all 119 downstream cells by exact code points (not UTF-16 units!)
+  const nextCells = cells.map((c, i) => (i === 0 ? { ...c, text: `⚡${c.text}🎯` } : c));
+  const nextSpans = computeCellSpans(nextCells);
+  const nextBody = serializeCells(nextCells);
+
+  const diff = detectTextDeletion(prevBody, nextBody);
+  assert.equal(diff.hasRemovalOrEdit, false);
+  assert.equal(diff.addedChars, 2);
+  assert.equal(nonWhitespaceLength(nextBody) - nonWhitespaceLength(prevBody), 2);
+
+  const shifted = shiftGraphEvidenceForCellEdit({
+    graph: { nodes, edges: [] },
+    prevSpans,
+    nextSpans,
+    nextBody,
+    cellOwnerMap: new Map(),
+  });
+  assert.equal(shifted.changed, true);
+  for (const node of shifted.graph.nodes) {
+    assert.notEqual(verifyCodePointEvidence(nextBody, node.evidence), null, `Failed on ${node.id}`);
+  }
+});

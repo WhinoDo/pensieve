@@ -151,11 +151,41 @@ export function computeThinkingBezierCurve(params: {
   return { p0, p1, p2, p3, svgPath, labelX, labelY };
 }
 
+interface SortedCorridorIndex {
+  byX: readonly CardRectBox[];
+  maxWidth: number;
+  byY: readonly CardRectBox[];
+  maxHeight: number;
+}
+
+function lowerBoundX(arr: readonly CardRectBox[], targetX: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid]!.x < targetX) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function lowerBoundY(arr: readonly CardRectBox[], targetY: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid]!.y < targetY) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function resolveReferenceLinkRouting(
   srcCard: CardRectBox,
   dstCard: CardRectBox,
   cardsById: ReadonlyMap<string, CardRectBox>,
   layoutMode: 'vertical' | 'horizontal',
+  getCorridorIndex?: () => SortedCorridorIndex | undefined,
 ): {
   srcSide: CardBorderSide;
   dstSide: CardBorderSide;
@@ -179,14 +209,30 @@ function resolveReferenceLinkRouting(
 
     let maxObstacleBottom = bandBottom;
     let hasBlockingCard = false;
-    for (const other of cardsById.values()) {
-      if (other.id === srcCard.id || other.id === dstCard.id) continue;
-      const overlapsX = other.x + other.width > corridorLeft + 2 && other.x < corridorRight - 2;
-      const overlapsY = other.y + other.height > bandTop + 4 && other.y < bandBottom - 4;
-      if (overlapsX && overlapsY) {
-        hasBlockingCard = true;
-        if (other.y + other.height > maxObstacleBottom) {
-          maxObstacleBottom = other.y + other.height;
+    const corridorIndex = getCorridorIndex?.();
+    if (corridorIndex && corridorIndex.byX.length > 0) {
+      const startIdx = lowerBoundX(corridorIndex.byX, corridorLeft + 2 - corridorIndex.maxWidth);
+      for (let i = startIdx; i < corridorIndex.byX.length; i += 1) {
+        const other = corridorIndex.byX[i]!;
+        if (other.x >= corridorRight - 2) break;
+        if (other.id === srcCard.id || other.id === dstCard.id) continue;
+        if (other.x + other.width > corridorLeft + 2 && other.y + other.height > bandTop + 4 && other.y < bandBottom - 4) {
+          hasBlockingCard = true;
+          if (other.y + other.height > maxObstacleBottom) {
+            maxObstacleBottom = other.y + other.height;
+          }
+        }
+      }
+    } else {
+      for (const other of cardsById.values()) {
+        if (other.id === srcCard.id || other.id === dstCard.id) continue;
+        const overlapsX = other.x + other.width > corridorLeft + 2 && other.x < corridorRight - 2;
+        const overlapsY = other.y + other.height > bandTop + 4 && other.y < bandBottom - 4;
+        if (overlapsX && overlapsY) {
+          hasBlockingCard = true;
+          if (other.y + other.height > maxObstacleBottom) {
+            maxObstacleBottom = other.y + other.height;
+          }
         }
       }
     }
@@ -220,14 +266,30 @@ function resolveReferenceLinkRouting(
 
   let maxObstacleRight = bandRight;
   let hasBlockingCard = false;
-  for (const other of cardsById.values()) {
-    if (other.id === srcCard.id || other.id === dstCard.id) continue;
-    const overlapsY = other.y + other.height > corridorTop + 2 && other.y < corridorBottom - 2;
-    const overlapsX = other.x + other.width > bandLeft + 4 && other.x < bandRight - 4;
-    if (overlapsX && overlapsY) {
-      hasBlockingCard = true;
-      if (other.x + other.width > maxObstacleRight) {
-        maxObstacleRight = other.x + other.width;
+  const corridorIndex = getCorridorIndex?.();
+  if (corridorIndex && corridorIndex.byY.length > 0) {
+    const startIdx = lowerBoundY(corridorIndex.byY, corridorTop + 2 - corridorIndex.maxHeight);
+    for (let i = startIdx; i < corridorIndex.byY.length; i += 1) {
+      const other = corridorIndex.byY[i]!;
+      if (other.y >= corridorBottom - 2) break;
+      if (other.id === srcCard.id || other.id === dstCard.id) continue;
+      if (other.y + other.height > corridorTop + 2 && other.x + other.width > bandLeft + 4 && other.x < bandRight - 4) {
+        hasBlockingCard = true;
+        if (other.x + other.width > maxObstacleRight) {
+          maxObstacleRight = other.x + other.width;
+        }
+      }
+    }
+  } else {
+    for (const other of cardsById.values()) {
+      if (other.id === srcCard.id || other.id === dstCard.id) continue;
+      const overlapsY = other.y + other.height > corridorTop + 2 && other.y < corridorBottom - 2;
+      const overlapsX = other.x + other.width > bandLeft + 4 && other.x < bandRight - 4;
+      if (overlapsX && overlapsY) {
+        hasBlockingCard = true;
+        if (other.x + other.width > maxObstacleRight) {
+          maxObstacleRight = other.x + other.width;
+        }
       }
     }
   }
@@ -533,6 +595,25 @@ export function computeDistributedEdgeAnchors(
   };
 
   const bowApexByEdge = new Map<string, number>();
+  let corridorIndexCache: SortedCorridorIndex | null = null;
+  const getCorridorIndex = (): SortedCorridorIndex | undefined => {
+    if (cardsById.size <= 16) return undefined;
+    if (corridorIndexCache) return corridorIndexCache;
+    const allCards = Array.from(cardsById.values());
+    let maxW = CARD_WIDTH;
+    let maxH = CARD_HEIGHT;
+    for (const c of allCards) {
+      if (c.width > maxW) maxW = c.width;
+      if (c.height > maxH) maxH = c.height;
+    }
+    corridorIndexCache = {
+      byX: layoutMode === 'vertical' ? [...allCards].sort((a, b) => a.x - b.x) : [],
+      maxWidth: maxW,
+      byY: layoutMode === 'horizontal' ? [...allCards].sort((a, b) => a.y - b.y) : [],
+      maxHeight: maxH,
+    };
+    return corridorIndexCache;
+  };
 
   for (const edge of activeEdges) {
     const srcCard = cardsById.get(edge.from)!;
@@ -564,7 +645,7 @@ export function computeDistributedEdgeAnchors(
           dstHit.side === 'top' || dstHit.side === 'bottom' ? dstOther.x : dstOther.y,
       });
     } else if (edge.edge_kind === 'reference_link') {
-      const refRoute = resolveReferenceLinkRouting(srcCard, dstCard, cardsById, layoutMode);
+      const refRoute = resolveReferenceLinkRouting(srcCard, dstCard, cardsById, layoutMode, getCorridorIndex);
       if (typeof refRoute.bowApex === 'number') {
         bowApexByEdge.set(edge.id, refRoute.bowApex);
       }

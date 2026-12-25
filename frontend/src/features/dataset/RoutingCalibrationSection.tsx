@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   batchReviewRoutingCases,
   patchRoutingCase,
@@ -19,8 +20,10 @@ import {
   type RoutingCaseItem,
   type RoutingCaseSummary,
   type RoutingQuestionSpec,
+  type RoutingWorkflow,
   type ThinkingMove,
 } from '../thinking/types';
+import { extractRoutingCaseContextPreview } from './routingCaseInspector';
 
 export interface RoutingCalibrationSectionProps {
   cases: RoutingCaseItem[];
@@ -274,6 +277,13 @@ function RoutingCaseCard({
       ? ((item.state.context as Record<string, unknown>).goal as string)
       : null;
 
+  const contextPreview = useMemo(
+    () => extractRoutingCaseContextPreview(item),
+    [item],
+  );
+  const hasContextPreview =
+    Boolean(contextPreview.primaryQuote) || contextPreview.constraints.length > 0;
+
   return (
     <article
       className={`rc-card${isPruneDisambiguate && isPending ? ' rc-card--prune' : ''}${
@@ -318,7 +328,17 @@ function RoutingCaseCard({
             </span>
           ) : null}
         </div>
-        <div className="rc-card-head-right">
+        <div className="rc-card-head-right" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          {item.source_route ? (
+            <Link
+              to={item.source_route}
+              className="rc-source-link"
+              title={`定位回来源画布：${item.source_title ?? item.diary_id}`}
+            >
+              <span>{item.source_title ?? '溯源画布'}</span>
+              <span aria-hidden="true">↗</span>
+            </Link>
+          ) : null}
           <span className={`rc-status-pill ${statusInfo.tone}`}>
             {item.status === 'approved' && item.training_authorized
               ? '已授权训练'
@@ -329,6 +349,27 @@ function RoutingCaseCard({
 
       <h4 className="rc-card-title">{item.title}</h4>
       {goalText ? <p className="rc-card-sub">议题目标：{goalText}</p> : null}
+
+      {hasContextPreview ? (
+        <div className="rc-context-preview" aria-label={contextPreview.kindLabel}>
+          <div className="rc-context-preview-head">
+            <span>{contextPreview.kindLabel}</span>
+            {contextPreview.secondaryMeta ? <span>{contextPreview.secondaryMeta}</span> : null}
+          </div>
+          {contextPreview.primaryQuote ? (
+            <p className="rc-context-quote">“{contextPreview.primaryQuote}”</p>
+          ) : null}
+          {contextPreview.constraints.length > 0 ? (
+            <div className="rc-context-constraints">
+              {contextPreview.constraints.map((c) => (
+                <span key={c} className="rc-badge">
+                  约束 · {c}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="rc-compare-row">
         {gateSummary ? <span className="rc-compare-gate">{gateSummary}</span> : null}
@@ -640,21 +681,44 @@ export function RoutingCalibrationSection({
 }: RoutingCalibrationSectionProps) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [batchTrainingAuthorized, setBatchTrainingAuthorized] = useState(false);
+  const [workflowFilter, setWorkflowFilter] = useState<'all' | RoutingWorkflow>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [actionFeedback, setActionFeedback] = useState('');
 
+  const visibleCases = useMemo(() => {
+    const cleanQ = searchQuery.trim().toLocaleLowerCase();
+    return cases.filter((c) => {
+      if (workflowFilter !== 'all' && c.workflow !== workflowFilter) return false;
+      if (!cleanQ) return true;
+      const preview = extractRoutingCaseContextPreview(c);
+      const hay = `${c.title} ${c.source_title ?? ''} ${c.generator_model ?? ''} ${preview.primaryQuote ?? ''} ${preview.constraints.join(' ')}`.toLocaleLowerCase();
+      return hay.includes(cleanQ);
+    });
+  }, [cases, workflowFilter, searchQuery]);
+
   // 可参与一键批量审核的标准待审样本（硬性排除删废卡 wheel_noise_prune）
   const batchEligibleCases = useMemo(
     () =>
-      cases.filter(
+      visibleCases.filter(
         (c) =>
           (c.status === 'draft' || c.status === 'needs_review') &&
           c.signal_kind !== 'wheel_noise_prune' &&
           c.review_mode !== 'prune_disambiguate' &&
           c.default_batch_selected,
       ),
-    [cases],
+    [visibleCases],
+  );
+
+  // 已确认但尚未开启训练授权 / 已开启训练授权的样本集合（支持一键批量开关训练授权而无需逐条勾选）
+  const approvedUnauthorizedCases = useMemo(
+    () => visibleCases.filter((c) => c.status === 'approved' && !c.training_authorized),
+    [visibleCases],
+  );
+  const approvedAuthorizedCases = useMemo(
+    () => visibleCases.filter((c) => c.status === 'approved' && c.training_authorized),
+    [visibleCases],
   );
 
   // 新到达的待审标准样本默认勾选（严禁包含删废卡）；已见过的样本保留用户的勾选状态，已离队的自动清理。
@@ -677,7 +741,7 @@ export function RoutingCalibrationSection({
   const { priorityCases, alignedCases } = useMemo(() => {
     const priority: RoutingCaseItem[] = [];
     const aligned: RoutingCaseItem[] = [];
-    for (const item of cases) {
+    for (const item of visibleCases) {
       if (item.signal_kind === 'wheel_noise_prune' || item.disagreement_score >= 0.15) {
         priority.push(item);
       } else {
@@ -685,7 +749,7 @@ export function RoutingCalibrationSection({
       }
     }
     return { priorityCases: priority, alignedCases: aligned };
-  }, [cases]);
+  }, [visibleCases]);
 
   const toggleSelect = (caseId: string) => {
     setSelectedIds((prev) => {
@@ -782,6 +846,36 @@ export function RoutingCalibrationSection({
     }
   };
 
+  const handleBatchApprovedAuth = async (action: 'authorize_training' | 'revoke_training') => {
+    const targets =
+      action === 'authorize_training' ? approvedUnauthorizedCases : approvedAuthorizedCases;
+    if (targets.length === 0) return;
+    setBusy(true);
+    setActionError('');
+    setActionFeedback('');
+    try {
+      const expectedVersions: Record<string, number> = {};
+      for (const item of targets) {
+        expectedVersions[item.case_id] = item.case_version;
+      }
+      const res = await batchReviewRoutingCases({
+        case_ids: targets.map((t) => t.case_id),
+        action,
+        expected_versions: expectedVersions,
+      });
+      onBatchUpdated(res.cases);
+      setActionFeedback(
+        action === 'authorize_training'
+          ? `已批量为 ${res.updated_count} 条已确认样本开启 0.6B 网关训练授权`
+          : `已批量撤回 ${res.updated_count} 条样本的训练授权（本人确认状态保留）`,
+      );
+    } catch (cause: unknown) {
+      setActionError(cause instanceof Error && cause.message ? cause.message : '批量更新训练授权失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const selectedCount = batchEligibleCases.filter((c) => selectedIds.has(c.case_id)).length;
   const pendingNoiseCount = summary?.noise_prune_pending_count ?? 0;
 
@@ -857,6 +951,77 @@ export function RoutingCalibrationSection({
         <p className="rc-empty">
           暂无画布伴随样本。在思考图谱中触发深挖/挑战、引入或忽略 📎 参考、删废卡，或在多方案议题上点击「拍板倾向」，样本会自动暂存到此待你核对。
         </p>
+      ) : null}
+
+      {cases.length > 0 ? (
+        <div className="rc-filter-bar" role="region" aria-label="按认知通道或关键词筛选样本">
+          <div className="rc-workflow-pills" role="group" aria-label="认知通道筛选">
+            {(
+              [
+                ['all', `全部通道 (${cases.length})`],
+                ['graph_choice', `方案权衡 (${cases.filter((c) => c.workflow === 'graph_choice').length})`],
+                ['thinking_gate', `网关门控 (${cases.filter((c) => c.workflow === 'thinking_gate').length})`],
+                ['sidecar_rag', `旁路参考 (${cases.filter((c) => c.workflow === 'sidecar_rag').length})`],
+              ] as const
+            ).map(([wf, label]) => (
+              <button
+                key={wf}
+                type="button"
+                className={`rc-mini-pill${workflowFilter === wf ? ' is-active' : ''}`}
+                aria-pressed={workflowFilter === wf}
+                onClick={() => setWorkflowFilter(wf)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {!compact ? (
+            <input
+              type="search"
+              className="ps-input"
+              style={{ maxWidth: 230, padding: '4px 10px', fontSize: '12px' }}
+              placeholder="搜标题、原文切片或来源画板…"
+              aria-label="筛选路由校准样本"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {!loading && cases.length > 0 && visibleCases.length === 0 ? (
+        <p className="rc-empty">当前筛选条件下没有匹配的校准样本。</p>
+      ) : null}
+
+      {approvedUnauthorizedCases.length > 0 || approvedAuthorizedCases.length > 0 ? (
+        <div className="rc-approved-auth-bar" role="region" aria-label="已确认样本批量训练授权治理">
+          <span>
+            已确认样本训练授权：<strong>{approvedAuthorizedCases.length}</strong> 条已授权 ·{' '}
+            <strong>{approvedUnauthorizedCases.length}</strong> 条仅确认未入训
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {approvedUnauthorizedCases.length > 0 ? (
+              <button
+                type="button"
+                className="ps-btn ps-btn--primary ps-btn--sm"
+                disabled={busy}
+                onClick={() => void handleBatchApprovedAuth('authorize_training')}
+              >
+                ⚡ 批量开启训练授权（{approvedUnauthorizedCases.length}）
+              </button>
+            ) : null}
+            {approvedAuthorizedCases.length > 0 ? (
+              <button
+                type="button"
+                className="ps-btn ps-btn--ghost ps-btn--sm"
+                disabled={busy}
+                onClick={() => void handleBatchApprovedAuth('revoke_training')}
+              >
+                撤回训练授权（{approvedAuthorizedCases.length}）
+              </button>
+            ) : null}
+          </div>
+        </div>
       ) : null}
 
       {batchEligibleCases.length > 0 ? (

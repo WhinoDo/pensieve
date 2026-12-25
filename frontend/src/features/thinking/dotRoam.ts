@@ -16,6 +16,7 @@ import type {
 
 export type PortDirection = CardBorderSide;
 export type RailTravelDirection = 'forward' | 'backward';
+export type DotRoamPresence = 'awake' | 'submerging' | 'submerged' | 'emerging';
 
 export interface DotRoamCardBox {
   id: string;
@@ -84,8 +85,44 @@ export interface MagneticTetherHint {
   distance: number;
 }
 
+export interface DotRoamWaterRippleState {
+  mode: 'submerge' | 'emerge';
+  /** 水波涟漪在画布世界坐标系中的圆心（随驻留卡片弹簧平移同步锚定在卡面同一位置） */
+  origin: Point2D;
+  elapsedMs: number;
+  durationMs: number;
+}
+
+export interface DotOrbSurfaceVisual {
+  orbOpacity: number;
+  bodyScale: number;
+  haloScale: number;
+  haloOpacity: number;
+  ambientOpacity: number;
+}
+
+export interface WaterRippleRingVisual {
+  cx: number;
+  cy: number;
+  radius: number;
+  opacity: number;
+  strokeWidth: number;
+}
+
 export interface DotRoamPhysicsState {
   phase: 'free' | 'rail';
+  /** 光点在卡面的沉浸显隐生命周期：常亮漫游 -> 水波沉入 -> 隐去静读 -> 水波浮出 */
+  presence: DotRoamPresence;
+  /** 在当前卡片无方向键输入且静止驻留的累计毫秒数 */
+  idleMs: number;
+  /** 当前沉入或浮出水波过渡已推进的毫秒数 */
+  presenceElapsedMs: number;
+  /** 归一化卡面显隐度 [0, 1]（1 为完全浮现，0 为完全沉入隐去） */
+  visibility: number;
+  /** 从沉入态刚被方向键唤醒时的短暂端口防误吸保护截止时间戳 */
+  emergeGraceUntilMs: number;
+  /** 正在扩散的同心水波涟漪状态（无涟漪时为 null） */
+  waterRipple: DotRoamWaterRippleState | null;
   pos: Point2D;
   vel: Point2D;
   rail: DotRoamRailState | null;
@@ -114,6 +151,16 @@ export type DotRoamStepEvent =
       edgeId: string;
       targetNodeId: string;
       landingPos: Point2D;
+    }
+  | {
+      type: 'dot_submerge';
+      cardId: string;
+      origin: Point2D;
+    }
+  | {
+      type: 'dot_emerge';
+      cardId: string;
+      origin: Point2D;
     };
 
 export interface DotRoamStepResult {
@@ -138,6 +185,16 @@ export const PORT_TANGENT_HALF_WIDTH = 13;
 const PORT_TETHER_RADIUS = 38;
 const RAIL_COOLDOWN_MS = 240;
 const ARRIVAL_SETTLE_MS = 130;
+/** 光点在卡片上静止驻留超过该时长后自动如水波般沉入卡片隐去，让用户沉浸阅读不受打扰。 */
+export const DOT_IDLE_SUBMERGE_DELAY_MS = 2200;
+/** 光点沉入卡面的水波消散时长（舒缓渐隐，避免眼角余光突兀闪烁）。 */
+export const DOT_SUBMERGE_DURATION_MS = 620;
+/** 按下方向键时光点破水浮出的涟漪时长（初段迅速显形，同心水波自然外扩）。 */
+export const DOT_EMERGE_DURATION_MS = 460;
+/** 从隐去态被方向键唤醒后的短暂端口防误吸窗口，确保先在当前卡面浮现水波而不会一帧盲飞出卡。 */
+export const DOT_EMERGE_PORT_GRACE_MS = 180;
+/** 同心水波涟漪环数量（固定对象池大小，零运行时 DOM 分配）。 */
+export const WATER_RIPPLE_RING_COUNT = 3;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -605,6 +662,12 @@ export function createInitialDotRoamState(
         : null;
   return {
     phase: 'free',
+    presence: 'awake',
+    idleMs: 0,
+    presenceElapsedMs: 0,
+    visibility: 1,
+    emergeGraceUntilMs: 0,
+    waterRipple: null,
     pos: { x: initialPos.x, y: initialPos.y },
     vel: { x: 0, y: 0 },
     rail: null,
@@ -616,6 +679,126 @@ export function createInitialDotRoamState(
     settleUntilMs: 0,
     tether: null,
   };
+}
+
+interface WaterWaveSpec {
+  startP: number;
+  endP: number;
+  rStart: number;
+  rEnd: number;
+  peakOpacity: number;
+  swStart: number;
+  swEnd: number;
+}
+
+const SUBMERGE_WAVE_SPECS: readonly WaterWaveSpec[] = [
+  { startP: 0.0, endP: 0.86, rStart: 7.4, rEnd: 31.0, peakOpacity: 0.66, swStart: 2.0, swEnd: 0.5 },
+  { startP: 0.16, endP: 0.94, rStart: 5.4, rEnd: 22.0, peakOpacity: 0.48, swStart: 1.6, swEnd: 0.42 },
+  { startP: 0.32, endP: 1.0, rStart: 3.2, rEnd: 13.5, peakOpacity: 0.36, swStart: 1.25, swEnd: 0.35 },
+];
+
+const EMERGE_WAVE_SPECS: readonly WaterWaveSpec[] = [
+  { startP: 0.0, endP: 0.84, rStart: 3.8, rEnd: 30.0, peakOpacity: 0.72, swStart: 2.15, swEnd: 0.55 },
+  { startP: 0.15, endP: 0.93, rStart: 5.0, rEnd: 21.5, peakOpacity: 0.52, swStart: 1.65, swEnd: 0.45 },
+  { startP: 0.3, endP: 1.0, rStart: 6.2, rEnd: 14.5, peakOpacity: 0.36, swStart: 1.25, swEnd: 0.35 },
+];
+
+function submergeVisibilityCurve(pRaw: number): number {
+  const p = clamp(pRaw, 0, 1);
+  return Math.pow(1 - p, 1.65);
+}
+
+function emergeVisibilityCurve(pRaw: number): number {
+  const p = clamp(pRaw, 0, 1);
+  return 1 - Math.pow(1 - p, 2.4);
+}
+
+function invertEmergeVisibility(visibilityRaw: number): number {
+  const v = clamp(visibilityRaw, 0, 1);
+  return 1 - Math.pow(1 - v, 1 / 2.4);
+}
+
+/**
+ * 计算光点在卡面水波沉入/浮出生命周期中的视觉形变与透明度包络（四态边界 C0 连续）。
+ */
+export function computeOrbSurfaceVisual(
+  state: Pick<DotRoamPhysicsState, 'presence' | 'presenceElapsedMs' | 'visibility'>,
+  reducedMotion = false,
+): DotOrbSurfaceVisual {
+  switch (state.presence) {
+    case 'awake':
+      return {
+        orbOpacity: 1,
+        bodyScale: 1,
+        haloScale: 1,
+        haloOpacity: 1,
+        ambientOpacity: 1,
+      };
+    case 'submerged':
+      return {
+        orbOpacity: 0,
+        bodyScale: reducedMotion ? 1 : 0.28,
+        haloScale: reducedMotion ? 1 : 1.38,
+        haloOpacity: 0,
+        ambientOpacity: 0,
+      };
+    case 'submerging': {
+      const p = clamp(state.presenceElapsedMs / DOT_SUBMERGE_DURATION_MS, 0, 1);
+      return {
+        orbOpacity: clamp(state.visibility, 0, 1),
+        bodyScale: reducedMotion ? 1 : 1 - 0.72 * p * p,
+        haloScale: reducedMotion ? 1 : 1 + 0.38 * (1 - (1 - p) * (1 - p)),
+        haloOpacity: Math.pow(1 - p, 1.35),
+        ambientOpacity: Math.pow(1 - p, 1.5),
+      };
+    }
+    case 'emerging': {
+      const p = clamp(state.presenceElapsedMs / DOT_EMERGE_DURATION_MS, 0, 1);
+      return {
+        orbOpacity: clamp(state.visibility, 0, 1),
+        bodyScale: reducedMotion ? 1 : 1 - 0.72 * Math.pow(1 - p, 1.8) * Math.cos(3.4 * p),
+        haloScale: reducedMotion ? 1 : 1 + 0.38 * Math.pow(1 - p, 2),
+        haloOpacity: 1 - Math.pow(1 - p, 2),
+        ambientOpacity: 1 - Math.pow(1 - p, 1.8),
+      };
+    }
+  }
+}
+
+/**
+ * 计算沉入或浮出阶段的 3 道错峰同心水波涟漪几何参数（半径外扩减速、线宽随周长自然摊薄）。
+ */
+export function computeWaterRippleRings(
+  ripple: DotRoamWaterRippleState | null,
+  reducedMotion = false,
+): WaterRippleRingVisual[] {
+  if (!ripple || reducedMotion || ripple.durationMs <= 0) return [];
+  const globalP = clamp(ripple.elapsedMs / ripple.durationMs, 0, 1);
+  if (globalP >= 1) return [];
+
+  const specs = ripple.mode === 'submerge' ? SUBMERGE_WAVE_SPECS : EMERGE_WAVE_SPECS;
+  const cx = roundCoord(ripple.origin.x);
+  const cy = roundCoord(ripple.origin.y);
+  const rings: WaterRippleRingVisual[] = [];
+
+  for (const spec of specs) {
+    if (globalP <= spec.startP || globalP >= spec.endP) continue;
+    const u = (globalP - spec.startP) / (spec.endP - spec.startP);
+    const easedR = 1 - Math.pow(1 - u, 2.7);
+    const fadeIn = Math.min(1, u / 0.16);
+    const fadeOut = Math.pow(1 - u, 1.65);
+    const opacity = spec.peakOpacity * fadeIn * fadeOut;
+    if (opacity <= 0.005) continue;
+    rings.push({
+      cx,
+      cy,
+      radius: spec.rStart + (spec.rEnd - spec.rStart) * easedR,
+      opacity,
+      strokeWidth: spec.swStart + (spec.swEnd - spec.swStart) * easedR,
+    });
+  }
+
+  return rings;
 }
 
 function findFallbackCard(scene: DotRoamScene, pos: Point2D): DotRoamCardBox | null {
@@ -652,10 +835,21 @@ export function stepDotRoamPhysics(
   dtSecRaw: number,
   nowMs: number,
   zoom = 1,
-  options: { boost?: boolean; reducedMotion?: boolean } = {},
+  options: {
+    boost?: boolean;
+    reducedMotion?: boolean;
+    paused?: boolean;
+    idleSubmergeDelayMs?: number;
+  } = {},
 ): DotRoamStepResult {
   const dt = clamp(Number.isFinite(dtSecRaw) && dtSecRaw > 0 ? dtSecRaw : 1 / 60, 0.001, 0.05);
+  const dtMs = dt * 1000;
   const reducedMotion = Boolean(options.reducedMotion);
+  const paused = Boolean(options.paused);
+  const idleSubmergeDelayMs =
+    options.idleSubmergeDelayMs !== undefined && options.idleSubmergeDelayMs >= 0
+      ? options.idleSubmergeDelayMs
+      : DOT_IDLE_SUBMERGE_DELAY_MS;
   const events: DotRoamStepEvent[] = [];
 
   // 1) 连线滑索穿梭态：沿三次贝塞尔曲线高速推进并在末端顺滑泊入目标卡片中心
@@ -672,6 +866,12 @@ export function stepDotRoamPhysics(
         state: {
           ...state,
           phase: 'free',
+          presence: 'awake',
+          idleMs: 0,
+          presenceElapsedMs: 0,
+          visibility: 1,
+          emergeGraceUntilMs: 0,
+          waterRipple: null,
           pos: fallbackPos,
           vel: { x: 0, y: 0 },
           rail: null,
@@ -683,7 +883,7 @@ export function stepDotRoamPhysics(
       };
     }
 
-    const nextElapsed = rail.elapsedMs + dt * 1000;
+    const nextElapsed = rail.elapsedMs + dtMs;
     const u = rail.durationMs <= 0 ? 1 : clamp(nextElapsed / rail.durationMs, 0, 1);
     const endT = rail.direction === 'forward' ? 1 : 0;
     const landingPos: Point2D = { x: targetCard.centerX, y: targetCard.centerY };
@@ -698,6 +898,12 @@ export function stepDotRoamPhysics(
       return {
         state: {
           phase: 'free',
+          presence: 'awake',
+          idleMs: 0,
+          presenceElapsedMs: 0,
+          visibility: 1,
+          emergeGraceUntilMs: 0,
+          waterRipple: null,
           pos: landingPos,
           vel: { x: 0, y: 0 },
           rail: null,
@@ -734,6 +940,12 @@ export function stepDotRoamPhysics(
     return {
       state: {
         ...state,
+        presence: 'awake',
+        idleMs: 0,
+        presenceElapsedMs: 0,
+        visibility: 1,
+        emergeGraceUntilMs: 0,
+        waterRipple: null,
         pos: nextPos,
         vel: { x: 0, y: 0 },
         rail: {
@@ -748,7 +960,7 @@ export function stepDotRoamPhysics(
   }
 
   // 2) 卡内自由漫游态：先锚定当前卡片（跟随卡片弹簧移动/切布局），再严格裁切在卡片圆角内壁中
-  let activeCard =
+  const activeCard =
     (state.activeCardId ? scene.cardsById.get(state.activeCardId) : undefined) ??
     (state.lastVisitedNodeId ? scene.cardsById.get(state.lastVisitedNodeId) : undefined) ??
     findFallbackCard(scene, state.pos);
@@ -764,19 +976,125 @@ export function stepDotRoamPhysics(
     };
   }
 
+  const cardShiftX =
+    state.activeCardId === activeCard.id && state.activeCardAnchor
+      ? activeCard.centerX - state.activeCardAnchor.x
+      : 0;
+  const cardShiftY =
+    state.activeCardId === activeCard.id && state.activeCardAnchor
+      ? activeCard.centerY - state.activeCardAnchor.y
+      : 0;
+
   const shiftedPrevPos: Point2D =
     state.activeCardId === activeCard.id && state.activeCardAnchor
       ? {
-          x: state.pos.x + (activeCard.centerX - state.activeCardAnchor.x),
-          y: state.pos.y + (activeCard.centerY - state.activeCardAnchor.y),
+          x: state.pos.x + cardShiftX,
+          y: state.pos.y + cardShiftY,
         }
       : { x: activeCard.centerX, y: activeCard.centerY };
   const prevPos = clampPointInsideCard(shiftedPrevPos, activeCard).point;
   const nextAnchor: Point2D = { x: activeCard.centerX, y: activeCard.centerY };
 
-  const inSettle = nowMs < state.settleUntilMs;
+  let nextWaterRipple: DotRoamWaterRippleState | null = state.waterRipple
+    ? {
+        ...state.waterRipple,
+        origin:
+          state.activeCardId === activeCard.id && state.activeCardAnchor
+            ? clampPointInsideCard(
+                {
+                  x: state.waterRipple.origin.x + cardShiftX,
+                  y: state.waterRipple.origin.y + cardShiftY,
+                },
+                activeCard,
+              ).point
+            : prevPos,
+        elapsedMs: state.waterRipple.elapsedMs + dtMs,
+      }
+    : null;
+  if (nextWaterRipple && (reducedMotion || nextWaterRipple.elapsedMs >= nextWaterRipple.durationMs)) {
+    nextWaterRipple = null;
+  }
+
   const rawLen = Math.hypot(inputVector.x, inputVector.y);
-  const hasInput = !inSettle && rawLen > 1e-3;
+  const rawInputActive = !paused && rawLen > 1e-3;
+
+  // 若光点已完全沉入隐去且当前未按下方向键，保持静默随卡锚定，零端口干扰
+  if (state.presence === 'submerged' && !rawInputActive) {
+    return {
+      state: {
+        ...state,
+        phase: 'free',
+        presence: 'submerged',
+        presenceElapsedMs: 0,
+        visibility: 0,
+        waterRipple: null,
+        pos: prevPos,
+        vel: { x: 0, y: 0 },
+        rail: null,
+        activeCardId: activeCard.id,
+        activeCardAnchor: nextAnchor,
+        tether: null,
+      },
+      events,
+    };
+  }
+
+  let nextPresence: DotRoamPresence = state.presence;
+  let nextIdleMs = state.idleMs;
+  let nextPresenceElapsedMs = state.presenceElapsedMs;
+  let nextVisibility = state.visibility;
+  let nextEmergeGraceUntilMs = state.emergeGraceUntilMs;
+
+  // 处理方向键唤醒（从已沉入或正在沉入态破水浮出）
+  if (rawInputActive && (state.presence === 'submerged' || state.presence === 'submerging')) {
+    nextIdleMs = 0;
+    const wasDeeplySunk = state.presence === 'submerged' || state.visibility < 0.65;
+    if (state.presence === 'submerged' || state.visibility < 0.35) {
+      nextEmergeGraceUntilMs = reducedMotion ? 0 : nowMs + DOT_EMERGE_PORT_GRACE_MS;
+    }
+    if (wasDeeplySunk) {
+      events.push({
+        type: 'dot_emerge',
+        cardId: activeCard.id,
+        origin: prevPos,
+      });
+    }
+    if (reducedMotion) {
+      nextPresence = 'awake';
+      nextPresenceElapsedMs = 0;
+      nextVisibility = 1;
+      nextWaterRipple = null;
+    } else {
+      const startRatio = state.presence === 'submerged' ? 0 : invertEmergeVisibility(state.visibility);
+      nextPresence = 'emerging';
+      nextPresenceElapsedMs = startRatio * DOT_EMERGE_DURATION_MS;
+      nextVisibility = emergeVisibilityCurve(startRatio);
+      if (wasDeeplySunk || !nextWaterRipple || nextWaterRipple.mode !== 'emerge') {
+        nextWaterRipple = {
+          mode: 'emerge',
+          origin: prevPos,
+          elapsedMs: 0,
+          durationMs: DOT_EMERGE_DURATION_MS,
+        };
+      }
+    }
+  } else if (nextPresence === 'emerging') {
+    if (rawInputActive) {
+      nextIdleMs = 0;
+    }
+    const elapsed = state.presenceElapsedMs + dtMs;
+    if (reducedMotion || elapsed >= DOT_EMERGE_DURATION_MS) {
+      nextPresence = 'awake';
+      nextPresenceElapsedMs = 0;
+      nextVisibility = 1;
+    } else {
+      nextPresenceElapsedMs = elapsed;
+      nextVisibility = emergeVisibilityCurve(elapsed / DOT_EMERGE_DURATION_MS);
+    }
+  }
+
+  const inSettle = nowMs < state.settleUntilMs;
+  const hasInput = !inSettle && rawInputActive;
   const normDir: Point2D = hasInput
     ? { x: inputVector.x / rawLen, y: inputVector.y / rawLen }
     : { x: 0, y: 0 };
@@ -806,6 +1124,50 @@ export function stepDotRoamPhysics(
   if (clamped.clampedX) nextVel.x = 0;
   if (clamped.clampedY) nextVel.y = 0;
 
+  // 静止驻留计时与自动水波沉入推进
+  const isRestingStill = !rawInputActive && !paused && Math.hypot(nextVel.x, nextVel.y) < 1.5;
+  if (nextPresence === 'awake') {
+    if (rawInputActive) {
+      nextIdleMs = 0;
+    } else if (isRestingStill) {
+      nextIdleMs = state.idleMs + dtMs;
+      if (nextIdleMs >= idleSubmergeDelayMs) {
+        events.push({
+          type: 'dot_submerge',
+          cardId: activeCard.id,
+          origin: nextPos,
+        });
+        if (reducedMotion) {
+          nextPresence = 'submerged';
+          nextPresenceElapsedMs = 0;
+          nextVisibility = 0;
+          nextWaterRipple = null;
+        } else {
+          nextPresence = 'submerging';
+          nextPresenceElapsedMs = 0;
+          nextVisibility = 1;
+          nextWaterRipple = {
+            mode: 'submerge',
+            origin: nextPos,
+            elapsedMs: 0,
+            durationMs: DOT_SUBMERGE_DURATION_MS,
+          };
+        }
+      }
+    }
+  } else if (nextPresence === 'submerging') {
+    const elapsed = state.presenceElapsedMs + dtMs;
+    if (reducedMotion || elapsed >= DOT_SUBMERGE_DURATION_MS) {
+      nextPresence = 'submerged';
+      nextPresenceElapsedMs = 0;
+      nextVisibility = 0;
+      nextWaterRipple = null;
+    } else {
+      nextPresenceElapsedMs = elapsed;
+      nextVisibility = submergeVisibilityCurve(elapsed / DOT_SUBMERGE_DURATION_MS);
+    }
+  }
+
   const cardPorts = scene.portsByCardId.get(activeCard.id) ?? [];
 
   // 检查防回吸冷却：冷却期满且离开原端口门洞后重新武装，允许主动反向滑回上一张卡片
@@ -832,9 +1194,14 @@ export function stepDotRoamPhysics(
   }
 
   // 端口触碰检测：采用「法向贴壁深度 × 沿边门洞半宽」精确门控，既防止卡片中央误触，又允许流畅选枝
+  const inEmergeGrace = nowMs < nextEmergeGraceUntilMs;
   const intentVec: Point2D = hasInput ? normDir : nextVel;
   const intentLen = Math.hypot(intentVec.x, intentVec.y);
-  const hasPushIntent = hasInput || intentLen > 8;
+  const hasPushIntent =
+    !inEmergeGrace &&
+    nextPresence !== 'submerging' &&
+    nextPresence !== 'submerged' &&
+    (hasInput || intentLen > 8);
   const intentUnit: Point2D =
     intentLen > 1e-4 ? { x: intentVec.x / intentLen, y: intentVec.y / intentLen } : { x: 0, y: 0 };
 
@@ -932,6 +1299,12 @@ export function stepDotRoamPhysics(
       return {
         state: {
           phase: 'free',
+          presence: 'awake',
+          idleMs: 0,
+          presenceElapsedMs: 0,
+          visibility: 1,
+          emergeGraceUntilMs: 0,
+          waterRipple: null,
           pos: landingPos,
           vel: { x: 0, y: 0 },
           rail: null,
@@ -950,6 +1323,12 @@ export function stepDotRoamPhysics(
     return {
       state: {
         phase: 'rail',
+        presence: 'awake',
+        idleMs: 0,
+        presenceElapsedMs: 0,
+        visibility: 1,
+        emergeGraceUntilMs: 0,
+        waterRipple: null,
         pos: port.point,
         vel: { x: 0, y: 0 },
         rail: {
@@ -977,13 +1356,19 @@ export function stepDotRoamPhysics(
     state: {
       ...state,
       phase: 'free',
+      presence: nextPresence,
+      idleMs: nextIdleMs,
+      presenceElapsedMs: nextPresenceElapsedMs,
+      visibility: nextVisibility,
+      emergeGraceUntilMs: nextEmergeGraceUntilMs,
+      waterRipple: nextWaterRipple,
       pos: nextPos,
       vel: nextVel,
       rail: null,
       activeCardId: activeCard.id,
       activeCardAnchor: nextAnchor,
       disarmedEdgeId,
-      tether: bestTether,
+      tether: nextPresence === 'submerged' ? null : bestTether,
     },
     events,
   };

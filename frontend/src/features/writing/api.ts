@@ -286,9 +286,31 @@ export const answerJudgment = (
   });
 export const reviewJudgment = (item: Judgment, action: 'approve' | 'reject' | 'revoke', training = false) => request<Judgment>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/review`, { method: 'POST', body: JSON.stringify({ expected_version: item.case_version, action, usage: { assistance: false, training } }) });
 export const previewJudgment = (item: Judgment) => request<CasePreview>(`/api/judgment-cases/${encodeURIComponent(item.case_id)}/preview?case_version=${encodeURIComponent(String(item.case_version))}&target_format=agentjev`);
+export type JudgmentStatusCounts = {
+  total: number;
+  todo: number;
+  approved: number;
+  rejected: number;
+};
+
+export type JudgmentListResponse = {
+  total: number;
+  filtered_total?: number;
+  status_counts?: JudgmentStatusCounts;
+  cases: { case: Judgment; source_state: string }[];
+};
+
 /** 判断案例分页大小：请求参数与 JudgmentDataset 的分页展示共用，避免两处漂移。 */
 export const JUDGMENT_PAGE_SIZE = 10;
-export const listJudgments = (offset: number) => request<{ total: number; cases: { case: Judgment; source_state: string }[] }>(`/api/judgment-cases?offset=${offset}&limit=${JUDGMENT_PAGE_SIZE}`);
+export const listJudgments = (
+  offset: number,
+  statusFilter: 'all' | 'todo' | 'approved' = 'all',
+) =>
+  request<JudgmentListResponse>(
+    `/api/judgment-cases?offset=${offset}&limit=${JUDGMENT_PAGE_SIZE}${
+      statusFilter !== 'all' ? `&status_filter=${encodeURIComponent(statusFilter)}` : ''
+    }`,
+  );
 export const previewJudgmentExport = () => request<ExportPreview>('/api/dataset-exports/preview', { method: 'POST', body: JSON.stringify({ filters: { case_ids: null, task: null }, target_format: 'agentjev', partition_protocol: 'judgment-groups/1' }) });
 export const createJudgmentExport = (preview: ExportPreview) => request<ExportResult>('/api/dataset-exports', { method: 'POST', body: JSON.stringify({ membership_hash: preview.membership_hash, expected_eligibility_version: preview.eligibility_version }) });
 

@@ -9,10 +9,7 @@ import {
   LAST_EDITED_THINKING_ROUTE_KEY,
   readLastEditedThinkingRoute,
 } from './features/writing/storageKeys';
-import { WritePage } from './features/writing/WritePage';
-import { WebRecordSwitcher } from './features/writing/WebRecordSwitcher';
 import { isLocalDesktop } from './api/base';
-import { DesktopWorkspace } from './desktop/DesktopWorkspace';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
 import {
   installSoundGestureUnlock,
@@ -20,6 +17,9 @@ import {
   subscribeSoundEnabled,
   toggleSoundEnabled,
 } from './ui/sound';
+const WritePage = lazy(() => import('./features/writing/WritePage').then(m => ({ default: m.WritePage })));
+const WebRecordSwitcher = lazy(() => import('./features/writing/WebRecordSwitcher').then(m => ({ default: m.WebRecordSwitcher })));
+const DesktopWorkspace = lazy(() => import('./desktop/DesktopWorkspace').then(m => ({ default: m.DesktopWorkspace })));
 const AnswerPage = lazy(() => import('./features/answering/AnswerPage').then(m => ({ default: m.AnswerPage })));
 const MorePage = lazy(() => import('./features/data/MorePage').then(m => ({ default: m.MorePage })));
 const InboxPage = lazy(() => import('./features/imports/InboxPage').then(m => ({ default: m.InboxPage })));
@@ -210,7 +210,8 @@ export function App() {
   const location = useLocation();
   const writing = location.pathname === '/write' || location.pathname === '/';
   const inInbox = location.pathname === '/inbox';
-  const [authed, setAuthed] = useState<boolean | null>(null);
+  // 本机 Electron 桌面端由主进程强注单次启动令牌会话，乐观进入工作区并行校验 /api/me，消除首屏串行等待。
+  const [authed, setAuthed] = useState<boolean | null>(() => (isLocalDesktop ? true : null));
   const [loggingOut, setLoggingOut] = useState(false);
   const [lastThinkingRoute, setLastThinkingRoute] = useState<string | null>(() =>
     readLastEditedThinkingRoute(),
@@ -304,16 +305,18 @@ export function App() {
     return (
       <MotionConfig reducedMotion="user">
         {isLocalDesktop ? (
-          <DesktopWorkspace
-            authenticated={false}
-            soundButton={soundButton}
-            themeButton={themeButton}
-            focused={false}
-            onFocusChange={setFocusMode}
-            diaryRevision={diaryRevision}
-          >
-            {gate}
-          </DesktopWorkspace>
+          <Suspense fallback={gate}>
+            <DesktopWorkspace
+              authenticated={false}
+              soundButton={soundButton}
+              themeButton={themeButton}
+              focused={false}
+              onFocusChange={setFocusMode}
+              diaryRevision={diaryRevision}
+            >
+              {gate}
+            </DesktopWorkspace>
+          </Suspense>
         ) : (
           gate
         )}
@@ -373,18 +376,20 @@ export function App() {
   if (isLocalDesktop) {
     return (
       <MotionConfig reducedMotion="user">
-        <DesktopWorkspace
-          soundButton={soundButton}
-          themeButton={themeButton}
-          focused={writing && focusMode}
-          onFocusChange={setFocusMode}
-          editorExpanded={editorExpanded}
-          onToggleEditor={toggleEditor}
-          diaryRevision={diaryRevision}
-          onDiariesChanged={diaryReady}
-        >
-          {content}
-        </DesktopWorkspace>
+        <Suspense fallback={<p className="center-note muted" role="status">正在加载工作区…</p>}>
+          <DesktopWorkspace
+            soundButton={soundButton}
+            themeButton={themeButton}
+            focused={writing && focusMode}
+            onFocusChange={setFocusMode}
+            editorExpanded={editorExpanded}
+            onToggleEditor={toggleEditor}
+            diaryRevision={diaryRevision}
+            onDiariesChanged={diaryReady}
+          >
+            {content}
+          </DesktopWorkspace>
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -419,7 +424,9 @@ export function App() {
             })}
           </nav>
           <div className="header-actions">
-            <WebRecordSwitcher diaryRevision={diaryRevision} />
+            <Suspense fallback={null}>
+              <WebRecordSwitcher diaryRevision={diaryRevision} />
+            </Suspense>
             {soundButton}
             <ThemeButton theme={theme} onCycle={cycle} />
             <button

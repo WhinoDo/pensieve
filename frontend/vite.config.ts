@@ -1,5 +1,6 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { katexWoff2Only } from './vite.katex-woff2';
 
 // 与既有 FastAPI（默认 127.0.0.1:8095）对接：开发期 /api 全量代理到后端，
 // 会话 Cookie 经代理同源透传，无需 CORS。可用 PENSIEVE_API_TARGET 覆盖目标地址。
@@ -16,7 +17,41 @@ if (appBase && /^\/[^/]+\/[^/]+\/?$/.test(appBase)) {
 }
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [katexWoff2Only(), react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/scheduler/') ||
+            id.includes('/node_modules/react-router')
+          ) {
+            return 'vendor-react';
+          }
+          if (
+            id.includes('/node_modules/@xyflow/') ||
+            id.includes('/node_modules/d3-') ||
+            id.includes('/node_modules/zustand/')
+          ) {
+            return 'vendor-flow';
+          }
+          if (
+            id.includes('/node_modules/motion') ||
+            id.includes('/node_modules/framer-motion/')
+          ) {
+            return 'vendor-motion';
+          }
+          if (id.includes('/node_modules/katex/')) {
+            return 'vendor-katex';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

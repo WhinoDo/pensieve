@@ -553,7 +553,7 @@ async function main() {
     } finally { clearTimeout(downloadTimer); }
     const backup = JSON.parse(await fs.readFile(backupFile, 'utf8'));
     assert.equal(backup.format, 'pensieve-personal-backup');
-    assert.equal(backup.version, 16);
+    assert.equal(backup.version, 19);
     assert.equal(backup.inbox_documents.find(document => document.id === inbox.documents[0].id).content, importedText);
     assert.equal(backup.import_batches.length, 3);
     assert.equal(backup.inbox_documents.length, 6);

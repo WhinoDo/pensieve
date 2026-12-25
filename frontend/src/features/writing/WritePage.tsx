@@ -1,40 +1,86 @@
 import './writing-scene.css';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
+import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import { useTouchInput } from '../../hooks/useTouchInput';
-import { AttachReferenceDialog } from '../thinking/AttachReferenceDialog';
-import { BoardIoMenu } from '../thinking/BoardIoMenu';
-import { CardQaPanel } from '../thinking/CardQaPanel';
-import { ThinkingTourHud } from '../thinking/ThinkingTourHud';
+import { BoardIoMenu, type ExportPreviewPayload } from '../thinking/BoardIoMenu';
 import { useThinkingTour } from '../thinking/useThinkingTour';
 import {
+  buildClientResearchDossier,
+  buildGraphSvgMarkup,
   exportGraphAsSvgOrPng,
+  sanitizeFileStem,
   triggerBlobDownload,
   type BoardExportFormat,
+  type PreviewableExportFormat,
   type ReadImportFileResult,
+  type SvgExportTheme,
 } from '../thinking/boardIo';
 import { DeletionUndoToast } from '../thinking/DeletionUndoToast';
 import {
   formatNodeForBodyInsertion,
   type CandidateActionIntent,
 } from '../thinking/cardActions';
+import type { ScrubCommitOptions } from '../thinking/CheckpointTimeline';
+import type { BranchDiffFilter } from '../thinking/BranchDiffHud';
 import {
-  CheckpointTimeline,
-  type ScrubCommitOptions,
-} from '../thinking/CheckpointTimeline';
+  buildArchivedBranchesModel,
+  computeCheckpointGraphDiff,
+  formatCheckpointTime,
+  resolveActiveChain,
+  type CheckpointGraphDiffSummaryCounts,
+} from '../thinking/checkpointBranches';
 import { IbisWeighingStrip } from '../thinking/IbisWeighingStrip';
-import { NodeFocusBar, type CardEditDraft } from '../thinking/NodeFocusBar';
+import type { CardEditDraft } from '../thinking/NodeFocusBar';
 import { isNonBodyOriginNode } from '../thinking/prune';
-import { PersonalProfileDrawer } from '../thinking/PersonalProfileDrawer';
-import {
-  ReferenceReaderDrawer,
-  type ReferenceHighlightSpan,
-} from '../thinking/ReferenceReaderDrawer';
+import type { ReferenceHighlightSpan, ReferenceReaderDocOption } from '../thinking/ReferenceReaderDrawer';
+import { summarizeAssistantAnswerForCandidateCard } from '../thinking/desktopStudyExcerpt';
+import { buildCandidateCardFromSidecarPreview } from '../thinking/memoryGovernance';
+import { extractBoardPortalLinks } from '../thinking/subtreePortal';
+
+const AttachReferenceDialog = lazy(() =>
+  import('../thinking/AttachReferenceDialog').then((m) => ({
+    default: m.AttachReferenceDialog,
+  })),
+);
+const CardQaPanel = lazy(() =>
+  import('../thinking/CardQaPanel').then((m) => ({ default: m.CardQaPanel })),
+);
+const ThinkingTourHud = lazy(() =>
+  import('../thinking/ThinkingTourHud').then((m) => ({ default: m.ThinkingTourHud })),
+);
+const CheckpointTimeline = lazy(() =>
+  import('../thinking/CheckpointTimeline').then((m) => ({
+    default: m.CheckpointTimeline,
+  })),
+);
+const BranchDiffHud = lazy(() =>
+  import('../thinking/BranchDiffHud').then((m) => ({
+    default: m.BranchDiffHud,
+  })),
+);
+const NodeFocusBar = lazy(() =>
+  import('../thinking/NodeFocusBar').then((m) => ({ default: m.NodeFocusBar })),
+);
+const PersonalProfileDrawer = lazy(() =>
+  import('../thinking/PersonalProfileDrawer').then((m) => ({
+    default: m.PersonalProfileDrawer,
+  })),
+);
+const ReferenceReaderDrawer = lazy(() =>
+  import('../thinking/ReferenceReaderDrawer').then((m) => ({
+    default: m.ReferenceReaderDrawer,
+  })),
+);
+
+const evaluateFormulaEquivalencesLazy = (g: import('../thinking/types').ThinkingGraphState) =>
+  import('../thinking/formulaCompute').then((m) => m.evaluateGraphFormulaEquivalences(g));
 import { findWeighableIssueContext } from '../thinking/routingSampling';
+import { collectCollapsedAncestorsToUnfold } from '../thinking/graphNavigation';
 import { SidecarReferencePopover } from '../thinking/SidecarReferencePopover';
 import {
   ThinkingGraphPane,
@@ -42,11 +88,13 @@ import {
   type ViewportSafeInsets,
 } from '../thinking/ThinkingGraphPane';
 import {
+  exportLiveThinkingGraphFile,
   exportThinkingBoardFile,
   fetchKnowledgeDocuments,
   fetchPersonalProfile,
   fetchThinkingBoard,
   importThinkingBoard,
+  splitSubtreeToBoard,
   streamCardChat,
   updateThinkingBoard,
 } from '../thinking/api';
@@ -62,7 +110,6 @@ import {
   truncateCodePoints,
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
-  verifyCodePointEvidenceFromPoints,
   type CardChatMessage,
   type EditorSpotlightSpan,
   type EngineTier,
@@ -75,6 +122,7 @@ import {
   computeCellSpans,
   createThinkingCell,
   findCellSpanForUtf16Offset,
+  mapGlobalCpSpanToCellUtf16,
   planGhostInsertionInCells,
   readStoredEditorSyncMode,
   readStoredEditorViewMode,
@@ -87,7 +135,11 @@ import {
   type EditorViewMode,
   type ThinkingCell,
 } from './thinkingCells';
-import { ThinkingCellList, type CellFocusRequest } from './ThinkingCellList';
+import {
+  ThinkingCellList,
+  type CellFocusRequest,
+  type CellScrollRequest,
+} from './ThinkingCellList';
 import { detectTextDeletion } from '../thinking/prune';
 import { FloatingEditorPod } from './FloatingEditorPod';
 import { JudgmentPanel } from './JudgmentPanel';
@@ -190,6 +242,7 @@ type WritePageProps = {
 
 /** 自动保存触发的外壳刷新（最近记录、徽章）最小间隔。 */
 const AUTOSAVE_SHELL_NOTIFY_INTERVAL_MS = 20_000;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
 
 // memo：App 层的日记刷新计数等无关状态变化时，不重渲染整棵写作与图谱子树（props 均为稳定引用）。
 export const WritePage = memo(function WritePage({
@@ -205,11 +258,20 @@ export const WritePage = memo(function WritePage({
   const rawDate = params.get('date') ?? '';
   const date = isValidIsoCalendarDate(rawDate) ? rawDate : localDate();
   const attachDocId = (params.get('attach_doc') ?? '').trim() || null;
+  const focusNodeId = (params.get('focus_node') ?? '').trim() || null;
   const clearAttachDocParam = useCallback(() => {
     setParams((prev) => {
       if (!prev.has('attach_doc')) return prev;
       const next = new URLSearchParams(prev);
       next.delete('attach_doc');
+      return next;
+    }, { replace: true });
+  }, [setParams]);
+  const clearFocusNodeParam = useCallback(() => {
+    setParams((prev) => {
+      if (!prev.has('focus_node')) return prev;
+      const next = new URLSearchParams(prev);
+      next.delete('focus_node');
       return next;
     }, { replace: true });
   }, [setParams]);
@@ -233,6 +295,8 @@ export const WritePage = memo(function WritePage({
       boardId={boardId}
       attachDocId={attachDocId}
       onConsumeAttachDoc={clearAttachDocParam}
+      focusNodeId={focusNodeId}
+      onConsumeFocusNode={clearFocusNodeParam}
       focusMode={focusMode}
       editorExpanded={editorExpanded}
       onToggleEditor={onToggleEditor}
@@ -247,6 +311,8 @@ function Editor({
   boardId = null,
   attachDocId = null,
   onConsumeAttachDoc,
+  focusNodeId = null,
+  onConsumeFocusNode,
   editorExpanded = true,
   onToggleEditor,
   onSetEditorExpanded,
@@ -256,6 +322,8 @@ function Editor({
   boardId?: string | null;
   attachDocId?: string | null;
   onConsumeAttachDoc?: () => void;
+  focusNodeId?: string | null;
+  onConsumeFocusNode?: () => void;
 } & WritePageProps) {
   const navigate = useNavigate();
   const isBoardMode = Boolean(boardId);
@@ -309,7 +377,10 @@ function Editor({
   const [activeCellId, setActiveCellId] = useState<string | null>(initialCells[0]?.id ?? null);
   const [hoveredCellId, setHoveredCellId] = useState<string | null>(null);
   const [cellFocusRequest, setCellFocusRequest] = useState<CellFocusRequest | null>(null);
+  const [cellScrollRequest, setCellScrollRequest] = useState<CellScrollRequest | null>(null);
   const focusNonceRef = useRef(0);
+  const scrollNonceRef = useRef(0);
+  const cellLocateCycleRef = useRef<{ cellId: string; index: number }>({ cellId: '', index: -1 });
   const [syncedCellTexts, setSyncedCellTexts] = useState<Record<string, string>>({});
   const editorViewModeRef = useRef<EditorViewMode>(editorViewMode);
   editorViewModeRef.current = editorViewMode;
@@ -370,6 +441,13 @@ function Editor({
   const [cursorMatchedNodeId, setCursorMatchedNodeId] = useState<string | null>(null);
   const [previewCkptId, setPreviewCkptId] = useState<string | null>(null);
   const [scrubCkptId, setScrubCkptId] = useState<string | null>(null);
+  const [comparePair, setComparePair] = useState<{
+    baseCkptId: string;
+    targetCkptId: string;
+  } | null>(null);
+  const [diffFilter, setDiffFilter] = useState<BranchDiffFilter>('all');
+  const [diffStepIdx, setDiffStepIdx] = useState(0);
+  const [diffAutoFitNonce, setDiffAutoFitNonce] = useState(0);
   const [editorScrollTop, setEditorScrollTop] = useState(0);
   const [editorCaret, setEditorCaret] = useState(0);
   const [editorFocused, setEditorFocused] = useState(false);
@@ -589,7 +667,7 @@ function Editor({
     const controller = new AbortController();
     void Promise.all([
       fetchPersonalProfile(controller.signal),
-      fetchKnowledgeDocuments(controller.signal),
+      fetchKnowledgeDocuments(controller.signal, { countsOnly: true }),
     ])
       .then(([profile, kb]) => {
         if (controller.signal.aborted) return;
@@ -721,17 +799,21 @@ function Editor({
       return;
     }
     const cpOffset = utf16OffsetToCodePoint(body, selStart);
-    const chars = Array.from(body);
     let matched: string | null = null;
+    let bestSpanLen = Number.POSITIVE_INFINITY;
     for (const node of thinking.graph.nodes) {
-      if (node.kind === 'ghost_question' || !node.evidence) continue;
+      if (node.kind === 'ghost_question' || !node.evidence || node.evidence.source_type === 'inbox_doc') {
+        continue;
+      }
+      const spanLen = node.evidence.end - node.evidence.start;
       if (
         cpOffset >= node.evidence.start &&
         cpOffset <= node.evidence.end &&
-        verifyCodePointEvidenceFromPoints(chars, node.evidence)
+        spanLen < bestSpanLen &&
+        verifyCodePointEvidence(body, node.evidence) !== null
       ) {
         matched = node.id;
-        break;
+        bestSpanLen = spanLen;
       }
     }
     setCursorMatchedNodeId(matched);
@@ -748,7 +830,33 @@ function Editor({
       thinking.setFocusedNodeId(node.id);
       return;
     }
-    if (!podExpandedRef.current || !node.evidence) return;
+    if (!podExpandedRef.current) return;
+
+    if (editorViewModeRef.current === 'cells') {
+      const spans = computeCellSpans(cellsRef.current);
+      const { cellIdByNodeId: liveCellMap } = buildCellNodeIndex(
+        thinking.graph,
+        spans,
+        thinking.cellOwnerMap,
+      );
+      const targetCellId = liveCellMap.get(node.id);
+      if (targetCellId) {
+        const targetSpan = spans.find((s) => s.id === targetCellId);
+        const localSlice =
+          targetSpan && node.evidence && node.evidence.source_type !== 'inbox_doc'
+            ? mapGlobalCpSpanToCellUtf16(targetSpan, node.evidence.start, node.evidence.end)
+            : null;
+        scrollNonceRef.current += 1;
+        setCellScrollRequest({
+          cellId: targetCellId,
+          localUtf16Offset: localSlice?.start,
+          nonce: scrollNonceRef.current,
+        });
+      }
+      return;
+    }
+
+    if (!node.evidence) return;
     const verified = verifyCodePointEvidence(current.current.body, node.evidence);
     if (!verified) return;
     requestAnimationFrame(() => {
@@ -963,13 +1071,119 @@ function Editor({
         : null,
     [scrubCkptId, thinking.checkpoints],
   );
-  const displayedGraph = scrubCkpt ? scrubCkpt.graph : thinking.graph;
-  const displayedText = scrubCkpt ? scrubCkpt.diary_body_snapshot : text;
+
+  const resolveCompareEndpointGraph = useCallback(
+    (endpointId: string) => {
+      if (endpointId === 'HEAD' || endpointId === thinking.activeCkptId) {
+        return thinking.graph;
+      }
+      const found = thinking.checkpoints.find((c) => c.ckpt_id === endpointId);
+      if (found && !found.summary_only) {
+        return found.graph;
+      }
+      return null;
+    },
+    [thinking.activeCkptId, thinking.graph, thinking.checkpoints],
+  );
+
+  const branchDiffState = useMemo(() => {
+    if (!comparePair) return null;
+    const baseGraph = resolveCompareEndpointGraph(comparePair.baseCkptId);
+    const targetGraph = resolveCompareEndpointGraph(comparePair.targetCkptId);
+    if (!baseGraph || !targetGraph) {
+      return {
+        loading: true as const,
+        result: null,
+      };
+    }
+    return {
+      loading: false as const,
+      result: computeCheckpointGraphDiff(baseGraph, targetGraph),
+    };
+  }, [comparePair, resolveCompareEndpointGraph]);
+
+  const branchDiffResult = branchDiffState?.result ?? null;
+
+  const displayedGraph =
+    scrubCkpt && !scrubCkpt.summary_only
+      ? scrubCkpt.graph
+      : branchDiffResult
+        ? branchDiffResult.mergedGraph
+        : thinking.graph;
+  const displayedText = scrubCkpt && !scrubCkpt.summary_only ? scrubCkpt.diary_body_snapshot : text;
+
+  useEffect(() => {
+    const targetId = scrubCkptId ?? previewCkptId;
+    if (targetId) {
+      void thinking.ensureCheckpointHydrated(targetId);
+    }
+  }, [scrubCkptId, previewCkptId, thinking.ensureCheckpointHydrated]);
+
+  useEffect(() => {
+    if (!comparePair) return;
+    if (comparePair.baseCkptId !== 'HEAD' && comparePair.baseCkptId !== thinking.activeCkptId) {
+      void thinking.ensureCheckpointHydrated(comparePair.baseCkptId);
+    }
+    if (comparePair.targetCkptId !== 'HEAD' && comparePair.targetCkptId !== thinking.activeCkptId) {
+      void thinking.ensureCheckpointHydrated(comparePair.targetCkptId);
+    }
+  }, [comparePair, thinking.activeCkptId, thinking.ensureCheckpointHydrated]);
+
+  const prevDiffReadyKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!comparePair || !branchDiffResult) {
+      prevDiffReadyKeyRef.current = null;
+      return;
+    }
+    const pairKey = `${comparePair.baseCkptId}->${comparePair.targetCkptId}`;
+    if (prevDiffReadyKeyRef.current === pairKey) return;
+    prevDiffReadyKeyRef.current = pairKey;
+    setDiffAutoFitNonce((v) => v + 1);
+    const firstDiffId = branchDiffResult.orderedDiffNodeIds[0];
+    if (firstDiffId) {
+      setSelectedNodeId(firstDiffId);
+    }
+  }, [comparePair, branchDiffResult]);
+
+  useEscapeLayer(Boolean(comparePair), () => {
+    setComparePair(null);
+  });
 
   useEffect(() => {
     setScrubCkptId(null);
     setPreviewCkptId(null);
-  }, [date]);
+    setComparePair(null);
+  }, [date, boardId]);
+
+  // 支持从 ⌘K 全局命令面板带 ?focus_node=<id> 跨画板精准直达目标语义卡片（自动展开被折叠祖先并平滑推进镜头）
+  useEffect(() => {
+    if (!focusNodeId || thinking.graph.nodes.length === 0) return;
+    const target = thinking.graph.nodes.find((n) => n.id === focusNodeId);
+    if (!target) return;
+    const toUnfold = collectCollapsedAncestorsToUnfold(
+      thinking.graph,
+      focusNodeId,
+      thinking.collapsedNodeIds,
+    );
+    if (toUnfold.length > 0) {
+      const nextCollapsed = new Set(thinking.collapsedNodeIds);
+      for (const ancId of toUnfold) nextCollapsed.delete(ancId);
+      thinking.setBatchCollapsedNodes(nextCollapsed);
+    }
+    setSelectedNodeId(target.id);
+    const timer = window.setTimeout(() => {
+      thinking.requestNodeFocus(target.id);
+    }, 64);
+    onConsumeFocusNode?.();
+    return () => window.clearTimeout(timer);
+  }, [
+    focusNodeId,
+    thinking.graph,
+    thinking.collapsedNodeIds,
+    thinking.setBatchCollapsedNodes,
+    thinking.requestNodeFocus,
+    onConsumeFocusNode,
+  ]);
 
   // 切换日记或画板时清理临时会话态纯对话记录，防止跨画板串话
   useEffect(() => {
@@ -1201,6 +1415,7 @@ function Editor({
                 tierUsed: payload.tier_used,
                 fallback: payload.fallback,
                 chunkHits: payload.chunk_hits,
+                citations: payload.citations,
                 tokPerSec: m.meta?.tokPerSec ?? null,
               },
             }));
@@ -1442,23 +1657,65 @@ function Editor({
         setCursorMatchedNodeId(null);
         return;
       }
-      const cpOffset = utf16OffsetToCodePoint(body, globalUtf16);
-      const chars = Array.from(body);
+      const cpOffset = span
+        ? span.cpStart + utf16OffsetToCodePoint(span.text, caretInCell)
+        : utf16OffsetToCodePoint(body, globalUtf16);
+
       let matched: string | null = null;
+      let bestSpanLen = Number.POSITIVE_INFINITY;
       for (const node of thinking.graph.nodes) {
-        if (node.kind === 'ghost_question' || !node.evidence) continue;
-        if (
-          cpOffset >= node.evidence.start &&
-          cpOffset <= node.evidence.end &&
-          verifyCodePointEvidenceFromPoints(chars, node.evidence)
-        ) {
+        if (node.kind === 'ghost_question' || !node.evidence || node.evidence.source_type === 'inbox_doc') {
+          continue;
+        }
+        const ev = node.evidence;
+        const spanLen = ev.end - ev.start;
+        if (cpOffset < ev.start || cpOffset > ev.end || spanLen >= bestSpanLen) {
+          continue;
+        }
+        const verifiedLocal =
+          span && ev.start >= span.cpStart && ev.end <= span.cpEnd
+            ? verifyCodePointEvidence(span.text, {
+                start: ev.start - span.cpStart,
+                end: ev.end - span.cpStart,
+                quote: ev.quote,
+              }) !== null
+            : verifyCodePointEvidence(body, ev) !== null;
+        if (verifiedLocal) {
           matched = node.id;
-          break;
+          bestSpanLen = spanLen;
         }
       }
       setCursorMatchedNodeId(matched);
     },
     [thinking.graph.nodes],
+  );
+
+  const handleLocateCellNodes = useCallback(
+    (cellId: string) => {
+      const ids = nodeIdsByCellId.get(cellId);
+      if (!ids || ids.length === 0) return;
+      const nextIdx =
+        cellLocateCycleRef.current.cellId === cellId
+          ? (cellLocateCycleRef.current.index + 1) % ids.length
+          : 0;
+      cellLocateCycleRef.current = { cellId, index: nextIdx };
+      const targetNodeId = ids[nextIdx];
+      if (!targetNodeId) return;
+      const toUnfold = collectCollapsedAncestorsToUnfold(
+        thinking.graph,
+        targetNodeId,
+        thinking.collapsedNodeIds,
+      );
+      if (toUnfold.length > 0) {
+        const nextCollapsed = new Set(thinking.collapsedNodeIds);
+        for (const aid of toUnfold) nextCollapsed.delete(aid);
+        thinking.setBatchCollapsedNodes(nextCollapsed);
+      }
+      setSelectedNodeId(targetNodeId);
+      thinking.requestNodeFocus(targetNodeId);
+      playUiSound('pill');
+    },
+    [nodeIdsByCellId, thinking],
   );
 
   const handleClearCell = useCallback(
@@ -1655,12 +1912,12 @@ function Editor({
     previewDimmedNodeIds: ReadonlySet<string>;
     previewTargetNodeIds: ReadonlySet<string>;
   }>(() => {
-    if (scrubCkpt || !previewCkptId) {
-      return { previewDimmedNodeIds: new Set(), previewTargetNodeIds: new Set() };
+    if (scrubCkpt || comparePair || !previewCkptId) {
+      return { previewDimmedNodeIds: EMPTY_STRING_SET, previewTargetNodeIds: EMPTY_STRING_SET };
     }
     const target = thinking.checkpoints.find((c) => c.ckpt_id === previewCkptId);
-    if (!target) {
-      return { previewDimmedNodeIds: new Set(), previewTargetNodeIds: new Set() };
+    if (!target || target.summary_only) {
+      return { previewDimmedNodeIds: EMPTY_STRING_SET, previewTargetNodeIds: EMPTY_STRING_SET };
     }
     const kept = new Set(target.graph.nodes.map((n) => n.id));
     const dimmed = new Set<string>();
@@ -1706,6 +1963,18 @@ function Editor({
     [thinking, handleRollbackWithCollapse],
   );
 
+  const openSourceDocumentInReader = useCallback(
+    (docId: string, highlightQuote?: string) => {
+      const cleanQ = (highlightQuote ?? '').trim();
+      setReaderState({
+        docId,
+        highlight: cleanQ ? { start: -1, end: -1, quote: cleanQ } : null,
+        parentNodeId: thinking.focusedNodeId,
+      });
+    },
+    [thinking.focusedNodeId],
+  );
+
   const renderSidecarBadge = useCallback(
     (nodeId: string, hints: RagHintItem[]) => (
       <SidecarReferencePopover
@@ -1715,6 +1984,7 @@ function Editor({
         pinnedRelations={thinking.pinnedRelations}
         onDismiss={(hint) => thinking.dismissSidecarHint(hint, nodeId)}
         onPin={(hint, relation) => thinking.pinSidecarHint(hint, { nodeId, relation })}
+        onOpenSourceDoc={openSourceDocumentInReader}
         reducedMotion={reducedMotion}
       />
     ),
@@ -1723,6 +1993,7 @@ function Editor({
       thinking.pinnedRelations,
       thinking.dismissSidecarHint,
       thinking.pinSidecarHint,
+      openSourceDocumentInReader,
       reducedMotion,
     ],
   );
@@ -1738,10 +2009,135 @@ function Editor({
   const selectedGraphNode = useMemo(
     () =>
       selectedNodeId
-        ? thinking.graph.nodes.find((n) => n.id === selectedNodeId) ?? null
+        ? displayedGraph.nodes.find((n) => n.id === selectedNodeId) ?? null
         : null,
-    [selectedNodeId, thinking.graph.nodes],
+    [selectedNodeId, displayedGraph.nodes],
   );
+
+  const handleToggleCompareCheckpoint = useCallback(
+    (ckptId: string) => {
+      setComparePair((prev) => {
+        if (prev && prev.targetCkptId === ckptId) {
+          return null;
+        }
+        const baseId = thinking.activeCkptId ?? 'HEAD';
+        return { baseCkptId: baseId, targetCkptId: ckptId };
+      });
+      setDiffFilter('all');
+      setDiffStepIdx(0);
+      setPreviewCkptId(null);
+      setScrubCkptId(null);
+      thinking.setFocusedNodeId(null);
+      playUiSound('pill');
+    },
+    [thinking],
+  );
+
+  const filteredDiffIds = useMemo(() => {
+    if (!branchDiffResult) return [];
+    if (diffFilter === 'all') return branchDiffResult.orderedDiffNodeIds;
+    return branchDiffResult.orderedDiffNodeIds.filter(
+      (id) => branchDiffResult.diffByNodeId.get(id)?.status === diffFilter,
+    );
+  }, [branchDiffResult, diffFilter]);
+
+  const clampedDiffIdx = useMemo(() => {
+    if (filteredDiffIds.length === 0) return 0;
+    const selectedPos = selectedNodeId ? filteredDiffIds.indexOf(selectedNodeId) : -1;
+    if (selectedPos >= 0) return selectedPos;
+    return Math.min(diffStepIdx, filteredDiffIds.length - 1);
+  }, [filteredDiffIds, selectedNodeId, diffStepIdx]);
+
+  const handleStepBranchDiff = useCallback(
+    (delta: -1 | 1) => {
+      if (filteredDiffIds.length === 0) return;
+      const nextIdx = (clampedDiffIdx + delta + filteredDiffIds.length) % filteredDiffIds.length;
+      setDiffStepIdx(nextIdx);
+      const targetId = filteredDiffIds[nextIdx];
+      if (!targetId) return;
+      setSelectedNodeId(targetId);
+      thinking.requestNodeFocus(targetId);
+      playUiSound('pill');
+    },
+    [filteredDiffIds, clampedDiffIdx, thinking],
+  );
+
+  useEffect(() => {
+    if (!comparePair || filteredDiffIds.length === 0) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.key === '[') {
+        ev.preventDefault();
+        handleStepBranchDiff(-1);
+      } else if (ev.key === ']') {
+        ev.preventDefault();
+        handleStepBranchDiff(1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [comparePair, filteredDiffIds.length, handleStepBranchDiff]);
+
+  const compareEndpointLabels = useMemo(() => {
+    if (!comparePair) return { baseLabel: '', targetLabel: '' };
+    const byId = new Map(thinking.checkpoints.map((c) => [c.ckpt_id, c]));
+    const activeChain = resolveActiveChain(thinking.checkpoints, thinking.activeCkptId, byId);
+    const { groups } = buildArchivedBranchesModel(thinking.checkpoints, activeChain, byId);
+    const describeEndpoint = (id: string): string => {
+      if (id === 'HEAD' || (thinking.activeCkptId && id === thinking.activeCkptId)) {
+        return `当前主线 (#${Math.max(1, activeChain.length)})`;
+      }
+      const actIdx = activeChain.findIndex((c) => c.ckpt_id === id);
+      if (actIdx >= 0) {
+        return `历史主线 #${actIdx + 1}`;
+      }
+      for (const g of groups) {
+        const sIdx = g.items.findIndex((c) => c.ckpt_id === id);
+        if (sIdx >= 0) {
+          return `${g.forkRelationLabel} · ${truncateCodePoints(g.headline, 14)}`;
+        }
+      }
+      const raw = byId.get(id);
+      return raw ? `检查点 ${formatCheckpointTime(raw.created_at)}` : '历史分支';
+    };
+    return {
+      baseLabel: describeEndpoint(comparePair.baseCkptId),
+      targetLabel: describeEndpoint(comparePair.targetCkptId),
+    };
+  }, [comparePair, thinking.checkpoints, thinking.activeCkptId]);
+
+  const handleCherryPickSelectedDiffNode = useCallback(async () => {
+    if (!comparePair || !branchDiffResult || !selectedGraphNode) return;
+    const diffInfo = branchDiffResult.diffByNodeId.get(selectedGraphNode.id);
+    if (diffInfo?.status !== 'added' || selectedGraphNode.kind === 'ghost_question') return;
+    const liveIds = new Set(thinking.graph.nodes.map((n) => n.id));
+    const attachParentId =
+      selectedGraphNode.parent_id && liveIds.has(selectedGraphNode.parent_id)
+        ? selectedGraphNode.parent_id
+        : (thinking.graph.nodes.find((n) => !n.parent_id)?.id ?? null);
+    markEdited();
+    const createdId = await thinking.addManualChildNode({
+      parentNodeId: attachParentId,
+      kind: selectedGraphNode.kind === 'source' ? 'fact' : selectedGraphNode.kind,
+      label: selectedGraphNode.label,
+      latex: selectedGraphNode.latex,
+      note: selectedGraphNode.note,
+      relation: '分支采纳',
+    });
+    if (createdId) {
+      setSelectedNodeId(createdId);
+      playUiSound('pill');
+    }
+  }, [comparePair, branchDiffResult, selectedGraphNode, thinking, markEdited]);
 
   // 未进入局部发散栏时，若用户选中含 >= 2 个已确认个人 option 的 issue/option 节点，在画布底部弹出轻量拍板倾向条
   const canvasWeighableContext = useMemo(
@@ -2077,8 +2473,24 @@ function Editor({
     [boardIoBusy, navigate, notifyDiaryChangedSoon],
   );
 
+  const materializeGraphWithPinnedPositions = useCallback(() => {
+    const pinned = thinking.pinnedPositions;
+    if (!pinned || Object.keys(pinned).length === 0) return thinking.graph;
+    return {
+      ...thinking.graph,
+      nodes: thinking.graph.nodes.map((node) => {
+        const p = pinned[node.id];
+        return p ? { ...node, x: p.x, y: p.y } : node;
+      }),
+    };
+  }, [thinking.graph, thinking.pinnedPositions]);
+
   const handleExportBoardFormat = useCallback(
-    async (format: BoardExportFormat, includeCandidates: boolean) => {
+    async (
+      format: BoardExportFormat,
+      includeCandidates: boolean,
+      svgTheme: SvgExportTheme = 'adaptive',
+    ) => {
       if (boardIoBusy) return;
       setBoardIoBusy(true);
       const displayTitle = isBoardMode ? boardTitle : `${date} 思考图谱`;
@@ -2093,20 +2505,39 @@ function Editor({
             pinnedPositions: thinking.pinnedPositions,
             includeCandidates,
             dark: isDark,
+            svgTheme,
           });
           setMessage(`已导出 ${format.toUpperCase()} 图像`);
           return;
         }
-        if (boardId && isApiAvailable()) {
-          const { blob, filename } = await exportThinkingBoardFile(boardId, {
+        if (isApiAvailable()) {
+          const { blob, filename } = await exportLiveThinkingGraphFile({
             format,
+            diaryId: thinkingDiaryId,
+            title: displayTitle,
+            body: current.current.body,
+            graph: materializeGraphWithPinnedPositions(),
+            mood,
+            energy,
             includeCandidates,
+            svgTheme,
           });
           triggerBlobDownload(blob, filename);
           setMessage(`已导出 ${filename}`);
           return;
         }
-        // 日记模式或无服务端：直接导出原生无损 JSON 快照
+        if (format === 'dossier') {
+          const md = buildClientResearchDossier({
+            title: displayTitle,
+            body: current.current.body,
+            graph: thinking.graph,
+            includeCandidates,
+          });
+          const fname = `${sanitizeFileStem(displayTitle)}.dossier.md`;
+          triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), fname);
+          setMessage(`已导出 ${fname}`);
+          return;
+        }
         if (format === 'json') {
           const payload = JSON.stringify(
             {
@@ -2115,26 +2546,117 @@ function Editor({
               exported_at: new Date().toISOString(),
               title: displayTitle,
               body: current.current.body,
-              graph: thinking.graph,
+              graph: materializeGraphWithPinnedPositions(),
             },
             null,
             2,
           );
           triggerBlobDownload(
             new Blob([payload], { type: 'application/json;charset=utf-8' }),
-            `${displayTitle}.pensieve-board.json`,
+            `${sanitizeFileStem(displayTitle)}.pensieve-board.json`,
           );
           setMessage('已导出原生思考图谱 JSON');
           return;
         }
-        setMessage('日记草稿请先导出为 JSON / SVG / PNG，或保存为独立思考画板后导出该格式。');
+        if (boardId) {
+          const { blob, filename } = await exportThinkingBoardFile(boardId, {
+            format,
+            includeCandidates,
+            svgTheme,
+          });
+          triggerBlobDownload(blob, filename);
+          setMessage(`已导出 ${filename}`);
+          return;
+        }
       } catch (err: unknown) {
         setMessage(err instanceof Error ? err.message : '导出失败');
       } finally {
         setBoardIoBusy(false);
       }
     },
-    [boardId, boardIoBusy, boardTitle, date, isBoardMode, thinking.graph, thinking.pinnedPositions],
+    [
+      boardId,
+      boardIoBusy,
+      boardTitle,
+      date,
+      energy,
+      isBoardMode,
+      materializeGraphWithPinnedPositions,
+      mood,
+      thinking.graph,
+      thinking.pinnedPositions,
+      thinkingDiaryId,
+    ],
+  );
+
+  const handlePreviewBoardExport = useCallback(
+    async (
+      format: PreviewableExportFormat,
+      opts: { includeCandidates: boolean; svgTheme: SvgExportTheme },
+    ): Promise<ExportPreviewPayload> => {
+      const displayTitle = isBoardMode ? boardTitle : `${date} 思考图谱`;
+      const stem = sanitizeFileStem(displayTitle);
+      if (format === 'svg') {
+        const isDark =
+          document.documentElement.dataset.theme === 'dark' ||
+          document.documentElement.classList.contains('dark');
+        const { svg } = buildGraphSvgMarkup({
+          graph: thinking.graph,
+          title: displayTitle,
+          pinnedPositions: thinking.pinnedPositions,
+          includeCandidates: opts.includeCandidates,
+          dark: isDark,
+          svgTheme: opts.svgTheme,
+        });
+        return {
+          format: 'svg',
+          filename: `${stem}.svg`,
+          mimeType: 'image/svg+xml;charset=utf-8',
+          content: svg,
+        };
+      }
+      if (isApiAvailable()) {
+        const { blob, filename } = await exportLiveThinkingGraphFile({
+          format,
+          diaryId: thinkingDiaryId,
+          title: displayTitle,
+          body: current.current.body,
+          graph: materializeGraphWithPinnedPositions(),
+          mood,
+          energy,
+          includeCandidates: opts.includeCandidates,
+          svgTheme: opts.svgTheme,
+        });
+        return {
+          format,
+          filename,
+          mimeType: blob.type || 'text/markdown;charset=utf-8',
+          content: await blob.text(),
+        };
+      }
+      return {
+        format: 'dossier',
+        filename: `${stem}.dossier.md`,
+        mimeType: 'text/markdown;charset=utf-8',
+        content: buildClientResearchDossier({
+          title: displayTitle,
+          body: current.current.body,
+          graph: thinking.graph,
+          includeCandidates: opts.includeCandidates,
+        }),
+      };
+    },
+    [
+      boardTitle,
+      date,
+      energy,
+      isBoardMode,
+      materializeGraphWithPinnedPositions,
+      mood,
+      thinking.graph,
+      thinking.pinnedPositions,
+      thinkingDiaryId,
+    ],
   );
 
   const handleSynthesizeToDiary = useCallback(async () => {
@@ -2388,7 +2910,6 @@ function Editor({
             setSaveState(clean ? 'saved' : 'dirty');
           }
           setReady(true);
-          onDiaryReady?.();
         } catch (err: unknown) {
           if (cancelled) return;
           const status = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0;
@@ -2429,7 +2950,6 @@ function Editor({
           if (persist()) setSaveState(local.body ? 'dirty' : 'saved');
         }
         setReady(true);
-        onDiaryReady?.();
       } catch { if (!cancelled && persist()) { setSaveState('offline'); setReady(true); } }
     };
     void connect();
@@ -2760,9 +3280,9 @@ function Editor({
         telemetry={thinking.telemetry}
         capabilities={thinking.capabilities}
         pinnedPositions={thinking.pinnedPositions}
-        onPinPosition={thinking.pinPosition}
-        onUnlockPin={thinking.unlockPin}
-        onResetAllPins={handleResetAllPins}
+        onPinPosition={comparePair ? () => {} : thinking.pinPosition}
+        onUnlockPin={comparePair ? () => {} : thinking.unlockPin}
+        onResetAllPins={comparePair ? undefined : handleResetAllPins}
         hoveredNodeId={hoveredNodeId}
         onHoverNode={setHoveredNodeId}
         selectedNodeId={selectedNodeId}
@@ -2771,12 +3291,12 @@ function Editor({
         cursorMatchedNodeId={cursorMatchedNodeId}
         highlightedNodeIds={highlightedNodeIds}
         onSelectNode={handleSelectGraphNode}
-        onEditNode={handleEditGraphNode}
+        onEditNode={comparePair ? undefined : handleEditGraphNode}
         onAcceptGhost={handleAcceptGhost}
-        focusedNodeId={thinking.focusedNodeId}
+        focusedNodeId={comparePair ? null : thinking.focusedNodeId}
         generationFocus={thinking.generationFocus}
         diverging={thinking.diverging}
-        collapsedNodeIds={thinking.collapsedNodeIds}
+        collapsedNodeIds={comparePair ? EMPTY_STRING_SET : thinking.collapsedNodeIds}
         nodeReferences={thinking.nodeReferences}
         onFocusDiverge={handleFocusDivergeNode}
         onQuickDiverge={handleQuickDivergeNode}
@@ -2794,15 +3314,21 @@ function Editor({
         tourHighlightedNodeIds={tourHighlightedSet}
         onTourUserPan={tour.pauseForUserPan}
         onOpenReference={handleOpenReferenceReader}
+        onNavigateBoardPortal={(route) => navigate(route)}
         onToggleCollapse={handleToggleCollapseNode}
-        onAddManualNode={async (input) => {
-          markEdited();
-          const createdId = await thinking.addManualChildNode(input);
-          if (createdId) {
-            setSelectedNodeId(createdId);
-          }
-          return createdId;
-        }}
+        onSetCollapsedNodes={thinking.setBatchCollapsedNodes}
+        onAddManualNode={
+          comparePair
+            ? undefined
+            : async (input) => {
+                markEdited();
+                const createdId = await thinking.addManualChildNode(input);
+                if (createdId) {
+                  setSelectedNodeId(createdId);
+                }
+                return createdId;
+              }
+        }
         onAdoptCandidate={(node, cont) => {
           markEdited();
           void handleAdoptCandidate(node, cont);
@@ -2825,55 +3351,159 @@ function Editor({
           }
           thinking.dismissCandidateNode(nodeId);
         }}
-        onDeleteNode={(nodeId, options) => {
-          markEdited();
-          const removed = computeDeleteNodeImpact(
-            thinking.graph,
-            nodeId,
-            Boolean(options?.cascade),
-          ).removedIds;
-          for (const rid of removed) candidateDraftsRef.current.delete(rid);
-          setHoveredNodeId((prev) => (prev && removed.has(prev) ? null : prev));
-          setSelectedNodeId((prev) => (prev && removed.has(prev) ? null : prev));
-          void thinking.deleteNode(nodeId, options);
-        }}
+        onDeleteNode={
+          comparePair
+            ? undefined
+            : (nodeId, options) => {
+                markEdited();
+                const removed = computeDeleteNodeImpact(
+                  thinking.graph,
+                  nodeId,
+                  Boolean(options?.cascade),
+                ).removedIds;
+                for (const rid of removed) candidateDraftsRef.current.delete(rid);
+                setHoveredNodeId((prev) => (prev && removed.has(prev) ? null : prev));
+                setSelectedNodeId((prev) => (prev && removed.has(prev) ? null : prev));
+                void thinking.deleteNode(nodeId, options);
+              }
+        }
         weighedOptionNodeIds={weighedOptionNodeIds}
         onSynthesizeToDiary={() => void handleSynthesizeToDiary()}
         synthesizing={synthesizing}
         headerExtraSlot={
-          <BoardIoMenu
-            hasNodes={thinking.graph.nodes.length > 0}
-            busy={boardIoBusy}
-            onImportFile={isApiAvailable() ? handleImportBoardFile : undefined}
-            onExportFormat={handleExportBoardFormat}
-          />
+          <>
+            {(() => {
+              for (const nd of displayedGraph.nodes) {
+                const back = extractBoardPortalLinks(nd.note).find(
+                  (p) => p.direction === 'to_parent',
+                );
+                if (back) {
+                  return (
+                    <button
+                      key={back.route}
+                      type="button"
+                      className="tg-board-portal-pill tg-board-portal-pill--to_parent"
+                      data-testid="board-header-back-portal-btn"
+                      title="一键返回拆分前的父画板对应入口节点"
+                      onClick={() => navigate(back.route)}
+                    >
+                      <span>{back.label}</span>
+                    </button>
+                  );
+                }
+              }
+              return null;
+            })()}
+            <BoardIoMenu
+              hasNodes={thinking.graph.nodes.length > 0}
+              busy={boardIoBusy}
+              onImportFile={isApiAvailable() ? handleImportBoardFile : undefined}
+              onExportFormat={handleExportBoardFormat}
+              onPreviewFormat={handlePreviewBoardExport}
+            />
+          </>
         }
         previewDimmedNodeIds={previewDimmedNodeIds}
         previewTargetNodeIds={previewTargetNodeIds}
+        branchDiffByNodeId={branchDiffResult?.diffByNodeId}
+        branchDiffHudSlot={
+          comparePair ? (
+            <Suspense fallback={null}>
+              <BranchDiffHud
+                baseLabel={compareEndpointLabels.baseLabel}
+                targetLabel={compareEndpointLabels.targetLabel}
+                loading={Boolean(branchDiffState?.loading)}
+                counts={
+                  branchDiffResult?.counts ??
+                  ({
+                    totalDiffs: 0,
+                    added: 0,
+                    removed: 0,
+                    modified: 0,
+                    reparented: 0,
+                    unchanged: 0,
+                  } satisfies CheckpointGraphDiffSummaryCounts)
+                }
+                filter={diffFilter}
+                filteredCount={filteredDiffIds.length}
+                activeDiffIndex={clampedDiffIdx}
+                selectedNode={selectedGraphNode}
+                selectedDiffInfo={
+                  selectedGraphNode && branchDiffResult
+                    ? (branchDiffResult.diffByNodeId.get(selectedGraphNode.id) ?? null)
+                    : null
+                }
+                canCherryPickSelected={Boolean(
+                  (comparePair.baseCkptId === 'HEAD' ||
+                    comparePair.baseCkptId === thinking.activeCkptId) &&
+                    selectedGraphNode &&
+                    selectedGraphNode.kind !== 'ghost_question',
+                )}
+                onFilterChange={(next) => {
+                  setDiffFilter(next);
+                  setDiffStepIdx(0);
+                }}
+                onStepDiff={handleStepBranchDiff}
+                onSwapPair={() => {
+                  setComparePair((prev) =>
+                    prev
+                      ? { baseCkptId: prev.targetCkptId, targetCkptId: prev.baseCkptId }
+                      : null,
+                  );
+                  setDiffStepIdx(0);
+                }}
+                onCherryPickSelected={() => void handleCherryPickSelectedDiffNode()}
+                onRestoreTarget={
+                  comparePair.targetCkptId !== 'HEAD' &&
+                  comparePair.targetCkptId !== thinking.activeCkptId
+                    ? () => {
+                        const tid = comparePair.targetCkptId;
+                        setComparePair(null);
+                        void handleRollbackWithCollapse(tid);
+                      }
+                    : undefined
+                }
+                onClose={() => setComparePair(null)}
+              />
+            </Suspense>
+          ) : null
+        }
         collapsingNodes={collapsingNodes}
         sidecarHints={thinking.sidecarHints}
         renderSidecarBadge={renderSidecarBadge}
         timelineSlot={
-          <CheckpointTimeline
-            checkpoints={thinking.checkpoints}
-            activeCkptId={thinking.activeCkptId}
-            previewCkptId={previewCkptId}
-            currentBody={text}
-            onPreviewChange={setPreviewCkptId}
-            onScrubChange={setScrubCkptId}
-            onRollback={handleRollbackWithCollapse}
-            onScrubCommit={handleScrubCommit}
-            onSaveCheckpoint={() => {
-              markEdited();
-              void thinking.saveCheckpointNow().then(() => {
-                if (boardId) onDiaryReady?.();
-              });
-            }}
-            savingCheckpoint={thinking.savingCheckpoint}
-            canSaveCheckpoint={thinking.graph.nodes.length > 0}
-            rollingBack={thinking.rollingBack || thinking.savingCheckpoint}
-            reducedMotion={reducedMotion}
-          />
+          thinking.checkpoints.length > 0 ? (
+            <Suspense fallback={null}>
+              <CheckpointTimeline
+                checkpoints={thinking.checkpoints}
+                activeCkptId={thinking.activeCkptId}
+                previewCkptId={previewCkptId}
+                compareTargetCkptId={comparePair?.targetCkptId ?? null}
+                currentBody={text}
+                onPreviewChange={setPreviewCkptId}
+                onCompareCheckpoint={handleToggleCompareCheckpoint}
+                onScrubChange={(cid) => {
+                  if (cid) setComparePair(null);
+                  setScrubCkptId(cid);
+                }}
+                onRollback={async (tid, note) => {
+                  setComparePair(null);
+                  return handleRollbackWithCollapse(tid, note);
+                }}
+                onScrubCommit={handleScrubCommit}
+                onSaveCheckpoint={() => {
+                  markEdited();
+                  void thinking.saveCheckpointNow().then(() => {
+                    if (boardId) onDiaryReady?.();
+                  });
+                }}
+                savingCheckpoint={thinking.savingCheckpoint}
+                canSaveCheckpoint={thinking.graph.nodes.length > 0}
+                rollingBack={thinking.rollingBack || thinking.savingCheckpoint}
+                reducedMotion={reducedMotion}
+              />
+            </Suspense>
+          ) : null
         }
         hasTimeline={thinking.checkpoints.length > 0}
         onSaveCheckpoint={() => {
@@ -2886,7 +3516,8 @@ function Editor({
         onOpenProfileDrawer={() => setProfileDrawerOpen(true)}
         profileEnabled={profileSummary.profileEnabled}
         contextKbCount={profileSummary.contextKbCount}
-        fitViewNonce={thinking.fitViewNonce + dockFitNonce}
+        onEvaluateFormulaEquivalences={evaluateFormulaEquivalencesLazy}
+        fitViewNonce={thinking.fitViewNonce + dockFitNonce + diffAutoFitNonce}
         windowActive={windowActive}
         reducedMotion={reducedMotion}
       />
@@ -2901,106 +3532,204 @@ function Editor({
         reducedMotion={reducedMotion}
       />
 
-      <PersonalProfileDrawer
-        open={profileDrawerOpen}
-        onClose={() => setProfileDrawerOpen(false)}
-        hasDiaryText={text.trim().length > 0}
-        activeKb={thinking.telemetry.activeKb}
-        reducedMotion={reducedMotion}
-        onProfileSummaryChange={setProfileSummary}
-        onApplyToCurrentDiary={() => void thinking.reanalyzeWithFreshProfile()}
-      />
+      {profileDrawerOpen ? (
+        <Suspense fallback={null}>
+          <PersonalProfileDrawer
+            open={profileDrawerOpen}
+            onClose={() => setProfileDrawerOpen(false)}
+            hasDiaryText={text.trim().length > 0}
+            activeKb={thinking.telemetry.activeKb}
+            defaultPreviewTopic={
+              focusedNode?.label ??
+              selectedGraphNode?.label ??
+              (isBoardMode && boardTitle ? boardTitle : null) ??
+              text.trim().split('\n')[0]?.slice(0, 120) ??
+              ''
+            }
+            currentDiaryId={thinkingDiaryId}
+            currentDiaryDate={isBoardMode ? null : date}
+            reducedMotion={reducedMotion}
+            onProfileSummaryChange={setProfileSummary}
+            onApplyToCurrentDiary={() => void thinking.reanalyzeWithFreshProfile()}
+            onOpenSourceDoc={openSourceDocumentInReader}
+            onSpawnRecalledCandidate={async (item) => {
+              markEdited();
+              const spec = buildCandidateCardFromSidecarPreview(item);
+              const anchorParentId =
+                focusedNode?.id ?? selectedGraphNode?.id ?? thinking.graph.nodes[0]?.id ?? null;
+              await thinking.addManualChildNode({
+                parentNodeId: anchorParentId,
+                kind: spec.kind,
+                tag: spec.tag,
+                icon: spec.icon,
+                label: spec.label,
+                note: spec.note,
+                stage: 'candidate',
+                personalEligible: false,
+              });
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-      <AttachReferenceDialog
-        open={attachDialogState.open}
-        targetNode={attachDialogState.targetNode}
-        onClose={() => setAttachDialogState({ open: false, targetNode: null })}
-        onSubmit={async (params) => {
-          markEdited();
-          const res = await thinking.attachReference(params);
-          const createdSourceOp = res.ops.find(
-            (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
-              op.op === 'upsert_node' && op.kind === 'source',
-          );
-          if (createdSourceOp) {
-            thinking.setFocusedNodeId(createdSourceOp.id);
-            if (!podExpandedRef.current) setPodExpanded(true);
-          }
-        }}
-      />
+      {attachDialogState.open ? (
+        <Suspense fallback={null}>
+          <AttachReferenceDialog
+            open={attachDialogState.open}
+            targetNode={attachDialogState.targetNode}
+            onClose={() => setAttachDialogState({ open: false, targetNode: null })}
+            onSubmit={async (params) => {
+              markEdited();
+              const res = await thinking.attachReference(params);
+              const createdSourceOp = res.ops.find(
+                (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
+                  op.op === 'upsert_node' && op.kind === 'source',
+              );
+              if (createdSourceOp) {
+                thinking.setFocusedNodeId(createdSourceOp.id);
+                if (!podExpandedRef.current) setPodExpanded(true);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-      <ReferenceReaderDrawer
-        docId={readerState.docId}
-        highlight={readerState.highlight}
-        parentNodeId={readerState.parentNodeId}
-        onClose={() => setReaderState({ docId: null, highlight: null, parentNodeId: null })}
-        onSpawnFromSelection={async ({ docId, quote, start, end, parentNodeId }) => {
-          markEdited();
-          const res = await thinking.attachReference({
-            parent_node_id: parentNodeId,
-            doc_id: docId,
-            role: 'source_node',
-            create_source_node: true,
-            anchor_quote: quote,
-            anchor_start: start,
-            anchor_end: end,
-          });
-          const createdSourceOp = res.ops.find(
-            (op): op is Extract<typeof op, { op: 'upsert_node' }> =>
-              op.op === 'upsert_node' && op.kind === 'source',
-          );
-          if (createdSourceOp) {
-            thinking.setFocusedNodeId(createdSourceOp.id);
-            if (!podExpandedRef.current) setPodExpanded(true);
-          }
-        }}
-      />
+      {readerState.docId ? (
+        <Suspense fallback={null}>
+          <ReferenceReaderDrawer
+            docId={readerState.docId}
+            highlight={readerState.highlight}
+            parentNodeId={readerState.parentNodeId}
+            availableReferences={(() => {
+              const seen = new Set<string>();
+              const list: ReferenceReaderDocOption[] = [];
+              for (const ref of thinking.nodeReferences) {
+                if (ref.doc_id && !seen.has(ref.doc_id)) {
+                  seen.add(ref.doc_id);
+                  list.push({ docId: ref.doc_id, title: ref.title });
+                }
+              }
+              return list;
+            })()}
+            onSelectDoc={(nextDocId) =>
+              setReaderState((prev) => ({
+                ...prev,
+                docId: nextDocId,
+                highlight: null,
+              }))
+            }
+            onClose={() => setReaderState({ docId: null, highlight: null, parentNodeId: null })}
+            onSpawnFromSelection={async ({
+              docId,
+              quote,
+              start,
+              end,
+              parentNodeId,
+              targetKind,
+              spawnLabel,
+              spawnTag,
+              spawnLatex,
+            }) => {
+              markEdited();
+              const res = await thinking.attachReference({
+                parent_node_id: parentNodeId,
+                doc_id: docId,
+                role: targetKind && targetKind !== 'source' ? 'attached_ref' : 'source_node',
+                create_source_node: true,
+                spawn_card_kind: targetKind ?? 'source',
+                spawn_label: spawnLabel ?? null,
+                spawn_tag: spawnTag ?? null,
+                spawn_latex: spawnLatex ?? null,
+                anchor_quote: quote,
+                anchor_start: start,
+                anchor_end: end,
+              });
+              const createdNodeOp = res.ops.find(
+                (op): op is Extract<typeof op, { op: 'upsert_node' }> => op.op === 'upsert_node',
+              );
+              if (createdNodeOp) {
+                thinking.setFocusedNodeId(createdNodeOp.id);
+                if (!podExpandedRef.current) setPodExpanded(true);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {tour.isTourOpen || qaNode ? (
-        <div
-          className={`tg-right-assistant-rail${thinking.checkpoints.length > 0 ? ' has-timeline' : ''}${tour.isTourOpen && qaNode ? ' is-split' : ''}`}
-          style={railTopPx !== null ? { top: `${railTopPx}px` } : undefined}
-        >
-          <ThinkingTourHud
-            status={tour.status}
-            steps={tour.steps}
-            activeStepIndex={tour.activeStepIndex}
-            streamDone={tour.streamDone}
-            meta={tour.meta}
-            errorMessage={tour.errorMessage}
-            pausedByUserPan={tour.pausedByUserPan}
-            tokPerSec={tour.tokPerSec}
-            fallbackUsed={tour.fallbackUsed}
-            reducedMotion={reducedMotion}
-            onPrev={tour.prevStep}
-            onNext={tour.nextStep}
-            onTogglePlayPause={tour.togglePlayPause}
-            onJumpToStep={(idx) => tour.goToStep(idx, { keepPaused: true })}
-            onAskPrimaryNode={handleOpenAskNodeById}
-            onRetry={() => tour.startTour()}
-            onClose={tour.stopTour}
-          />
+        <Suspense fallback={null}>
+          <div
+            className={`tg-right-assistant-rail${thinking.checkpoints.length > 0 ? ' has-timeline' : ''}${tour.isTourOpen && qaNode ? ' is-split' : ''}`}
+            style={railTopPx !== null ? { top: `${railTopPx}px` } : undefined}
+          >
+            <ThinkingTourHud
+              status={tour.status}
+              steps={tour.steps}
+              activeStepIndex={tour.activeStepIndex}
+              streamDone={tour.streamDone}
+              meta={tour.meta}
+              errorMessage={tour.errorMessage}
+              pausedByUserPan={tour.pausedByUserPan}
+              tokPerSec={tour.tokPerSec}
+              fallbackUsed={tour.fallbackUsed}
+              reducedMotion={reducedMotion}
+              onPrev={tour.prevStep}
+              onNext={tour.nextStep}
+              onTogglePlayPause={tour.togglePlayPause}
+              onJumpToStep={(idx) => tour.goToStep(idx, { keepPaused: true })}
+              onAskPrimaryNode={handleOpenAskNodeById}
+              onRetry={() => tour.startTour()}
+              onClose={tour.stopTour}
+            />
 
-          <CardQaPanel
-            open={Boolean(qaNode)}
-            node={qaNode}
-            messages={qaNodeId ? (qaMessagesByNode[qaNodeId] ?? []) : []}
-            streaming={Boolean(qaNodeId && qaStreamingNodeId === qaNodeId)}
-            capabilities={thinking.capabilities}
-            reducedMotion={reducedMotion}
-            onSendQuestion={handleSendQaQuestion}
-            onStopStreaming={handleStopQaStreaming}
-            onClearHistory={handleClearQaHistory}
-            onLocateNode={(nodeId) => {
-              setSelectedNodeId(nodeId);
-              thinking.requestNodeFocus(nodeId);
-            }}
-            onClose={() => {
-              if (qaStreamingNodeId) handleStopQaStreaming();
-              setQaNodeId(null);
-            }}
-          />
-        </div>
+            <CardQaPanel
+              open={Boolean(qaNode)}
+              node={qaNode}
+              messages={qaNodeId ? (qaMessagesByNode[qaNodeId] ?? []) : []}
+              streaming={Boolean(qaNodeId && qaStreamingNodeId === qaNodeId)}
+              capabilities={thinking.capabilities}
+              reducedMotion={reducedMotion}
+              onSendQuestion={handleSendQaQuestion}
+              onStopStreaming={handleStopQaStreaming}
+              onClearHistory={handleClearQaHistory}
+              onLocateNode={(nodeId) => {
+                setSelectedNodeId(nodeId);
+                thinking.requestNodeFocus(nodeId);
+              }}
+              onOpenCitation={(cit) => {
+                setReaderState({
+                  docId: cit.doc_id,
+                  highlight: {
+                    start: cit.char_start,
+                    end: cit.char_end,
+                    quote: cit.snippet,
+                  },
+                  parentNodeId: qaNode?.id ?? thinking.focusedNodeId ?? selectedNodeId ?? null,
+                });
+              }}
+              onDistillCandidate={async ({ answer, question, citations }) => {
+                if (!qaNode) return;
+                markEdited();
+                const spec = summarizeAssistantAnswerForCandidateCard(answer, question);
+                await thinking.addManualChildNode({
+                  parentNodeId: qaNode.id,
+                  kind: spec.kind,
+                  tag: spec.tag,
+                  icon: spec.icon,
+                  label: spec.label,
+                  note: spec.note,
+                  latex: spec.latex,
+                  stage: 'candidate',
+                  personalEligible: citations.length > 0 ? false : undefined,
+                });
+              }}
+              onClose={() => {
+                if (qaStreamingNodeId) handleStopQaStreaming();
+                setQaNodeId(null);
+              }}
+            />
+          </div>
+        </Suspense>
       ) : null}
 
       <div className="thinking-stage-foreground">
@@ -3027,68 +3756,92 @@ function Editor({
           conflictSlot={conflictNode}
         >
           {focusedNode ? (
-            <NodeFocusBar
-              graph={thinking.graph}
-              focusedNode={focusedNode}
-              nodeReferences={thinking.nodeReferences}
-              capabilities={thinking.capabilities}
-              diverging={thinking.diverging}
-              lastDivergeMeta={thinking.lastDivergeMeta}
-              focusTarget={focusEntry.target}
-              focusNonce={focusEntry.nonce}
-              candidateDrafts={candidateDraftsRef.current}
-              onUpdateNode={(params) => {
-                markEdited();
-                return thinking.updateNode(params);
-              }}
-              onDeriveChildFormula={async (params) => {
-                markEdited();
-                await thinking.addManualChildNode({
-                  parentNodeId: params.parentNodeId,
-                  kind: 'formula',
-                  label: params.label,
-                  latex: params.latex,
-                  relation: params.relation,
-                  note: params.note,
-                });
-              }}
-              onExitFocus={() => thinking.setFocusedNodeId(null)}
-              onSelectFocusNode={(id) => {
-                setSelectedNodeId(id);
-                setFocusEntry((prev) => ({ target: 'edit', nonce: prev.nonce + 1 }));
-                thinking.setFocusedNodeId(id);
-                thinking.requestNodeFocus(id);
-              }}
-              onDiverge={(params) => {
-                markEdited();
-                return thinking.divergeNode(params);
-              }}
-              onAttachReference={(n) => handleOpenAttachDialog(n)}
-              onAskNode={handleOpenAskNode}
-              onOpenReference={(did) => handleOpenReferenceReader(did)}
-              onAdoptAllCandidates={async (ids) => {
-                markEdited();
-                for (const cid of ids) candidateDraftsRef.current.delete(cid);
-                await thinking.adoptCandidateNodes({
-                  adoptIds: ids,
-                  focusNodeId: focusedNode.id,
-                  dismissSiblings: false,
-                });
-              }}
-              onDismissAllCandidates={(ids) => {
-                markEdited();
-                for (const cid of ids) {
-                  candidateDraftsRef.current.delete(cid);
-                  thinking.dismissCandidateNode(cid);
+            <Suspense fallback={null}>
+              <NodeFocusBar
+                graph={thinking.graph}
+                focusedNode={focusedNode}
+                nodeReferences={thinking.nodeReferences}
+                capabilities={thinking.capabilities}
+                diverging={thinking.diverging}
+                lastDivergeMeta={thinking.lastDivergeMeta}
+                focusTarget={focusEntry.target}
+                focusNonce={focusEntry.nonce}
+                candidateDrafts={candidateDraftsRef.current}
+                onUpdateNode={(params) => {
+                  markEdited();
+                  return thinking.updateNode(params);
+                }}
+                onDeriveChildFormula={async (params) => {
+                  markEdited();
+                  await thinking.addManualChildNode({
+                    parentNodeId: params.parentNodeId,
+                    kind: 'formula',
+                    label: params.label,
+                    latex: params.latex,
+                    relation: params.relation,
+                    note: params.note,
+                  });
+                }}
+                onExitFocus={() => thinking.setFocusedNodeId(null)}
+                onSelectFocusNode={(id) => {
+                  setSelectedNodeId(id);
+                  setFocusEntry((prev) => ({ target: 'edit', nonce: prev.nonce + 1 }));
+                  thinking.setFocusedNodeId(id);
+                  thinking.requestNodeFocus(id);
+                }}
+                onDiverge={(params) => {
+                  markEdited();
+                  return thinking.divergeNode(params);
+                }}
+                onAttachReference={(n) => handleOpenAttachDialog(n)}
+                onAskNode={handleOpenAskNode}
+                onOpenReference={(did) => handleOpenReferenceReader(did)}
+                onNavigateBoardPortal={(route) => navigate(route)}
+                onSplitSubtree={
+                  comparePair || !isApiAvailable()
+                    ? undefined
+                    : async ({ rootNodeId, title: subTitle, replaceWithPortal, enterAfterSplit }) => {
+                        const res = await splitSubtreeToBoard({
+                          source_diary_id: thinkingDiaryId,
+                          root_node_id: rootNodeId,
+                          ckpt_id: thinking.activeCkptId,
+                          title: subTitle,
+                          replace_with_portal: replaceWithPortal,
+                        });
+                        if (res.source_checkpoint) {
+                          thinking.applyExternalCheckpoint(res.source_checkpoint);
+                        }
+                        notifyDiaryChangedSoon();
+                        playUiSound('card_spawn');
+                        if (enterAfterSplit) {
+                          navigate(`/write?board=${encodeURIComponent(res.child_board.board_id)}`);
+                        }
+                      }
                 }
-              }}
-              weighedIssueSelections={thinking.weighedIssueSelections}
-              weighedOptionNodeIds={weighedOptionNodeIds}
-              onPreferOption={(node) => void handlePreferOptionNode(node)}
-              onInsertNodeToBody={handleInsertNodeToBody}
-              onCaptureIbisWeighing={thinking.captureIbisWeighing}
-              reducedMotion={reducedMotion}
-            />
+                onAdoptAllCandidates={async (ids) => {
+                  markEdited();
+                  for (const cid of ids) candidateDraftsRef.current.delete(cid);
+                  await thinking.adoptCandidateNodes({
+                    adoptIds: ids,
+                    focusNodeId: focusedNode.id,
+                    dismissSiblings: false,
+                  });
+                }}
+                onDismissAllCandidates={(ids) => {
+                  markEdited();
+                  for (const cid of ids) {
+                    candidateDraftsRef.current.delete(cid);
+                    thinking.dismissCandidateNode(cid);
+                  }
+                }}
+                weighedIssueSelections={thinking.weighedIssueSelections}
+                weighedOptionNodeIds={weighedOptionNodeIds}
+                onPreferOption={(node) => void handlePreferOptionNode(node)}
+                onInsertNodeToBody={handleInsertNodeToBody}
+                onCaptureIbisWeighing={thinking.captureIbisWeighing}
+                reducedMotion={reducedMotion}
+              />
+            </Suspense>
           ) : null}
 
           <div className="write-editor glass-surface" hidden={Boolean(focusedNode)}>
@@ -3224,12 +3977,14 @@ function Editor({
                 activeSpotlight={activeSpotlight}
                 displayedText={displayedText}
                 focusRequest={cellFocusRequest}
+                scrollRequest={cellScrollRequest}
                 primaryTextareaRef={textarea}
                 onCellChange={handleCellChange}
                 onCellFocus={handleCellFocus}
                 onCellBlur={() => setEditorFocused(false)}
                 onCellSelect={handleCellSelect}
                 onCellHover={setHoveredCellId}
+                onLocateCellNodes={handleLocateCellNodes}
                 onRunCell={handleRunCell}
                 onClearCell={handleClearCell}
                 onDeleteCell={handleDeleteCell}

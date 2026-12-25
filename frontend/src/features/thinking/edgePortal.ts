@@ -51,6 +51,8 @@ export interface OffscreenEdgePortal {
   targetNode: ThinkingNode;
   relation: string;
   isReferenceLink: boolean;
+  /** 是否为由当前卡片发往出屏下游节点的跨分支引用边 */
+  isOutgoingRef?: boolean;
   /** 从根到 sourceNode 的完整祖先链（含 sourceNode 自身） */
   ancestors: ThinkingNode[];
   /** 父系深度（1 = 直接父卡即为根节点；>= 2 = 上方还有更深祖先） */
@@ -761,6 +763,7 @@ export function computeOffscreenEdgePortals(
     edge: ThinkingEdge;
     sourceNode: ThinkingNode;
     isReferenceLink: boolean;
+    isOutgoingRef?: boolean;
     distanceSq: number;
   }
 
@@ -826,6 +829,30 @@ export function computeOffscreenEdgePortals(
   refCandidates.sort((a, b) => a.distanceSq - b.distanceSq);
   candidates.push(...refCandidates);
 
+  // 3) 第三优先级：由当前卡片发出的跨分支引用边（例如聚焦文献源/事实卡时跳转远端引用它的结论卡）
+  const outgoingRefCandidates: IncomingCandidate[] = [];
+  for (const edge of graph.edges) {
+    if (edge.from !== activeNode.id || edge.edge_kind !== 'reference_link') continue;
+    if (seenSourceIds.has(edge.to)) continue;
+    const dstNode = nodeById.get(edge.to);
+    const dstPos = dstNode ? positions[dstNode.id] : undefined;
+    if (!dstNode || !dstPos) continue;
+    seenSourceIds.add(dstNode.id);
+    const dstSize = getCardSize(measuredSizes, dstNode.id);
+    const dx = dstPos.x + dstSize.width / 2 - activeCenter.x;
+    const dy = dstPos.y + dstSize.height / 2 - activeCenter.y;
+    outgoingRefCandidates.push({
+      id: `portal_out_${edge.id}`,
+      edge,
+      sourceNode: dstNode,
+      isReferenceLink: true,
+      isOutgoingRef: true,
+      distanceSq: dx * dx + dy * dy,
+    });
+  }
+  outgoingRefCandidates.sort((a, b) => a.distanceSq - b.distanceSq);
+  candidates.push(...outgoingRefCandidates);
+
   const activeScreenCenter = worldToScreen(activeCenter, viewport);
   const rawPortals: OffscreenEdgePortal[] = [];
 
@@ -841,17 +868,37 @@ export function computeOffscreenEdgePortals(
       continue;
     }
 
-    const screenCurve = buildScreenBezierForEdge(
-      cand.edge,
-      srcPos,
-      srcSize,
-      activePos,
-      activeSize,
-      targetPositions,
-      edgeAnchorMap,
-      layoutMode,
-      viewport,
-    );
+    const forwardScreenCurve = cand.isOutgoingRef
+      ? buildScreenBezierForEdge(
+          cand.edge,
+          activePos,
+          activeSize,
+          srcPos,
+          srcSize,
+          targetPositions,
+          edgeAnchorMap,
+          layoutMode,
+          viewport,
+        )
+      : buildScreenBezierForEdge(
+          cand.edge,
+          srcPos,
+          srcSize,
+          activePos,
+          activeSize,
+          targetPositions,
+          edgeAnchorMap,
+          layoutMode,
+          viewport,
+        );
+    const screenCurve: ScreenCubicBezier = cand.isOutgoingRef
+      ? {
+          p0: forwardScreenCurve.p3,
+          p1: forwardScreenCurve.p2,
+          p2: forwardScreenCurve.p1,
+          p3: forwardScreenCurve.p0,
+        }
+      : forwardScreenCurve;
     const srcScreenCenter = worldToScreen(
       { x: srcPos.x + srcSize.width / 2, y: srcPos.y + srcSize.height / 2 },
       viewport,
@@ -896,6 +943,7 @@ export function computeOffscreenEdgePortals(
       targetNode: activeNode,
       relation: cand.edge.relation?.trim() ?? '',
       isReferenceLink: cand.isReferenceLink,
+      ...(cand.isOutgoingRef ? { isOutgoingRef: true } : {}),
       ancestors,
       ancestorDepth: ancestors.length,
       side: hit.side,

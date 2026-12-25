@@ -97,7 +97,7 @@ export function JudgmentReview({
           {item.question.prompt}
         </legend>
         <div className="ps-choice-list">
-          {item.options.map((o) => {
+          {item.options.map((o, idx) => {
             const selected = option === o.option_id;
             return (
               <label
@@ -110,6 +110,14 @@ export function JudgmentReview({
                   checked={selected}
                   onChange={() => setOption(o.option_id)}
                 />
+                {idx < 9 ? (
+                  <span
+                    className="ps-kbd"
+                    aria-hidden="true"
+                    data-shortcut={String(idx + 1)}
+                    style={{ marginRight: 6 }}
+                  />
+                ) : null}
                 <span>{o.text}</span>
               </label>
             );

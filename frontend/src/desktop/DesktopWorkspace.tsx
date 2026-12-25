@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { isApiAvailable } from '../api/base';
@@ -8,10 +8,12 @@ import {
   deleteThinkingBoard,
   fetchThinkingBoards,
   fetchThinkingCapabilities,
+  searchWorkspaceKnowledge,
   updateThinkingBoard,
   type ThinkingBoardSummary,
+  type WorkspaceSearchHit,
 } from '../features/thinking/api';
-import type { ThinkingCapabilities } from '../features/thinking/types';
+import { DEV_STATUS_META, type ThinkingCapabilities } from '../features/thinking/types';
 import {
   LAST_EDITED_THINKING_EVENT,
   LAST_EDITED_THINKING_ROUTE_KEY,
@@ -29,10 +31,17 @@ import { BrandMark, ConfirmDialog, PILL_SPRING } from '../ui/motion';
 import { SidebarRecordRow } from './SidebarRecordRow';
 import './desktop-workspace.css';
 
+const KnowledgeAtlasModal = lazy(() =>
+  import('../features/thinking/KnowledgeAtlasModal').then((m) => ({
+    default: m.KnowledgeAtlasModal,
+  })),
+);
+
 type IconKind =
   | 'sidebar'
   | 'plus'
   | 'mindmap'
+  | 'atlas'
   | 'trash'
   | 'focus'
   | 'editor'
@@ -76,6 +85,7 @@ function Icon({ kind }: { kind: IconKind }) {
     sidebar: 'M3 4h18v16H3z M9 4v16',
     plus: 'M12 5v14 M5 12h14',
     mindmap: 'M5.5 12a2 2 0 1 0 0 .01 M18.5 6.5a2 2 0 1 0 0 .01 M18.5 17.5a2 2 0 1 0 0 .01 M7.4 11.2l9.2-4 M7.4 12.8l9.2 4',
+    atlas: 'M12 12a2.2 2.2 0 1 0 0 .01 M5 6.5a1.8 1.8 0 1 0 0 .01 M19 6.5a1.8 1.8 0 1 0 0 .01 M5 17.5a1.8 1.8 0 1 0 0 .01 M19 17.5a1.8 1.8 0 1 0 0 .01 M6.5 7.6l3.8 3.1 M17.5 7.6l-3.8 3.1 M6.5 16.4l3.8-3.1 M17.5 16.4l-3.8-3.1 M6.8 6.5h10.4',
     trash: 'M4 7h16 M9 7V4h6v3 M7 7l1 13h8l1-13',
     focus: 'M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5',
     editor: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M7 9h6 M7 13h10 M7 16h7',
@@ -191,6 +201,11 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   const [active, setActive] = useState(() => !document.hidden && document.hasFocus());
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
+  const [remoteHits, setRemoteHits] = useState<WorkspaceSearchHit[]>([]);
+  const [remoteSearching, setRemoteSearching] = useState(false);
+  const [visibleActiveLimit, setVisibleActiveLimit] = useState(40);
+  const [visibleArchivedLimit, setVisibleArchivedLimit] = useState(40);
+  const [atlasOpen, setAtlasOpen] = useState(false);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [runtimeCaps, setRuntimeCaps] = useState<ThinkingCapabilities | null>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -247,16 +262,54 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
       ),
     [diaries, normalizedQuery],
   );
+  useEffect(() => {
+    if (!authenticated || !isApiAvailable() || normalizedQuery.length < 2) {
+      setRemoteHits([]);
+      setRemoteSearching(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRemoteSearching(true);
+    const timer = window.setTimeout(() => {
+      void searchWorkspaceKnowledge(normalizedQuery, controller.signal, { limit: 24 })
+        .then((hits) => {
+          if (!controller.signal.aborted) {
+            setRemoteHits(hits);
+            setRemoteSearching(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRemoteSearching(false);
+        });
+    }, 110);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [authenticated, normalizedQuery]);
+
   const searchMatches = useMemo(
     () => {
       const items: Array<
         | { kind: 'board'; board: ThinkingBoardSummary }
         | { kind: 'diary'; diary: DiarySummary }
         | { kind: 'direct-date'; diaryDate: string }
+        | { kind: 'remote'; hit: WorkspaceSearchHit }
       > = [
+        ...remoteHits
+          .filter((h) => h.kind === 'card')
+          .map((hit) => ({ kind: 'remote' as const, hit })),
         ...boardMatches.map((board) => ({ kind: 'board' as const, board })),
         ...diaryMatches.map((diary) => ({ kind: 'diary' as const, diary })),
       ];
+      const existingBoardIds = new Set(boardMatches.map((b) => b.board_id));
+      const existingDiaryDates = new Set(diaryMatches.map((d) => d.diary_date));
+      for (const hit of remoteHits) {
+        if (hit.kind === 'card') continue;
+        if (hit.kind === 'board' && hit.board_id && existingBoardIds.has(hit.board_id)) continue;
+        if (hit.kind === 'diary' && hit.diary_date && existingDiaryDates.has(hit.diary_date)) continue;
+        items.push({ kind: 'remote', hit });
+      }
       const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalizedQuery);
       if (m) {
         const y = Number(m[1]);
@@ -277,7 +330,7 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
       }
       return items;
     },
-    [boardMatches, diaryMatches, normalizedQuery, diaries],
+    [remoteHits, boardMatches, diaryMatches, normalizedQuery, diaries],
   );
   const activeIndex = Math.min(selected, Math.max(0, searchMatches.length - 1));
 
@@ -429,10 +482,15 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
     entry:
       | { kind: 'board'; board: ThinkingBoardSummary }
       | { kind: 'diary'; diary: DiarySummary }
-      | { kind: 'direct-date'; diaryDate: string },
+      | { kind: 'direct-date'; diaryDate: string }
+      | { kind: 'remote'; hit: WorkspaceSearchHit },
   ) {
     if (entry.kind === 'board') openBoard(entry.board);
-    else if (entry.kind === 'direct-date') {
+    else if (entry.kind === 'remote') {
+      searchDialog.current?.close();
+      closeCompactSidebar();
+      navigate(entry.hit.route);
+    } else if (entry.kind === 'direct-date') {
       searchDialog.current?.close();
       closeCompactSidebar();
       navigate(`/write?date=${encodeURIComponent(entry.diaryDate)}`);
@@ -633,6 +691,12 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
       if (openModalEl && openModalEl !== searchDialog.current) return;
       const key = event.key.toLowerCase();
       if (key === 'k' && !event.shiftKey) { event.preventDefault(); command('search'); return; }
+      if (key === 'g' && event.shiftKey) {
+        event.preventDefault();
+        searchDialog.current?.close();
+        setAtlasOpen((prev) => !prev);
+        return;
+      }
       if (searchDialog.current?.open) return;
       if (key === 'b' && !event.shiftKey) { event.preventDefault(); toggleSidebar(); }
       if (key === 'n' && event.shiftKey) { event.preventDefault(); void handleCreateMindMap(); }
@@ -914,6 +978,19 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
             </span>
           </button>
         ) : null}
+        {authenticated && (
+          <button
+            type="button"
+            data-testid="desktop-open-atlas-btn"
+            aria-label="跨画板知识谱系"
+            data-tip={`跨画板知识谱系与共引网络（${shortcut}⇧G）`}
+            aria-keyshortcuts={platform === 'mac' ? 'Meta+Shift+G' : 'Control+Shift+G'}
+            aria-pressed={atlasOpen}
+            onClick={() => setAtlasOpen(true)}
+          >
+            <Icon kind="atlas" />
+          </button>
+        )}
         {authenticated && <button type="button" aria-label="搜索日记" data-tip={`搜索日记（${shortcut}K）`} aria-keyshortcuts={platform === 'mac' ? 'Meta+K' : 'Control+K'} onClick={openSearch}><Icon kind="search" /></button>}
         {authenticated && writing && onToggleEditor && <button type="button" aria-label={editorExpanded ? '收起悬浮输入框' : '展开悬浮输入框'} data-tip={`${editorExpanded ? '收起悬浮输入框' : '展开悬浮输入框'}（${shortcut}\\）`}
           aria-keyshortcuts={platform === 'mac' ? 'Meta+\\' : 'Control+\\'}
@@ -1027,7 +1104,18 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
           <section className="desktop-recents" aria-label="最近记录">
             <h2 className="desktop-section-label">
               <span>最近记录</span>
-              {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
+              <span className="desktop-section-label-actions">
+                {activeRecords.length > 0 ? <small>{activeRecords.length}</small> : null}
+                <button
+                  type="button"
+                  className="desktop-atlas-mini-btn"
+                  data-tip={`打开跨画板知识谱系（${shortcut}⇧G）`}
+                  aria-label="打开跨画板知识谱系"
+                  onClick={() => setAtlasOpen(true)}
+                >
+                  ⬡ 谱系
+                </button>
+              </span>
             </h2>
             {listState === 'loading' && recentRecords.length === 0 && <p role="status">正在读取记录…</p>}
             {listState === 'error' && recentRecords.length === 0 && <p role="alert">记录列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
@@ -1040,9 +1128,19 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
             )}
             <ul>
               <AnimatePresence initial={false}>
-                {activeRecords.slice(0, 30).map(item => renderRecordRow(item, false))}
+                {activeRecords.slice(0, visibleActiveLimit).map(item => renderRecordRow(item, false))}
               </AnimatePresence>
             </ul>
+            {activeRecords.length > visibleActiveLimit ? (
+              <button
+                type="button"
+                className="desktop-archived-toggle"
+                onClick={() => setVisibleActiveLimit((prev) => prev + 50)}
+              >
+                <span>展开更多记录</span>
+                <small>+{activeRecords.length - visibleActiveLimit}</small>
+              </button>
+            ) : null}
           </section>
 
           {archivedRecords.length > 0 ? (
@@ -1060,11 +1158,23 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
                 <small>{archivedRecords.length}</small>
               </button>
               {archivedOpen ? (
-                <ul>
-                  <AnimatePresence initial={false}>
-                    {archivedRecords.slice(0, 30).map(item => renderRecordRow(item, true))}
-                  </AnimatePresence>
-                </ul>
+                <>
+                  <ul>
+                    <AnimatePresence initial={false}>
+                      {archivedRecords.slice(0, visibleArchivedLimit).map(item => renderRecordRow(item, true))}
+                    </AnimatePresence>
+                  </ul>
+                  {archivedRecords.length > visibleArchivedLimit ? (
+                    <button
+                      type="button"
+                      className="desktop-archived-toggle"
+                      onClick={() => setVisibleArchivedLimit((prev) => prev + 50)}
+                    >
+                      <span>展开更多归档</span>
+                      <small>+{archivedRecords.length - visibleArchivedLimit}</small>
+                    </button>
+                  ) : null}
+                </>
               ) : null}
             </section>
           ) : null}
@@ -1178,30 +1288,30 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         <input ref={searchInput} id="desktop-search-input" type="search" role="combobox" autoComplete="off"
           aria-expanded="true" aria-autocomplete="list" aria-controls="desktop-search-results"
           aria-activedescendant={listState === 'ready' && searchMatches.length ? `desktop-search-result-${activeIndex}` : undefined}
-          placeholder="输入日期、画板标题或关键词…" value={query} onChange={event => { setQuery(event.target.value); setSelected(0); }} />
+          placeholder="输入关键词检索语义卡片、画板、日记原文、资料库或日期…" value={query} onChange={event => { setQuery(event.target.value); setSelected(0); }} />
       </div>
       {listState === 'loading' && <p className="desktop-search-count" role="status">正在读取日记…</p>}
       {listState === 'error' && <p className="desktop-search-count" role="alert">日记列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
       {listState === 'ready' && (
         <p className="desktop-search-count" role="status">
           {searchMatches.length
-            ? boardMatches.length > 0
-              ? `${boardMatches.length} 张画板 · ${diaryMatches.length} 篇日记 · ↑ ↓ 选择，Enter 打开`
-              : diaryMatches.length > 0
-                ? `${diaryMatches.length} 篇日记 · ↑ ↓ 选择，Enter 打开`
-                : `按 Enter 直接打开 ${normalizedQuery} 日记`
-            : '没有找到匹配的日记'}
+            ? `${searchMatches.length} 项匹配${remoteSearching ? '（正在深度检索卡片与全文…）' : ''} · ↑ ↓ 选择，Enter 直达`
+            : remoteSearching
+              ? '正在检索全库语义卡片与文献…'
+              : '没有找到匹配的卡片、画板、日记或资料'}
         </p>
       )}
-      <ul id="desktop-search-results" role="listbox" aria-label="日记搜索结果">
+      <ul id="desktop-search-results" role="listbox" aria-label="全局检索结果">
         {listState === 'ready' && searchMatches.map((entry, index) => (
           <li
             key={
               entry.kind === 'board'
                 ? `board:${entry.board.board_id}`
-                : entry.kind === 'direct-date'
-                  ? `direct:${entry.diaryDate}`
-                  : entry.diary.id
+                : entry.kind === 'remote'
+                  ? `remote:${entry.hit.kind}:${entry.hit.id}`
+                  : entry.kind === 'direct-date'
+                    ? `direct:${entry.diaryDate}`
+                    : entry.diary.id
             }
           >
             <button
@@ -1213,7 +1323,18 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
               onMouseEnter={() => setSelected(index)}
               onClick={() => openSearchItem(entry)}
             >
-              {entry.kind === 'board' ? (
+              {entry.kind === 'remote' ? (
+                <>
+                  <strong>
+                    {entry.hit.badge}
+                    {entry.hit.dev_status && DEV_STATUS_META[entry.hit.dev_status]
+                      ? ` · ${DEV_STATUS_META[entry.hit.dev_status].icon} ${DEV_STATUS_META[entry.hit.dev_status].shortLabel}`
+                      : ''}{' '}
+                    · {entry.hit.title}
+                  </strong>
+                  <span>{entry.hit.snippet}</span>
+                </>
+              ) : entry.kind === 'board' ? (
                 <>
                   <strong>画板 · {entry.board.title}</strong>
                   <span>{entry.board.preview || `${entry.board.node_count} 个节点`}</span>
@@ -1319,6 +1440,23 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         </button>
       </div>
     </ConfirmDialog>
+    {atlasOpen ? (
+      <Suspense fallback={null}>
+        <KnowledgeAtlasModal
+          open={atlasOpen}
+          activeBoardId={activeBoardId}
+          activeDiaryDate={writing && !activeBoardId ? date : null}
+          onClose={() => setAtlasOpen(false)}
+          onNavigateRoute={(route) => {
+            if (route.startsWith('/write')) {
+              recordLastEditedThinkingRoute(route.split('&focus_node=')[0] ?? route);
+            }
+            closeCompactSidebar();
+            navigate(route);
+          }}
+        />
+      </Suspense>
+    ) : null}
     {floatingTip ? (
       <div
         className="desktop-floating-tip"

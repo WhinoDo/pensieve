@@ -14,7 +14,12 @@ import {
 } from './checkpointBranches';
 import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
-import { EFFORT_LABELS, getCardMeta, type CheckpointRecord } from './types';
+import {
+  EFFORT_LABELS,
+  getCardDisplayMeta,
+  getCheckpointNodeCount,
+  type CheckpointRecord,
+} from './types';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { playCheckpointTickSound } from '../../ui/sound';
@@ -34,8 +39,10 @@ export interface CheckpointTimelineProps {
   checkpoints: CheckpointRecord[];
   activeCkptId: string | null;
   previewCkptId: string | null;
+  compareTargetCkptId?: string | null;
   currentBody?: string;
   onPreviewChange: (ckptId: string | null) => void;
+  onCompareCheckpoint?: (ckptId: string) => void;
   onScrubChange?: (ckptId: string | null) => void;
   onRollback: (targetCkptId: string, archiveNote?: string) => Promise<unknown>;
   onScrubCommit?: (
@@ -98,9 +105,10 @@ function renderDeltaBodyLine(
     return `删减正文：「${delta.textSnippet}」`;
   }
   const hasGraphChange =
-    delta.addedNodes.length > 0 ||
-    delta.updatedNodes.length > 0 ||
+    delta.addedNodeCount > 0 ||
+    delta.updatedNodeCount > 0 ||
     delta.removedNodeCount > 0 ||
+    delta.reparentedNodeCount > 0 ||
     delta.addedPinnedRefs.length > 0;
   if (hasGraphChange) {
     return '正文未改动（仅图谱操作）';
@@ -121,7 +129,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `add-${node.id}`,
       prefix: '+',
-      text: `${getCardMeta(node.kind).icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardDisplayMeta(node).icon} ${node.label.slice(0, 24)}`,
       tone: 'added',
     });
   }
@@ -129,7 +137,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `upd-${node.id}`,
       prefix: '改',
-      text: `${getCardMeta(node.kind).icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardDisplayMeta(node).icon} ${node.label.slice(0, 24)}`,
       tone: 'updated',
     });
   }
@@ -141,13 +149,20 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
       tone: 'ref',
     });
   }
-  const hiddenCardCount =
-    delta.addedNodes.length +
-    delta.updatedNodes.length +
-    delta.addedPinnedRefs.length -
-    tags.length;
+  const hiddenCardCount = Math.max(
+    0,
+    delta.addedNodeCount +
+      delta.updatedNodeCount +
+      delta.addedPinnedRefs.length -
+      tags.length,
+  );
 
-  if (tags.length === 0 && delta.removedNodeCount === 0) {
+  if (
+    tags.length === 0 &&
+    hiddenCardCount === 0 &&
+    delta.removedNodeCount === 0 &&
+    delta.reparentedNodeCount === 0
+  ) {
     return null;
   }
 
@@ -160,6 +175,11 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
       ))}
       {hiddenCardCount > 0 ? (
         <span className="tg-archived-tag">+{hiddenCardCount} 项</span>
+      ) : null}
+      {delta.reparentedNodeCount > 0 ? (
+        <span className="tg-archived-tag tg-archived-tag--updated">
+          ⇄{delta.reparentedNodeCount} 重挂
+        </span>
       ) : null}
       {delta.removedNodeCount > 0 ? (
         <span className="tg-archived-tag tg-archived-tag--removed">
@@ -174,8 +194,10 @@ export function CheckpointTimeline({
   checkpoints,
   activeCkptId,
   previewCkptId,
+  compareTargetCkptId = null,
   currentBody,
   onPreviewChange,
+  onCompareCheckpoint,
   onScrubChange,
   onRollback,
   onScrubCommit,
@@ -377,6 +399,11 @@ export function CheckpointTimeline({
         : 0
       : stepsToArchive;
     if (!target || !headCkpt || foldingSteps <= 0) return 0;
+    if (target.summary_only) {
+      const headCount = headCkpt.node_count ?? headCkpt.graph.nodes.length;
+      const targetCount = target.node_count ?? 0;
+      return Math.max(0, headCount - targetCount);
+    }
     const kept = new Set(target.graph.nodes.map((n) => n.id));
     return headCkpt.graph.nodes.filter((n) => !kept.has(n.id)).length;
   }, [
@@ -832,7 +859,7 @@ export function CheckpointTimeline({
                           type="button"
                           data-scrub-ckpt-id={ckpt.ckpt_id}
                           className={`tg-ckpt-ghost-dot${isPlayhead ? ' is-scrub-target' : ''}${isPreviewed || isGhostRestoring ? ' is-restoring' : ''}`}
-                          aria-label={`待恢复归档步 #${stepNumber}（${ckpt.graph.nodes.length} 张卡片，向右拉动刻度箭头或点击恢复）`}
+                          aria-label={`待恢复归档步 #${stepNumber}（${getCheckpointNodeCount(ckpt)} 张卡片，向右拉动刻度箭头或点击恢复）`}
                           title={`#${stepNumber}（已归档后续步）· ${formatCheckpointTime(ckpt.created_at)} · 向右拉动下方刻度箭头或点击可恢复`}
                           onMouseEnter={() => {
                             if (!isScrubbing && !selectedRollbackId && !archiveDrawerOpen) {
@@ -867,7 +894,7 @@ export function CheckpointTimeline({
                           type="button"
                           data-scrub-ckpt-id={ckpt.ckpt_id}
                           className={`tg-ckpt-dot${isHead && !isScrubbing ? ' is-head' : ''}${isPlayhead && isScrubbing ? ' is-head is-scrub-target' : ''}${isSelected || isPreviewed ? ' is-preview' : ''}${isForkHighlighted ? ' is-fork-origin' : ''}`}
-                          aria-label={`检查点 #${stepNumber}（${ckpt.graph.nodes.length} 张卡片${forkHint}）`}
+                          aria-label={`检查点 #${stepNumber}（${getCheckpointNodeCount(ckpt)} 张卡片${forkHint}）`}
                           aria-pressed={isSelected}
                           title={`#${stepNumber} · ${formatCheckpointTime(ckpt.created_at)}${effortLabel ? ` · ${effortLabel}` : ''}${forkHint}${dragHint}`}
                           onMouseEnter={() => {
@@ -1058,7 +1085,7 @@ export function CheckpointTimeline({
                 <>
                   <div className="tg-rollback-head">
                     <strong>
-                      箭头指向 #{scrubTargetIndex + 1}（保留 {scrubTargetCkpt.graph.nodes.length} 张卡片
+                      箭头指向 #{scrubTargetIndex + 1}（保留 {getCheckpointNodeCount(scrubTargetCkpt)} 张卡片
                       {cardsToFold > 0 ? ` · 收拢 ${cardsToFold} 张` : ''}）
                     </strong>
                     <span className="tg-archive-preview-pill">
@@ -1075,7 +1102,7 @@ export function CheckpointTimeline({
                 <>
                   <div className="tg-rollback-head">
                     <strong>
-                      箭头指向 #{scrubTargetIndex + 1}（展开至 {scrubTargetCkpt.graph.nodes.length} 张卡片）
+                      箭头指向 #{scrubTargetIndex + 1}（展开至 {getCheckpointNodeCount(scrubTargetCkpt)} 张卡片）
                     </strong>
                     <span className="tg-archive-preview-pill is-restore">
                       松手恢复 {scrubRestoreSteps} 步
@@ -1112,7 +1139,7 @@ export function CheckpointTimeline({
                 <>
                   <div className="tg-rollback-head">
                     <strong>
-                      找回检查点 #{inspectingActiveIndex + 1}（恢复 {inspectingCkpt.graph.nodes.length} 张卡片与对应正文）
+                      找回检查点 #{inspectingActiveIndex + 1}（恢复 {getCheckpointNodeCount(inspectingCkpt)} 张卡片与对应正文）
                     </strong>
                   </div>
                   <span>当前正文已删改，可一键回退恢复该检查点状态</span>
@@ -1121,7 +1148,7 @@ export function CheckpointTimeline({
                 <>
                   <div className="tg-rollback-head">
                     <strong>
-                      预览待恢复步 #{inspectingGhostIndex + 1}（恢复至 {inspectingCkpt.graph.nodes.length} 张卡片）
+                      预览待恢复步 #{inspectingGhostIndex + 1}（恢复至 {getCheckpointNodeCount(inspectingCkpt)} 张卡片）
                     </strong>
                     <span className="tg-archive-preview-pill is-restore">
                       可恢复 {stepsToRestoreFromGhost} 步
@@ -1133,7 +1160,7 @@ export function CheckpointTimeline({
                 <>
                   <div className="tg-rollback-head">
                     <strong>
-                      预览 #{inspectingActiveIndex + 1}（保留 {inspectingCkpt.graph.nodes.length} 张卡片
+                      预览 #{inspectingActiveIndex + 1}（保留 {getCheckpointNodeCount(inspectingCkpt)} 张卡片
                       {cardsToFold > 0 ? ` · 收拢 ${cardsToFold} 张` : ''}）
                     </strong>
                     {stepsToArchive > 0 ? (
@@ -1168,6 +1195,19 @@ export function CheckpointTimeline({
                       }
                     }}
                   />
+                ) : null}
+                {onCompareCheckpoint && !canRestoreHead ? (
+                  <button
+                    type="button"
+                    className={`tg-archived-compare-btn${compareTargetCkptId === inspectingCkpt.ckpt_id ? ' is-active' : ''}`}
+                    onClick={() => {
+                      onCompareCheckpoint(inspectingCkpt.ckpt_id);
+                      setSelectedRollbackId(null);
+                      onPreviewChange(null);
+                    }}
+                  >
+                    {compareTargetCkptId === inspectingCkpt.ckpt_id ? '退出对比' : '⇄ 画布对比'}
+                  </button>
                 ) : null}
                 <button
                   type="button"
@@ -1322,6 +1362,7 @@ export function CheckpointTimeline({
                 byId={byId}
                 rollingBack={rollingBack}
                 reducedMotion={reducedMotion}
+                compareTargetCkptId={compareTargetCkptId}
                 onPreviewChange={(ckptId) => {
                   if (!selectedRollbackId) onPreviewChange(ckptId);
                 }}
@@ -1329,6 +1370,16 @@ export function CheckpointTimeline({
                 onRestoreCheckpoint={(ckptId) => {
                   void handleRestoreArchived(ckptId);
                 }}
+                onCompareCheckpoint={
+                  onCompareCheckpoint
+                    ? (ckptId) => {
+                        onCompareCheckpoint(ckptId);
+                        setArchiveDrawerOpen(false);
+                        setHoveredForkCkptId(null);
+                        onPreviewChange(null);
+                      }
+                    : undefined
+                }
               />
             ) : (
             <div className="tg-archived-groups">
@@ -1368,13 +1419,42 @@ export function CheckpointTimeline({
                         {` · ${singleStep ? singleStep.delta.triggerLabel : `共 ${group.steps.length} 步`}`}
                       </span>
                       {singleStep ? (
+                        <div className="tg-archived-action-group">
+                          {onCompareCheckpoint ? (
+                            <button
+                              type="button"
+                              className={`tg-archived-compare-btn${compareTargetCkptId === singleStep.ckpt.ckpt_id ? ' is-active' : ''}`}
+                              onClick={() => {
+                                onCompareCheckpoint(singleStep.ckpt.ckpt_id);
+                                setArchiveDrawerOpen(false);
+                                setHoveredForkCkptId(null);
+                                onPreviewChange(null);
+                              }}
+                            >
+                              {compareTargetCkptId === singleStep.ckpt.ckpt_id ? '退出对比' : '⇄ 画布对比'}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="tg-archived-restore-btn"
+                            disabled={rollingBack}
+                            onClick={() => void handleRestoreArchived(singleStep.ckpt.ckpt_id)}
+                          >
+                            切回此步
+                          </button>
+                        </div>
+                      ) : tipCkpt && onCompareCheckpoint ? (
                         <button
                           type="button"
-                          className="tg-archived-restore-btn"
-                          disabled={rollingBack}
-                          onClick={() => void handleRestoreArchived(singleStep.ckpt.ckpt_id)}
+                          className={`tg-archived-compare-btn${compareTargetCkptId === tipCkpt.ckpt_id ? ' is-active' : ''}`}
+                          onClick={() => {
+                            onCompareCheckpoint(tipCkpt.ckpt_id);
+                            setArchiveDrawerOpen(false);
+                            setHoveredForkCkptId(null);
+                            onPreviewChange(null);
+                          }}
                         >
-                          切回此步
+                          {compareTargetCkptId === tipCkpt.ckpt_id ? '退出对比' : '⇄ 对比分支末端'}
                         </button>
                       ) : null}
                     </div>
@@ -1413,15 +1493,31 @@ export function CheckpointTimeline({
                               <span>第 {step.stepNumber} 步</span>
                               <span>{formatCheckpointTime(step.ckpt.created_at)}</span>
                               <span>{step.delta.triggerLabel}</span>
-                              <span>共 {step.ckpt.graph.nodes.length} 张卡</span>
-                              <button
-                                type="button"
-                                className="tg-archived-restore-btn"
-                                disabled={rollingBack}
-                                onClick={() => void handleRestoreArchived(step.ckpt.ckpt_id)}
-                              >
-                                切回此步
-                              </button>
+                              <span>共 {getCheckpointNodeCount(step.ckpt)} 张卡</span>
+                              <div className="tg-archived-action-group">
+                                {onCompareCheckpoint ? (
+                                  <button
+                                    type="button"
+                                    className={`tg-archived-compare-btn${compareTargetCkptId === step.ckpt.ckpt_id ? ' is-active' : ''}`}
+                                    onClick={() => {
+                                      onCompareCheckpoint(step.ckpt.ckpt_id);
+                                      setArchiveDrawerOpen(false);
+                                      setHoveredForkCkptId(null);
+                                      onPreviewChange(null);
+                                    }}
+                                  >
+                                    {compareTargetCkptId === step.ckpt.ckpt_id ? '退出对比' : '⇄ 对比'}
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  className="tg-archived-restore-btn"
+                                  disabled={rollingBack}
+                                  onClick={() => void handleRestoreArchived(step.ckpt.ckpt_id)}
+                                >
+                                  切回此步
+                                </button>
+                              </div>
                             </div>
                             {renderDeltaBadges(step.delta)}
                             <p className="tg-archived-snippet">

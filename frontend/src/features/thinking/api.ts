@@ -1,5 +1,6 @@
 import { apiURL } from '../../api/base';
 import { extractApiErrorDetail } from '../../api/client';
+import type { MemoryRecallPreviewResult } from './memoryGovernance';
 import type {
   BatchReviewRoutingCasesPayload,
   BatchReviewRoutingCasesResponse,
@@ -201,8 +202,12 @@ export interface CheckpointsListResponse {
 export async function fetchCheckpoints(
   diaryId: string,
   signal?: AbortSignal,
+  options?: { summaryOnly?: boolean },
 ): Promise<CheckpointsListResponse> {
   const query = new URLSearchParams({ diary_id: diaryId });
+  if (options?.summaryOnly) {
+    query.set('summary_only', 'true');
+  }
   const response = await fetch(
     apiURL(`api/thinking/checkpoints?${query.toString()}`),
     {
@@ -215,6 +220,26 @@ export async function fetchCheckpoints(
     throw new Error(`读取思考检查点失败（HTTP ${response.status}）`);
   }
   return (await response.json()) as CheckpointsListResponse;
+}
+
+export async function fetchCheckpointDetail(
+  ckptId: string,
+  diaryId?: string,
+  signal?: AbortSignal,
+): Promise<CheckpointRecord> {
+  const query = diaryId ? `?${new URLSearchParams({ diary_id: diaryId }).toString()}` : '';
+  const response = await fetch(
+    apiURL(`api/thinking/checkpoints/${encodeURIComponent(ckptId)}${query}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`读取检查点详情失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as CheckpointRecord;
 }
 
 export async function saveManualCheckpoint(params: {
@@ -319,8 +344,12 @@ export interface KnowledgeListApiResponse {
 
 export async function fetchKnowledgeDocuments(
   signal?: AbortSignal,
+  options?: { countsOnly?: boolean },
 ): Promise<KnowledgeListApiResponse> {
-  const response = await fetch(apiURL('api/thinking/knowledge'), {
+  const path = options?.countsOnly
+    ? 'api/thinking/knowledge?counts_only=true'
+    : 'api/thinking/knowledge';
+  const response = await fetch(apiURL(path), {
     method: 'GET',
     credentials: 'include',
     signal,
@@ -348,6 +377,34 @@ export async function updateKnowledgeMode(
     throw new Error(`更新知识库模式失败（HTTP ${response.status}）`);
   }
   return (await response.json()) as KnowledgeDocumentItem;
+}
+
+export async function batchUpdateKnowledgeMode(
+  docIds: string[],
+  kbMode: KbMode,
+): Promise<{
+  ok: boolean;
+  updated: number;
+  kb_mode: KbMode;
+  documents: KnowledgeDocumentItem[];
+  counts: Record<KbMode, number>;
+}> {
+  const response = await fetch(apiURL('api/thinking/knowledge/batch-mode'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ doc_ids: docIds, kb_mode: kbMode }),
+  });
+  if (!response.ok) {
+    throw new Error(`批量更新知识库模式失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as {
+    ok: boolean;
+    updated: number;
+    kb_mode: KbMode;
+    documents: KnowledgeDocumentItem[];
+    counts: Record<KbMode, number>;
+  };
 }
 
 export async function quickAddKnowledge(params: {
@@ -385,20 +442,73 @@ export async function quickAddKnowledge(params: {
   };
 }
 
-// ———————————————————— 节点级自由发散、文献源挂载与笔记汇编 API ————————————————————
-
-export async function fetchThinkingCapabilities(
+export async function fetchMemoryRecallPreview(
+  params: {
+    q: string;
+    excludeDiaryId?: string | null;
+    excludeDate?: string | null;
+    limit?: number;
+  },
   signal?: AbortSignal,
-): Promise<ThinkingCapabilities> {
-  const response = await fetch(apiURL('api/thinking/capabilities'), {
+): Promise<MemoryRecallPreviewResult> {
+  const qs = new URLSearchParams();
+  qs.set('q', params.q);
+  if (params.excludeDiaryId) qs.set('exclude_diary_id', params.excludeDiaryId);
+  if (params.excludeDate) qs.set('exclude_date', params.excludeDate);
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  const response = await fetch(apiURL(`api/thinking/memory/preview?${qs.toString()}`), {
     method: 'GET',
     credentials: 'include',
     signal,
   });
   if (!response.ok) {
-    throw new Error(`读取引擎能力状态失败（HTTP ${response.status}）`);
+    throw new Error(`预演记忆与知识召回失败（HTTP ${response.status}）`);
   }
-  return (await response.json()) as ThinkingCapabilities;
+  return (await response.json()) as MemoryRecallPreviewResult;
+}
+
+// ———————————————————— 节点级自由发散、文献源挂载与笔记汇编 API ————————————————————
+
+let capabilitiesInFlight: Promise<ThinkingCapabilities> | null = null;
+let capabilitiesCache: { value: ThinkingCapabilities; expiresAt: number } | null = null;
+
+export async function fetchThinkingCapabilities(
+  signal?: AbortSignal,
+): Promise<ThinkingCapabilities> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const now = Date.now();
+  if (capabilitiesCache && capabilitiesCache.expiresAt > now) {
+    return capabilitiesCache.value;
+  }
+  if (!capabilitiesInFlight) {
+    capabilitiesInFlight = fetch(apiURL('api/thinking/capabilities'), {
+      method: 'GET',
+      credentials: 'include',
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`读取引擎能力状态失败（HTTP ${response.status}）`);
+        }
+        const data = (await response.json()) as ThinkingCapabilities;
+        capabilitiesCache = { value: data, expiresAt: Date.now() + 5000 };
+        return data;
+      })
+      .finally(() => {
+        capabilitiesInFlight = null;
+      });
+  }
+  if (!signal) {
+    return capabilitiesInFlight;
+  }
+  return new Promise<ThinkingCapabilities>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    capabilitiesInFlight!
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 export async function fetchNodeReferences(
@@ -480,6 +590,10 @@ export interface AttachReferenceParams {
   source_path?: string | null;
   role?: 'source_node' | 'attached_ref';
   create_source_node?: boolean;
+  spawn_card_kind?: 'source' | 'fact' | 'formula' | 'conclusion' | 'con';
+  spawn_label?: string | null;
+  spawn_latex?: string | null;
+  spawn_tag?: string | null;
   anchor_quote?: string | null;
   anchor_start?: number | null;
   anchor_end?: number | null;
@@ -521,6 +635,7 @@ export interface DivergeNodeParams {
   diary_id: string;
   target_node_id: string;
   parent_ckpt_id?: string | null;
+  base_ckpt_id?: string | null;
   body?: string;
   current_graph: ThinkingGraphState;
   mode: DivergeMode;
@@ -719,6 +834,7 @@ export async function fetchRoutingCases(
     status?: string;
     workflow?: string;
     limit?: number;
+    summaryOnly?: boolean;
   } = {},
   signal?: AbortSignal,
 ): Promise<RoutingCaseListResponse> {
@@ -727,6 +843,7 @@ export async function fetchRoutingCases(
   if (params.status) query.set('status', params.status);
   if (params.workflow) query.set('workflow', params.workflow);
   if (typeof params.limit === 'number') query.set('limit', String(params.limit));
+  if (params.summaryOnly) query.set('summary_only', 'true');
   const suffix = query.toString() ? `?${query.toString()}` : '';
   const response = await fetch(apiURL(`api/thinking/routing-cases${suffix}`), {
     method: 'GET',
@@ -863,6 +980,52 @@ export interface ThinkingBoardDetail extends ThinkingBoardSummary {
   energy: string | null;
 }
 
+export interface WorkspaceSearchHit {
+  kind: 'card' | 'board' | 'diary' | 'inbox' | 'personal_item';
+  id: string;
+  title: string;
+  snippet: string;
+  badge: string;
+  route: string;
+  board_id?: string | null;
+  diary_date?: string | null;
+  node_id?: string | null;
+  doc_id?: string | null;
+  card_kind?: string | null;
+  dev_status?: 'open' | 'investigating' | 'located' | 'verified' | 'pitfall' | null;
+  latex?: string | null;
+  note?: string | null;
+  ref_doc_ids?: string[];
+}
+
+export async function searchWorkspaceKnowledge(
+  query: string,
+  signal?: AbortSignal,
+  options?: {
+    scope?: 'all' | 'cards' | 'boards' | 'diaries' | 'inbox' | 'items';
+    limit?: number;
+  },
+): Promise<WorkspaceSearchHit[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+  const params = new URLSearchParams({ q: clean });
+  if (options?.scope) params.set('scope', options.scope);
+  if (options?.limit) params.set('limit', String(options.limit));
+  const response = await fetch(
+    apiURL(`api/thinking/workspace-search?${params.toString()}`),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`全局检索失败（HTTP ${response.status}）`);
+  }
+  const data = (await response.json()) as { hits?: WorkspaceSearchHit[] };
+  return Array.isArray(data.hits) ? data.hits : [];
+}
+
 export async function fetchThinkingBoards(
   signal?: AbortSignal,
 ): Promise<ThinkingBoardSummary[]> {
@@ -876,6 +1039,161 @@ export async function fetchThinkingBoards(
   }
   const data = (await response.json()) as { boards?: ThinkingBoardSummary[] };
   return Array.isArray(data.boards) ? data.boards : [];
+}
+
+export interface AtlasCardHighlight {
+  node_id: string;
+  kind: string;
+  label: string;
+  tag?: string | null;
+  latex?: string | null;
+  is_open_issue: boolean;
+  route: string;
+}
+
+export interface AtlasHubDocRef {
+  doc_id: string;
+  title: string;
+  kb_mode: string;
+  node_id?: string | null;
+  route: string;
+}
+
+export interface AtlasGraphHub {
+  hub_id: string;
+  hub_kind: 'board' | 'diary';
+  board_id?: string | null;
+  diary_date?: string | null;
+  title: string;
+  preview: string;
+  route: string;
+  archived: boolean;
+  updated_at: string;
+  latest_ckpt_id?: string | null;
+  node_count: number;
+  edge_count: number;
+  conclusion_count: number;
+  formula_count: number;
+  issue_count: number;
+  open_issue_count: number;
+  cited_doc_count: number;
+  shared_bridge_count: number;
+  concepts: string[];
+  highlights: AtlasCardHighlight[];
+  cited_docs: AtlasHubDocRef[];
+}
+
+export interface AtlasDocCitation {
+  hub_id: string;
+  hub_title: string;
+  hub_kind: 'board' | 'diary';
+  node_id?: string | null;
+  node_label?: string | null;
+  anchor_quote?: string | null;
+  route: string;
+}
+
+export interface AtlasReferenceDoc {
+  doc_id: string;
+  title: string;
+  source_kind: string;
+  kb_mode: string;
+  cited_hub_count: number;
+  is_co_cited: boolean;
+  citations: AtlasDocCitation[];
+}
+
+export interface AtlasBridgeEdge {
+  edge_id: string;
+  source_hub_id: string;
+  target_hub_id: string;
+  bridge_kind: 'co_citation' | 'concept' | 'hybrid' | 'subboard';
+  weight: number;
+  shared_doc_ids: string[];
+  shared_doc_titles: string[];
+  shared_concepts: string[];
+}
+
+export interface AtlasWorkspaceSummary {
+  total_hubs: number;
+  board_hubs: number;
+  diary_hubs: number;
+  total_cards: number;
+  total_conclusions: number;
+  total_formulas: number;
+  total_open_issues: number;
+  cited_doc_count: number;
+  co_cited_doc_count: number;
+  bridge_edge_count: number;
+  isolated_hub_count: number;
+}
+
+export interface WorkspaceKnowledgeAtlas {
+  summary: AtlasWorkspaceSummary;
+  hubs: AtlasGraphHub[];
+  documents: AtlasReferenceDoc[];
+  bridges: AtlasBridgeEdge[];
+}
+
+export async function fetchWorkspaceKnowledgeAtlas(
+  options?: {
+    includeArchived?: boolean;
+    includeDiaries?: boolean;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<WorkspaceKnowledgeAtlas> {
+  const params = new URLSearchParams();
+  if (options?.includeArchived) params.set('include_archived', 'true');
+  if (options?.includeDiaries === false) params.set('include_diaries', 'false');
+  if (typeof options?.limit === 'number') params.set('limit', String(options.limit));
+  const qs = params.toString();
+  const response = await fetch(
+    apiURL(qs ? `api/thinking/atlas?${qs}` : 'api/thinking/atlas'),
+    {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`读取跨画板知识谱系失败（HTTP ${response.status}）`);
+  }
+  return (await response.json()) as WorkspaceKnowledgeAtlas;
+}
+
+export interface SplitSubtreeToBoardPayload {
+  source_diary_id: string;
+  root_node_id: string;
+  ckpt_id?: string | null;
+  title?: string | null;
+  replace_with_portal?: boolean;
+}
+
+export interface SplitSubtreeToBoardResponse {
+  child_board: ThinkingBoardDetail;
+  child_checkpoint: CheckpointRecord;
+  source_checkpoint: CheckpointRecord | null;
+  extracted_node_count: number;
+  compacted_descendant_count: number;
+  copied_reference_count: number;
+  replace_with_portal: boolean;
+  portal_node_id: string;
+}
+
+export async function splitSubtreeToBoard(
+  payload: SplitSubtreeToBoardPayload,
+): Promise<SplitSubtreeToBoardResponse> {
+  const response = await fetch(apiURL('api/thinking/boards/split-subtree'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '拆分子树为独立专题子画板失败'));
+  }
+  return (await response.json()) as SplitSubtreeToBoardResponse;
 }
 
 export async function createThinkingBoard(
@@ -980,18 +1298,49 @@ export async function importThinkingBoard(
   return (await response.json()) as ImportThinkingBoardResult;
 }
 
+export type ServerBoardExportFormat =
+  | 'dossier'
+  | 'json'
+  | 'md'
+  | 'xmind'
+  | 'canvas'
+  | 'opml'
+  | 'mermaid'
+  | 'svg';
+
+function parseContentDispositionFilename(
+  disp: string,
+  format: ServerBoardExportFormat,
+): string {
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  const plainMatch = /filename="([^"]+)"/i.exec(disp);
+  const fallbackExt =
+    format === 'dossier'
+      ? '.dossier.md'
+      : format === 'json'
+        ? '.pensieve-board.json'
+        : format === 'mermaid'
+          ? '.mmd'
+          : `.${format}`;
+  return utf8Match?.[1]
+    ? decodeURIComponent(utf8Match[1])
+    : plainMatch?.[1] ?? `pensieve-board${fallbackExt}`;
+}
+
 export async function exportThinkingBoardFile(
   boardId: string,
   options: {
-    format: 'json' | 'md' | 'xmind' | 'canvas' | 'opml' | 'mermaid' | 'svg';
+    format: ServerBoardExportFormat;
     includeCandidates?: boolean;
     direction?: 'TD' | 'LR';
+    svgTheme?: 'adaptive' | 'light' | 'dark';
   },
 ): Promise<{ blob: Blob; filename: string }> {
   const params = new URLSearchParams({
     format: options.format,
     include_candidates: options.includeCandidates ? 'true' : 'false',
     direction: options.direction ?? 'TD',
+    svg_theme: options.svgTheme ?? 'adaptive',
   });
   const response = await fetch(
     apiURL(`api/thinking/boards/${encodeURIComponent(boardId)}/export?${params.toString()}`),
@@ -1003,13 +1352,49 @@ export async function exportThinkingBoardFile(
   if (!response.ok) {
     throw new Error(await extractRoutingApiError(response, '导出思考画板失败'));
   }
-  const disp = response.headers.get('content-disposition') ?? '';
-  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
-  const plainMatch = /filename="([^"]+)"/i.exec(disp);
-  const fallbackExt = options.format === 'json' ? '.pensieve-board.json' : options.format === 'mermaid' ? '.mmd' : `.${options.format}`;
-  const filename = utf8Match?.[1]
-    ? decodeURIComponent(utf8Match[1])
-    : plainMatch?.[1] ?? `pensieve-board${fallbackExt}`;
+  const filename = parseContentDispositionFilename(
+    response.headers.get('content-disposition') ?? '',
+    options.format,
+  );
+  return { blob: await response.blob(), filename };
+}
+
+export async function exportLiveThinkingGraphFile(options: {
+  format: ServerBoardExportFormat;
+  diaryId?: string | null;
+  title: string;
+  body: string;
+  graph: ThinkingGraphState;
+  mood?: string | null;
+  energy?: string | null;
+  includeCandidates?: boolean;
+  direction?: 'TD' | 'LR';
+  svgTheme?: 'adaptive' | 'light' | 'dark';
+}): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(apiURL('api/thinking/export'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      format: options.format,
+      diary_id: options.diaryId ?? null,
+      title: options.title,
+      body: options.body,
+      graph: options.graph,
+      mood: options.mood ?? null,
+      energy: options.energy ?? null,
+      include_candidates: Boolean(options.includeCandidates),
+      direction: options.direction ?? 'TD',
+      svg_theme: options.svgTheme ?? 'adaptive',
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractRoutingApiError(response, '导出思考图谱失败'));
+  }
+  const filename = parseContentDispositionFilename(
+    response.headers.get('content-disposition') ?? '',
+    options.format,
+  );
   return { blob: await response.blob(), filename };
 }
 
@@ -1017,6 +1402,7 @@ export interface ThinkingTourStreamParams {
   diary_id: string;
   body: string;
   graph: ThinkingGraphState;
+  base_ckpt_id?: string | null;
   root_node_id?: string | null;
   engine_tier?: EngineTier;
   seq: number;
@@ -1120,6 +1506,7 @@ export interface CardChatStreamParams {
   question: string;
   body: string;
   graph: ThinkingGraphState;
+  base_ckpt_id?: string | null;
   history: CardChatTurn[];
   engine_tier?: EngineTier;
   seq: number;
