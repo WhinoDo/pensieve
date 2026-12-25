@@ -40,10 +40,12 @@ from .thinking_graph import (
     MAX_EDGE_ID_CHARS,
     MAX_EDGE_RELATION_CHARS,
     MAX_EVIDENCE_ID_CHARS,
+    MAX_ICON_CHARS,
     MAX_LABEL_CHARS,
     MAX_LATEX_CHARS,
     MAX_NODE_ID_CHARS,
     MAX_NOTE_CHARS,
+    MAX_TAG_CHARS,
     MockThinkingEngine,
     ReconcileDecisionResult,
     ThinkingCheckpointError,
@@ -343,6 +345,8 @@ class GraphNodeModel(BaseModel):
         "ghost_question",
         "source",
     ]
+    tag: str | None = Field(default=None, max_length=MAX_TAG_CHARS)
+    icon: str | None = Field(default=None, max_length=MAX_ICON_CHARS)
     label: str = Field(min_length=1, max_length=MAX_LABEL_CHARS)
     parent_id: str | None = None
     evidence: EvidenceSpan | None = None
@@ -352,6 +356,7 @@ class GraphNodeModel(BaseModel):
     y: float | None = None
     origin: Literal["body", "node_input", "reference", "ai_diverged"] | None = None
     stage: Literal["committed", "candidate"] | None = None
+    dev_status: Literal["open", "investigating", "located", "verified", "pitfall"] | None = None
     collapsed: bool | None = None
     note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
     ai_review: str | None = Field(default=None, max_length=MAX_AI_REVIEW_CHARS)
@@ -401,8 +406,9 @@ class DivergeNodeRequest(BaseModel):
     diary_id: str = Field(min_length=1, max_length=128)
     target_node_id: str = Field(min_length=1, max_length=64)
     parent_ckpt_id: str | None = Field(default=None, max_length=64)
+    base_ckpt_id: str | None = Field(default=None, max_length=64)
     body: str = Field(default="", max_length=200_000)
-    current_graph: GraphStateModel
+    current_graph: GraphStateModel = Field(default_factory=GraphStateModel)
     mode: Literal["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"] = "drill_down"
     user_prompt: str = Field(default="", max_length=4000)
     engine_tier: Literal["local", "deep_api", "auto"] = "local"
@@ -500,7 +506,7 @@ def safe_stream_error_message(prefix: str, exc: Exception) -> str:
 
 def graph_structure_signature(
     graph: dict[str, Any],
-) -> tuple[tuple[tuple[str, str, str, str, str, str], ...], tuple[tuple[str, str], ...]]:
+) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, str], ...]]:
     """提取图谱节点属性与边集合签名，用于检测前端本地剪枝、盲点卡原地转正或字段编辑产生的实质变更。"""
     state = normalize_graph_state(graph)
     node_sigs = tuple(
@@ -508,7 +514,10 @@ def graph_structure_signature(
             (
                 str(n.get("id") or ""),
                 str(n.get("kind") or ""),
+                str(n.get("tag") or ""),
+                str(n.get("icon") or ""),
                 str(n.get("stage") or "committed"),
+                str(n.get("dev_status") or ""),
                 str(n.get("label") or ""),
                 str(n.get("ai_review") or ""),
                 str(n.get("latex") or ""),
@@ -1282,6 +1291,8 @@ async def iter_thinking_stream_events(
                 turn.record_direct_op(pre_op)
                 yield make_graph_op_event(seq=body.seq, op=pre_op, tok_per_sec=0.0)
 
+        from .thinking_graph import resolve_default_prefix_segment_size
+
         effective_chain = [] if body.refresh_profile else snap.ancestor_chain
         messages = build_prefix_aligned_messages(
             effective_chain,
@@ -1294,6 +1305,7 @@ async def iter_thinking_stream_events(
             profile_snapshot=session_profile_snapshot,
             kb_context_blocks=kb_context_blocks,
             ambient_meta=snap.ambient_meta or None,
+            segment_size=resolve_default_prefix_segment_size(),
         )
 
         from .routing_dataset import retract_recent_noise_prune_cases, sanitize_generator_model
@@ -1596,8 +1608,15 @@ async def iter_thinking_stream_events(
                 await sidecar_task
 
 
-def validate_diverge_target(body: DivergeNodeRequest) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    initial_graph = normalize_graph_state(body.current_graph.to_wire_dict())
+def validate_diverge_target(body: DivergeNodeRequest, *, db: Any | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    wire_graph = body.current_graph.to_wire_dict()
+    if not wire_graph["nodes"] and body.base_ckpt_id and db is not None:
+        from .thinking_graph import get_checkpoint
+
+        base_ckpt = get_checkpoint(db, body.base_ckpt_id)
+        if base_ckpt is not None and str(base_ckpt.get("diary_id") or "") == body.diary_id:
+            wire_graph = base_ckpt.get("graph") or {"nodes": [], "edges": []}
+    initial_graph = normalize_graph_state(wire_graph)
     ancestor_path = extract_node_ancestor_path(initial_graph, body.target_node_id)
     if not ancestor_path:
         raise ThinkingTargetNodeNotFound(f"目标节点 {body.target_node_id} 不存在于当前画布")
@@ -1613,7 +1632,7 @@ async def iter_diverge_node_events(
     prevalidated: tuple[dict[str, Any], list[dict[str, Any]]] | None = None,
 ) -> AsyncIterator[ThinkingEvent]:
     """节点级定向发散核心事件流：基于局部祖先路径与继承文献池流式产出卡片操作与检查点。"""
-    initial_graph, ancestor_path = prevalidated if prevalidated is not None else validate_diverge_target(body)
+    initial_graph, ancestor_path = prevalidated if prevalidated is not None else validate_diverge_target(body, db=db)
     target_node = ancestor_path[-1]
 
     path_node_ids = [str(n["id"]) for n in ancestor_path if n.get("id")]

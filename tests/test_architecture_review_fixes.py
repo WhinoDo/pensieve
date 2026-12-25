@@ -1203,12 +1203,16 @@ def test_r15_mcp_manifest_tools_match_dispatch_handler_exactly() -> None:
             and isinstance(node.left, ast.Name)
             and node.left.id == "name"
             and len(node.ops) == 1
-            and isinstance(node.ops[0], ast.Eq)
             and len(node.comparators) == 1
-            and isinstance(node.comparators[0], ast.Constant)
-            and isinstance(node.comparators[0].value, str)
         ):
-            dispatched_names.add(node.comparators[0].value)
+            op = node.ops[0]
+            comp = node.comparators[0]
+            if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                dispatched_names.add(comp.value)
+            elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                for elt in comp.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        dispatched_names.add(elt.value)
     assert manifest_names == dispatched_names
 
 
@@ -1228,7 +1232,7 @@ def test_r08_migration_dryrun_handles_v26_fts_blob_tables_and_upgrades_to_v27(tm
             db.close()
 
     report = dry_run(db_path)
-    assert report["applied"] == [27, 28, 29]
+    assert report["applied"] == [27, 28, 29, 30]
     assert report["backup_version"] == 19
     assert report["restore"]["content_verified"] is True
 
@@ -1650,7 +1654,7 @@ def test_a4_lite_sync_backfills_legacy_json_on_unchanged_sync_handles_conflicts_
     # 2. 升级主库到 v28，执行无增量同步 -> 立即补齐 lite_sync_ledger 且业务表零改动
     db = Database(main_db_path)
     try:
-        assert db.migrations_applied == [27, 28, 29]
+        assert db.migrations_applied == [27, 28, 29, 30]
         assert db._conn.execute("SELECT COUNT(*) FROM lite_sync_ledger").fetchone()[0] == 0
 
         s1 = sync_lite_stores_to_db(db, store_paths=[store_path], state_path=state_file)
@@ -1777,7 +1781,7 @@ def test_b1_migration_28_and_prune_orphans_clean_legacy_cascade_residue_without_
     # 升级打开（尚未开启或执行任何检索）：迁移 28 自动清除孤儿并保留有效记录
     upgraded = Database(db_path)
     try:
-        assert upgraded.migrations_applied == [27, 28, 29]
+        assert upgraded.migrations_applied == [27, 28, 29, 30]
         remaining_units = upgraded._conn.execute(
             "SELECT body_text FROM memory_cascade_units"
         ).fetchall()
@@ -2117,12 +2121,37 @@ def test_b4_board_list_ignores_unrelated_diary_checkpoints_and_ancestor_chain_is
             db._conn.set_progress_handler(None, 0)
             db._conn.set_trace_callback(None)
 
-        assert sum(1 for s in sqls if s.lstrip().upper().startswith("SELECT")) == 1
+        select_sqls = [s for s in sqls if s.lstrip().upper().startswith("SELECT")]
+        assert len(select_sqls) == 2
+        assert "json_array_length" not in select_sqls[0]
+        assert "WHERE ckpt_id IN" in select_sqls[1]
         assert ticks[0] <= 10, f"画板列表仍扫描了无关检查点（progress callbacks={ticks[0]}）"
         by_id = {b["board_id"]: b for b in listed}
         assert by_id[empty_b["board_id"]]["node_count"] == 0
         assert by_id[rich_b["board_id"]]["node_count"] == 2
         assert by_id[archived_b["board_id"]]["archived_at"] is not None
+
+        # 二次热缓存命中时仅执行 1 条标量 SELECT（零 graph_json 溢出页读取）
+        warm_ticks = [0]
+        warm_sqls: list[str] = []
+
+        def warm_progress_cb() -> int:
+            warm_ticks[0] += 1
+            return 0
+
+        db._conn.set_progress_handler(warm_progress_cb, 100)
+        db._conn.set_trace_callback(warm_sqls.append)
+        try:
+            warm_listed = list_thinking_boards(db)
+        finally:
+            db._conn.set_progress_handler(None, 0)
+            db._conn.set_trace_callback(None)
+
+        warm_selects = [s for s in warm_sqls if s.lstrip().upper().startswith("SELECT")]
+        assert len(warm_selects) == 1
+        assert "json_array_length" not in warm_selects[0]
+        assert warm_ticks[0] <= 10
+        assert warm_listed == listed
 
         # limit 下推生效
         assert len(list_thinking_boards(db, limit=1)) == 1

@@ -3374,6 +3374,105 @@ def test_formula_card_schema_cleaning_and_mock_stream(tmp_path):
         app.state.db.close()
 
 
+def test_adaptive_card_tag_icon_schema_cleaning_and_prefix_summary(tmp_path):
+    from server.thinking_graph import (
+        _canonical_graph_summary,
+        build_divergence_ops_json_schema,
+        build_thinking_ops_json_schema,
+        clean_card_icon,
+        clean_card_tag,
+        parse_and_validate_graph_op,
+    )
+
+    # 1) 图标与动态角色标签清洗：剥离括号、前导重复 Emoji、拦截误填文字与泛化废词
+    assert clean_card_icon("🩺") == "🩺"
+    assert clean_card_icon("⚠️ 风险") == "⚠️"
+    assert clean_card_icon("∑") == "∑"
+    assert clean_card_icon("fact") == ""
+    assert clean_card_icon("核心") == ""
+    assert clean_card_tag(" [🩺 根因假设] ") == "根因假设"
+    assert clean_card_tag("SLO 约束") == "SLO 约束"
+    assert clean_card_tag("卡片") == ""
+    assert clean_card_tag("node") == ""
+
+    # 2) 主图谱 Schema 保持 4 路 upsert_node 分支（保护 H2 消融基线）且每路均要求模型输出 tag 与 icon
+    schema = build_thinking_ops_json_schema()
+    upsert_branches = [
+        v
+        for v in schema["properties"]["ops"]["items"]["oneOf"]
+        if v.get("properties", {}).get("op", {}).get("const") == "upsert_node"
+    ]
+    assert len(upsert_branches) == 4
+    for branch in upsert_branches:
+        assert "tag" in branch["required"]
+        assert "icon" in branch["required"]
+
+    div_schema = build_divergence_ops_json_schema()
+    div_upsert = div_schema["properties"]["ops"]["items"]["oneOf"][0]
+    assert "tag" in div_upsert["required"]
+    assert "icon" in div_upsert["required"]
+
+    # 3) 非 formula 节点允许携带定量不等式 latex；空 latex 的 formula 自动安全降级为 fact 并保留动态 tag
+    raw_text = "单卡 W7900D 显存 48GB，主模型占 21GB 后 KV 预算上限不超过 27GB。"
+    op_fact_latex = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n_mem",
+                "kind": "fact",
+                "tag": "🧱 显存预算",
+                "icon": "🧱",
+                "label": "KV 缓存显存预算上限",
+                "parent_id": None,
+                "quote": "KV 预算上限不超过 27GB",
+                "latex": r"$$M_{kv} \le 27\text{ GB}$$",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op_fact_latex is not None
+    assert op_fact_latex["kind"] == "fact"
+    assert op_fact_latex["tag"] == "显存预算"
+    assert op_fact_latex["icon"] == "🧱"
+    assert op_fact_latex["latex"] == r"M_{kv} \le 27\text{ GB}"
+
+    op_empty_formula = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n_deg",
+                "kind": "formula",
+                "tag": "核心方程",
+                "icon": "∑",
+                "label": "未给出表达式的方程描述",
+                "parent_id": "n_mem",
+                "quote": "单卡 W7900D 显存 48GB",
+                "latex": "",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op_empty_formula is not None
+    assert op_empty_formula["kind"] == "fact"
+    assert op_empty_formula["tag"] == "核心方程"
+
+    # 4) RadixAttention 前缀摘要：旧无 tag 节点不输出多余键（字节零漂移），新有 tag/icon 节点稳定输出
+    legacy_summary = _canonical_graph_summary(
+        {"nodes": [{"id": "n0", "kind": "issue", "label": "旧议题", "parent_id": None}], "edges": []}
+    )
+    assert '"tag"' not in legacy_summary and '"icon"' not in legacy_summary
+
+    tagged_graph = apply_graph_op({"nodes": [], "edges": []}, op_fact_latex)
+    tagged_summary = _canonical_graph_summary(tagged_graph)
+    assert '"tag":"显存预算"' in tagged_summary
+    assert '"icon":"🧱"' in tagged_summary
+
+
+
 
 
 

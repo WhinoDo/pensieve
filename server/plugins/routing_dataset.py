@@ -188,6 +188,8 @@ class RoutingCaseItem(BaseModel):
         "sidecar_dismiss",
     ]
     title: str
+    source_title: str | None = None
+    source_route: str | None = None
     source_node_ids: list[str]
     evidence: list[dict[str, Any]]
     state: dict[str, Any]
@@ -271,7 +273,7 @@ class PatchRoutingCaseRequest(BaseModel):
 
 class BatchReviewRoutingCasesRequest(BaseModel):
     case_ids: list[str] = Field(min_length=1, max_length=200)
-    action: Literal["approve", "reject", "revoke"]
+    action: Literal["approve", "reject", "revoke", "authorize_training", "revoke_training"]
     training_authorized: bool = False
     expected_versions: dict[str, int] | None = None
     include_noise_prune: bool = False
@@ -279,7 +281,7 @@ class BatchReviewRoutingCasesRequest(BaseModel):
 
 class BatchReviewRoutingCasesResponse(BaseModel):
     updated_count: int
-    action: Literal["approve", "reject", "revoke"]
+    action: Literal["approve", "reject", "revoke", "authorize_training", "revoke_training"]
     training_authorized: bool
     cases: list[RoutingCaseItem]
     summary: RoutingCaseSummary
@@ -525,9 +527,10 @@ def get_thinking_routing_cases(
     status: str | None = Query(default=None, max_length=32),
     workflow: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=200, ge=1, le=1000),
+    summary_only: bool = Query(default=False),
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
-    """按纠偏价值分降序查询待审/已审路由与图谱方案样本，附带三题型覆盖度统计。"""
+    """按纠偏价值分降序查询待审/已审路由与图谱方案样本，附带三题型覆盖度统计（支持 summary_only 折叠态轻载快路径）。"""
     try:
         return list_routing_cases(
             request.app.state.db,
@@ -536,6 +539,7 @@ def get_thinking_routing_cases(
             status=status,
             workflow=workflow,
             limit=limit,
+            summary_only=summary_only,
         )
     except (RoutingCaseError, SchemaError) as exc:
         raise _translate_routing_error(exc) from exc

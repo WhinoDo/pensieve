@@ -85,7 +85,7 @@ def _canonical_node_common(n: dict[str, Any]) -> dict[str, Any]:
         "parent_id": n.get("parent_id") or None,
         "stage": str(n.get("stage") or "committed"),
     }
-    for opt_str in ("note", "ai_review", "latex", "insert_skeleton"):
+    for opt_str in ("note", "ai_review", "latex", "insert_skeleton", "dev_status"):
         val = n.get(opt_str)
         if isinstance(val, str) and val:
             item[opt_str] = val
@@ -127,6 +127,25 @@ def graph_state_digest_v1(graph: dict[str, Any] | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _canonical_v2_node(n: dict[str, Any]) -> dict[str, Any]:
+    item = _canonical_node_common(n)
+    for style_key in ("tag", "icon"):
+        style_val = n.get(style_key)
+        if isinstance(style_val, str) and style_val:
+            item[style_key] = style_val
+    raw_origin = n.get("origin")
+    if raw_origin in VALID_NODE_ORIGINS:
+        item["origin"] = str(raw_origin)
+    else:
+        item["origin"] = "reference" if item["kind"] == "source" else "node_input"
+    raw_pe = n.get("personal_eligible")
+    if raw_pe is True:
+        item["personal_eligible"] = True
+    elif raw_pe is False:
+        item["personal_eligible"] = False
+    return item
+
+
 def graph_state_digest(graph: dict[str, Any] | None) -> str:
     """计算带版本标识（``v2:``）的图谱语义 SHA-256 摘要。
 
@@ -136,20 +155,7 @@ def graph_state_digest(graph: dict[str, Any] | None) -> str:
     桌面界面字段（``pinned``/``x``/``y``/``collapsed``）由桌面端独立持有，不进入冲突摘要。
     """
     normalized = normalize_graph_state(graph if isinstance(graph, dict) else {"nodes": [], "edges": []})
-    canonical_nodes: list[dict[str, Any]] = []
-    for n in normalized["nodes"]:
-        item = _canonical_node_common(n)
-        raw_origin = n.get("origin")
-        if raw_origin in VALID_NODE_ORIGINS:
-            item["origin"] = str(raw_origin)
-        else:
-            item["origin"] = "reference" if item["kind"] == "source" else "node_input"
-        raw_pe = n.get("personal_eligible")
-        if raw_pe is True:
-            item["personal_eligible"] = True
-        elif raw_pe is False:
-            item["personal_eligible"] = False
-        canonical_nodes.append(item)
+    canonical_nodes = [_canonical_v2_node(n) for n in normalized["nodes"]]
     canonical = {
         "v": 2,
         "nodes": sorted(canonical_nodes, key=lambda n: n["id"]),
@@ -1737,15 +1743,15 @@ def resolve_lite_sync_conflict(
                 ckpt_id=merged_ckpt_id,
                 diary_id=target_board_id,
                 parent_ckpt_id=parent_id,
-                branch_name="main",
+                branch_name=str(active_ckpt_row["branch_name"] or "main") if active_ckpt_row is not None else "main",
                 body_snapshot=final_body,
                 graph=final_graph,
-                pinned_rag_json="[]",
-                prefix_pinned_rag_json="[]",
+                pinned_rag_json=str(active_ckpt_row["pinned_rag_json"] or "[]") if active_ckpt_row is not None else "[]",
+                prefix_pinned_rag_json=active_ckpt_row["prefix_pinned_rag_json"] if active_ckpt_row is not None else "[]",
                 metrics={"synced_from": "conflict_merge", "conflict_id": clean_id},
-                profile_snapshot=None,
+                profile_snapshot=active_ckpt_row["profile_snapshot"] if active_ckpt_row is not None else None,
                 trigger_kind="manual",
-                created_at=ts,
+                created_at=monotonic_ts,
             )
             final_active_ckpt_id = merged_ckpt_id
             _reconcile_board_references_in_tx(
@@ -1855,4 +1861,408 @@ def resolve_lite_sync_conflict(
         "conflict": _row_to_conflict_dict(updated_row, live_desktop=final_desktop),
         "target_board_id": target_board_id,
         "active_ckpt_id": final_active_ckpt_id,
+    }
+
+
+# ── 三路语义卡片级差异对比与无损并集合流预览 ──────────────────────────────────
+
+_SEMANTIC_DIFF_FIELD_ORDER: tuple[str, ...] = (
+    "label",
+    "kind",
+    "dev_status",
+    "note",
+    "tag",
+    "icon",
+    "parent_id",
+    "stage",
+    "ai_review",
+    "latex",
+    "insert_skeleton",
+    "ref_doc_ids",
+    "origin",
+    "personal_eligible",
+    "evidence",
+)
+
+
+def _diff_semantic_node_fields(desktop_node: dict[str, Any], lite_node: dict[str, Any]) -> list[str]:
+    d_can = _canonical_v2_node(desktop_node)
+    l_can = _canonical_v2_node(lite_node)
+    changed: list[str] = []
+    for key in _SEMANTIC_DIFF_FIELD_ORDER:
+        if d_can.get(key) != l_can.get(key):
+            changed.append(key)
+    return changed
+
+
+def _split_nonempty_paragraphs(text: str) -> list[str]:
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return [chunk.strip() for chunk in normalized.split("\n\n") if chunk.strip()]
+
+
+def _merge_conflict_bodies(
+    desktop_body: str,
+    lite_body: str,
+) -> tuple[str, list[str], list[str]]:
+    """构造不破坏桌面既有原文证据区间 [start, end) 的无损并集正文草案。"""
+    d_norm = (desktop_body or "").replace("\r\n", "\n").replace("\r", "\n")
+    l_norm = (lite_body or "").replace("\r\n", "\n").replace("\r", "\n")
+    d_paras = _split_nonempty_paragraphs(d_norm)
+    l_paras = _split_nonempty_paragraphs(l_norm)
+    d_set = set(d_paras)
+    l_set = set(l_paras)
+
+    desktop_only_paras = [p for p in d_paras if p not in l_set and p not in l_norm]
+    lite_only_paras: list[str] = []
+    seen_lite: set[str] = set()
+    for p in l_paras:
+        if p not in d_set and p not in d_norm and p not in seen_lite:
+            seen_lite.add(p)
+            lite_only_paras.append(p)
+
+    if d_norm.strip() == l_norm.strip() or not l_norm.strip():
+        merged = desktop_body or ""
+    elif not d_norm.strip():
+        merged = lite_body or ""
+    elif lite_only_paras:
+        prefix = (desktop_body or "").rstrip()
+        merged = f"{prefix}\n\n" + "\n\n".join(lite_only_paras)
+    else:
+        merged = desktop_body or ""
+    return merged, desktop_only_paras, lite_only_paras
+
+
+def build_lossless_union_graph(
+    desktop_graph: dict[str, Any] | None,
+    lite_graph: dict[str, Any] | None,
+    *,
+    merged_body: str = "",
+    prefer_lite_node_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """合并桌面活动图谱与插件副库图谱：保留桌面排布坐标、消除单树多父与父子环、对齐原文引用区间。"""
+    d_norm = normalize_graph_state(desktop_graph if isinstance(desktop_graph, dict) else {"nodes": [], "edges": []})
+    l_norm = preserve_desktop_ui_fields(
+        lite_graph if isinstance(lite_graph, dict) else {"nodes": [], "edges": []},
+        d_norm,
+    )
+    d_by_id = {str(n["id"]): n for n in d_norm["nodes"]}
+    l_by_id = {str(n["id"]): n for n in l_norm["nodes"]}
+    prefer_lite = prefer_lite_node_ids or set()
+    incoming_priority_ids = (set(l_by_id) - set(d_by_id)) | set(prefer_lite)
+
+    merged_nodes: list[dict[str, Any]] = []
+    for d_node in d_norm["nodes"]:
+        nid = str(d_node["id"])
+        l_node = l_by_id.get(nid)
+        if l_node is None:
+            merged_nodes.append(dict(d_node))
+            continue
+        chosen = dict(l_node if nid in prefer_lite else d_node)
+        # 无损合并两侧已挂载的文献 doc_id 列表
+        d_refs = d_node.get("ref_doc_ids") if isinstance(d_node.get("ref_doc_ids"), list) else []
+        l_refs = l_node.get("ref_doc_ids") if isinstance(l_node.get("ref_doc_ids"), list) else []
+        combined_refs = list(
+            dict.fromkeys(
+                str(r).strip()
+                for r in [*d_refs, *l_refs]
+                if isinstance(r, str) and str(r).strip()
+            )
+        )
+        if combined_refs:
+            chosen["ref_doc_ids"] = combined_refs
+        merged_nodes.append(chosen)
+
+    for l_node in l_norm["nodes"]:
+        nid = str(l_node["id"])
+        if nid not in d_by_id:
+            merged_nodes.append(dict(l_node))
+
+    merged_by_id = {str(n["id"]): n for n in merged_nodes}
+
+    # 1. 清理悬空 parent_id 并消除跨端并发重挂导致的父子环
+    for node in merged_nodes:
+        pid = node.get("parent_id")
+        if not isinstance(pid, str) or pid not in merged_by_id or pid == node["id"]:
+            node["parent_id"] = None
+
+    for node in merged_nodes:
+        chain: list[str] = []
+        visited: set[str] = set()
+        cur_id: str | None = str(node["id"])
+        while cur_id is not None and cur_id in merged_by_id:
+            if cur_id in visited:
+                cycle_start = chain.index(cur_id)
+                cycle_ids = chain[cycle_start:]
+                victim_id = next(
+                    (cid for cid in reversed(cycle_ids) if cid in incoming_priority_ids),
+                    cycle_ids[-1],
+                )
+                merged_by_id[victim_id]["parent_id"] = None
+                break
+            visited.add(cur_id)
+            chain.append(cur_id)
+            next_parent = merged_by_id[cur_id].get("parent_id")
+            cur_id = str(next_parent) if isinstance(next_parent, str) and next_parent else None
+
+    # 2. 依据唯一 parent_id 重建单树连线，并去重合并两侧跨分支引用边（edge_kind == 'reference_link'）
+    existing_tree_edges: dict[tuple[str, str], dict[str, Any]] = {}
+    for e in [*d_norm["edges"], *l_norm["edges"]]:
+        if str(e.get("edge_kind") or "tree") != "reference_link":
+            key = (str(e["from"]), str(e["to"]))
+            if key not in existing_tree_edges:
+                existing_tree_edges[key] = e
+
+    merged_edges: list[dict[str, Any]] = []
+    used_edge_ids: set[str] = set()
+    for node in merged_nodes:
+        nid = str(node["id"])
+        pid = node.get("parent_id")
+        if isinstance(pid, str) and pid in merged_by_id:
+            template = existing_tree_edges.get((pid, nid))
+            raw_eid = str(template["id"]) if template is not None else f"e_{pid}_{nid}"[:80]
+            eid = raw_eid if raw_eid not in used_edge_ids else f"e_{pid}_{nid}_{len(used_edge_ids)}"[:80]
+            used_edge_ids.add(eid)
+            merged_edges.append(
+                {
+                    "id": eid,
+                    "from": pid,
+                    "to": nid,
+                    "relation": str(template.get("relation") or "") if template is not None else "",
+                    "edge_kind": "tree",
+                }
+            )
+
+    seen_ref_triples: set[tuple[str, str, str]] = set()
+    for e in [*d_norm["edges"], *l_norm["edges"]]:
+        if str(e.get("edge_kind") or "tree") != "reference_link":
+            continue
+        src = str(e.get("from") or "")
+        dst = str(e.get("to") or "")
+        rel = str(e.get("relation") or "")
+        if not src or not dst or src == dst or src not in merged_by_id or dst not in merged_by_id:
+            continue
+        triple = (src, dst, rel)
+        if triple in seen_ref_triples:
+            continue
+        seen_ref_triples.add(triple)
+        raw_eid = str(e.get("id") or f"eref_{src}_{dst}"[:80])
+        eid = raw_eid if raw_eid not in used_edge_ids else f"eref_{src}_{dst}_{len(used_edge_ids)}"[:80]
+        used_edge_ids.add(eid)
+        merged_edges.append(
+            {
+                "id": eid,
+                "from": src,
+                "to": dst,
+                "relation": rel,
+                "edge_kind": "reference_link",
+            }
+        )
+
+    # 3. 核验或重锚定正文证据区间，防止失效切片偏移
+    if merged_body is not None:
+        for node in merged_nodes:
+            ev = node.get("evidence")
+            if not isinstance(ev, dict):
+                continue
+            src_type = ev.get("source_type")
+            if src_type is not None and src_type != "diary_body":
+                continue
+            quote_str = ev.get("quote")
+            start = ev.get("start")
+            end = ev.get("end")
+            if (
+                isinstance(quote_str, str)
+                and quote_str
+                and isinstance(start, int)
+                and isinstance(end, int)
+                and 0 <= start < end <= len(merged_body)
+                and merged_body[start:end] == quote_str
+            ):
+                continue
+            if isinstance(quote_str, str) and quote_str:
+                found_idx = merged_body.find(quote_str)
+                if found_idx >= 0:
+                    node["evidence"] = {
+                        **ev,
+                        "start": found_idx,
+                        "end": found_idx + len(quote_str),
+                    }
+                    continue
+            node.pop("evidence", None)
+
+    return normalize_graph_state({"nodes": merged_nodes, "edges": merged_edges})
+
+
+def build_lite_conflict_preview(
+    db: Any,
+    conflict_id: str,
+) -> dict[str, Any]:
+    """在单次只读快照内加载双端冲突详情、卡片级三路语义差异与无损并集合流草案。"""
+    clean_id = (conflict_id or "").strip()
+    if not clean_id:
+        raise LiteConflictNotFound("冲突标识不能为空")
+
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    with snap_ctx:
+        if not has_conflicts_table(db._conn):
+            raise LiteConflictNotFound(f"冲突 {clean_id} 不存在")
+        row = db._conn.execute(
+            "SELECT * FROM lite_sync_conflicts WHERE conflict_id = ? LIMIT 1",
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            raise LiteConflictNotFound(f"冲突 {clean_id} 不存在")
+
+        store_key = str(row["store_key"])
+        target_board_id = str(row["target_board_id"])
+        reason = str(row["reason"])
+        live_desktop = compute_desktop_state_snapshot_in_tx(db._conn, target_board_id)
+        conflict_dict = _row_to_conflict_dict(row, live_desktop=live_desktop, include_body=True)
+
+        board_row = live_desktop["board_row"]
+        desktop_title = str(board_row["title"] or "未命名思考画板") if board_row is not None else "目标画板不存在"
+        desktop_body = str(board_row["body"] or "") if board_row is not None else ""
+        desktop_mood = board_row["mood"] if board_row is not None else None
+        desktop_energy = board_row["energy"] if board_row is not None else None
+
+        active_ckpt_row = (
+            select_latest_active_checkpoint_row(db._conn, target_board_id)
+            if board_row is not None
+            else None
+        )
+        desktop_ckpt_id = str(active_ckpt_row["ckpt_id"]) if active_ckpt_row is not None else None
+        desktop_graph = (
+            normalize_graph_state(parse_graph_json_safe(active_ckpt_row["graph_json"]))
+            if active_ckpt_row is not None
+            else {"nodes": [], "edges": []}
+        )
+
+        source_title = str(row["source_title"] or desktop_title or "未命名思考画板")
+        source_body = str(row["source_body"] or "")
+        source_mood = row["source_mood"]
+        source_energy = row["source_energy"]
+        source_ckpt_id = str(row["source_ckpt_id"]) if row["source_ckpt_id"] else None
+        details = conflict_dict.get("details") if isinstance(conflict_dict.get("details"), dict) else {}
+        source_graph_changed = details.get("source_graph_changed") is not False
+
+        unresolved_lite_doc_ids: list[str] = []
+        if reason != "both_modified":
+            lite_graph: dict[str, Any] = {"nodes": [], "edges": []}
+        elif not source_graph_changed:
+            lite_graph = normalize_graph_state(desktop_graph)
+        elif source_ckpt_id:
+            src_ckpt_row = db._conn.execute(
+                "SELECT graph_json FROM thought_checkpoints WHERE ckpt_id = ? AND diary_id = ? LIMIT 1",
+                (source_ckpt_id, target_board_id),
+            ).fetchone()
+            if src_ckpt_row is not None:
+                raw_src_graph = normalize_graph_state(parse_graph_json_safe(src_ckpt_row["graph_json"]))
+                lids = extract_graph_lite_doc_ids(raw_src_graph)
+                active_doc_map = _load_active_store_doc_map_in_tx(db._conn, store_key) if lids else {}
+                if lids:
+                    unresolved_lite_doc_ids = sorted(lid for lid in lids if lid not in active_doc_map)
+                if active_doc_map:
+                    doc_contents: dict[str, str] = {}
+                    needed_docs = collect_needed_target_doc_ids([raw_src_graph], active_doc_map)
+                    batch_load_doc_contents_in_tx(db._conn, needed_docs, doc_contents)
+                    raw_src_graph = rewrite_graph_doc_ids(raw_src_graph, active_doc_map, doc_contents)
+                lite_graph = preserve_desktop_ui_fields(raw_src_graph, desktop_graph)
+            else:
+                lite_graph = {"nodes": [], "edges": []}
+        else:
+            lite_graph = {"nodes": [], "edges": []}
+
+    d_nodes_by_id = {str(n["id"]): n for n in desktop_graph["nodes"]}
+    l_nodes_by_id = {str(n["id"]): n for n in lite_graph["nodes"]}
+
+    desktop_only_cards: list[dict[str, Any]] = []
+    lite_only_cards: list[dict[str, Any]] = []
+    modified_cards: list[dict[str, Any]] = []
+    shared_unchanged_count = 0
+
+    for d_node in desktop_graph["nodes"]:
+        nid = str(d_node["id"])
+        l_node = l_nodes_by_id.get(nid)
+        if l_node is None:
+            desktop_only_cards.append(d_node)
+            continue
+        changed_fields = _diff_semantic_node_fields(d_node, l_node)
+        if not changed_fields:
+            shared_unchanged_count += 1
+        else:
+            modified_cards.append(
+                {
+                    "node_id": nid,
+                    "changed_fields": changed_fields,
+                    "desktop_node": d_node,
+                    "lite_node": l_node,
+                }
+            )
+
+    for l_node in lite_graph["nodes"]:
+        nid = str(l_node["id"])
+        if nid not in d_nodes_by_id:
+            lite_only_cards.append(l_node)
+
+    suggested_body, desktop_only_paras, lite_only_paras = _merge_conflict_bodies(
+        desktop_body,
+        source_body,
+    )
+    suggested_title = (
+        desktop_title
+        if desktop_title and desktop_title != "未命名思考画板"
+        else (source_title or "未命名思考画板")
+    )
+    suggested_mood = desktop_mood if desktop_mood else source_mood
+    suggested_energy = desktop_energy if desktop_energy else source_energy
+    suggested_graph = (
+        build_lossless_union_graph(
+            desktop_graph,
+            lite_graph,
+            merged_body=suggested_body,
+        )
+        if reason == "both_modified"
+        else desktop_graph
+    )
+
+    return {
+        "conflict": conflict_dict,
+        "desktop": {
+            "board_exists": board_row is not None,
+            "title": desktop_title,
+            "body": desktop_body,
+            "mood": desktop_mood,
+            "energy": desktop_energy,
+            "ckpt_id": desktop_ckpt_id,
+            "graph": desktop_graph,
+        },
+        "lite": {
+            "title": source_title,
+            "body": source_body,
+            "mood": source_mood,
+            "energy": source_energy,
+            "ckpt_id": source_ckpt_id,
+            "graph": lite_graph,
+            "source_graph_changed": source_graph_changed,
+            "unresolved_lite_doc_ids": unresolved_lite_doc_ids,
+        },
+        "diff": {
+            "title_changed": desktop_title != source_title,
+            "body_changed": desktop_body.strip() != source_body.strip(),
+            "mood_changed": (desktop_mood or None) != (source_mood or None),
+            "energy_changed": (desktop_energy or None) != (source_energy or None),
+            "shared_unchanged_count": shared_unchanged_count,
+            "desktop_only_cards": desktop_only_cards,
+            "lite_only_cards": lite_only_cards,
+            "modified_cards": modified_cards,
+            "desktop_only_paragraphs": desktop_only_paras,
+            "lite_only_paragraphs": lite_only_paras,
+        },
+        "suggested_merge": {
+            "title": suggested_title,
+            "body": suggested_body,
+            "mood": suggested_mood,
+            "energy": suggested_energy,
+            "graph": suggested_graph,
+        },
     }

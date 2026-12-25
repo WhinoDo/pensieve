@@ -515,6 +515,12 @@ def test_agent_dynamic_mcp_manifest_resources_and_call(app_and_client):
         tool_names = {t["name"] for t in manifest["tools"]}
         assert "pensieve_capture_screenshot" in tool_names
         assert "pensieve_open_board" in tool_names
+        # 仅 pensieve_open_board 绑定 aux_pane 副栏 UI，读写/查询工具不得在对话流中重复渲染内联 iframe
+        ui_tools = [t["name"] for t in manifest["tools"] if ((t.get("_meta") or {}).get("ui") or {}).get("resourceUri")]
+        assert ui_tools == ["pensieve_open_board"]
+        open_tool = next(t for t in manifest["tools"] if t["name"] == "pensieve_open_board")
+        entrypoints = ((open_tool.get("_meta") or {}).get("com.google.antigravity/ui") or {}).get("entrypoints") or []
+        assert any(ep.get("type") == "aux_pane" for ep in entrypoints)
         assert manifest["resources"][0]["uri"] == "ui://pensieve/board.html"
 
         html_resp = anon.get("/api/agent/v1/mcp/resources/board-html", headers=ro_headers)
@@ -778,3 +784,103 @@ def test_lite_store_auto_registration_incremental_sync_and_no_resurrection(app_a
         assert restored_counts["thinking_boards"] >= 1
     finally:
         restore_check.state.db.close()
+
+
+def test_agent_triage_diagnostic_online_pitfall_recall_and_zero_diary_pollution(app_and_client):
+    """验证在线 /api/agent/v1/thinking/triage-diagnostic 零模型拆解、历史踩坑召回、open_blockers 连通子树与零日记污染。"""
+    app, client = app_and_client
+    read_only = _issue_token(client, "DiagRead", ["read"])
+    writer = _issue_token(client, "DiagWrite", ["read", "write"])
+    ro_headers = {"Authorization": f"Bearer {read_only['raw_token']}"}
+    rw_headers = {"Authorization": f"Bearer {writer['raw_token']}"}
+
+    with TestClient(app) as anon:
+        # 1. 默认 add_inbox 不传 kb_mode 时自动按 sidecar 旁路隔离入库
+        inbox_res = anon.post(
+            "/api/agent/v1/inbox/add",
+            headers=rw_headers,
+            json={
+                "title": "OperationalError ESCAPE 转义排障手册",
+                "content": "在 server/plugins/thinking.py:1445 执行 SQLite LIKE 时必须加 ESCAPE 子句。",
+                "source_path": "server/plugins/thinking.py",
+            },
+        )
+        assert inbox_res.status_code == 200, inbox_res.text
+        assert inbox_res.json()["document"]["kb_mode"] == "sidecar"
+
+        # 2. 预先创建一张带 pitfall 与 located 中间层卡片的历史画板
+        hist = anon.post(
+            "/api/agent/v1/boards/push-cards",
+            headers=rw_headers,
+            json={
+                "title": "历史排障：SQLite LIKE 转义与阻塞",
+                "ops": [
+                    {"op": "upsert_node", "id": "h_root", "kind": "issue", "dev_status": "verified", "label": "检索接口异常", "parent_id": None},
+                    {"op": "upsert_node", "id": "h_mid", "kind": "fact", "dev_status": "located", "label": "定位 thinking.py", "parent_id": "h_root"},
+                    {
+                        "op": "upsert_node",
+                        "id": "h_leaf_open",
+                        "kind": "con",
+                        "dev_status": "pitfall",
+                        "label": "SQLite LIKE 未加 ESCAPE 引发 OperationalError 或下划线误匹配",
+                        "parent_id": "h_mid",
+                        "note": "server/plugins/thinking.py:1445",
+                    },
+                ],
+            },
+        )
+        assert hist.status_code == 200, hist.text
+        hist_board_id = hist.json()["board"]["board_id"]
+
+        # 验证 view=open_blockers 保留祖先节点 h_root -> h_mid -> h_leaf_open 与完整连通边
+        ob = anon.get(f"/api/agent/v1/boards/{hist_board_id}?view=open_blockers", headers=ro_headers)
+        assert ob.status_code == 200, ob.text
+        ob_data = ob.json()
+        ob_node_ids = {n["id"] for n in ob_data["graph"]["nodes"]}
+        assert {"h_root", "h_mid", "h_leaf_open"} <= ob_node_ids
+        assert len(ob_data["graph"]["edges"]) == 2
+
+        # 3. read-only 令牌可 persist=False 干跑拆树，但 persist=True 被 403 拦截
+        sample_tb = (
+            'Traceback (most recent call last):\n'
+            '  File "server/plugins/thinking.py", line 1445, in search_workspace_knowledge\n'
+            '    rows = conn.execute(sql).fetchall()\n'
+            'sqlite3.OperationalError: near "ESCAPE": syntax error\n'
+        )
+        dry = anon.post(
+            "/api/agent/v1/thinking/triage-diagnostic",
+            headers=ro_headers,
+            json={"raw_text": sample_tb, "persist": False},
+        )
+        assert dry.status_code == 200, dry.text
+        assert dry.json()["persisted"] is False
+        assert dry.json()["diagnostic_kind"] == "python_traceback"
+        assert len(dry.json()["recalled_pitfalls"]) >= 1
+
+        denied = anon.post(
+            "/api/agent/v1/thinking/triage-diagnostic",
+            headers=ro_headers,
+            json={"raw_text": sample_tb, "persist": True},
+        )
+        assert denied.status_code == 403
+
+        # 4. 通过统一 MCP 分发入口调用 pensieve_app_triage_diagnostic 持久化建图
+        mcp_res = anon.post(
+            "/api/agent/v1/mcp/call",
+            headers=rw_headers,
+            json={
+                "name": "pensieve_app_triage_diagnostic",
+                "arguments": {"raw_text": sample_tb},
+            },
+        )
+        assert mcp_res.status_code == 200, mcp_res.text
+        sc = mcp_res.json()["structured_content"]
+        assert sc["persisted"] is True
+        assert sc["created"] is True
+        assert any(n.get("stage") == "candidate" for n in sc["graph"]["nodes"])
+
+    # 5. 严格验证零个人日记、零候选池与零个人数据集污染
+    db = app.state.db
+    assert db._conn.execute("SELECT count(*) FROM diaries").fetchone()[0] == 0
+    assert db._conn.execute("SELECT count(*) FROM candidates").fetchone()[0] == 0
+    assert db._conn.execute("SELECT count(*) FROM dataset_items").fetchone()[0] == 0

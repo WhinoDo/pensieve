@@ -26,13 +26,15 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from . import inbox_extract
-from .inbox import find_or_ingest_document, validate_timestamp
+from .inbox import find_or_ingest_document, normalize_safe_source_path, validate_timestamp
 from .lite_sync_conflicts import (
     BoardMergeDecision,
     LiteConflictError,
     LiteConflictNotFound,
     batch_load_doc_contents_in_tx,
     board_content_digest,
+    build_lite_conflict_preview,
+    build_lossless_union_graph,
     collect_needed_target_doc_ids,
     count_open_lite_sync_conflicts,
     evaluate_board_merge_decision,
@@ -81,6 +83,8 @@ __all__ = [
     "LiteConflictError",
     "LiteConflictNotFound",
     "SourceBoardSnapshot",
+    "build_lite_conflict_preview",
+    "build_lossless_union_graph",
     "count_open_lite_sync_conflicts",
     "discover_lite_store_paths",
     "find_duplicate_lite_board_candidates",
@@ -466,64 +470,58 @@ def _read_ledger_row_in_tx(
     ).fetchone()
 
 
-def _load_ledger_entry(
-    db: Any,
+def _ledger_state_from_row(
+    row: sqlite3.Row,
+    *,
+    caps: _LedgerCapabilities,
+) -> BoardLedgerState:
+    imported_ckpts = parse_str_id_set(row["imported_ckpt_ids_json"])
+    imported_refs = parse_str_id_set(row["imported_ref_ids_json"])
+    if caps.has_v28_cols:
+        observed_ckpts = parse_str_id_set(row["observed_ckpt_ids_json"]) | imported_ckpts
+        observed_refs = parse_str_id_set(row["observed_ref_ids_json"]) | imported_refs
+        suppressed_ckpts = parse_str_id_set(row["suppressed_ckpt_ids_json"])
+        suppressed_refs = parse_str_id_set(row["suppressed_ref_ids_json"])
+        last_source_version = int(row["last_source_version"] or 0)
+        last_source_digest = str(row["last_source_digest"] or "")
+        last_target_digest = str(row["last_target_digest"] or "")
+    else:
+        observed_ckpts = imported_ckpts
+        observed_refs = imported_refs
+        suppressed_ckpts = imported_ckpts if row["deleted_at"] else frozenset()
+        suppressed_refs = imported_refs if row["deleted_at"] else frozenset()
+        last_source_version = 0
+        last_source_digest = ""
+        last_target_digest = ""
+    last_source_graph_digest = str(row["last_source_graph_digest"] or "") if caps.has_v29_cols else ""
+    last_target_graph_digest = str(row["last_target_graph_digest"] or "") if caps.has_v29_cols else ""
+    return BoardLedgerState(
+        target_board_id=str(row["target_board_id"]),
+        last_updated_at=str(row["last_updated_at"] or ""),
+        imported_ckpt_ids=imported_ckpts,
+        imported_ref_ids=imported_refs,
+        observed_ckpt_ids=observed_ckpts,
+        observed_ref_ids=observed_refs,
+        suppressed_ckpt_ids=suppressed_ckpts,
+        suppressed_ref_ids=suppressed_refs,
+        last_source_version=last_source_version,
+        last_source_digest=last_source_digest,
+        last_target_digest=last_target_digest,
+        deleted_at=row["deleted_at"],
+        from_db=True,
+        legacy_unscoped=False,
+        last_source_graph_digest=last_source_graph_digest,
+        last_target_graph_digest=last_target_graph_digest,
+        ledger_updated_at=str(row["updated_at"] or ""),
+    )
+
+
+def _ledger_state_from_json_fallback(
     *,
     store_key: str,
     source_board_id: str,
     json_boards_state: dict[str, Any],
-    caps: _LedgerCapabilities,
 ) -> BoardLedgerState | None:
-    """从 SQLite 权威账本读取同步状态；仅当账本无行时读取旧 JSON 进度供归属校验与补录。"""
-    if caps.has_v27_ledger:
-        with db._lock:
-            row = _read_ledger_row_in_tx(
-                db._conn,
-                caps=caps,
-                store_key=store_key,
-                source_board_id=source_board_id,
-            )
-        if row is not None:
-            imported_ckpts = parse_str_id_set(row["imported_ckpt_ids_json"])
-            imported_refs = parse_str_id_set(row["imported_ref_ids_json"])
-            if caps.has_v28_cols:
-                observed_ckpts = parse_str_id_set(row["observed_ckpt_ids_json"]) | imported_ckpts
-                observed_refs = parse_str_id_set(row["observed_ref_ids_json"]) | imported_refs
-                suppressed_ckpts = parse_str_id_set(row["suppressed_ckpt_ids_json"])
-                suppressed_refs = parse_str_id_set(row["suppressed_ref_ids_json"])
-                last_source_version = int(row["last_source_version"] or 0)
-                last_source_digest = str(row["last_source_digest"] or "")
-                last_target_digest = str(row["last_target_digest"] or "")
-            else:
-                observed_ckpts = imported_ckpts
-                observed_refs = imported_refs
-                suppressed_ckpts = imported_ckpts if row["deleted_at"] else frozenset()
-                suppressed_refs = imported_refs if row["deleted_at"] else frozenset()
-                last_source_version = 0
-                last_source_digest = ""
-                last_target_digest = ""
-            last_source_graph_digest = str(row["last_source_graph_digest"] or "") if caps.has_v29_cols else ""
-            last_target_graph_digest = str(row["last_target_graph_digest"] or "") if caps.has_v29_cols else ""
-            return BoardLedgerState(
-                target_board_id=str(row["target_board_id"]),
-                last_updated_at=str(row["last_updated_at"] or ""),
-                imported_ckpt_ids=imported_ckpts,
-                imported_ref_ids=imported_refs,
-                observed_ckpt_ids=observed_ckpts,
-                observed_ref_ids=observed_refs,
-                suppressed_ckpt_ids=suppressed_ckpts,
-                suppressed_ref_ids=suppressed_refs,
-                last_source_version=last_source_version,
-                last_source_digest=last_source_digest,
-                last_target_digest=last_target_digest,
-                deleted_at=row["deleted_at"],
-                from_db=True,
-                legacy_unscoped=False,
-                last_source_graph_digest=last_source_graph_digest,
-                last_target_graph_digest=last_target_graph_digest,
-                ledger_updated_at=str(row["updated_at"] or ""),
-            )
-
     scoped_entry = json_boards_state.get(f"{store_key}::{source_board_id}")
     if isinstance(scoped_entry, dict):
         imported_ckpts = parse_str_id_set(scoped_entry.get("imported_ckpt_ids"))
@@ -570,6 +568,164 @@ def _load_ledger_entry(
             legacy_unscoped=True,
         )
     return None
+
+
+@dataclass
+class _StoreSyncPreload:
+    """单副库增量规划阶段的批量只读预载快照（消除 _attempt==0 时的 5B 次主库查询风暴）。"""
+
+    ledgers_by_source: dict[str, BoardLedgerState]
+    existing_target_ids: set[str]
+    other_store_owned_targets: set[str]
+    unresolved_by_source: dict[str, set[str]]
+    open_both_modified_sources: set[str]
+
+
+def _preload_store_sync_context(
+    db: Any,
+    *,
+    store_key: str,
+    snapshots: list[SourceBoardSnapshot],
+    json_boards_state: dict[str, Any],
+    caps: _LedgerCapabilities,
+) -> _StoreSyncPreload:
+    ledgers_by_source: dict[str, BoardLedgerState] = {}
+    existing_target_ids: set[str] = set()
+    other_store_owned_targets: set[str] = set()
+    unresolved_by_source: dict[str, set[str]] = {}
+    open_both_modified_sources: set[str] = set()
+
+    if not snapshots:
+        return _StoreSyncPreload(
+            ledgers_by_source=ledgers_by_source,
+            existing_target_ids=existing_target_ids,
+            other_store_owned_targets=other_store_owned_targets,
+            unresolved_by_source=unresolved_by_source,
+            open_both_modified_sources=open_both_modified_sources,
+        )
+
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    with snap_ctx:
+        if caps.has_v27_ledger:
+            if caps.has_v29_cols:
+                select_cols = (
+                    "store_key, source_board_id, target_board_id, last_updated_at, "
+                    "imported_ckpt_ids_json, imported_ref_ids_json, "
+                    "observed_ckpt_ids_json, observed_ref_ids_json, "
+                    "suppressed_ckpt_ids_json, suppressed_ref_ids_json, "
+                    "last_source_version, last_source_digest, last_target_digest, "
+                    "last_source_graph_digest, last_target_graph_digest, "
+                    "deleted_at, updated_at"
+                )
+            elif caps.has_v28_cols:
+                select_cols = (
+                    "store_key, source_board_id, target_board_id, last_updated_at, "
+                    "imported_ckpt_ids_json, imported_ref_ids_json, "
+                    "observed_ckpt_ids_json, observed_ref_ids_json, "
+                    "suppressed_ckpt_ids_json, suppressed_ref_ids_json, "
+                    "last_source_version, last_source_digest, last_target_digest, "
+                    "deleted_at, updated_at"
+                )
+            else:
+                select_cols = (
+                    "store_key, source_board_id, target_board_id, last_updated_at, "
+                    "imported_ckpt_ids_json, imported_ref_ids_json, deleted_at, updated_at"
+                )
+            for row in db._conn.execute(
+                f"SELECT {select_cols} FROM lite_sync_ledger WHERE store_key = ?",
+                (store_key,),
+            ).fetchall():
+                ledgers_by_source[str(row["source_board_id"])] = _ledger_state_from_row(row, caps=caps)
+
+        json_fallback_targets: list[str] = []
+        for snap in snapshots:
+            if snap.source_board_id not in ledgers_by_source:
+                fb = _ledger_state_from_json_fallback(
+                    store_key=store_key,
+                    source_board_id=snap.source_board_id,
+                    json_boards_state=json_boards_state,
+                )
+                if fb is not None:
+                    ledgers_by_source[snap.source_board_id] = fb
+                    json_fallback_targets.append(fb.target_board_id)
+
+        candidate_targets = list(dict.fromkeys(ld.target_board_id for ld in ledgers_by_source.values()))
+        for offset in range(0, len(candidate_targets), 400):
+            batch = candidate_targets[offset : offset + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = db._conn.execute(
+                f"SELECT board_id FROM thinking_boards WHERE board_id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            existing_target_ids.update(str(r["board_id"]) for r in rows)
+
+        if caps.has_v27_ledger and json_fallback_targets:
+            uniq_fb_targets = list(dict.fromkeys(json_fallback_targets))
+            for offset in range(0, len(uniq_fb_targets), 400):
+                batch = uniq_fb_targets[offset : offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = db._conn.execute(
+                    f"SELECT DISTINCT target_board_id FROM lite_sync_ledger "
+                    f"WHERE target_board_id IN ({placeholders}) AND store_key <> ?",
+                    [*batch, store_key],
+                ).fetchall()
+                other_store_owned_targets.update(str(r["target_board_id"]) for r in rows)
+
+        if caps.has_unresolved_table:
+            for row in db._conn.execute(
+                "SELECT source_board_id, lite_doc_id FROM lite_sync_unresolved_refs "
+                "WHERE store_key = ? AND repaired_ckpt_id IS NULL",
+                (store_key,),
+            ).fetchall():
+                sbid = str(row["source_board_id"] or "")
+                lid = str(row["lite_doc_id"] or "")
+                if sbid and lid:
+                    unresolved_by_source.setdefault(sbid, set()).add(lid)
+
+        if caps.has_conflicts_table:
+            for row in db._conn.execute(
+                "SELECT DISTINCT source_board_id FROM lite_sync_conflicts "
+                "WHERE store_key = ? AND reason = 'both_modified' AND status = 'open'",
+                (store_key,),
+            ).fetchall():
+                sbid = str(row["source_board_id"] or "")
+                if sbid:
+                    open_both_modified_sources.add(sbid)
+
+    return _StoreSyncPreload(
+        ledgers_by_source=ledgers_by_source,
+        existing_target_ids=existing_target_ids,
+        other_store_owned_targets=other_store_owned_targets,
+        unresolved_by_source=unresolved_by_source,
+        open_both_modified_sources=open_both_modified_sources,
+    )
+
+
+def _load_ledger_entry(
+    db: Any,
+    *,
+    store_key: str,
+    source_board_id: str,
+    json_boards_state: dict[str, Any],
+    caps: _LedgerCapabilities,
+) -> BoardLedgerState | None:
+    """从 SQLite 权威账本读取同步状态；仅当账本无行时读取旧 JSON 进度供归属校验与补录。"""
+    if caps.has_v27_ledger:
+        with db._lock:
+            row = _read_ledger_row_in_tx(
+                db._conn,
+                caps=caps,
+                store_key=store_key,
+                source_board_id=source_board_id,
+            )
+        if row is not None:
+            return _ledger_state_from_row(row, caps=caps)
+
+    return _ledger_state_from_json_fallback(
+        store_key=store_key,
+        source_board_id=source_board_id,
+        json_boards_state=json_boards_state,
+    )
 
 
 def _verify_ledger_precondition_in_tx(
@@ -949,13 +1105,16 @@ def _ingest_staged_doc(
     source_path: str | None,
     sync_index: bool = False,
 ) -> str:
-    source_kind = "file" if (source_path and source_path.strip()) else "paste"
+    from .inbox import normalize_safe_source_path
+
+    safe_source_path = normalize_safe_source_path(source_path)
+    source_kind = "file" if safe_source_path else "paste"
     result = find_or_ingest_document(
         db,
         title=title,
         content=content,
         source_kind=source_kind,
-        source_path=source_path.strip() if source_kind == "file" and source_path else None,
+        source_path=safe_source_path,
     )
     doc_id = str(result.get("doc_id") or "")
     if not doc_id:
@@ -1090,6 +1249,8 @@ def _scan_board_row_to_snapshot(
     has_save_seq_col: bool,
     has_refs_table: bool,
     now_fallback: str,
+    preloaded_ckpt_ids: list[str] | None = None,
+    preloaded_ref_ids: list[str] | None = None,
 ) -> SourceBoardSnapshot | None:
     source_board_id = _safe_str(b_meta["board_id"], 128)
     if not source_board_id:
@@ -1107,7 +1268,9 @@ def _scan_board_row_to_snapshot(
         )
 
     ckpt_id_list: list[str] = []
-    if has_ckpts_table:
+    if preloaded_ckpt_ids is not None:
+        ckpt_id_list = list(preloaded_ckpt_ids)
+    elif has_ckpts_table:
         # C2：严格按来源保存顺序（save_seq / rowid）扫描，免疫时钟回拨导致的检查点逆序
         order_clause = (
             "CASE WHEN save_seq > 0 THEN save_seq ELSE rowid END ASC, rowid ASC"
@@ -1139,7 +1302,9 @@ def _scan_board_row_to_snapshot(
             }
 
     ref_id_list: list[str] = []
-    if has_refs_table:
+    if preloaded_ref_ids is not None:
+        ref_id_list = list(preloaded_ref_ids)
+    elif has_refs_table:
         ref_rows = lite_conn.execute(
             "SELECT ref_id FROM references_staging WHERE board_id = ? ORDER BY rowid ASC",
             (source_board_id,),
@@ -1188,8 +1353,39 @@ def _scan_source_board_snapshots(
             "FROM boards ORDER BY rowid ASC"
         ).fetchall()
 
+    if not meta_rows:
+        return []
+
+    ckpts_by_board: dict[str, list[str]] | None = None
+    if has_ckpts_table:
+        ckpts_by_board = {}
+        order_clause = (
+            "board_id ASC, CASE WHEN save_seq > 0 THEN save_seq ELSE rowid END ASC, rowid ASC"
+            if has_save_seq_col
+            else "board_id ASC, rowid ASC"
+        )
+        for crow in lite_conn.execute(
+            f"SELECT board_id, ckpt_id FROM checkpoints ORDER BY {order_clause}"
+        ).fetchall():
+            bid = _safe_str(crow["board_id"], 128)
+            cid = _safe_str(crow["ckpt_id"], 128)
+            if bid and cid:
+                ckpts_by_board.setdefault(bid, []).append(cid)
+
+    refs_by_board: dict[str, list[str]] | None = None
+    if has_refs_table:
+        refs_by_board = {}
+        for rrow in lite_conn.execute(
+            "SELECT board_id, ref_id FROM references_staging ORDER BY rowid ASC"
+        ).fetchall():
+            bid = _safe_str(rrow["board_id"], 128)
+            rid = _safe_str(rrow["ref_id"], 128)
+            if bid and rid:
+                refs_by_board.setdefault(bid, []).append(rid)
+
     snapshots: list[SourceBoardSnapshot] = []
     for b_meta in meta_rows:
+        bid = _safe_str(b_meta["board_id"], 128)
         snap = _scan_board_row_to_snapshot(
             lite_conn,
             b_meta,
@@ -1199,6 +1395,8 @@ def _scan_source_board_snapshots(
             has_save_seq_col=has_save_seq_col,
             has_refs_table=has_refs_table,
             now_fallback=now_fallback,
+            preloaded_ckpt_ids=ckpts_by_board.get(bid, []) if ckpts_by_board is not None else None,
+            preloaded_ref_ids=refs_by_board.get(bid, []) if refs_by_board is not None else None,
         )
         if snap is not None:
             snapshots.append(snap)
@@ -3122,6 +3320,7 @@ def _sync_single_board_with_replan(
     doc_contents_cache: dict[str, str],
     unscoped_claimants: dict[str, list[tuple[str, tuple[str, ...]]]],
     now_fallback: str,
+    preloaded: _StoreSyncPreload | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], bool, bool]:
     """对单块画板执行 规划 -> 分批加载 -> 事务外提取 -> 事务内复核提交，支持并发变更重算。"""
     delta: dict[str, Any] = {
@@ -3143,46 +3342,68 @@ def _sync_single_board_with_replan(
     current_legacy_backfill = legacy_doc_backfill
 
     for _attempt in range(MAX_REPLAN_ATTEMPTS):
-        ledger = _load_ledger_entry(
-            db,
-            store_key=store_key,
-            source_board_id=snap.source_board_id,
-            json_boards_state=json_boards_state,
-            caps=caps,
-        )
-        legacy_conflict = (
-            _check_legacy_ownership_conflict(
-                db,
-                snapshot=snap,
-                ledger=ledger,
-                unscoped_claimants=unscoped_claimants,
-                use_sql_ledger=caps.has_v27_ledger,
-            )
-            if ledger is not None
-            else False
-        )
-        existing_target = False
-        if ledger is not None:
-            with db._lock:
-                existing_target = (
-                    db._conn.execute(
-                        "SELECT 1 FROM thinking_boards WHERE board_id = ? LIMIT 1",
-                        (ledger.target_board_id,),
-                    ).fetchone()
-                    is not None
+        if _attempt == 0 and preloaded is not None:
+            ledger = preloaded.ledgers_by_source.get(snap.source_board_id)
+            if ledger is None:
+                legacy_conflict = False
+            elif ledger.from_db:
+                legacy_conflict = False
+            elif ledger.legacy_unscoped and len(unscoped_claimants.get(snap.source_board_id, [])) > 1:
+                legacy_conflict = _check_legacy_ownership_conflict(
+                    db,
+                    snapshot=snap,
+                    ledger=ledger,
+                    unscoped_claimants=unscoped_claimants,
+                    use_sql_ledger=caps.has_v27_ledger,
                 )
-        open_unresolved = _load_open_unresolved_lite_docs(
-            db,
-            store_key=store_key,
-            source_board_id=snap.source_board_id,
-            has_unresolved_table=caps.has_unresolved_table,
-        )
-        has_open_conflict = _has_open_board_conflict(
-            db,
-            store_key=store_key,
-            source_board_id=snap.source_board_id,
-            has_conflicts_table=caps.has_conflicts_table,
-        )
+            else:
+                legacy_conflict = bool(
+                    caps.has_v27_ledger and ledger.target_board_id in preloaded.other_store_owned_targets
+                )
+            existing_target = bool(ledger is not None and ledger.target_board_id in preloaded.existing_target_ids)
+            open_unresolved = set(preloaded.unresolved_by_source.get(snap.source_board_id, ()))
+            has_open_conflict = snap.source_board_id in preloaded.open_both_modified_sources
+        else:
+            ledger = _load_ledger_entry(
+                db,
+                store_key=store_key,
+                source_board_id=snap.source_board_id,
+                json_boards_state=json_boards_state,
+                caps=caps,
+            )
+            legacy_conflict = (
+                _check_legacy_ownership_conflict(
+                    db,
+                    snapshot=snap,
+                    ledger=ledger,
+                    unscoped_claimants=unscoped_claimants,
+                    use_sql_ledger=caps.has_v27_ledger,
+                )
+                if ledger is not None
+                else False
+            )
+            existing_target = False
+            if ledger is not None:
+                with db._lock:
+                    existing_target = (
+                        db._conn.execute(
+                            "SELECT 1 FROM thinking_boards WHERE board_id = ? LIMIT 1",
+                            (ledger.target_board_id,),
+                        ).fetchone()
+                        is not None
+                    )
+            open_unresolved = _load_open_unresolved_lite_docs(
+                db,
+                store_key=store_key,
+                source_board_id=snap.source_board_id,
+                has_unresolved_table=caps.has_unresolved_table,
+            )
+            has_open_conflict = _has_open_board_conflict(
+                db,
+                store_key=store_key,
+                source_board_id=snap.source_board_id,
+                has_conflicts_table=caps.has_conflicts_table,
+            )
 
         decision = plan_board_sync(
             snap,
@@ -3382,6 +3603,8 @@ def _sync_single_board_with_replan(
         current_legacy_backfill = {}
         if outcome.ingested_any_doc:
             ingested_any_doc = True
+        if preloaded is not None and outcome.boards_created > 0 and outcome.target_board_id:
+            preloaded.existing_target_ids.add(outcome.target_board_id)
 
         json_boards_state[f"{store_key}::{snap.source_board_id}"] = {
             "target_board_id": outcome.target_board_id,
@@ -3424,6 +3647,7 @@ def sync_lite_stores_to_db(
         "checkpoints_imported": 0,
         "checkpoints_repaired": 0,
         "references_imported": 0,
+        "inbox_imported": 0,
         "identities_migrated": 0,
         "conflicts": [],
         "errors": [],
@@ -3571,6 +3795,14 @@ def sync_lite_stores_to_db(
                 owned_lite_doc_ids=owned_lite_docs,
             )
 
+            store_preload = _preload_store_sync_context(
+                db,
+                store_key=store_key,
+                snapshots=[s for s in snapshots if s.source_board_id not in ambiguous_board_ids],
+                json_boards_state=json_boards_state,
+                caps=caps,
+            )
+
             for snap in snapshots:
                 if snap.source_board_id in ambiguous_board_ids:
                     continue
@@ -3587,6 +3819,7 @@ def sync_lite_stores_to_db(
                     doc_contents_cache=doc_contents_cache,
                     unscoped_claimants=unscoped_claimants,
                     now_fallback=now_fallback,
+                    preloaded=store_preload,
                 )
                 summary["boards_created"] += delta["boards_created"]
                 summary["boards_updated"] += delta["boards_updated"]
@@ -3602,6 +3835,66 @@ def sync_lite_stores_to_db(
                     state_dirty = True
                 if board_ingested:
                     ingested_any_doc = True
+
+            if "inbox_staging" in tables:
+                pending_inbox_ids = [
+                    did
+                    for id_row in lite_conn.execute(
+                        "SELECT doc_id FROM inbox_staging ORDER BY created_at ASC, rowid ASC"
+                    ).fetchall()
+                    if (did := str(id_row["doc_id"] or "").strip()) and did not in store_doc_map
+                ]
+                inbox_rows: list[sqlite3.Row] = []
+                for offset in range(0, len(pending_inbox_ids), 200):
+                    batch_ids = pending_inbox_ids[offset : offset + 200]
+                    placeholders = ",".join("?" for _ in batch_ids)
+                    inbox_rows.extend(
+                        lite_conn.execute(
+                            f"SELECT doc_id, title, content, kb_mode, source_path "
+                            f"FROM inbox_staging WHERE doc_id IN ({placeholders}) "
+                            f"ORDER BY created_at ASC, rowid ASC",
+                            batch_ids,
+                        ).fetchall()
+                    )
+                for irow in inbox_rows:
+                    lite_doc_id = str(irow["doc_id"] or "").strip()
+                    if not lite_doc_id or lite_doc_id in store_doc_map:
+                        continue
+                    ititle = str(irow["title"] or "").strip()[:300] or "插件沉淀资料"
+                    icontent = str(irow["content"] or "").strip()
+                    if not icontent:
+                        continue
+                    ikb = str(irow["kb_mode"] or "sidecar").strip()
+                    if ikb not in ("context", "sidecar", "off"):
+                        ikb = "sidecar"
+                    safe_src = normalize_safe_source_path(irow["source_path"])
+                    try:
+                        ing = find_or_ingest_document(
+                            db,
+                            title=ititle,
+                            content=icontent,
+                            source_kind="paste",
+                            source_path=safe_src,
+                        )
+                        target_doc_id = str(ing.get("doc_id") or "")
+                        if target_doc_id:
+                            set_knowledge_document_mode(db, target_doc_id, ikb, sync_index=False)
+                            store_doc_map[lite_doc_id] = target_doc_id
+                            if caps.has_v27_ledger:
+                                with db.transaction():
+                                    _upsert_doc_map_in_tx(
+                                        db._conn,
+                                        store_key=store_key,
+                                        lite_doc_id=lite_doc_id,
+                                        target_doc_id=target_doc_id,
+                                        updated_at=now_iso(),
+                                    )
+                            store_doc_maps_json[store_key] = dict(store_doc_map)
+                            summary["inbox_imported"] += 1
+                            ingested_any_doc = True
+                            state_dirty = True
+                    except Exception as exc:
+                        summary["errors"].append(f"{store_path.name}:{lite_doc_id}: {exc}")
         except sqlite3.Error as exc:
             summary["errors"].append(f"{store_path.name}: {exc}")
         finally:

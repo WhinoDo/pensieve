@@ -13,6 +13,10 @@ import json
 from typing import Any
 
 
+def _read_ctx(db: Any) -> Any:
+    return db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+
+
 class LiveStatusGuard:
     """面向派生检索结果的零延迟主表权威校验器。"""
 
@@ -36,7 +40,7 @@ class LiveStatusGuard:
             return set()
 
         live_rows: dict[str, dict[str, Any]] = {}
-        with db._lock:
+        with _read_ctx(db):
             for offset in range(0, len(unique_ids), 200):
                 batch = unique_ids[offset : offset + 200]
                 placeholders = ",".join("?" for _ in batch)
@@ -98,13 +102,14 @@ class LiveStatusGuard:
         if not unique_ids:
             return {}
         allowed: dict[str, dict[str, Any]] = {}
-        with db._lock:
+        with _read_ctx(db):
             for offset in range(0, len(unique_ids), 200):
                 batch = unique_ids[offset : offset + 200]
                 placeholders = ",".join("?" for _ in batch)
                 rows = db._conn.execute(
                     f"""
-                    SELECT r.id AS revision_id, r.diary_id, r.revision_no, r.raw_text,
+                    SELECT r.id AS revision_id, r.diary_id, r.revision_no,
+                           substr(r.raw_text, 1, 1000) AS raw_text_head,
                            r.submitted_at, d.diary_date, d.owner_id, d.withdrawn, d.latest_revision_id
                     FROM diary_revisions r
                     JOIN diaries d ON d.id = r.diary_id
@@ -128,7 +133,7 @@ class LiveStatusGuard:
                         "diary_date": str(r["diary_date"]),
                         "revision_no": int(r["revision_no"]),
                         "submitted_at": str(r["submitted_at"]),
-                        "raw_text": str(r["raw_text"] or ""),
+                        "raw_text": str(r["raw_text_head"] or ""),
                     }
         return allowed
 
@@ -144,7 +149,7 @@ class LiveStatusGuard:
         if not unique_ids:
             return {}
         allowed: dict[str, dict[str, Any]] = {}
-        with db._lock:
+        with _read_ctx(db):
             for offset in range(0, len(unique_ids), 200):
                 batch = unique_ids[offset : offset + 200]
                 placeholders = ",".join("?" for _ in batch)

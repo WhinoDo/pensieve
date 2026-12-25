@@ -117,7 +117,7 @@ def test_migration_18_creates_thought_checkpoints_and_rolls_back_on_error(tmp_pa
     # 正常升级应用迁移 18、19、20，再次打开幂等跳过
     upgraded = Database(path)
     try:
-        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         idx = upgraded._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_thought_ckpts_diary'"
         ).fetchone()
@@ -477,7 +477,7 @@ def test_migration_19_backup_v11_roundtrip_v10_compat_and_batch_undo_cascade(tmp
 
     upgraded = Database(v10_path)
     try:
-        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         # 2) 写入个人画像、知识库文档模式与检查点 profile_snapshot，校验 v11 完整备份往返
         save_personal_profile(
             upgraded,
@@ -600,7 +600,7 @@ def test_migration_20_diary_states_backup_v12_roundtrip_and_v11_compat(tmp_path,
 
     upgraded = Database(v11_path)
     try:
-        assert upgraded.migrations_applied == [20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         saved = upgraded.save_diary_state(d11["id"], mood="不错", energy="高")
         assert saved["diary_id"] == d11["id"]
         assert saved["mood"] == "不错"
@@ -687,6 +687,110 @@ def test_pin_reference_updates_relation_idempotently(tmp_path):
         assert updated["pinned_rag"][0]["relation"] == "view_shift"
     finally:
         db.close()
+
+
+def test_iter9_summary_only_projects_delta_summary_and_invalidates_on_in_place_update(tmp_path):
+    """验证 summary_only=True 精确投射卡片计数、步骤增量摘要（增/改/删/重挂/正文差异）并在原地更新时同步失效缓存。"""
+    from server.thinking_graph import (
+        list_checkpoints,
+        rollback_to_checkpoint,
+        update_checkpoint_graph_in_place,
+    )
+
+    db = Database(tmp_path / "iter9-summary-delta.db")
+    try:
+        c1 = create_checkpoint(
+            db,
+            diary_id="board-iter9",
+            parent_ckpt_id=None,
+            diary_body_snapshot="第一段：确立多分支离线思考图谱架构。",
+            graph={
+                "nodes": [
+                    {"id": "n_root", "kind": "issue", "label": "多分支思考图谱对比", "parent_id": None},
+                    {"id": "n_f1", "kind": "fact", "label": "检查点块不可变", "parent_id": "n_root"},
+                ],
+                "edges": [{"id": "e1", "from": "n_root", "to": "n_f1", "relation": "约束"}],
+            },
+        )
+        c2_branch = create_checkpoint(
+            db,
+            diary_id="board-iter9",
+            parent_ckpt_id=c1["ckpt_id"],
+            diary_body_snapshot="第一段：确立多分支离线思考图谱架构。\n分支 B：尝试全量快照复制。",
+            graph={
+                "nodes": [
+                    {"id": "n_root", "kind": "issue", "label": "多分支思考图谱对比", "parent_id": None},
+                    {"id": "n_opt_b", "kind": "option", "label": "方案 B：全量快照复制", "parent_id": "n_root"},
+                    {"id": "n_f1", "kind": "fact", "label": "检查点块不可变（已重挂至方案 B）", "parent_id": "n_opt_b"},
+                ],
+                "edges": [
+                    {"id": "e_b", "from": "n_root", "to": "n_opt_b", "relation": "探索"},
+                    {"id": "e_b_f1", "from": "n_opt_b", "to": "n_f1", "relation": "挂载"},
+                ],
+            },
+        )
+        rollback_to_checkpoint(db, diary_id="board-iter9", target_ckpt_id=c1["ckpt_id"], archive_note="全量复制体积过大")
+        c3_main = create_checkpoint(
+            db,
+            diary_id="board-iter9",
+            parent_ckpt_id=c1["ckpt_id"],
+            diary_body_snapshot="第一段：确立多分支离线思考图谱架构。\n主线 A：采用不可变增量摘要与只读并集画布对比。",
+            graph={
+                "nodes": [
+                    {"id": "n_root", "kind": "issue", "label": "多分支思考图谱对比", "parent_id": None},
+                    {"id": "n_f1", "kind": "fact", "label": "检查点块不可变", "parent_id": "n_root"},
+                    {"id": "n_opt_a", "kind": "option", "label": "方案 A：不可变增量摘要 + 只读画布 Diff", "parent_id": "n_root"},
+                ],
+                "edges": [
+                    {"id": "e1", "from": "n_root", "to": "n_f1", "relation": "约束"},
+                    {"id": "e_a", "from": "n_root", "to": "n_opt_a", "relation": "主选"},
+                ],
+            },
+        )
+
+        # 冷读 + 热读两次校验一致性
+        first_pass = list_checkpoints(db, "board-iter9", summary_only=True)
+        second_pass = list_checkpoints(db, "board-iter9", summary_only=True)
+        assert first_pass == second_pass
+
+        by_id = {item["ckpt_id"]: item for item in second_pass}
+        archived = by_id[c2_branch["ckpt_id"]]
+        assert archived["summary_only"] is True
+        assert archived["graph"] == {"nodes": [], "edges": []}
+        assert archived["node_count"] == 3
+        assert archived["edge_count"] == 2
+        ds = archived["delta_summary"]
+        assert ds is not None
+        assert ds["added_count"] == 1
+        assert ds["updated_count"] == 1
+        assert ds["reparented_count"] == 1
+        assert ds["removed_count"] == 0
+        assert ds["added_nodes"][0]["id"] == "n_opt_b"
+        assert ds["updated_nodes"][0]["id"] == "n_f1"
+        assert ds["text_diff_kind"] == "added"
+        assert "分支 B" in ds["text_snippet"]
+
+        # 原地更新活跃末端检查点后，缓存自动失效并重新投射最新计数与摘要
+        update_checkpoint_graph_in_place(
+            db,
+            c3_main["ckpt_id"],
+            {
+                "nodes": [
+                    *c3_main["graph"]["nodes"],
+                    {"id": "n_act", "kind": "action", "label": "压测 60 检查点热读耗时", "parent_id": "n_opt_a"},
+                ],
+                "edges": [
+                    *c3_main["graph"]["edges"],
+                    {"id": "e_act", "from": "n_opt_a", "to": "n_act", "relation": "执行"},
+                ],
+            },
+        )
+        refreshed = {item["ckpt_id"]: item for item in list_checkpoints(db, "board-iter9", summary_only=True)}
+        assert refreshed[c3_main["ckpt_id"]]["node_count"] == 4
+        assert refreshed[c3_main["ckpt_id"]]["delta_summary"]["added_count"] == 2
+    finally:
+        db.close()
+
 
 
 

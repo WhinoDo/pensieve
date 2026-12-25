@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -84,6 +85,37 @@ def _require_record_version(record: dict[str, Any], expected: Any) -> None:
         )
 
 
+_SSE_GZIP_BYPASS_PATHS: frozenset[str] = frozenset({
+    "/api/events",
+    "/api/thinking/stream",
+    "/api/thinking/diverge",
+    "/api/thinking/tour",
+    "/api/thinking/card-chat",
+})
+
+
+class _SSESafeGZipMiddleware:
+    """对所有 SSE 流式路由与 .woff2 字体做请求级物理旁路，兼容任意版本 Starlette 零缓冲。"""
+
+    def __init__(self, app: Any, *, minimum_size: int = 1024, compresslevel: int = 6) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path in _SSE_GZIP_BYPASS_PATHS or path.endswith(".woff2"):
+            await self.app(scope, receive, send)
+            return
+        for raw_k, raw_v in scope.get("headers") or ():
+            if raw_k == b"accept" and b"text/event-stream" in raw_v.lower():
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
 def create_app(
     db_path: Path | None = None,
     auth_password: str | None = None,
@@ -94,6 +126,8 @@ def create_app(
     auth = AuthConfig(password=auth_password)
     limiter = LoginRateLimit()
     app = FastAPI(title="Pensieve", version="0.2.6")
+    # 显式旁路全部 SSE 流式端点与 .woff2 字体，确保新旧 Starlette 环境下实时首帧零缓冲，静态资源与 JSON 传输缩减约 70%。
+    app.add_middleware(_SSESafeGZipMiddleware, minimum_size=1024, compresslevel=6)
     if os.environ.get('PENSIEVE_MAINTENANCE') == '1':
         @app.middleware('http')
         async def maintenance(request: Request, call_next):

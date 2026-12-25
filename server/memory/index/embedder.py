@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +33,35 @@ def _resolve_onnx_files(path: Path) -> tuple[Path, Path] | None:
         if candidate.is_file():
             return (candidate, tok)
     return None
+
+
+def probe_onnx_embedding_availability(
+    model_path: str | Path | None = None,
+) -> tuple[bool, str]:
+    """轻量探测本地 CPU ONNX 向量模型是否就绪，避免在 capabilities 接口内同步初始化 InferenceSession。"""
+    resolved = model_path or os.environ.get("PENSIEVE_EMBEDDING_MODEL_PATH")
+    if resolved:
+        pair = _resolve_onnx_files(Path(resolved))
+    else:
+        pair = None
+        for default_dir in _DEFAULT_EMBEDDING_CANDIDATES:
+            pair = _resolve_onnx_files(default_dir)
+            if pair is not None:
+                break
+    if pair is None:
+        return False, "none"
+    model_file, tokenizer_file = pair
+    cache_key = f"{model_file.resolve()}::{tokenizer_file.resolve()}"
+    cached = _EMBEDDER_CACHE.get(cache_key)
+    if cached is not None:
+        return True, cached[2]
+    has_deps = (
+        importlib.util.find_spec("onnxruntime") is not None
+        and importlib.util.find_spec("tokenizers") is not None
+    )
+    if not has_deps:
+        return False, "none"
+    return True, f"onnx:{model_file.parent.name}/{model_file.name}"
 
 
 class OptionalOnnxEmbedder:

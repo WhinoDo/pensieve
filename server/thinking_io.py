@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import base64
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
@@ -21,12 +22,14 @@ import json
 import math
 import re
 from typing import Any, Literal
+import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
 ImportFormat = Literal["json", "md", "xmind", "canvas", "opml"]
-ExportFormat = Literal["json", "md", "xmind", "canvas", "opml", "mermaid", "svg"]
+ExportFormat = Literal["dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"]
+SvgThemeMode = Literal["adaptive", "light", "dark"]
 CardKind = Literal[
     "issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"
 ]
@@ -37,7 +40,9 @@ VALID_CARD_KINDS: frozenset[str] = frozenset(
 VALID_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
 VALID_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
 VALID_IMPORT_FORMATS: frozenset[str] = frozenset({"json", "md", "xmind", "canvas", "opml"})
-VALID_EXPORT_FORMATS: frozenset[str] = frozenset({"json", "md", "xmind", "canvas", "opml", "mermaid", "svg"})
+VALID_EXPORT_FORMATS: frozenset[str] = frozenset(
+    {"dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"}
+)
 
 # ZIP / 载荷安全上限（防 ZIP 炸弹与内存耗尽）
 MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
@@ -45,6 +50,8 @@ MAX_ARCHIVE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 64
 MAX_IMPORT_NODES = 1200
 MAX_NODE_ID_CHARS = 64
+MAX_TAG_CHARS = 12
+MAX_ICON_CHARS = 8
 MAX_LABEL_CHARS = 240
 MAX_NOTE_CHARS = 8000
 MAX_AI_REVIEW_CHARS = 2000
@@ -132,6 +139,7 @@ _TAG_TO_KIND: dict[str, CardKind] = {
 }
 
 EXPORT_MIME_TYPES: dict[str, tuple[str, str]] = {
+    "dossier": ("text/markdown; charset=utf-8", ".dossier.md"),
     "json": ("application/json; charset=utf-8", ".pensieve-board.json"),
     "md": ("text/markdown; charset=utf-8", ".md"),
     "xmind": ("application/vnd.xmind.workbook", ".xmind"),
@@ -139,6 +147,20 @@ EXPORT_MIME_TYPES: dict[str, tuple[str, str]] = {
     "opml": ("text/xml; charset=utf-8", ".opml"),
     "mermaid": ("text/plain; charset=utf-8", ".mmd"),
     "svg": ("image/svg+xml; charset=utf-8", ".svg"),
+}
+
+_DEV_STATUS_EXPORT_LABELS: dict[str, str] = {
+    "open": "🔴 待排查",
+    "investigating": "🟡 排查中",
+    "located": "🔵 已定位",
+    "verified": "✅ 已验证",
+    "pitfall": "🕳️ 踩坑点",
+}
+
+_KB_MODE_EXPORT_LABELS: dict[str, str] = {
+    "context": "全局常驻",
+    "sidecar": "按需旁路",
+    "off": "仅存档",
 }
 
 SVG_CARD_WIDTH = 260
@@ -257,22 +279,178 @@ def detect_import_format(filename: str | None, content_text: str | None = None) 
     return "md"
 
 
-def _parse_kind_from_text(raw: str, *, default: CardKind) -> tuple[CardKind, str]:
+_EMOJI_TO_KIND: dict[str, CardKind] = {
+    "🎯": "issue",
+    "💡": "conclusion",
+    "∑": "formula",
+    "📌": "fact",
+    "✅": "action",
+    "☑": "action",
+    "☑️": "action",
+    "☐": "action",
+    "🔀": "option",
+    "👍": "pro",
+    "⚖️": "pro",
+    "⚖": "pro",
+    "⚠️": "con",
+    "⚠": "con",
+    "💭": "ghost_question",
+    "📚": "source",
+}
+
+_IO_EMPTY_TAGS = frozenset(
+    {"卡片", "节点", "语义卡片", "思考卡片", "内容", "条目", "标签", "card", "node", "tag", "null", "none", "n/a"}
+)
+_IO_TAG_WRAP = " \t\r\n[]【】「」『』（）()<>《》:：·-—_"
+_IO_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+
+
+def _clean_io_icon(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    parts = value.strip().split()
+    if not parts or not parts[0]:
+        return ""
+    token = parts[0]
+    n = len(token)
+    end = 1
+    if 0x1F1E6 <= ord(token[0]) <= 0x1F1FF and n >= 2 and 0x1F1E6 <= ord(token[1]) <= 0x1F1FF:
+        end = 2
+    else:
+        while end < n:
+            cp = ord(token[end])
+            if (
+                cp in (0xFE0E, 0xFE0F, 0x20E3)
+                or 0x1F3FB <= cp <= 0x1F3FF
+                or 0xE0020 <= cp <= 0xE007F
+                or unicodedata.combining(token[end]) > 0
+            ):
+                end += 1
+                continue
+            if cp == 0x200D and end + 1 < n:
+                end += 2
+                continue
+            break
+    cluster = token[:end]
+    if not cluster or len(cluster) > MAX_ICON_CHARS or _IO_CJK_RE.search(cluster):
+        return ""
+    if "\u20e3" not in cluster and any(0x21 <= ord(ch) <= 0x7E for ch in cluster):
+        return ""
+    if all(unicodedata.category(ch).startswith("C") for ch in cluster):
+        return ""
+    return cluster
+
+
+def _clean_io_tag(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"\s+", " ", value.strip()).strip(_IO_TAG_WRAP)
+    if not text:
+        return ""
+    lead_icon = _clean_io_icon(text)
+    if lead_icon and text.startswith(lead_icon):
+        rest = text[len(lead_icon) :].strip(_IO_TAG_WRAP)
+        if not rest:
+            return ""
+        text = rest
+    chars = [
+        ch
+        for ch in text
+        if unicodedata.category(ch).startswith(("L", "N")) or ch in (" ", "-", "/", "+", "&", "·")
+    ]
+    cleaned = re.sub(r"\s+", " ", "".join(chars)).strip(" -/+&·")[:MAX_TAG_CHARS].strip()
+    if not cleaned or cleaned.lower() in _IO_EMPTY_TAGS:
+        return ""
+    return cleaned
+
+
+def _resolve_node_tag(node: dict[str, Any]) -> str:
+    custom = _clean_io_tag(node.get("tag"))
+    if custom:
+        return custom
+    kind = str(node.get("kind") or "fact")
+    return KIND_TAG_BY_KIND.get(kind, kind)
+
+
+def _resolve_node_emoji(node: dict[str, Any]) -> str:
+    custom = _clean_io_icon(node.get("icon"))
+    if custom:
+        return custom
+    kind = str(node.get("kind") or "fact")
+    return KIND_EMOJI_BY_KIND.get(kind, "")
+
+
+def _parse_card_prefix_from_text(
+    raw: str,
+    *,
+    default: CardKind,
+) -> tuple[CardKind, str, str | None, str | None]:
+    """从文本前缀解析 (kind, clean_label, custom_tag, custom_icon)，支持标准与自定义动态标签往返。"""
     text = raw.strip()
     if not text:
-        return default, ""
+        return default, "", None, None
 
-    # Markdown checkbox: - [ ] / - [x]
+    kind: CardKind = default
+    # 1) Markdown checkbox: [ ] / [x]
     checkbox_match = re.match(r"^\[(?: |x|X)\]\s+(.*)$", text)
     if checkbox_match:
-        return "action", checkbox_match.group(1).strip()
+        kind = "action"
+        text = checkbox_match.group(1).strip()
 
-    for pattern, kind in _KIND_FROM_LABEL_PREFIX:
-        if pattern.match(text):
-            stripped = pattern.sub("", text, count=1).strip()
-            return kind, stripped or text
+    # 2) Obsidian Canvas 导出的粗体头部: **emoji [tag]** label
+    bold_head = re.match(r"^\*\*([^*\n]{1,32})\*\*\s+(.+)$", text)
+    if bold_head:
+        text = f"{bold_head.group(1).strip()} {bold_head.group(2).strip()}"
 
-    return default, text
+    # 3) 提取可选前导视觉图标
+    parsed_icon: str | None = None
+    lead_icon = _clean_io_icon(text)
+    if lead_icon and text.startswith(lead_icon):
+        after_icon = text[len(lead_icon) :]
+        if after_icon and (after_icon[0].isspace() or after_icon[0] in "[【"):
+            parsed_icon = lead_icon
+            if lead_icon in _EMOJI_TO_KIND and kind == default and checkbox_match is None:
+                kind = _EMOJI_TO_KIND[lead_icon]
+            text = after_icon.strip()
+
+    # 4) 提取可选 [标签]（防误伤 [0,0] 等纯数字/坐标括号）
+    parsed_tag: str | None = None
+    bracket_match = re.match(r"^[\[\【]\s*([^\]\】\n]{1,16}?)\s*[\]\】]\s*(.+)$", text)
+    if bracket_match:
+        raw_bracket = bracket_match.group(1).strip()
+        rest_label = bracket_match.group(2).strip()
+        lower_key = raw_bracket.lower()
+        if lower_key in _TAG_TO_KIND:
+            kind = _TAG_TO_KIND[lower_key]
+            text = rest_label or text
+        elif (
+            "," not in raw_bracket
+            and ";" not in raw_bracket
+            and "=" not in raw_bracket
+            and any(unicodedata.category(ch).startswith("L") for ch in raw_bracket)
+        ):
+            cleaned_tag = _clean_io_tag(raw_bracket)
+            if cleaned_tag and (parsed_icon is not None or len(cleaned_tag) >= 2):
+                parsed_tag = cleaned_tag
+                text = rest_label or text
+
+    # 5) 兜底兼容既有正则前缀
+    if parsed_icon is None and parsed_tag is None:
+        for pattern, pat_kind in _KIND_FROM_LABEL_PREFIX:
+            if pattern.match(text):
+                stripped = pattern.sub("", text, count=1).strip()
+                return pat_kind, stripped or text, None, None
+
+    if parsed_tag and parsed_tag == KIND_TAG_BY_KIND.get(kind):
+        parsed_tag = None
+    if parsed_icon and parsed_icon == KIND_EMOJI_BY_KIND.get(kind):
+        parsed_icon = None
+    return kind, text or raw.strip(), parsed_tag, parsed_icon
+
+
+def _parse_kind_from_text(raw: str, *, default: CardKind) -> tuple[CardKind, str]:
+    kind, clean_label, _tag, _icon = _parse_card_prefix_from_text(raw, default=default)
+    return kind, clean_label
 
 
 def _kind_from_labels(labels: list[str] | None, *, default: CardKind) -> CardKind:
@@ -283,6 +461,19 @@ def _kind_from_labels(labels: list[str] | None, *, default: CardKind) -> CardKin
         if key in _TAG_TO_KIND:
             return _TAG_TO_KIND[key]
     return default
+
+
+def _custom_tag_from_labels(labels: list[str] | None, *, kind: CardKind) -> str | None:
+    if not labels:
+        return None
+    for raw in labels:
+        text = str(raw).strip()
+        if not text or text.lower() in _TAG_TO_KIND:
+            continue
+        cleaned = _clean_io_tag(text)
+        if cleaned and cleaned != KIND_TAG_BY_KIND.get(kind):
+            return cleaned
+    return None
 
 
 def _clean_latex(raw: str | None) -> str:
@@ -311,6 +502,8 @@ def _make_node(
     label: str,
     parent_id: str | None,
     *,
+    tag: str | None = None,
+    icon: str | None = None,
     note: str | None = None,
     ai_review: str | None = None,
     latex: str | None = None,
@@ -328,6 +521,12 @@ def _make_node(
         "origin": origin if origin in VALID_ORIGINS else "node_input",
         "stage": stage if stage in VALID_STAGES else "committed",
     }
+    cleaned_tag = _clean_io_tag(tag)
+    if cleaned_tag:
+        node["tag"] = cleaned_tag
+    cleaned_icon = _clean_io_icon(icon)
+    if cleaned_icon:
+        node["icon"] = cleaned_icon
     if note and note.strip():
         node["note"] = note.strip()[:MAX_NOTE_CHARS]
     if ai_review and ai_review.strip():
@@ -500,6 +699,8 @@ def import_native_json(raw_text: str, *, fallback_title: str = "导入思考画�
             kind,
             label,
             None,
+            tag=str(item.get("tag") or "") or None,
+            icon=str(item.get("icon") or "") or None,
             note=str(item.get("note") or "") or None,
             ai_review=str(item.get("ai_review") or "") or None,
             latex=str(item.get("latex") or "") or None,
@@ -607,7 +808,7 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
 
         if stripped == "$$":
             if in_math_block:
-                if last_node is not None and last_node.get("kind") == "formula" and math_buffer:
+                if last_node is not None and not last_node.get("latex") and math_buffer:
                     expr = _clean_latex("\n".join(math_buffer))
                     if expr:
                         last_node["latex"] = expr
@@ -625,7 +826,7 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
 
         # 独立块公式 $$...$$ 归入上一节点的 latex（若为 formula 或尚未填公式）
         inline_math_block = re.match(r"^\$\$(.+?)\$\$$", stripped)
-        if inline_math_block and last_node is not None and last_node.get("kind") == "formula":
+        if inline_math_block and last_node is not None and not last_node.get("latex"):
             expr = _clean_latex(inline_math_block.group(1))
             if expr:
                 last_node["latex"] = expr
@@ -659,11 +860,20 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
                 stack.pop()
             parent_id = stack[-1][1] if stack else None
             default_kind: CardKind = "issue" if parent_id is None else "fact"
-            kind, clean_label = _parse_kind_from_text(content, default=default_kind)
+            kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(content, default=default_kind)
             if inferred_title is None and depth == 1:
                 inferred_title = _truncate(clean_label, 120)
             nid = _dedupe_node_id(None, seen_ids, "m")
-            node = _make_node(nid, kind, clean_label, parent_id, origin="node_input", stage="committed")
+            node = _make_node(
+                nid,
+                kind,
+                clean_label,
+                parent_id,
+                tag=custom_tag,
+                icon=custom_icon,
+                origin="node_input",
+                stage="committed",
+            )
             nodes.append(node)
             if parent_id:
                 edges.append(_make_edge(parent_id, nid, "展开"))
@@ -684,9 +894,18 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
                 stack.pop()
             parent_id = stack[-1][1] if stack else None
             default_kind = "issue" if parent_id is None else "fact"
-            kind, clean_label = _parse_kind_from_text(content, default=default_kind)
+            kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(content, default=default_kind)
             nid = _dedupe_node_id(None, seen_ids, "m")
-            node = _make_node(nid, kind, clean_label, parent_id, origin="node_input", stage="committed")
+            node = _make_node(
+                nid,
+                kind,
+                clean_label,
+                parent_id,
+                tag=custom_tag,
+                icon=custom_icon,
+                origin="node_input",
+                stage="committed",
+            )
             nodes.append(node)
             if parent_id:
                 edges.append(_make_edge(parent_id, nid, "展开"))
@@ -768,9 +987,11 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
 
         raw_title = str(topic.get("title") or "未命名主题").strip()
         labels = topic.get("labels") if isinstance(topic.get("labels"), list) else []
+        str_labels = [str(x) for x in labels]
         default_kind: CardKind = "issue" if depth == 0 else "fact"
-        kind = _kind_from_labels([str(x) for x in labels], default=default_kind)
-        kind, clean_label = _parse_kind_from_text(raw_title, default=kind)
+        kind = _kind_from_labels(str_labels, default=default_kind)
+        kind, clean_label, text_tag, text_icon = _parse_card_prefix_from_text(raw_title, default=kind)
+        custom_tag = text_tag or _custom_tag_from_labels(str_labels, kind=kind)
 
         note: str | None = None
         notes_obj = topic.get("notes")
@@ -788,6 +1009,8 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
                 kind,
                 clean_label,
                 parent_id,
+                tag=custom_tag,
+                icon=text_icon,
                 note=note,
                 origin="node_input",
                 stage="committed",
@@ -874,7 +1097,7 @@ def import_canvas(raw_text: str, *, fallback_title: str = "导入 Canvas 白板"
         head = lines[0] if lines else "未命名卡片"
         head = re.sub(r"^#{1,6}\s+", "", head)
         note = "\n".join(lines[1:]) if len(lines) > 1 else None
-        kind, clean_label = _parse_kind_from_text(head, default=default_kind)
+        kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(head, default=default_kind)
 
         x = float(item["x"]) if _is_finite_number(item.get("x")) else None
         y = float(item["y"]) if _is_finite_number(item.get("y")) else None
@@ -883,6 +1106,8 @@ def import_canvas(raw_text: str, *, fallback_title: str = "导入 Canvas 白板"
             kind,
             clean_label,
             None,
+            tag=custom_tag,
+            icon=custom_icon,
             note=note,
             pinned=x is not None and y is not None,
             x=x,
@@ -953,9 +1178,20 @@ def import_opml(raw_text: str, *, fallback_title: str = "导入 OPML 大纲") ->
         note_attr = (el.attrib.get("_note") or el.attrib.get("note") or "").strip() or None
         if raw_text_attr:
             default_kind: CardKind = "issue" if depth == 0 else "fact"
-            kind, clean_label = _parse_kind_from_text(raw_text_attr, default=default_kind)
+            kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(raw_text_attr, default=default_kind)
             nid = _dedupe_node_id(el.attrib.get("id"), seen, "o")
-            nodes.append(_make_node(nid, kind, clean_label, parent_id, note=note_attr, origin="node_input"))
+            nodes.append(
+                _make_node(
+                    nid,
+                    kind,
+                    clean_label,
+                    parent_id,
+                    tag=custom_tag,
+                    icon=custom_icon,
+                    note=note_attr,
+                    origin="node_input",
+                )
+            )
             if parent_id:
                 edges.append(_make_edge(parent_id, nid, "展开"))
             next_parent = nid
@@ -1158,8 +1394,8 @@ def export_markdown(
 
     def _emit_node(node: dict[str, Any], depth: int) -> None:
         kind = str(node.get("kind") or "fact")
-        tag = KIND_TAG_BY_KIND.get(kind, kind)
-        emoji = KIND_EMOJI_BY_KIND.get(kind, "")
+        tag = _resolve_node_tag(node)
+        emoji = _resolve_node_emoji(node)
         label = str(node.get("label") or "").strip()
         prefix = f"{emoji} [{tag}] " if emoji else f"[{tag}] "
         if kind == "action":
@@ -1221,6 +1457,328 @@ def export_markdown(
     return "\n".join(lines).encode("utf-8")
 
 
+def export_research_dossier(
+    *,
+    title: str,
+    body: str,
+    graph: dict[str, Any],
+    references: list[dict[str, Any]] | None = None,
+    mood: str | None = None,
+    energy: str | None = None,
+    include_candidates: bool = False,
+) -> bytes:
+    """导出出版级研究与排障汇编报告（.dossier.md）。
+
+    单遍 O(V+E) 拓扑聚合：
+    1. 自动提炼「核心结论与公式速览」及「待闭环议题与行动/踩坑清单」；
+    2. 严格区分个人论证结论与外部参考文献，将挂载文献（thinking_node_references / source 节点）
+       与原文码点切片（node.evidence）统一生成标准 GFM 脚注（[^ref-k] / [^ev-k]）。
+    """
+    nodes, tree_edges, ref_edges = _filter_graph_for_export(
+        graph, include_candidates=include_candidates
+    )
+    roots, children_map = _build_children_index(nodes)
+    node_by_id: dict[str, dict[str, Any]] = {str(n["id"]): n for n in nodes}
+
+    downstream: dict[str, list[str]] = {}
+    for n in nodes:
+        pid = str(n.get("parent_id") or "")
+        nid = str(n["id"])
+        if pid and pid in node_by_id and pid != nid:
+            downstream.setdefault(pid, []).append(nid)
+    for e in tree_edges + ref_edges:
+        src = str(e.get("from") or "")
+        dst = str(e.get("to") or "")
+        if src in node_by_id and dst in node_by_id and src != dst:
+            downstream.setdefault(src, []).append(dst)
+
+    # 1. O(V+E) 拓扑判定未闭环议题（下游子树中不存在已确认的 conclusion 或 action）
+    open_issue_ids: set[str] = set()
+    for n in nodes:
+        if n.get("stage") == "candidate" or str(n.get("kind") or "") != "issue":
+            continue
+        start_id = str(n["id"])
+        visited: set[str] = {start_id}
+        stack: list[str] = list(downstream.get(start_id, ()))
+        resolved = False
+        while stack:
+            curr_id = stack.pop()
+            if curr_id in visited:
+                continue
+            visited.add(curr_id)
+            curr = node_by_id.get(curr_id)
+            if curr is None:
+                continue
+            if curr.get("stage") != "candidate" and str(curr.get("kind") or "") in (
+                "conclusion",
+                "action",
+            ):
+                resolved = True
+                break
+            for nxt in downstream.get(curr_id, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+        if not resolved:
+            open_issue_ids.add(start_id)
+
+    # 2. 构建去重后的文献脚注与原文证据切片脚注索引
+    footnote_defs: list[tuple[str, str]] = []
+    node_footnotes: dict[str, list[str]] = {}
+    ref_fn_by_key: dict[tuple[str, str], str] = {}
+    distinct_ref_docs: set[str] = set()
+    ref_counter = 0
+    ev_counter = 0
+
+    for ref in references or []:
+        if not isinstance(ref, dict):
+            continue
+        nid = str(ref.get("node_id") or "").strip()
+        if not nid or nid not in node_by_id:
+            continue
+        doc_id = str(ref.get("doc_id") or "").strip()
+        doc_title = " ".join(str(ref.get("title") or doc_id or "参考文献").split())
+        quote_raw = " ".join(str(ref.get("anchor_quote") or "").split())
+        kb_mode = _KB_MODE_EXPORT_LABELS.get(str(ref.get("kb_mode") or "context"), "资料库")
+        distinct_ref_docs.add(doc_id or doc_title)
+        dedup_key = (doc_id or doc_title, quote_raw[:160])
+        fn_id = ref_fn_by_key.get(dedup_key)
+        if fn_id is None:
+            ref_counter += 1
+            fn_id = f"ref-{ref_counter}"
+            ref_fn_by_key[dedup_key] = fn_id
+            desc = f"**《{doc_title}》**（{kb_mode}）"
+            if quote_raw:
+                desc += f" — 原文摘录：“{_truncate(quote_raw, 180)}”"
+            footnote_defs.append((fn_id, desc))
+        bucket = node_footnotes.setdefault(nid, [])
+        if fn_id not in bucket:
+            bucket.append(fn_id)
+
+    for n in nodes:
+        nid = str(n["id"])
+        kind = str(n.get("kind") or "fact")
+        if kind == "source":
+            src_title = " ".join(str(n.get("label") or "外部参考文献").split())
+            distinct_ref_docs.add(f"src:{src_title}")
+            dedup_key = (f"src:{src_title}", str(n.get("note") or "")[:120])
+            if dedup_key not in ref_fn_by_key:
+                ref_counter += 1
+                fn_id = f"ref-{ref_counter}"
+                ref_fn_by_key[dedup_key] = fn_id
+                note_excerpt = " ".join(str(n.get("note") or "").split())
+                desc = f"**《{src_title}》**（文献源节点）"
+                if note_excerpt:
+                    desc += f" — “{_truncate(note_excerpt, 160)}”"
+                footnote_defs.append((fn_id, desc))
+            else:
+                fn_id = ref_fn_by_key[dedup_key]
+            bucket = node_footnotes.setdefault(nid, [])
+            if fn_id not in bucket:
+                bucket.append(fn_id)
+
+        ev = n.get("evidence")
+        if isinstance(ev, dict) and isinstance(ev.get("quote"), str) and ev["quote"].strip():
+            ev_quote = " ".join(ev["quote"].split())
+            start = ev.get("start")
+            end = ev.get("end")
+            src_type = str(ev.get("source_type") or "diary_body")
+            if src_type == "inbox_doc":
+                src_label = "挂载文献切片"
+            elif src_type == "node_note":
+                src_label = "卡片备注切片"
+            else:
+                src_label = "思考原文锚点"
+            span_txt = (
+                f" `[{start}..{end})`"
+                if isinstance(start, int) and isinstance(end, int)
+                else ""
+            )
+            ev_counter += 1
+            fn_id = f"ev-{ev_counter}"
+            footnote_defs.append((fn_id, f"{src_label}{span_txt} — “{_truncate(ev_quote, 180)}”"))
+            node_footnotes.setdefault(nid, []).append(fn_id)
+
+    def _fn_suffix(nid: str) -> str:
+        fns = node_footnotes.get(nid)
+        if not fns:
+            return ""
+        return " " + "".join(f"[^{fid}]" for fid in fns)
+
+    conclusions = [
+        n for n in nodes if n.get("stage") != "candidate" and str(n.get("kind")) == "conclusion"
+    ]
+    formulas = [
+        n
+        for n in nodes
+        if n.get("stage") != "candidate"
+        and (str(n.get("kind")) == "formula" or bool(_clean_latex(n.get("latex"))))
+    ]
+    open_issues = [n for n in nodes if str(n["id"]) in open_issue_ids]
+    actions = [
+        n for n in nodes if n.get("stage") != "candidate" and str(n.get("kind")) == "action"
+    ]
+    pitfalls = [
+        n
+        for n in nodes
+        if str(n.get("dev_status") or "") in ("pitfall", "open", "investigating")
+        and str(n["id"]) not in open_issue_ids
+    ]
+
+    clean_title = (title or "思考画板研究汇编").strip() or "思考画板研究汇编"
+    lines: list[str] = [
+        f"# {clean_title}",
+        "",
+        (
+            f"> **Pensieve 研究与排障汇编** · 语义卡片 **{len(nodes)}** 张 · "
+            f"核心结论 **{len(conclusions)}** 条 · 公式推导 **{len(formulas)}** 处 · "
+            f"待闭环议题 **{len(open_issues)}** 项 · 参考文献 **{len(distinct_ref_docs)}** 篇"
+        ),
+    ]
+    if mood or energy:
+        meta_bits = []
+        if mood:
+            meta_bits.append(f"状态：{mood}")
+        if energy:
+            meta_bits.append(f"精力：{energy}")
+        lines.append(f"> {' · '.join(meta_bits)}")
+    lines.append("")
+
+    # 一、核心结论与公式速览
+    if conclusions or formulas:
+        lines.append("## 一、核心结论与公式速览")
+        lines.append("")
+        for c_node in conclusions:
+            cid = str(c_node["id"])
+            tag = _resolve_node_tag(c_node)
+            lines.append(
+                f"- 💡 **[{tag}]** {str(c_node.get('label') or '').strip()}{_fn_suffix(cid)}"
+            )
+            ai_rev = str(c_node.get("ai_review") or "").strip()
+            if ai_rev:
+                lines.append(f"  > 审视提示：{ai_rev}")
+        for f_node in formulas:
+            fid = str(f_node["id"])
+            f_latex = _clean_latex(f_node.get("latex"))
+            if str(f_node.get("kind")) == "conclusion" and not f_latex:
+                continue
+            tag = _resolve_node_tag(f_node)
+            if str(f_node.get("kind")) != "conclusion":
+                lines.append(
+                    f"- ∑ **[{tag}]** {str(f_node.get('label') or '').strip()}{_fn_suffix(fid)}"
+                )
+            if f_latex:
+                lines.append("  $$")
+                for fl in f_latex.splitlines():
+                    lines.append(f"  {fl}")
+                lines.append("  $$")
+        lines.append("")
+
+    # 二、待闭环议题、踩坑点与行动清单
+    if open_issues or pitfalls or actions:
+        lines.append("## 二、待闭环议题与行动清单")
+        lines.append("")
+        for oi in open_issues:
+            oid = str(oi["id"])
+            lines.append(
+                f"- [ ] ⚠️ **[待闭环议题]** {str(oi.get('label') or '').strip()}{_fn_suffix(oid)}"
+            )
+        for pf in pitfalls:
+            pid = str(pf["id"])
+            st_badge = _DEV_STATUS_EXPORT_LABELS.get(str(pf.get("dev_status") or ""), "排查项")
+            note_tail = f"（`{str(pf.get('note')).splitlines()[0][:80]}`）" if pf.get("note") else ""
+            lines.append(
+                f"- [ ] **[{st_badge}]** {str(pf.get('label') or '').strip()}{note_tail}{_fn_suffix(pid)}"
+            )
+        for act in actions:
+            aid = str(act["id"])
+            done = "[x]" if str(act.get("dev_status") or "") == "verified" else "[ ]"
+            lines.append(
+                f"- {done} ✅ **[行动]** {str(act.get('label') or '').strip()}{_fn_suffix(aid)}"
+            )
+        lines.append("")
+
+    # 三、完整论证与推导脉络
+    if roots:
+        lines.append("## 三、完整论证与推导脉络")
+        lines.append("")
+
+        def _emit_dossier_node(node: dict[str, Any], depth: int) -> None:
+            nid = str(node["id"])
+            kind = str(node.get("kind") or "fact")
+            tag = _resolve_node_tag(node)
+            emoji = _resolve_node_emoji(node)
+            label = str(node.get("label") or "").strip()
+            dev_st = _DEV_STATUS_EXPORT_LABELS.get(str(node.get("dev_status") or ""), "")
+            open_flag = " · ⚠️ 待闭环" if nid in open_issue_ids else ""
+            dev_flag = f" · {dev_st}" if dev_st else ""
+            badge = f"{emoji} [{tag}{dev_flag}{open_flag}] ".strip() + " "
+
+            if depth == 0:
+                lines.append(f"### {badge}{label}{_fn_suffix(nid)}")
+            else:
+                indent = "  " * (depth - 1)
+                marker = "- [ ] " if kind == "action" else "- "
+                lines.append(f"{indent}{marker}**{badge.strip()}** {label}{_fn_suffix(nid)}")
+
+            indent_inner = "  " * max(0, depth)
+            latex = _clean_latex(node.get("latex"))
+            if latex:
+                lines.append(f"{indent_inner}$$")
+                for ml in latex.splitlines():
+                    lines.append(f"{indent_inner}{ml}")
+                lines.append(f"{indent_inner}$$")
+
+            note = str(node.get("note") or "").strip()
+            if note:
+                for nl in note.splitlines():
+                    if nl.strip():
+                        lines.append(f"{indent_inner}> {nl.strip()}")
+
+            ai_review = str(node.get("ai_review") or "").strip()
+            if ai_review:
+                lines.append(f"{indent_inner}> 💡 审视提示：{ai_review}")
+
+            if depth == 0:
+                lines.append("")
+            for child in children_map.get(nid, []):
+                _emit_dossier_node(child, depth + 1)
+            if depth == 0 and children_map.get(nid):
+                lines.append("")
+
+        for r_node in roots:
+            _emit_dossier_node(r_node, 0)
+
+    if ref_edges:
+        lines.append("### 跨分支关联与佐证")
+        lines.append("")
+        for e in ref_edges:
+            src_n = node_by_id.get(str(e.get("from") or ""))
+            dst_n = node_by_id.get(str(e.get("to") or ""))
+            if not src_n or not dst_n:
+                continue
+            rel = str(e.get("relation") or "关联佐证")
+            lines.append(
+                f"- {str(src_n.get('label') or '')} —（*{rel}*）→ {str(dst_n.get('label') or '')}"
+            )
+        lines.append("")
+
+    if body.strip():
+        lines.append("## 四、原始思考正文快照")
+        lines.append("")
+        lines.append(body.strip())
+        lines.append("")
+
+    if footnote_defs:
+        sec_num = "五" if body.strip() else "四"
+        lines.append(f"## {sec_num}、参考文献与原文证据索引")
+        lines.append("")
+        for fn_id, fn_text in footnote_defs:
+            lines.append(f"[^{fn_id}]: {fn_text}")
+        lines.append("")
+
+    return "\n".join(lines).encode("utf-8")
+
+
 def export_xmind_bytes(
     *,
     title: str,
@@ -1233,10 +1791,18 @@ def export_xmind_bytes(
     def _to_topic(node: dict[str, Any]) -> dict[str, Any]:
         nid = str(node["id"])
         kind = str(node.get("kind") or "fact")
+        base_tag = KIND_TAG_BY_KIND.get(kind, kind)
+        tag = _resolve_node_tag(node)
+        emoji = _resolve_node_emoji(node)
+        default_emoji = KIND_EMOJI_BY_KIND.get(kind, "")
+        title_str = str(node.get("label") or "未命名节点")
+        if emoji and emoji != default_emoji:
+            title_str = f"{emoji} {title_str}"
+        labels_out = [tag] if tag == base_tag else [tag, base_tag]
         topic: dict[str, Any] = {
             "id": nid,
-            "title": str(node.get("label") or "未命名节点"),
-            "labels": [KIND_TAG_BY_KIND.get(kind, kind)],
+            "title": title_str,
+            "labels": labels_out,
         }
         note_parts: list[str] = []
         if node.get("latex"):
@@ -1302,8 +1868,8 @@ def export_canvas(
     for node in nodes:
         nid = str(node["id"])
         kind = str(node.get("kind") or "fact")
-        tag = KIND_TAG_BY_KIND.get(kind, kind)
-        emoji = KIND_EMOJI_BY_KIND.get(kind, "")
+        tag = _resolve_node_tag(node)
+        emoji = _resolve_node_emoji(node)
         text_parts = [f"**{emoji} [{tag}]** {str(node.get('label') or '').strip()}".strip()]
         if node.get("latex"):
             text_parts.append(f"$$\n{_clean_latex(node.get('latex'))}\n$$")
@@ -1360,9 +1926,12 @@ def export_opml(
 
     def _emit_outline(parent_el: ET.Element, node: dict[str, Any]) -> None:
         kind = str(node.get("kind") or "fact")
-        tag = KIND_TAG_BY_KIND.get(kind, kind)
+        tag = _resolve_node_tag(node)
+        emoji = _resolve_node_emoji(node)
+        default_emoji = KIND_EMOJI_BY_KIND.get(kind, "")
         label = str(node.get("label") or "").strip()
-        attrib: dict[str, str] = {"text": f"[{tag}] {label}"}
+        prefix_icon = f"{emoji} " if emoji and emoji != default_emoji else ""
+        attrib: dict[str, str] = {"text": f"{prefix_icon}[{tag}] {label}"}
         notes: list[str] = []
         if node.get("latex"):
             notes.append(f"公式：$${_clean_latex(node.get('latex'))}$$")
@@ -1414,8 +1983,10 @@ def export_mermaid(
     for node in nodes:
         sid = safe_id_map[str(node["id"])]
         kind = str(node.get("kind") or "fact")
-        tag = KIND_TAG_BY_KIND.get(kind, kind)
-        label = _esc(f"[{tag}] {str(node.get('label') or '').strip()}")
+        tag = _resolve_node_tag(node)
+        emoji = _resolve_node_emoji(node)
+        prefix = f"{emoji} [{tag}]" if emoji else f"[{tag}]"
+        label = _esc(f"{prefix} {str(node.get('label') or '').strip()}")
         lines.append(f'  {sid}["{label}"]:::{kind}')
 
     for e in tree_edges:
@@ -1610,19 +2181,33 @@ def render_board_svg(
     include_candidates: bool = False,
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
     dark: bool = False,
+    svg_theme: SvgThemeMode | None = None,
 ) -> tuple[str, int, int]:
-    """零依赖生成自包含 IBIS 思考图谱矢量图，返回 ``(svg_markup, width, height)``。"""
+    """零依赖生成自包含 IBIS 思考图谱矢量图，支持明暗自适应 CSS 变量与 O(V log V) 分桶障碍检测。"""
+    resolved_theme: SvgThemeMode = (
+        svg_theme if svg_theme in ("adaptive", "light", "dark") else ("dark" if dark else "light")
+    )
+    is_dark_default = resolved_theme == "dark"
+
     nodes, tree_edges, ref_edges = _filter_graph_for_export(graph, include_candidates=include_candidates)
     positions = _compute_svg_positions(nodes, layout_mode=layout_mode)
     allowed_ids = {str(n["id"]) for n in nodes}
 
     if nodes:
-        xs = [positions.get(str(n["id"]), (0.0, 0.0))[0] for n in nodes]
-        ys = [positions.get(str(n["id"]), (0.0, 0.0))[1] for n in nodes]
-        min_x = min(xs)
-        min_y = min(ys)
-        max_x = max(x + SVG_CARD_WIDTH for x in xs)
-        max_y = max(y + SVG_CARD_HEIGHT for y in ys)
+        min_x = float("inf")
+        min_y = float("inf")
+        max_x = float("-inf")
+        max_y = float("-inf")
+        for n in nodes:
+            px, py = positions.get(str(n["id"]), (0.0, 0.0))
+            if px < min_x:
+                min_x = px
+            if py < min_y:
+                min_y = py
+            if px + SVG_CARD_WIDTH > max_x:
+                max_x = px + SVG_CARD_WIDTH
+            if py + SVG_CARD_HEIGHT > max_y:
+                max_y = py + SVG_CARD_HEIGHT
     else:
         min_x, min_y = 0.0, 0.0
         max_x, max_y = float(SVG_CARD_WIDTH), float(SVG_CARD_HEIGHT)
@@ -1634,12 +2219,29 @@ def render_board_svg(
     offset_x = pad - min_x
     offset_y = pad + header_h - min_y
 
-    bg = "#0f172a" if dark else "#f8fafc"
-    card_bg = "#1e293b" if dark else "#ffffff"
-    border = "#334155" if dark else "#e2e8f0"
-    text_main = "#f1f5f9" if dark else "#0f172a"
-    text_sub = "#94a3b8" if dark else "#475569"
-    edge_stroke = "#64748b" if dark else "#94a3b8"
+    bg = "#0f172a" if is_dark_default else "#f8fafc"
+    card_bg = "#1e293b" if is_dark_default else "#ffffff"
+    border = "#334155" if is_dark_default else "#e2e8f0"
+    text_main = "#f1f5f9" if is_dark_default else "#0f172a"
+    text_sub = "#94a3b8" if is_dark_default else "#475569"
+    edge_stroke = "#64748b" if is_dark_default else "#94a3b8"
+
+    # 预构建 Y 分带 + X 排序空间桶，将同层 reference_link 遮挡检测由 O(|E_ref| * V) 降至 O(|E_ref| * log V)
+    band_h = float(SVG_CARD_HEIGHT)
+    y_bands: dict[int, list[tuple[float, float, str]]] = {}
+    if ref_edges and layout_mode == "vertical":
+        for oid in allowed_ids:
+            opos = positions.get(oid)
+            if opos is None:
+                continue
+            b0 = int(math.floor(opos[1] / band_h))
+            b1 = int(math.floor((opos[1] + SVG_CARD_HEIGHT) / band_h))
+            entry = (opos[0], opos[1], oid)
+            y_bands.setdefault(b0, []).append(entry)
+            if b1 != b0:
+                y_bands.setdefault(b1, []).append(entry)
+        for bucket in y_bands.values():
+            bucket.sort(key=lambda item: item[0])
 
     edge_markup: list[str] = []
     for edge in tree_edges + ref_edges:
@@ -1675,17 +2277,30 @@ def render_board_svg(
                 b_bot = max(from_pos[1] + SVG_CARD_HEIGHT, to_pos[1] + SVG_CARD_HEIGHT)
                 blocked = False
                 max_obs_bot = b_bot
-                for other_id, opos in positions.items():
-                    if other_id in (src, dst) or other_id not in allowed_ids:
-                        continue
-                    if (
-                        opos[0] + SVG_CARD_WIDTH > c_left + 2
-                        and opos[0] < c_right - 2
-                        and opos[1] + SVG_CARD_HEIGHT > b_top + 4
-                        and opos[1] < b_bot - 4
-                    ):
-                        blocked = True
-                        max_obs_bot = max(max_obs_bot, opos[1] + SVG_CARD_HEIGHT)
+                if c_right > c_left + 4:
+                    band_start = int(math.floor((b_top + 4) / band_h))
+                    band_end = int(math.floor((b_bot - 4) / band_h))
+                    min_ox = c_left + 2 - SVG_CARD_WIDTH
+                    max_ox = c_right - 2
+                    for b_idx in range(band_start, band_end + 1):
+                        bucket = y_bands.get(b_idx)
+                        if not bucket:
+                            continue
+                        pos_idx = bisect_left(bucket, (min_ox, float("-inf"), ""))
+                        while pos_idx < len(bucket):
+                            ox, oy, oid = bucket[pos_idx]
+                            if ox >= max_ox:
+                                break
+                            if (
+                                oid not in (src, dst)
+                                and ox + SVG_CARD_WIDTH > c_left + 2
+                                and oy + SVG_CARD_HEIGHT > b_top + 4
+                                and oy < b_bot - 4
+                            ):
+                                blocked = True
+                                if oy + SVG_CARD_HEIGHT > max_obs_bot:
+                                    max_obs_bot = oy + SVG_CARD_HEIGHT
+                            pos_idx += 1
                 if not blocked:
                     x1 = (from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else from_pos[0]) + offset_x
                     y1 = from_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
@@ -1718,7 +2333,7 @@ def render_board_svg(
             y2 = to_pos[1] + offset_y
             cx1, cy1 = x1, (y1 + y2) / 2
             cx2, cy2 = x2, (y1 + y2) / 2
-        stroke = "#0284c7" if is_ref else edge_stroke
+        stroke = "#0284c7" if is_ref else f"var(--ps-edge, {edge_stroke})"
         stroke_w = "1.35" if is_ref else "1.75"
         dash = ' stroke-dasharray="4 5" stroke-opacity="0.45"' if is_ref else ""
         edge_markup.append(
@@ -1733,15 +2348,30 @@ def render_board_svg(
         x = px + offset_x
         y = py + offset_y
         kind = str(node.get("kind") or "fact")
-        accent, light_fill, dark_fill = SVG_KIND_COLORS.get(kind, SVG_KIND_COLORS["fact"])
-        badge_fill = dark_fill if dark else light_fill
-        badge = KIND_TAG_BY_KIND.get(kind, kind)
-        raw_latex = _clean_latex(node.get("latex")) if kind == "formula" else ""
+        safe_kind = kind if kind in SVG_KIND_COLORS else "fact"
+        accent, light_fill, dark_fill = SVG_KIND_COLORS[safe_kind]
+        badge_fill_fallback = dark_fill if is_dark_default else light_fill
+        badge_fill = f"var(--ps-fill-{safe_kind}, {badge_fill_fallback})"
+        badge_tag = _resolve_node_tag(node)
+        badge_icon = _resolve_node_emoji(node)
+        badge = f"{badge_icon} {badge_tag}".strip() if badge_icon else badge_tag
+        badge_units = sum(1.85 if ord(ch) > 127 else 1.0 for ch in badge)
+        badge_w = max(56.0, min(148.0, round(badge_units * 6.0 + 18.0, 1)))
+
+        dev_st = _DEV_STATUS_EXPORT_LABELS.get(str(node.get("dev_status") or ""), "")
+        dev_pill = ""
+        if dev_st:
+            dev_pill = (
+                f'<text x="{x + SVG_CARD_WIDTH - 12:.1f}" y="{y + 23:.1f}" text-anchor="end" '
+                f'font-size="10" font-weight="600" fill="var(--ps-sub, {text_sub})">{_escape_xml(dev_st)}</text>'
+            )
+
+        raw_latex = _clean_latex(node.get("latex"))
         if raw_latex:
             lines = _wrap_svg_text_lines(str(node.get("label") or ""), 26.0, 1)
             latex_line = _wrap_svg_text_lines(raw_latex.replace("\n", " "), 28.0, 1)[0]
             text_lines = (
-                f'<text x="{x + 16:.1f}" y="{y + 44:.1f}" font-size="13" font-weight="500" fill="{text_main}">'
+                f'<text x="{x + 16:.1f}" y="{y + 44:.1f}" font-size="13" font-weight="500" fill="var(--ps-ink, {text_main})">'
                 f"{_escape_xml(lines[0])}</text>"
                 f'<text x="{x + 16:.1f}" y="{y + 68:.1f}" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="{accent}">'
                 f"{_escape_xml(latex_line)}</text>"
@@ -1749,7 +2379,7 @@ def render_board_svg(
         else:
             lines = _wrap_svg_text_lines(str(node.get("label") or ""), 26.0, 2)
             text_lines = "".join(
-                f'<text x="{x + 16:.1f}" y="{y + 46 + idx * 18:.1f}" font-size="13" font-weight="500" fill="{text_main}">'
+                f'<text x="{x + 16:.1f}" y="{y + 46 + idx * 18:.1f}" font-size="13" font-weight="500" fill="var(--ps-ink, {text_main})">'
                 f"{_escape_xml(line)}</text>"
                 for idx, line in enumerate(lines)
             )
@@ -1761,23 +2391,41 @@ def render_board_svg(
         node_markup.append(
             "<g>"
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{SVG_CARD_WIDTH}" height="{SVG_CARD_HEIGHT}" '
-            f'rx="12" fill="{card_bg}" stroke="{border}" stroke-width="1"{dash_attr} />'
+            f'rx="12" fill="var(--ps-card, {card_bg})" stroke="var(--ps-border, {border})" stroke-width="1"{dash_attr} />'
             f'<rect x="{x:.1f}" y="{y + 10:.1f}" width="4" height="{SVG_CARD_HEIGHT - 20}" rx="2" fill="{accent}" />'
-            f'<rect x="{x + 14:.1f}" y="{y + 10:.1f}" width="56" height="18" rx="9" fill="{badge_fill}" />'
-            f'<text x="{x + 42:.1f}" y="{y + 23:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="{accent}">'
+            f'<rect x="{x + 14:.1f}" y="{y + 10:.1f}" width="{badge_w:.1f}" height="18" rx="9" fill="{badge_fill}" />'
+            f'<text x="{x + 14 + badge_w / 2:.1f}" y="{y + 23:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="{accent}">'
             f"{_escape_xml(badge)}</text>"
+            f"{dev_pill}"
             f"{text_lines}"
             "</g>"
         )
+
+    light_vars = (
+        "--ps-bg:#f8fafc;--ps-card:#ffffff;--ps-border:#e2e8f0;--ps-ink:#0f172a;--ps-sub:#475569;--ps-edge:#94a3b8;"
+        + "".join(f"--ps-fill-{k}:{lf};" for k, (_ac, lf, _df) in SVG_KIND_COLORS.items())
+    )
+    dark_vars = (
+        "--ps-bg:#0f172a;--ps-card:#1e293b;--ps-border:#334155;--ps-ink:#f1f5f9;--ps-sub:#94a3b8;--ps-edge:#64748b;"
+        + "".join(f"--ps-fill-{k}:{df};" for k, (_ac, _lf, df) in SVG_KIND_COLORS.items())
+    )
+    if resolved_theme == "adaptive":
+        style_block = f"<style>:root{{{light_vars}}}@media(prefers-color-scheme:dark){{:root{{{dark_vars}}}}}</style>"
+    elif resolved_theme == "dark":
+        style_block = f"<style>:root{{{dark_vars}}}</style>"
+    else:
+        style_block = f"<style>:root{{{light_vars}}}</style>"
 
     clean_title = (title or "思考画板").strip() or "思考画板"
     svg = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        f'data-ps-theme="{resolved_theme}" '
         "font-family=\"-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif\">"
-        f'<rect width="{width}" height="{height}" fill="{bg}" />'
-        f'<text x="{pad}" y="{pad + 10}" font-size="18" font-weight="600" fill="{text_main}">{_escape_xml(clean_title)}</text>'
-        f'<text x="{width - pad}" y="{pad + 10}" text-anchor="end" font-size="11.5" fill="{text_sub}">'
+        f"{style_block}"
+        f'<rect width="{width}" height="{height}" fill="var(--ps-bg, {bg})" />'
+        f'<text x="{pad}" y="{pad + 10}" font-size="18" font-weight="600" fill="var(--ps-ink, {text_main})">{_escape_xml(clean_title)}</text>'
+        f'<text x="{width - pad}" y="{pad + 10}" text-anchor="end" font-size="11.5" fill="var(--ps-sub, {text_sub})">'
         f"Pensieve · {len(nodes)} 张语义卡片</text>"
         + "".join(edge_markup)
         + "".join(node_markup)
@@ -1793,6 +2441,7 @@ def export_svg(
     include_candidates: bool = False,
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
     dark: bool = False,
+    svg_theme: SvgThemeMode | None = None,
 ) -> bytes:
     svg, _, _ = render_board_svg(
         title=title,
@@ -1800,6 +2449,7 @@ def export_svg(
         include_candidates=include_candidates,
         layout_mode=layout_mode,
         dark=dark,
+        svg_theme=svg_theme,
     )
     return svg.encode("utf-8")
 
@@ -1815,6 +2465,8 @@ def export_board_payload(
     energy: str | None = None,
     include_candidates: bool = False,
     direction: Literal["TD", "LR"] = "TD",
+    references: list[dict[str, Any]] | None = None,
+    svg_theme: SvgThemeMode = "adaptive",
 ) -> tuple[bytes, str, str]:
     """返回 ``(bytes, mime_type, filename)``。"""
     resolved = (fmt or "").strip().lower()
@@ -1823,7 +2475,17 @@ def export_board_payload(
     mime, _ = EXPORT_MIME_TYPES[resolved]
     filename = sanitize_export_filename(title, resolved)  # type: ignore[arg-type]
 
-    if resolved == "json":
+    if resolved == "dossier":
+        data = export_research_dossier(
+            title=title,
+            body=body,
+            graph=graph,
+            references=references,
+            mood=mood,
+            energy=energy,
+            include_candidates=include_candidates,
+        )
+    elif resolved == "json":
         data = export_native_json(
             board_id=board_id,
             title=title,
@@ -1849,6 +2511,7 @@ def export_board_payload(
             graph=graph,
             include_candidates=include_candidates,
             layout_mode="horizontal" if direction == "LR" else "vertical",
+            svg_theme=svg_theme,
         )
     else:
         raise ThinkingIOError(f"不支持的导出格式：{fmt}")

@@ -15,9 +15,6 @@ MCP_SERVER_VERSION = "0.3.0"
 APP_RESOURCE_URI = "ui://pensieve/board.html"
 APP_RESOURCE_MIME = "text/html;profile=mcp-app"
 
-_UI_BOARD_META: dict[str, Any] = {
-    "ui": {"resourceUri": APP_RESOURCE_URI},
-}
 _UI_PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_RESOURCE_URI},
     "com.google.antigravity/ui": {
@@ -68,14 +65,31 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、label、parent_id、note、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、可选贴合主题的动态短标签 tag(2-6字) 与单个视觉图标 icon(Emoji/学科符号)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
             "required": ["ops"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_triage_diagnostic",
+        "title": "零模型拆解报错堆栈与 Diff 因果树",
+        "description": "毫秒级（零 LLM / 零 SGLang 依赖）将 Python Traceback、JS/TS 堆栈、编译器报错（tsc/rustc/Go/pytest）或 git diff 拆解为带精确 file:line 源码锚点的金字塔排障卡片树，并自动从历史画板与旁路收件箱召回相似踩坑候选（虚线 candidate，零日记污染）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string", "description": "必填；原始报错堆栈、终端测试失败日志、编译器输出或 git diff 补丁文本"},
+                "board_id": {"type": "string", "description": "可选；增量挂载到已有思考画板，不传则新建排障画板"},
+                "title": {"type": "string", "description": "可选；新建画板时的自定义标题（最多 120 字）"},
+                "parent_node_id": {"type": "string", "description": "可选；将生成的排障子树挂载到指定父卡片下方"},
+                "recall_pitfalls": {"type": "boolean", "description": "是否自动从历史踩坑卡与旁路收件箱召回相似经验为待确认候选，默认 true"},
+                "persist": {"type": "boolean", "description": "是否持久化保存到画板，默认 true"},
+            },
+            "required": ["raw_text"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "pensieve_attach_reference",
@@ -107,7 +121,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_get_context",
@@ -120,16 +133,43 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "pensieve_read_board",
-        "description": "读取指定思考画板的正文、最新检查点思考图谱（语义卡片与连线）以及挂载参考文献。",
+        "description": "读取指定思考画板的正文、最新检查点思考图谱（语义卡片与连线）以及挂载参考文献。支持 view='outline' 或 'open_blockers' 节省上下文 Token。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "board_id": {"type": "string", "description": "思考画板 ID（如 board-xxxxxxxxxxxx）"},
+                "view": {
+                    "type": "string",
+                    "enum": ["full", "outline", "open_blockers"],
+                    "description": "可选视图粒度：full（默认完整图谱）、outline（紧凑层级 Markdown 大纲）、open_blockers（仅提取未闭环卡点/踩坑点及其祖先因果链）",
+                },
             },
             "required": ["board_id"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
+    },
+    {
+        "name": "pensieve_search_knowledge",
+        "description": "按关键词秒级检索 Pensieve 全工作区语义卡片（含公式、源码锚点与踩坑备注）、思考画板、资料收件箱文献与历史记录（离线副库模式下自动检索本地插件库）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词（如错误码、文件名、公式符号或概念名）"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "cards", "boards", "diaries", "inbox", "items"],
+                    "description": "可选检索范围，默认 all",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "最大返回条数，默认 20",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "pensieve_upsert_board",
@@ -150,7 +190,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_add_inbox",
@@ -162,8 +201,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "content": {"type": "string", "description": "资料正文（最多 200000 字）"},
                 "kb_mode": {
                     "type": "string",
-                    "enum": ["context", "sidecar", "off"],
-                    "description": "知识库模式：context（默认，常驻检索上下文）、sidecar（旁路参考）、off（仅归档）",
+                    "enum": ["sidecar", "context", "off"],
+                    "description": "知识库模式：sidecar（默认，旁路参考隔离，避免污染常驻检索上下文与个人数据集）、context（常驻检索上下文）、off（仅归档）",
                 },
                 "source_path": {"type": "string", "description": "可选原始文件路径或来源标记"},
             },
@@ -214,7 +253,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_diverge_card",
@@ -247,7 +285,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["target_node_id"],
             "additionalProperties": False,
         },
-        "_meta": _UI_BOARD_META,
     },
     {
         "name": "pensieve_summarize",
@@ -359,8 +396,42 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "body": {"type": "string"},
                 "graph": {"type": "object"},
+                "layout_only": {"type": "boolean"},
             },
             "required": ["graph"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_save_to_inbox",
+        "description": "App-only: 将选中的踩坑复盘或新知识分支以 sidecar 模式沉淀至资料收件箱（不污染个人日记）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "kb_mode": {"type": "string", "enum": ["sidecar", "context", "off"]},
+                "source_path": {"type": "string"},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_triage_diagnostic",
+        "description": "App-only: 零模型即时拆解粘贴的报错堆栈或 git diff 并召回历史踩坑候选。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string"},
+                "board_id": {"type": "string"},
+                "title": {"type": "string"},
+                "parent_node_id": {"type": "string"},
+                "recall_pitfalls": {"type": "boolean"},
+            },
+            "required": ["raw_text"],
             "additionalProperties": False,
         },
         "_meta": _UI_APP_ONLY_META,
@@ -389,8 +460,37 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "board_id": {"type": "string"},
                 "format": {"type": "string"},
                 "include_candidates": {"type": "boolean"},
+                "svg_theme": {"type": "string"},
             },
             "required": ["board_id", "format"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_search_knowledge",
+        "description": "App-only: 跨工作区全部思考画板、历史踩坑卡片与资料收件箱执行秒级检索。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string", "enum": ["all", "cards", "boards", "inbox"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_read_reference",
+        "description": "App-only: 读取已挂载参考文献或收件箱资料的章节目录与精确字符偏移分块，供插件侧栏精读与摘录生卡。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc_id": {"type": "string"},
+            },
+            "required": ["doc_id"],
             "additionalProperties": False,
         },
         "_meta": _UI_APP_ONLY_META,
@@ -421,15 +521,51 @@ def locate_mcp_app_html() -> Path | None:
     return None
 
 
+_APP_HTML_CACHE: tuple[str, int, int, str, str] | None = None
+_DEFAULT_MANIFEST_CACHE: tuple[str, str | None, str] | None = None
+
+
 def read_mcp_app_html() -> tuple[str, str] | None:
+    global _APP_HTML_CACHE
     path = locate_mcp_app_html()
     if path is None:
         return None
     try:
+        st = path.stat()
+        cache_key_path = str(path)
+        if (
+            _APP_HTML_CACHE is not None
+            and _APP_HTML_CACHE[0] == cache_key_path
+            and _APP_HTML_CACHE[1] == st.st_mtime_ns
+            and _APP_HTML_CACHE[2] == st.st_size
+        ):
+            return _APP_HTML_CACHE[3], _APP_HTML_CACHE[4]
         raw = path.read_bytes()
     except OSError:
         return None
-    return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+    html_text = raw.decode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    _APP_HTML_CACHE = (cache_key_path, st.st_mtime_ns, st.st_size, html_text, digest)
+    return html_text, digest
+
+
+def _read_mcp_app_html_sha256() -> str | None:
+    path = locate_mcp_app_html()
+    if path is None:
+        return None
+    if _APP_HTML_CACHE is not None:
+        try:
+            st = path.stat()
+            if (
+                _APP_HTML_CACHE[0] == str(path)
+                and _APP_HTML_CACHE[1] == st.st_mtime_ns
+                and _APP_HTML_CACHE[2] == st.st_size
+            ):
+                return _APP_HTML_CACHE[4]
+        except OSError:
+            return None
+    loaded = read_mcp_app_html()
+    return loaded[1] if loaded is not None else None
 
 
 def compute_manifest_version(
@@ -452,18 +588,29 @@ def build_mcp_manifest(
     tools: list[dict[str, Any]] | None = None,
     resources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    global _DEFAULT_MANIFEST_CACHE
+    is_default = tools is None and resources is None
     active_tools = list(MCP_TOOLS if tools is None else tools)
     active_resources = list(MCP_RESOURCES if resources is None else resources)
-    app_html = read_mcp_app_html()
-    app_sha = app_html[1] if app_html is not None else None
-    version = compute_manifest_version(active_tools, active_resources, app_sha)
+    app_sha = _read_mcp_app_html_sha256()
+    if (
+        is_default
+        and _DEFAULT_MANIFEST_CACHE is not None
+        and _DEFAULT_MANIFEST_CACHE[0] == MCP_SERVER_VERSION
+        and _DEFAULT_MANIFEST_CACHE[1] == app_sha
+    ):
+        version = _DEFAULT_MANIFEST_CACHE[2]
+    else:
+        version = compute_manifest_version(active_tools, active_resources, app_sha)
+        if is_default:
+            _DEFAULT_MANIFEST_CACHE = (MCP_SERVER_VERSION, app_sha, version)
     return {
         "ok": True,
         "manifest_version": version,
         "server_version": MCP_SERVER_VERSION,
         "tools": active_tools,
         "resources": active_resources,
-        "app_html_available": app_html is not None,
+        "app_html_available": app_sha is not None,
     }
 
 

@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import time
 from typing import Any, Literal
 
 from .index import (
@@ -34,10 +36,13 @@ from .index.embedder import (
     _DEFAULT_EMBEDDING_CANDIDATES,
     _EMBEDDER_CACHE,
     _resolve_onnx_files,
+    probe_onnx_embedding_availability,
 )
 from .tracks.guard import LiveStatusGuard
 
 SourceType = Literal["dataset_item", "diary_revision", "inbox_document"]
+_SIDECAR_ONNX_MEMO: dict[str, Any] = {"env_val": None, "expires_at": 0.0, "ok": False}
+_UNAVAILABLE_EMBEDDER: OptionalOnnxEmbedder | None = None
 
 __all__ = [
     "EmbedderFn",
@@ -93,9 +98,24 @@ class SidecarHistoryRetriever:
         model_path: str | Path | None = None,
         model_id: str | None = None,
     ) -> None:
+        global _UNAVAILABLE_EMBEDDER
         self.db = database
         if isinstance(embedder, OptionalOnnxEmbedder):
             self._embedder = embedder
+        elif embedder is None and model_path is None and model_id is None:
+            env_val = os.environ.get("PENSIEVE_EMBEDDING_MODEL_PATH") or ""
+            now_m = time.monotonic()
+            if _SIDECAR_ONNX_MEMO["env_val"] == env_val and now_m < float(_SIDECAR_ONNX_MEMO["expires_at"]):
+                onnx_ok = bool(_SIDECAR_ONNX_MEMO["ok"])
+            else:
+                onnx_ok, _ = probe_onnx_embedding_availability()
+                _SIDECAR_ONNX_MEMO.update({"env_val": env_val, "expires_at": now_m + 15.0, "ok": onnx_ok})
+            if onnx_ok:
+                self._embedder = OptionalOnnxEmbedder()
+            else:
+                if _UNAVAILABLE_EMBEDDER is None:
+                    _UNAVAILABLE_EMBEDDER = OptionalOnnxEmbedder(model_path="__pensieve_none__")
+                self._embedder = _UNAVAILABLE_EMBEDDER
         else:
             self._embedder = OptionalOnnxEmbedder(
                 model_path=model_path,
@@ -156,24 +176,36 @@ class SidecarHistoryRetriever:
         diary_rev_ids = [h.source_id for h in raw_hits if h.unit_kind == "diary_chunk"]
         inbox_doc_ids = [h.source_id for h in raw_hits if h.unit_kind == "inbox_chunk"]
 
-        valid_items = LiveStatusGuard.filter_dataset_items(
-            self.db,
-            item_pairs,
-            owner_id=owner_id,
-            exclude_diary_id=exclude_diary_id,
-            exclude_date=exclude_date,
+        valid_items = (
+            LiveStatusGuard.filter_dataset_items(
+                self.db,
+                item_pairs,
+                owner_id=owner_id,
+                exclude_diary_id=exclude_diary_id,
+                exclude_date=exclude_date,
+            )
+            if item_pairs
+            else set()
         )
-        valid_diaries = LiveStatusGuard.filter_diary_revisions(
-            self.db,
-            diary_rev_ids,
-            owner_id=owner_id,
-            exclude_diary_id=exclude_diary_id,
-            exclude_date=exclude_date,
+        valid_diaries = (
+            LiveStatusGuard.filter_diary_revisions(
+                self.db,
+                diary_rev_ids,
+                owner_id=owner_id,
+                exclude_diary_id=exclude_diary_id,
+                exclude_date=exclude_date,
+            )
+            if diary_rev_ids
+            else {}
         )
-        valid_inbox = LiveStatusGuard.filter_inbox_documents(
-            self.db,
-            inbox_doc_ids,
-            allowed_modes=frozenset({"context", "sidecar"}),
+        valid_inbox = (
+            LiveStatusGuard.filter_inbox_documents(
+                self.db,
+                inbox_doc_ids,
+                allowed_modes=frozenset({"context", "sidecar"}),
+            )
+            if inbox_doc_ids
+            else {}
         )
 
         # 3. 按来源实体归并去重（同篇日记或同份资料多个分块只保留最高分片段），保持既有 ref_id 契约
@@ -188,6 +220,8 @@ class SidecarHistoryRetriever:
                     continue
                 seen_refs.add(ref_id)
                 snippet = _extract_snippet(hit.body_text, hit.first_pos)
+                meta = dict(hit.metadata)
+                meta.setdefault("full_excerpt", _extract_snippet(hit.body_text, hit.first_pos, max_chars=520))
                 candidates.append(
                     SidecarCandidate(
                         ref_id=ref_id,
@@ -198,7 +232,7 @@ class SidecarHistoryRetriever:
                         full_text=hit.body_text[:1000],
                         created_at=hit.source_created_at,
                         score=hit.score,
-                        metadata=dict(hit.metadata),
+                        metadata=meta,
                     )
                 )
             elif hit.unit_kind == "diary_chunk":
@@ -224,6 +258,7 @@ class SidecarHistoryRetriever:
                             "diary_id": live_diary["diary_id"],
                             "diary_date": live_diary["diary_date"],
                             "revision_no": live_diary["revision_no"],
+                            "full_excerpt": _extract_snippet(hit.body_text, hit.first_pos, max_chars=520),
                         },
                     )
                 )
@@ -252,6 +287,8 @@ class SidecarHistoryRetriever:
                             "source_kind": live_doc["source_kind"],
                             "source_path": live_doc["source_path"],
                             "kb_mode": live_doc["kb_mode"],
+                            "heading": hit.heading,
+                            "full_excerpt": _extract_snippet(hit.body_text, hit.first_pos, max_chars=520),
                         },
                     )
                 )

@@ -32,6 +32,7 @@ from ..mcp_registry import (
 from ..memory.reference_store import (
     attach_reference_to_node,
     get_reference_document_detail,
+    list_export_reference_citations,
     load_board_reference_lookup,
 )
 from ..thinking_io import (
@@ -62,17 +63,24 @@ from ..thinking_graph import (
     MAX_AI_REVIEW_CHARS,
     MAX_EDGE_ID_CHARS,
     MAX_EDGE_RELATION_CHARS,
+    MAX_ICON_CHARS,
     MAX_LABEL_CHARS,
     MAX_LATEX_CHARS,
     MAX_NODE_ID_CHARS,
     MAX_NOTE_CHARS,
+    recall_desktop_pitfalls as _recall_desktop_pitfalls,
+    MAX_TAG_CHARS,
     ThinkingBoardError,
     ThinkingBoardNotFound,
     ThinkingTopology,
     VALID_CARD_KINDS,
+    VALID_DEV_STATUSES,
     VALID_NODE_ORIGINS,
     VALID_NODE_STAGES,
     apply_graph_op,
+    apply_graph_ops_batch,
+    clean_card_icon,
+    clean_card_tag,
     clean_latex_expression,
     create_checkpoint,
     create_thinking_board,
@@ -81,11 +89,17 @@ from ..thinking_graph import (
     list_checkpoints,
     list_thinking_boards,
     normalize_graph_state,
+    update_checkpoint_graph_in_place,
     update_thinking_board,
     validate_evidence,
 )
 from ..auth import require_session
-from .thinking import GraphStateModel, _resolve_engine
+from .thinking import GraphStateModel, WorkspaceSearchResponse, _resolve_engine, search_workspace_knowledge
+from tools.pensieve_lite_store import (
+    build_pitfall_recall_ops,
+    parse_diagnostic_to_graph_ops,
+    project_agent_board_view_connected,
+)
 
 router = APIRouter()
 
@@ -285,6 +299,9 @@ class AgentBoardDetailResponse(BaseModel):
     board: dict[str, Any]
     active_ckpt_id: str | None = None
     checkpoint_count: int
+    view: Literal["full", "outline", "open_blockers"] = "full"
+    outline_markdown: str | None = None
+    open_blockers: list[dict[str, Any]] | None = None
     graph: dict[str, Any]
     references: list[dict[str, Any]]
 
@@ -310,7 +327,7 @@ class UpsertBoardResponse(BaseModel):
 class AddInboxRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1, max_length=200_000)
-    kb_mode: Literal["context", "sidecar", "off"] = "context"
+    kb_mode: Literal["context", "sidecar", "off"] = "sidecar"
     source_path: str | None = Field(default=None, max_length=2048)
 
 
@@ -461,7 +478,7 @@ def agent_get_context(
             "body_chars": 0,
             "preview": "",
         }
-    boards = list_thinking_boards(db)[:20]
+    boards = list_thinking_boards(db, limit=20)
     inbox_data = list_inbox(db)
     recent_docs = (inbox_data.get("documents") or [])[:15]
     return {
@@ -484,24 +501,65 @@ def agent_get_context(
     }
 
 
+def _project_agent_board_view(
+    graph: dict[str, Any],
+    view: Literal["full", "outline", "open_blockers"],
+) -> tuple[dict[str, Any], str | None, list[dict[str, Any]] | None]:
+    return project_agent_board_view_connected(graph, view)
+
+
 @router.get("/api/agent/v1/boards/{board_id}", response_model=AgentBoardDetailResponse)
 def agent_read_board(
     board_id: str,
     request: Request,
+    view: Literal["full", "outline", "open_blockers"] = Query(default="full"),
     _: dict[str, Any] = Depends(require_agent_scope("read")),
 ) -> dict[str, Any]:
     try:
         snapshot = get_latest_board_snapshot(request.app.state.db, board_id)
     except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
+    projected_graph, outline_md, blockers = _project_agent_board_view(snapshot["graph"], view)
     return {
         "ok": True,
         "board": snapshot["board"],
         "active_ckpt_id": snapshot["active_ckpt_id"],
         "checkpoint_count": snapshot["checkpoint_count"],
-        "graph": snapshot["graph"],
-        "references": snapshot["references"],
+        "view": view,
+        "outline_markdown": outline_md,
+        "open_blockers": blockers,
+        "graph": projected_graph,
+        "references": snapshot["references"] if view == "full" else [],
     }
+
+
+@router.get("/api/agent/v1/search", response_model=WorkspaceSearchResponse)
+def agent_search_knowledge(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=200),
+    scope: Literal["all", "cards", "boards", "diaries", "inbox", "items"] = Query(default="all"),
+    limit: int = Query(default=20, ge=1, le=50),
+    _: dict[str, Any] = Depends(require_agent_scope("read")),
+) -> dict[str, Any]:
+    """供外部 Coding Agent 按关键词秒级检索全工作区语义卡片、思考画板、资料收件箱与历史记录。"""
+    return search_workspace_knowledge(request=request, q=q, scope=scope, limit=limit, _="agent")
+
+
+@router.get("/api/agent/v1/references/{doc_id}")
+def agent_read_reference_detail(
+    doc_id: str,
+    request: Request,
+    _: dict[str, Any] = Depends(require_agent_scope("read")),
+) -> dict[str, Any]:
+    """供外部 Agent 或插件侧栏精读已挂载文献/收件箱资料的目录大纲与精确字符偏移分块。"""
+    clean_doc = (doc_id or "").strip()
+    if not clean_doc:
+        raise HTTPException(422, "缺少必填参数 doc_id")
+    try:
+        detail = get_reference_document_detail(request.app.state.db, clean_doc)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "mode": "desktop", **detail}
 
 
 @router.post("/api/agent/v1/boards/upsert", response_model=UpsertBoardResponse)
@@ -823,6 +881,7 @@ class PensieveAppSaveGraphRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     body: str | None = Field(default=None, max_length=50_000)
     graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
+    layout_only: bool = False
 
 
 class AgentPushCardsResponse(BaseModel):
@@ -916,6 +975,13 @@ def _validate_push_card_op_enums(ops: list[dict[str, Any]]) -> None:
                     422,
                     detail=f"非法节点阶段 stage: {raw_stage!r}，允许值: {', '.join(sorted(VALID_NODE_STAGES))}",
                 )
+        if "dev_status" in raw_op and raw_op["dev_status"] not in (None, ""):
+            raw_ds = raw_op["dev_status"]
+            if not isinstance(raw_ds, str) or raw_ds not in VALID_DEV_STATUSES:
+                raise HTTPException(
+                    422,
+                    detail=f"非法排障状态 dev_status: {raw_ds!r}，允许值: {', '.join(sorted(VALID_DEV_STATUSES))}",
+                )
 
 
 def _save_app_full_graph(
@@ -956,42 +1022,208 @@ def _save_app_full_graph(
     except ThinkingBoardError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    normalized = normalize_graph_state(raw_graph)
-    for node in normalized["nodes"]:
-        node.setdefault("origin", "reference" if node.get("kind") == "source" else "node_input")
-        node.setdefault("stage", "committed")
-        if node.get("kind") == "formula" and isinstance(node.get("latex"), str):
-            cleaned_latex = clean_latex_expression(node["latex"])
+    prepared_nodes: list[dict[str, Any]] = []
+    for raw_n in raw_nodes:
+        if not isinstance(raw_n, dict):
+            continue
+        nd = dict(raw_n)
+        nd.setdefault("origin", "reference" if nd.get("kind") == "source" else "node_input")
+        nd.setdefault("stage", "committed")
+        if isinstance(nd.get("latex"), str):
+            cleaned_latex = clean_latex_expression(nd["latex"])
             if cleaned_latex:
-                node["latex"] = cleaned_latex
+                nd["latex"] = cleaned_latex
             else:
-                node.pop("latex", None)
-    normalized = normalize_graph_state(normalized)
+                nd.pop("latex", None)
+        prepared_nodes.append(nd)
+    normalized = normalize_graph_state({"nodes": prepared_nodes, "edges": raw_edges})
 
     applied_count = len(normalized["nodes"]) + len(normalized["edges"])
-    ckpt = create_checkpoint(
-        db,
-        diary_id=board["board_id"],
-        parent_ckpt_id=parent_ckpt_id,
-        diary_body_snapshot=next_body,
-        graph=normalized,
-        metrics={
-            "source": "pensieve_app_save_graph",
-            "applied_ops": applied_count,
-            "topology": "concept_hierarchy",
-            "sibling_order": "document_order",
-        },
-        trigger_kind="manual",
-    )
+    if body.layout_only and parent_ckpt_id and not created:
+        update_checkpoint_graph_in_place(db, parent_ckpt_id, normalized)
+        ckpt_id = parent_ckpt_id
+    else:
+        ckpt = create_checkpoint(
+            db,
+            diary_id=board["board_id"],
+            parent_ckpt_id=parent_ckpt_id,
+            diary_body_snapshot=next_body,
+            graph=normalized,
+            metrics={
+                "source": "pensieve_app_save_graph",
+                "applied_ops": applied_count,
+                "topology": "concept_hierarchy",
+                "sibling_order": "document_order",
+            },
+            trigger_kind="manual",
+        )
+        ckpt_id = ckpt["ckpt_id"]
     board = get_thinking_board(db, board["board_id"])
     return {
         "ok": True,
         "created": created,
         "mode": "desktop",
         "board": board,
-        "checkpoint_id": ckpt["ckpt_id"],
+        "checkpoint_id": ckpt_id,
         "graph": normalized,
         "applied_ops": applied_count,
+    }
+
+
+class AgentTriageDiagnosticRequest(BaseModel):
+    raw_text: str = Field(min_length=1, max_length=200_000)
+    board_id: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=120)
+    parent_node_id: str | None = Field(default=None, max_length=64)
+    recall_pitfalls: bool = True
+    persist: bool = True
+
+
+class AgentTriageDiagnosticResponse(BaseModel):
+    ok: bool = True
+    mode: str = "desktop"
+    persisted: bool
+    created: bool
+    diagnostic_kind: Literal[
+        "python_traceback",
+        "js_stack",
+        "compiler_diag",
+        "test_report",
+        "call_flow",
+        "git_diff",
+        "generic_log",
+    ]
+    summary_title: str
+    root_node_id: str
+    anchors: list[dict[str, Any]] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    risk_count: int = 0
+    recalled_pitfalls: list[dict[str, Any]] = Field(default_factory=list)
+    applied_ops: int
+    ops: list[dict[str, Any]] = Field(default_factory=list)
+    board: dict[str, Any] | None = None
+    boards: list[dict[str, Any]] | None = None
+    checkpoint_id: str | None = None
+    graph: dict[str, Any] = Field(default_factory=lambda: {"nodes": [], "edges": []})
+
+
+@router.post("/api/agent/v1/thinking/triage-diagnostic", response_model=AgentTriageDiagnosticResponse)
+def agent_triage_diagnostic(
+    body: AgentTriageDiagnosticRequest,
+    request: Request,
+    token_record: dict[str, Any] = Depends(_authenticate_agent),
+) -> dict[str, Any]:
+    """零模型确定性解析报错堆栈 / 编译器输出 / git diff 为金字塔排障卡片树，并自动召回历史踩坑候选。"""
+    _assert_token_scopes(token_record, "write" if body.persist else "read")
+    try:
+        plan = parse_diagnostic_to_graph_ops(body.raw_text, parent_node_id=body.parent_node_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    db = request.app.state.db
+    clean_bid = (body.board_id or "").strip() or None
+    existing_board: dict[str, Any] | None = None
+    parent_ckpt_id: str | None = None
+    base_graph: dict[str, Any] = {"nodes": [], "edges": []}
+    board_body = ""
+    if clean_bid:
+        try:
+            snapshot = get_latest_board_snapshot(db, clean_bid)
+        except (ThinkingBoardNotFound, LookupError) as exc:
+            raise HTTPException(404, str(exc)) from exc
+        existing_board = snapshot["board"]
+        parent_ckpt_id = snapshot["active_ckpt_id"]
+        base_graph = snapshot["graph"]
+        board_body = str(existing_board.get("body") or "")
+
+    existing_ids = {str(n.get("id")) for n in base_graph.get("nodes") or [] if isinstance(n, dict)}
+    recalled_hits: list[dict[str, Any]] = []
+    recall_ops: list[dict[str, Any]] = []
+    if body.recall_pitfalls and plan["keywords"]:
+        recalled_hits = _recall_desktop_pitfalls(
+            db,
+            plan["keywords"],
+            exclude_board_id=clean_bid,
+            limit=3,
+        )
+        recall_ops, recalled_hits = build_pitfall_recall_ops(
+            root_node_id=plan["root_node_id"],
+            hits=recalled_hits,
+            existing_node_ids=existing_ids | {str(op.get("id")) for op in plan["ops"] if op.get("id")},
+        )
+
+    all_ops = [*plan["ops"], *recall_ops]
+    working = apply_graph_ops_batch(base_graph, all_ops) if all_ops else normalize_graph_state(base_graph)
+
+    if not body.persist:
+        return {
+            "ok": True,
+            "mode": "desktop",
+            "persisted": False,
+            "created": False,
+            "diagnostic_kind": plan["diagnostic_kind"],
+            "summary_title": plan["summary_title"],
+            "root_node_id": plan["root_node_id"],
+            "anchors": plan["anchors"],
+            "keywords": plan["keywords"],
+            "risk_count": plan["risk_count"],
+            "recalled_pitfalls": recalled_hits,
+            "applied_ops": len(all_ops),
+            "ops": all_ops,
+            "board": existing_board,
+            "boards": None,
+            "checkpoint_id": parent_ckpt_id,
+            "graph": working,
+        }
+
+    created = existing_board is None
+    try:
+        if existing_board is None:
+            resolved_title = (body.title or "").strip() or plan["summary_title"]
+            board = create_thinking_board(db, title=resolved_title, body="")
+            board_body = ""
+        else:
+            board = (
+                update_thinking_board(db, existing_board["board_id"], title=body.title.strip())
+                if (body.title and body.title.strip())
+                else existing_board
+            )
+    except ThinkingBoardError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    ckpt = create_checkpoint(
+        db,
+        diary_id=board["board_id"],
+        parent_ckpt_id=parent_ckpt_id,
+        diary_body_snapshot=board_body,
+        graph=working,
+        metrics={
+            "source": "diagnostic_triage",
+            "diagnostic_kind": plan["diagnostic_kind"],
+            "applied_ops": len(all_ops),
+            "recalled_count": len(recalled_hits),
+        },
+        trigger_kind="manual",
+    )
+    refreshed_board = get_thinking_board(db, board["board_id"])
+    return {
+        "ok": True,
+        "mode": "desktop",
+        "persisted": True,
+        "created": created,
+        "diagnostic_kind": plan["diagnostic_kind"],
+        "summary_title": plan["summary_title"],
+        "root_node_id": plan["root_node_id"],
+        "anchors": plan["anchors"],
+        "keywords": plan["keywords"],
+        "risk_count": plan["risk_count"],
+        "recalled_pitfalls": recalled_hits,
+        "applied_ops": len(all_ops),
+        "ops": all_ops,
+        "board": refreshed_board,
+        "boards": list_thinking_boards(db, limit=20),
+        "checkpoint_id": ckpt["ckpt_id"],
+        "graph": working,
     }
 
 
@@ -1042,7 +1274,8 @@ def agent_push_cards(
             hinted_doc_ids.add(ev["source_id"].strip())
     ref_docs_map, chunks_by_doc = _load_board_reference_lookup(db, board["board_id"], hinted_doc_ids)
 
-    working = normalize_graph_state(base_graph)
+    working = base_graph
+    prepared_ops: list[dict[str, Any]] = []
     applied = 0
     for raw_op in body.ops:
         if not isinstance(raw_op, dict):
@@ -1071,11 +1304,17 @@ def agent_push_cards(
                 op["stage"] = "committed"
             if op.get("kind") == "source":
                 op["origin"] = "reference"
+            if "tag" in op:
+                cleaned_tag = clean_card_tag(op.get("tag"), max_len=MAX_TAG_CHARS)
+                op["tag"] = cleaned_tag or None
+            if "icon" in op:
+                cleaned_icon = clean_card_icon(op.get("icon"), max_len=MAX_ICON_CHARS)
+                op["icon"] = cleaned_icon or None
             if op.get("note") is not None:
                 op["note"] = str(op["note"])[:MAX_NOTE_CHARS]
             if op.get("ai_review") is not None:
                 op["ai_review"] = str(op["ai_review"])[:MAX_AI_REVIEW_CHARS]
-            if op.get("kind") == "formula" and isinstance(op.get("latex"), str):
+            if isinstance(op.get("latex"), str):
                 cleaned_latex = clean_latex_expression(op["latex"])
                 if cleaned_latex:
                     op["latex"] = cleaned_latex
@@ -1116,10 +1355,13 @@ def agent_push_cards(
             op["relation"] = str(op.get("relation") if op.get("relation") is not None else "展开")[:MAX_EDGE_RELATION_CHARS]
         elif op_type == "remove_node" and not op.get("id"):
             continue
-        working = apply_graph_op(working, op)
+        prepared_ops.append(op)
         applied += 1
 
-    working = normalize_graph_state(working)
+    if prepared_ops:
+        working = apply_graph_ops_batch(working, prepared_ops)
+    else:
+        working = normalize_graph_state(working)
     ckpt = create_checkpoint(
         db,
         diary_id=board["board_id"],
@@ -1517,9 +1759,10 @@ def agent_import_board(
 def agent_export_board(
     board_id: str,
     request: Request,
-    format: Literal["json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = Query(default="md"),
+    format: Literal["dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = Query(default="md"),
     include_candidates: bool = Query(default=False),
     direction: Literal["TD", "LR"] = Query(default="TD"),
+    svg_theme: Literal["adaptive", "light", "dark"] = Query(default="adaptive"),
     _: dict[str, Any] = Depends(require_agent_scope("read")),
 ) -> dict[str, Any]:
     try:
@@ -1527,6 +1770,11 @@ def agent_export_board(
     except (ThinkingBoardNotFound, LookupError) as exc:
         raise HTTPException(404, str(exc)) from exc
     board = snapshot["board"]
+    refs = (
+        list_export_reference_citations(request.app.state.db, board_id)
+        if format == "dossier"
+        else None
+    )
     try:
         data, mime, filename = export_board_payload(
             fmt=format,
@@ -1538,6 +1786,8 @@ def agent_export_board(
             energy=board.get("energy"),
             include_candidates=include_candidates or (format == "json"),
             direction=direction,
+            references=refs,
+            svg_theme=svg_theme,
         )
     except ThinkingIOError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -1886,7 +2136,7 @@ async def agent_mcp_call(
 
     if name == "pensieve_get_context":
         _assert_token_scopes(token_record, "read")
-        res = agent_get_context(request=request, token_record=token_record)
+        res = await run_in_threadpool(agent_get_context, request=request, token_record=token_record)
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_read_board":
@@ -1894,25 +2144,70 @@ async def agent_mcp_call(
         bid = str(args.get("board_id") or "").strip()
         if not bid:
             raise HTTPException(422, "缺少必填参数 board_id")
-        res = agent_read_board(board_id=bid, request=request, _=token_record)
+        raw_view = str(args.get("view") or "full").strip()
+        if raw_view not in ("full", "outline", "open_blockers"):
+            raise HTTPException(422, f"非法 view 参数：{raw_view}")
+        res = await run_in_threadpool(
+            agent_read_board,
+            board_id=bid,
+            request=request,
+            view=raw_view,  # type: ignore[arg-type]
+            _=token_record,
+        )
+        return _format_mcp_call_envelope(name, res)
+
+    if name in ("pensieve_search_knowledge", "pensieve_app_search_knowledge"):
+        _assert_token_scopes(token_record, "read")
+        q = str(args.get("query") or "").strip()
+        if not q:
+            raise HTTPException(422, "缺少必填参数 query")
+        raw_scope = str(args.get("scope") or "all").strip()
+        if raw_scope not in ("all", "cards", "boards", "diaries", "inbox", "items"):
+            raise HTTPException(422, f"非法 scope 参数：{raw_scope}")
+        raw_limit = int(args.get("limit") or 20)
+        raw_limit = max(1, min(50, raw_limit))
+        res = await run_in_threadpool(
+            agent_search_knowledge,
+            request=request,
+            q=q,
+            scope=raw_scope,  # type: ignore[arg-type]
+            limit=raw_limit,
+            _=token_record,
+        )
+        res["ok"] = True
+        res["mode"] = "desktop"
+        return _format_mcp_call_envelope(name, res)
+
+    if name == "pensieve_app_read_reference":
+        _assert_token_scopes(token_record, "read")
+        clean_doc = str(args.get("doc_id") or "").strip()
+        if not clean_doc:
+            raise HTTPException(422, "缺少必填参数 doc_id")
+        res = await run_in_threadpool(
+            agent_read_reference_detail,
+            doc_id=clean_doc,
+            request=request,
+            _=token_record,
+        )
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_open_board":
         _assert_token_scopes(token_record, "read")
         bid = str(args.get("board_id") or "").strip() or None
         if bid:
-            res = agent_read_board(board_id=bid, request=request, _=token_record)
+            res = await run_in_threadpool(agent_read_board, board_id=bid, request=request, _=token_record)
             res["mode"] = "desktop"
             return _format_mcp_call_envelope(name, res)
         boards = await run_in_threadpool(list_thinking_boards, request.app.state.db, limit=20)
         if boards:
             first_id = str(boards[0]["board_id"])
-            res = agent_read_board(board_id=first_id, request=request, _=token_record)
+            res = await run_in_threadpool(agent_read_board, board_id=first_id, request=request, _=token_record)
             res["mode"] = "desktop"
             res["boards"] = boards
             return _format_mcp_call_envelope(name, res)
         _assert_token_scopes(token_record, "write")
-        created = agent_upsert_board(
+        created = await run_in_threadpool(
+            agent_upsert_board,
             body=UpsertBoardRequest(title="思考画板", body=""),
             request=request,
             _=token_record,
@@ -1925,13 +2220,27 @@ async def agent_mcp_call(
     if name == "pensieve_upsert_board":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(UpsertBoardRequest, args)
-        res = agent_upsert_board(body=req_model, request=request, _=token_record)
+        res = await run_in_threadpool(agent_upsert_board, body=req_model, request=request, _=token_record)
+        return _format_mcp_call_envelope(name, res)
+
+    if name in ("pensieve_triage_diagnostic", "pensieve_app_triage_diagnostic"):
+        payload = dict(args)
+        if name == "pensieve_app_triage_diagnostic":
+            payload["persist"] = True
+        req_model = _validate_model(AgentTriageDiagnosticRequest, payload)
+        res = await run_in_threadpool(
+            agent_triage_diagnostic,
+            body=req_model,
+            request=request,
+            token_record=token_record,
+        )
+        res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_push_cards":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(AgentPushCardsRequest, args)
-        res = agent_push_cards(body=req_model, request=request, _=token_record)
+        res = await run_in_threadpool(agent_push_cards, body=req_model, request=request, _=token_record)
         res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
@@ -1945,13 +2254,13 @@ async def agent_mcp_call(
     if name == "pensieve_add_inbox":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(AddInboxRequest, args)
-        res = agent_add_inbox(body=req_model, request=request, _=token_record)
+        res = await run_in_threadpool(agent_add_inbox, body=req_model, request=request, _=token_record)
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_append_diary":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(AppendDiaryRequest, args)
-        res = agent_append_diary(body=req_model, request=request, _=token_record)
+        res = await run_in_threadpool(agent_append_diary, body=req_model, request=request, _=token_record)
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_generate_cards":
@@ -2002,7 +2311,7 @@ async def agent_mcp_call(
         bid = str(args.get("board_id") or "").strip()
         if not bid:
             raise HTTPException(422, "缺少必填参数 board_id")
-        res = agent_read_board(board_id=bid, request=request, _=token_record)
+        res = await run_in_threadpool(agent_read_board, board_id=bid, request=request, _=token_record)
         res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
@@ -2016,15 +2325,29 @@ async def agent_mcp_call(
                 "title": str(args.get("title") or "").strip() or None,
                 "body": str(args["body"]) if args.get("body") is not None else None,
                 "graph": graph,
+                "layout_only": bool(args.get("layout_only", False)),
             },
         )
-        res = _save_app_full_graph(req_model, request)
+        res = await run_in_threadpool(_save_app_full_graph, req_model, request)
+        return _format_mcp_call_envelope(name, res)
+
+    if name == "pensieve_app_save_to_inbox":
+        _assert_token_scopes(token_record, "write")
+        payload = {
+            "title": str(args.get("title") or "").strip(),
+            "content": str(args.get("content") or "").strip(),
+            "kb_mode": str(args.get("kb_mode") or "sidecar").strip(),
+            "source_path": str(args.get("source_path") or "").strip() or None,
+        }
+        req_model = _validate_model(AddInboxRequest, payload)
+        res = await run_in_threadpool(agent_add_inbox, body=req_model, request=request, _=token_record)
+        res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_app_import_board":
         _assert_token_scopes(token_record, "write")
         req_model = _validate_model(AgentImportBoardRequest, args)
-        res = agent_import_board(body=req_model, request=request, _=token_record)
+        res = await run_in_threadpool(agent_import_board, body=req_model, request=request, _=token_record)
         res["mode"] = "desktop"
         return _format_mcp_call_envelope(name, res)
 
@@ -2034,17 +2357,21 @@ async def agent_mcp_call(
         if not bid:
             raise HTTPException(422, "缺少必填参数 board_id")
         fmt = str(args.get("format") or "md").strip().lower()
-        if fmt not in ("json", "md", "xmind", "canvas", "opml", "mermaid", "svg"):
+        if fmt not in ("dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"):
             raise HTTPException(422, f"不支持的导出格式：{fmt}")
         direction = str(args.get("direction") or "TD").strip().upper()
         if direction not in ("TD", "LR"):
             direction = "TD"
-        res = agent_export_board(
+        svg_theme_raw = str(args.get("svg_theme") or "adaptive").strip().lower()
+        svg_theme = svg_theme_raw if svg_theme_raw in ("adaptive", "light", "dark") else "adaptive"
+        res = await run_in_threadpool(
+            agent_export_board,
             board_id=bid,
             request=request,
             format=fmt,  # type: ignore[arg-type]
             include_candidates=bool(args.get("include_candidates")),
             direction=direction,  # type: ignore[arg-type]
+            svg_theme=svg_theme,  # type: ignore[arg-type]
             _=token_record,
         )
         return _format_mcp_call_envelope(name, res)

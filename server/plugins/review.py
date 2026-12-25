@@ -68,21 +68,52 @@ class BatchReviewBody(BaseModel):
     items: list[BatchReviewItem] = Field(default_factory=list, max_length=200)
 
 
+def _candidate_similarity_token(kind: Any, display_text: Any, payload: Any) -> str:
+    clean_kind = str(kind or "").strip().lower()
+    text = str(display_text or "").strip().lower()
+    if text:
+        return f"{clean_kind}:t:{' '.join(text.split())}"
+    if isinstance(payload, dict) and payload:
+        import json
+
+        return f"{clean_kind}:p:{json.dumps(payload, ensure_ascii=False, sort_keys=True)}"
+    return ""
+
+
 @router.get("/api/candidates/pending")
 def list_pending_candidates(request: Request, _: str = Depends(require_session)) -> dict[str, Any]:
+    from ..db import list_approved_dataset_item_summaries
+
     database = request.app.state.db
-    # 三组状态、逐条版本与来源日期必须同属一个真实读快照（T13 B4）：
+    # 三组状态、逐条版本、来源日期与已沉淀重复提示必须同属一个真实读快照（T13 B4）：
     # 否则列表会给出「旧状态 + 新版本」，陈旧客户端拿新令牌就能过 CAS。
     with database.read_snapshot():
-        items = database.list_candidates(status="proposed") + database.list_candidates(
-            status="needs_clarification"
-        ) + database.list_candidates(status="ready_for_review")
-        # 附上来源 revision 的日期
+        items = database.list_candidates(
+            statuses=("proposed", "needs_clarification", "ready_for_review")
+        )
+        approved_rows = list_approved_dataset_item_summaries(database, owner_id=DEFAULT_OWNER)
+        settled_by_token: dict[str, tuple[int, str]] = {}
+
+        for arow in approved_rows:
+            tok = _candidate_similarity_token(arow["kind"], arow["display_text"], arow["payload"])
+            if not tok:
+                continue
+            prev_cnt, prev_txt = settled_by_token.get(tok, (0, str(arow["display_text"] or "")))
+            settled_by_token[tok] = (prev_cnt + 1, prev_txt or str(arow["display_text"] or ""))
+
         enriched = []
         for item in items:
-            revision = database.get_revision(item["revision_id"]) or {}
-            diary = database.get_diary(revision.get("diary_id", "")) or {}
-            enriched.append({**item, "diary_date": diary.get("diary_date"), "revision_no": revision.get("revision_no")})
+            tok = _candidate_similarity_token(item.get("kind"), item.get("display_text"), item.get("payload"))
+            sim_count, sim_text = settled_by_token.get(tok, (0, "")) if tok else (0, "")
+            enriched.append(
+                {
+                    **item,
+                    "diary_date": (item.get("source") or {}).get("diary_date"),
+                    "revision_no": (item.get("source") or {}).get("revision_no"),
+                    "similar_settled_count": sim_count,
+                    "similar_settled_text": sim_text or None,
+                }
+            )
     return {"candidates": enriched, "total": len(enriched)}
 
 

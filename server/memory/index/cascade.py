@@ -113,8 +113,12 @@ def _cascade_tables_ready_conn(conn: sqlite3.Connection) -> bool:
     return len(rows) == 3
 
 
+def _read_ctx(db: Any) -> Any:
+    return db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+
+
 def _cascade_tables_ready(db: Any) -> bool:
-    with db._lock:
+    with _read_ctx(db):
         return _cascade_tables_ready_conn(db._conn)
 
 
@@ -355,21 +359,27 @@ class CascadeIndexer:
             return {"upserted": 0, "unchanged": 0, "metadata_updated": 0}
         with db.transaction():
             live_units = verify_live(db._conn, units) if verify_live is not None else units
-            return _upsert_units_in_tx(db._conn, live_units)
+            res = _upsert_units_in_tx(db._conn, live_units)
+            CascadeIndexer._invalidate_db_watermarks(db)
+            return res
 
     @staticmethod
     def delete_unit(db: Any, unit_id: str) -> bool:
         if not unit_id or not _cascade_tables_ready(db):
             return False
         with db.transaction():
-            return _delete_unit_ids_in_tx(db._conn, [unit_id]) > 0
+            deleted = _delete_unit_ids_in_tx(db._conn, [unit_id]) > 0
+            CascadeIndexer._invalidate_db_watermarks(db)
+            return deleted
 
     @staticmethod
     def delete_source(db: Any, unit_kind: CascadeUnitKind, source_id: str) -> int:
         if not source_id or not _cascade_tables_ready(db):
             return 0
         with db.transaction():
-            return CascadeIndexer.delete_sources_in_tx(db._conn, unit_kind, [source_id])
+            deleted = CascadeIndexer.delete_sources_in_tx(db._conn, unit_kind, [source_id])
+            CascadeIndexer._invalidate_db_watermarks(db)
+            return deleted
 
     @staticmethod
     def prune_orphans_in_tx(conn: sqlite3.Connection) -> dict[str, int]:
@@ -475,7 +485,9 @@ class CascadeIndexer:
         if not _cascade_tables_ready(db):
             return {"deleted": 0, "diary_chunk": 0, "dataset_item": 0, "inbox_chunk": 0, "memory_index": 0}
         with db.transaction():
-            return CascadeIndexer.prune_orphans_in_tx(db._conn)
+            res = CascadeIndexer.prune_orphans_in_tx(db._conn)
+            CascadeIndexer._invalidate_db_watermarks(db)
+            return res
 
     @staticmethod
     def reconcile_kind(
@@ -670,7 +682,7 @@ class CascadeIndexer:
             chunks = split_markdown_chunks(title, raw_text, chunk_size=480, overlap=64)
             if not chunks:
                 chunks = [{"heading": title, "text": raw_text}]
-            for idx, chunk in enumerate(chunks[:40]):
+            for idx, chunk in enumerate(chunks[:1000]):
                 units.append(
                     CascadeUnit(
                         unit_id=f"diary:{rev_id}:{idx}",
@@ -707,7 +719,7 @@ class CascadeIndexer:
             chunks = split_markdown_chunks(title, content)
             if not chunks:
                 chunks = [{"heading": title, "text": content}]
-            for idx, chunk in enumerate(chunks[:60]):
+            for idx, chunk in enumerate(chunks[:4000]):
                 units.append(
                     CascadeUnit(
                         unit_id=f"inbox:{doc_id}:{idx}",
@@ -764,8 +776,128 @@ class CascadeIndexer:
         return units, mem_expect
 
     @staticmethod
+    def _get_db_watermarks(db: Any) -> dict[tuple[str, str], tuple[Any, ...]]:
+        wm = getattr(db, "_cascade_sync_watermarks", None)
+        if not isinstance(wm, dict):
+            wm = {}
+            try:
+                setattr(db, "_cascade_sync_watermarks", wm)
+            except Exception:
+                pass
+        return wm
+
+    @staticmethod
+    def _invalidate_db_watermarks(db: Any) -> None:
+        wm = getattr(db, "_cascade_sync_watermarks", None)
+        if isinstance(wm, dict):
+            wm.clear()
+
+    @staticmethod
+    def _can_use_watermark_fast_skip() -> bool:
+        return CascadeIndexer.reconcile_kind is _DEFAULT_RECONCILE_KIND
+
+    @staticmethod
+    def _probe_dataset_items_watermark(conn: sqlite3.Connection, owner_id: str) -> tuple[Any, ...]:
+        src_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(MAX(updated_at), ''),
+                   COALESCE(SUM(item_version), 0),
+                   COALESCE(SUM(LENGTH(COALESCE(payload_json, ''))), 0),
+                   COALESCE(SUM(LENGTH(COALESCE(lineage_json, ''))), 0)
+            FROM dataset_items
+            WHERE owner_id = ? AND status = 'approved'
+            """,
+            (owner_id,),
+        ).fetchone()
+        idx_row = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(source_created_at), '')
+            FROM memory_cascade_units
+            WHERE unit_kind = 'dataset_item' AND owner_id = ?
+            """,
+            (owner_id,),
+        ).fetchone()
+        return (*tuple(src_row or ()), *tuple(idx_row or ()))
+
+    @staticmethod
+    def _probe_diary_revisions_watermark(conn: sqlite3.Connection, owner_id: str) -> tuple[Any, ...]:
+        # 使用主记录头内联 64 字节 body_hash 替代 LENGTH(r.raw_text)，彻底避免遍历数 MB 溢出页链；
+        # 索引表使用 idx_cascade_units_kind_owner 覆盖扫描替代 COUNT(DISTINCT source_id) 临时排序。
+        src_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(MAX(r.submitted_at), ''),
+                   COALESCE(SUM(r.revision_no), 0),
+                   COALESCE(MAX(COALESCE(r.body_hash, '')), ''),
+                   COALESCE(
+                       SUM(
+                           UNICODE(SUBSTR(COALESCE(r.body_hash, ''), 1, 1)) * 257 +
+                           UNICODE(SUBSTR(COALESCE(r.body_hash, ''), 9, 1))
+                       ),
+                       0
+                   )
+            FROM diary_revisions r
+            JOIN diaries d ON d.latest_revision_id = r.id
+            WHERE d.owner_id = ? AND d.withdrawn = 0
+            """,
+            (owner_id,),
+        ).fetchone()
+        idx_row = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(source_created_at), '')
+            FROM memory_cascade_units
+            WHERE unit_kind = 'diary_chunk' AND owner_id = ?
+            """,
+            (owner_id,),
+        ).fetchone()
+        return (*tuple(src_row or ()), *tuple(idx_row or ()))
+
+    @staticmethod
+    def _probe_inbox_documents_watermark(conn: sqlite3.Connection) -> tuple[Any, ...]:
+        # 使用内联 content_hash 替代 LENGTH(doc.content) 与 trim(doc.content)，零溢出页读取。
+        src_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(MAX(doc.created_at), ''),
+                   COALESCE(MAX(COALESCE(meta.updated_at, '')), ''),
+                   COALESCE(SUM(CASE WHEN COALESCE(meta.kb_mode, 'context') = 'sidecar' THEN 1 ELSE 0 END), 0),
+                   COALESCE(MAX(COALESCE(doc.content_hash, '')), ''),
+                   COALESCE(
+                       SUM(
+                           UNICODE(SUBSTR(COALESCE(doc.content_hash, ''), 1, 1)) * 257 +
+                           UNICODE(SUBSTR(COALESCE(doc.content_hash, ''), 9, 1))
+                       ),
+                       0
+                   )
+            FROM inbox_documents doc
+            JOIN import_batches b ON b.id = doc.batch_id
+            LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
+            WHERE b.undone_at IS NULL
+              AND COALESCE(meta.kb_mode, 'context') <> 'off'
+            """
+        ).fetchone()
+        idx_row = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(source_created_at), '')
+            FROM memory_cascade_units
+            WHERE unit_kind = 'inbox_chunk'
+            """
+        ).fetchone()
+        return (*tuple(src_row or ()), *tuple(idx_row or ()))
+
+    @staticmethod
     def sync_dataset_items(db: Any, *, owner_id: str = "pensieve") -> dict[str, int]:
         """同步当前权威 dataset_items（仅 approved 且 memory_eligible）到 Cascade。"""
+        if not _cascade_tables_ready(db):
+            return {"upserted": 0, "unchanged": 0, "deleted": 0}
+        wm_cache = CascadeIndexer._get_db_watermarks(db)
+        cache_key = ("dataset_item", owner_id)
+        if CascadeIndexer._can_use_watermark_fast_skip():
+            with _read_ctx(db):
+                wm = CascadeIndexer._probe_dataset_items_watermark(db._conn, owner_id)
+            if wm_cache.get(cache_key) == wm:
+                return {"upserted": 0, "unchanged": int(wm[-2]), "deleted": 0}
         with db._lock:
             rows = db._conn.execute(
                 """
@@ -804,7 +936,7 @@ class CascadeIndexer:
                     stale.append(str(r["unit_id"]))
             return stale
 
-        return CascadeIndexer.reconcile_kind(
+        result = CascadeIndexer.reconcile_kind(
             db,
             "dataset_item",
             units,
@@ -812,10 +944,24 @@ class CascadeIndexer:
             verify_live=_verify_live_items,
             filter_stale_deletions=_filter_stale_item_deletions,
         )
+        with db._lock:
+            wm_cache[cache_key] = CascadeIndexer._probe_dataset_items_watermark(
+                db._conn, owner_id
+            )
+        return result
 
     @staticmethod
     def sync_diary_revisions(db: Any, *, owner_id: str = "pensieve") -> dict[str, int]:
         """同步未撤回日记最新定稿到 Cascade（按自然段落切块以提升长文命中精度）。"""
+        if not _cascade_tables_ready(db):
+            return {"upserted": 0, "unchanged": 0, "deleted": 0}
+        wm_cache = CascadeIndexer._get_db_watermarks(db)
+        cache_key = ("diary_chunk", owner_id)
+        if CascadeIndexer._can_use_watermark_fast_skip():
+            with _read_ctx(db):
+                wm = CascadeIndexer._probe_diary_revisions_watermark(db._conn, owner_id)
+            if wm_cache.get(cache_key) == wm:
+                return {"upserted": 0, "unchanged": int(wm[-2]), "deleted": 0}
         with db._lock:
             rows = db._conn.execute(
                 """
@@ -867,7 +1013,7 @@ class CascadeIndexer:
                     stale.append(str(r["unit_id"]))
             return stale
 
-        return CascadeIndexer.reconcile_kind(
+        result = CascadeIndexer.reconcile_kind(
             db,
             "diary_chunk",
             units,
@@ -875,10 +1021,24 @@ class CascadeIndexer:
             verify_live=_verify_live_diaries,
             filter_stale_deletions=_filter_stale_diary_deletions,
         )
+        with db._lock:
+            wm_cache[cache_key] = CascadeIndexer._probe_diary_revisions_watermark(
+                db._conn, owner_id
+            )
+        return result
 
     @staticmethod
     def sync_inbox_documents(db: Any) -> dict[str, int]:
         """同步未撤销批次且未停用（kb_mode <> 'off'）的收件箱资料段落块到 Cascade。"""
+        if not _cascade_tables_ready(db):
+            return {"upserted": 0, "unchanged": 0, "deleted": 0}
+        wm_cache = CascadeIndexer._get_db_watermarks(db)
+        cache_key = ("inbox_chunk", "")
+        if CascadeIndexer._can_use_watermark_fast_skip():
+            with _read_ctx(db):
+                wm = CascadeIndexer._probe_inbox_documents_watermark(db._conn)
+            if wm_cache.get(cache_key) == wm:
+                return {"upserted": 0, "unchanged": int(wm[-2]), "deleted": 0}
         with db._lock:
             rows = db._conn.execute(
                 """
@@ -920,13 +1080,16 @@ class CascadeIndexer:
                     stale.append(str(r["unit_id"]))
             return stale
 
-        return CascadeIndexer.reconcile_kind(
+        result = CascadeIndexer.reconcile_kind(
             db,
             "inbox_chunk",
             units,
             verify_live=_verify_live_inbox,
             filter_stale_deletions=_filter_stale_inbox_deletions,
         )
+        with db._lock:
+            wm_cache[cache_key] = CascadeIndexer._probe_inbox_documents_watermark(db._conn)
+        return result
 
     @staticmethod
     def sync_memory_index(db: Any) -> dict[str, int]:
@@ -1101,6 +1264,7 @@ class CascadeIndexer:
             db._conn.execute("DELETE FROM memory_cascade_vectors")
             db._conn.execute("DELETE FROM memory_cascade_fts")
             db._conn.execute("DELETE FROM memory_cascade_units")
+            CascadeIndexer._invalidate_db_watermarks(db)
         stats = {
             "rebuilt": True,
             "dataset_item": CascadeIndexer.sync_dataset_items(db, owner_id=owner_id),
@@ -1117,6 +1281,9 @@ class CascadeIndexer:
                 max_encode=2000,
             )
         return stats
+
+
+_DEFAULT_RECONCILE_KIND = CascadeIndexer.reconcile_kind
 
 
 def _fts_candidates(
@@ -1143,7 +1310,7 @@ def _fts_candidates(
         f"LIMIT ?"
     )
     try:
-        with db._lock:
+        with _read_ctx(db):
             rows = db._conn.execute(sql, params).fetchall()
         return [str(r["unit_id"]) for r in rows]
     except sqlite3.OperationalError:
@@ -1204,7 +1371,7 @@ def hybrid_search(
             if owner_id is not None:
                 owner_clause = "AND u.owner_id = ?"
                 params.append(owner_id)
-            with db._lock:
+            with _read_ctx(db):
                 bit_rows = db._conn.execute(
                     f"""
                     SELECT v.unit_id, v.dim, v.bits_blob
@@ -1236,7 +1403,7 @@ def hybrid_search(
         return []
 
     placeholders = ",".join("?" for _ in candidate_ids)
-    with db._lock:
+    with _read_ctx(db):
         unit_rows = db._conn.execute(
             f"""
             SELECT unit_id, owner_id, unit_kind, source_id, source_version, chunk_index,
@@ -1255,7 +1422,7 @@ def hybrid_search(
     exact_vec_scores: dict[str, float] = {}
     vec_rank_map: dict[str, int] = {}
     if q_norm and active_embedder is not None:
-        with db._lock:
+        with _read_ctx(db):
             vec_rows = db._conn.execute(
                 f"""
                 SELECT unit_id, dim, norm_vector_blob

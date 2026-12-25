@@ -1,6 +1,6 @@
 """Authenticated source inbox; preview and storage never process or approve text."""
 
-from typing import Any
+from typing import Any, Literal
 import os
 import tempfile
 
@@ -24,6 +24,7 @@ class PreviewBody(BaseModel):
 class ApplyBody(PreviewBody):
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     accept_indices: list[StrictInt] = Field(min_length=1, max_length=inbox.MAX_DOCUMENTS)
+    kb_mode: Literal["context", "sidecar", "off"] | None = None
 
 
 class UndoBody(BaseModel):
@@ -35,9 +36,9 @@ class ExtractResult(BaseModel):
     warnings: list[str]
 
 
-def _call(action, *args):
+def _call(action, *args, **kwargs):
     try:
-        return action(*args)
+        return action(*args, **kwargs)
     except inbox.PreviewChanged as exc:
         raise HTTPException(409, str(exc)) from exc
     except inbox.InboxNotFound as exc:
@@ -84,12 +85,23 @@ def preview(body: PreviewBody, request: Request, _: str = Depends(require_sessio
 
 @router.post("/api/inbox/apply")
 def apply(body: ApplyBody, request: Request, _: str = Depends(require_session)):
-    return _call(inbox.apply_documents, request.app.state.db, body.documents, body.content_hash, body.accept_indices)
+    return _call(
+        inbox.apply_documents,
+        request.app.state.db,
+        body.documents,
+        body.content_hash,
+        body.accept_indices,
+        kb_mode=body.kb_mode,
+    )
 
 
 @router.get("/api/inbox")
-def listing(request: Request, _: str = Depends(require_session)):
-    return inbox.list_inbox(request.app.state.db)
+def listing(
+    request: Request,
+    q: str | None = Query(default=None, max_length=200),
+    _: str = Depends(require_session),
+):
+    return inbox.list_inbox(request.app.state.db, query=q)
 
 
 @router.get("/api/inbox/{document_id}")

@@ -291,10 +291,82 @@ class JudgmentRepository:
 
     def count_latest_cases(self, owner_id: str) -> int:
         row = self.db._conn.execute(
-            f'SELECT COUNT(*) {self._LATEST_CASES_FROM}',
+            """
+            SELECT COUNT(DISTINCT case_id)
+            FROM judgment_case_versions
+            WHERE owner_id = ?
+            """,
             (owner_id,),
         ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def list_latest_cases_page_with_counts(
+        self,
+        owner_id: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        status_filter: Literal['all', 'todo', 'approved'] = 'all',
+    ) -> dict:
+        """在单次只读快照中用窗口函数提取每个案例最新版本、聚合全量状态计数并分页过滤。"""
+        counts_row = self.db._conn.execute(
+            """
+            WITH latest AS (
+                SELECT payload_json,
+                       ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY case_version DESC) AS rn
+                FROM judgment_case_versions
+                WHERE owner_id = ?
+            )
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN COALESCE(json_extract(payload_json, '$.status'), '') = 'approved' THEN 1 ELSE 0 END), 0) AS approved_cnt,
+                COALESCE(SUM(CASE WHEN COALESCE(json_extract(payload_json, '$.status'), '') = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected_cnt,
+                COALESCE(SUM(CASE WHEN COALESCE(json_extract(payload_json, '$.status'), '') NOT IN ('approved', 'rejected') THEN 1 ELSE 0 END), 0) AS todo_cnt
+            FROM latest
+            WHERE rn = 1
+            """,
+            (owner_id,),
+        ).fetchone()
+        total = int(counts_row["total"] or 0) if counts_row is not None else 0
+        status_counts = {
+            "total": total,
+            "todo": int(counts_row["todo_cnt"] or 0) if counts_row is not None else 0,
+            "approved": int(counts_row["approved_cnt"] or 0) if counts_row is not None else 0,
+            "rejected": int(counts_row["rejected_cnt"] or 0) if counts_row is not None else 0,
+        }
+
+        where_filter = ""
+        if status_filter == "todo":
+            where_filter = " AND COALESCE(json_extract(payload_json, '$.status'), '') NOT IN ('approved', 'rejected')"
+            filtered_total = status_counts["todo"]
+        elif status_filter == "approved":
+            where_filter = " AND COALESCE(json_extract(payload_json, '$.status'), '') = 'approved'"
+            filtered_total = status_counts["approved"]
+        else:
+            filtered_total = total
+
+        rows = self.db._conn.execute(
+            f"""
+            WITH latest AS (
+                SELECT *,
+                       ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY case_version DESC) AS rn
+                FROM judgment_case_versions
+                WHERE owner_id = ?
+            )
+            SELECT *
+            FROM latest
+            WHERE rn = 1{where_filter}
+            ORDER BY case_id
+            LIMIT ? OFFSET ?
+            """,
+            (owner_id, limit, offset),
+        ).fetchall()
+        return {
+            "total": total,
+            "filtered_total": filtered_total,
+            "status_counts": status_counts,
+            "rows": [dict(r) for r in rows],
+        }
 
 
 def validate_stored_cases(db):

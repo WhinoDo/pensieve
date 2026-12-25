@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from .routing_dataset import (
     RoutingCaseError,
     export_merged_agentjev_cases,
     sanitize_generator_model,
+    summarize_authorized_merged_cases,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -252,6 +254,24 @@ def _run_torch_pipeline_in_subprocess(
         )
 
 
+_HW_CACHE_LOCK = threading.Lock()
+_HW_CACHE_STATE: dict[str, Any] = {"expires_at": 0.0, "value": None}
+
+
+def _cached_detect_hardware_strategy(ft: Any, *, ttl_seconds: float = 15.0) -> dict[str, Any]:
+    """短 TTL 缓存硬件/PyTorch 策略探测结果，避免高频状态轮询反复执行动态模块探测与显存查询。"""
+    now_mono = time.monotonic()
+    with _HW_CACHE_LOCK:
+        cached = _HW_CACHE_STATE.get("value")
+        if isinstance(cached, dict) and now_mono < float(_HW_CACHE_STATE.get("expires_at") or 0.0):
+            return dict(cached)
+    probed = ft.detect_hardware_strategy()
+    with _HW_CACHE_LOCK:
+        _HW_CACHE_STATE["value"] = dict(probed)
+        _HW_CACHE_STATE["expires_at"] = now_mono + ttl_seconds
+    return dict(probed)
+
+
 def get_gateway_tuning_status(
     db: Any,
     *,
@@ -263,7 +283,7 @@ def get_gateway_tuning_status(
     anchor_path = resolve_anchor_path()
     if ft is not None:
         store = ft.load_runs_store(tuning_root)
-        hw = ft.detect_hardware_strategy()
+        hw = _cached_detect_hardware_strategy(ft)
     else:
         store = _load_runs_store_fallback(tuning_root)
         hw = {
@@ -275,9 +295,7 @@ def get_gateway_tuning_status(
             "vram_free_gb": None,
         }
 
-    merged = export_merged_agentjev_cases(db, owner_id=owner_id, include_judgments=True, include_routing=True)
-    manifest = merged["manifest"]
-    qtypes = dict(manifest.get("question_types") or {"choice": 0, "score": 0, "noul": 0})
+    authorized_summary = summarize_authorized_merged_cases(db, owner_id=owner_id)
     decision_model = sanitize_generator_model(
         os.environ.get("PENSIEVE_DECISION_MODEL") or "Qwen/Qwen3-0.6B"
     ) or "Qwen/Qwen3-0.6B"
@@ -287,8 +305,8 @@ def get_gateway_tuning_status(
     sanitized_runs = [r for r in (_sanitize_run_for_api(item) for item in raw_runs[:10]) if r is not None]
     latest_run = sanitized_runs[0] if sanitized_runs else None
 
-    group_count = int(merged["group_count"])
-    case_count = int(merged["case_count"])
+    group_count = int(authorized_summary["group_count"])
+    case_count = int(authorized_summary["total_cases"])
     can_train = ft is not None and case_count >= 2 and group_count >= 2 and anchor_path.is_file()
 
     return {
@@ -301,19 +319,7 @@ def get_gateway_tuning_status(
         "min_groups_required": 2,
         "recommended_cases": 200,
         "recommended_groups": 15,
-        "authorized_summary": {
-            "total_cases": case_count,
-            "total_questions": int(merged["question_count"]),
-            "group_count": group_count,
-            "small_sample_mode": bool(manifest.get("small_sample_mode", True)),
-            "sources": dict(manifest.get("sources") or {"judgment_cases": 0, "routing_cases": 0}),
-            "workflows": dict(manifest.get("workflows") or {}),
-            "question_types": {
-                "choice": int(qtypes.get("choice", 0)),
-                "score": int(qtypes.get("score", 0)),
-                "boolean": int(qtypes.get("noul", 0)),
-            },
-        },
+        "authorized_summary": authorized_summary,
         "hardware": {
             "profile": str(hw.get("profile") or "cpu"),
             "device": str(hw.get("device") or "cpu"),

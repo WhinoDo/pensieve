@@ -14,8 +14,12 @@ from __future__ import annotations
 import array
 import json
 import logging
+import math
 import re
+import threading
 import uuid
+from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -38,6 +42,129 @@ MAX_OUTLINE_ITEMS = 24
 
 _HEADING_LINE_RE = re.compile(r"^[ \t]*(#{1,4})\s+(.+?)\s*$")
 _LINE_SPAN_RE = re.compile(r"[^\n]*(?:\n|$)")
+_HEADING_BOOST_SPLIT_RE = re.compile(r"[\s,，、；;：:（）()【】\[\]/]+")
+_INV_LOG1P_8 = 1.0 / math.log1p(8.0)
+_MAX_DOC_TOKEN_MEMO = 512
+
+
+@dataclass
+class _CachedDocChunkIndex:
+    entries: tuple[
+        tuple[str, str, str, int, str, int, int, str, str, tuple[tuple[str, float], ...]],
+        ...,
+    ]
+    joined_lower: str
+    end_offsets: tuple[int, ...]
+    boost_postings: dict[str, tuple[tuple[str, float, tuple[int, ...]], ...]]
+    token_memo: dict[str, tuple[int, ...]]
+
+
+_REF_CHUNK_CACHE_LOCK = threading.Lock()
+_REF_CHUNK_CACHE_MAX_DOCS = 256
+# Key: (doc_id, content_hash) -> _CachedDocChunkIndex
+_REF_DOC_CHUNK_INDEX_CACHE: OrderedDict[tuple[str, str], _CachedDocChunkIndex] = OrderedDict()
+_ONNX_PROBE_MEMO: dict[str, Any] = {"env_val": None, "expires_at": 0.0, "ok": False}
+
+
+def _build_cached_doc_chunk_index(dtitle: str, rows: list[Any], did: str) -> _CachedDocChunkIndex:
+    """为单篇文献构建 C 级连续块缓冲区、二分偏移表与章节加成倒排表（零冷启动逐字切分损耗）。"""
+    built: list[tuple[str, str, str, int, str, int, int, str, str, tuple[tuple[str, float], ...]]] = []
+    searchables: list[str] = []
+    end_offsets: list[int] = []
+    running_offset = 0
+    raw_boost_postings: dict[tuple[str, float], list[int]] = {}
+    heading_boost_memo: dict[str, tuple[tuple[str, float], ...]] = {}
+
+    for local_idx, r in enumerate(rows):
+        heading = str(r["heading"] or "")
+        body = str(r["chunk_text"] or "")
+        searchable_lower = f"{dtitle}\n{heading}\n{body}".lower()
+        searchables.append(searchable_lower)
+        running_offset += len(searchable_lower) + 1
+        end_offsets.append(running_offset)
+
+        boost_terms = heading_boost_memo.get(heading)
+        if boost_terms is None:
+            boost_terms = _extract_heading_boost_terms(dtitle, heading)
+            heading_boost_memo[heading] = boost_terms
+
+        built.append(
+            (
+                str(r["chunk_id"]),
+                did,
+                dtitle,
+                int(r["chunk_index"]),
+                heading,
+                int(r["char_start"]),
+                int(r["char_end"]),
+                body,
+                searchable_lower,
+                boost_terms,
+            )
+        )
+
+        for term, tw in boost_terms:
+            bkey = (term, tw)
+            bbucket = raw_boost_postings.get(bkey)
+            if bbucket is None:
+                raw_boost_postings[bkey] = [local_idx]
+            else:
+                bbucket.append(local_idx)
+
+    grouped_boost: dict[str, list[tuple[str, float, tuple[int, ...]]]] = {}
+    for (term, tw), idxs in raw_boost_postings.items():
+        prefix = term[:2]
+        gb = grouped_boost.get(prefix)
+        entry = (term, tw, tuple(idxs))
+        if gb is None:
+            grouped_boost[prefix] = [entry]
+        else:
+            gb.append(entry)
+
+    return _CachedDocChunkIndex(
+        entries=tuple(built),
+        joined_lower="\x00".join(searchables),
+        end_offsets=tuple(end_offsets),
+        boost_postings={k: tuple(v) for k, v in grouped_boost.items()},
+        token_memo={},
+    )
+
+
+def _lookup_doc_token_postings(doc_idx: _CachedDocChunkIndex, tok: str) -> tuple[int, ...]:
+    """利用 C fastsearch + 二分跨块跳转定位命中块下标，并懒缓存高频查询词项。"""
+    memo = doc_idx.token_memo
+    hit = memo.get(tok)
+    if hit is not None:
+        return hit
+    joined = doc_idx.joined_lower
+    offsets = doc_idx.end_offsets
+    find = joined.find
+    matched: list[int] = []
+    cursor = 0
+    while True:
+        pos = find(tok, cursor)
+        if pos < 0:
+            break
+        idx = bisect_right(offsets, pos)
+        matched.append(idx)
+        cursor = offsets[idx]
+    res = tuple(matched)
+    if len(memo) < _MAX_DOC_TOKEN_MEMO:
+        memo[tok] = res
+    return res
+
+
+def _extract_heading_boost_terms(doc_title: str, heading: str) -> tuple[tuple[str, float], ...]:
+    """预提取标题与章节名核心词项及精确匹配加成权重，消除每次检索的正则切分开销。"""
+    best_by_term: dict[str, float] = {}
+    for src in (doc_title, heading):
+        for raw_term in _HEADING_BOOST_SPLIT_RE.split((src or "").lower()):
+            term = raw_term.strip()
+            if len(term) >= 2:
+                w = 0.35 if len(term) >= 3 else 0.22
+                if w > best_by_term.get(term, 0.0):
+                    best_by_term[term] = w
+    return tuple(best_by_term.items())
 
 
 @dataclass(frozen=True)
@@ -213,9 +340,55 @@ def split_document_chunks_with_offsets(
     return chunks, outline, summary
 
 
+def _read_ctx(db: Any) -> Any:
+    return db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+
+
 def index_reference_document(db: Any, doc_id: str, *, force: bool = False) -> dict[str, Any]:
-    """为指定 ``inbox_documents`` 生成或刷新偏移分块、目录大纲与结构摘要。"""
-    with db._lock:
+    """为指定 ``inbox_documents`` 生成或刷新偏移分块、目录大纲与结构摘要（已索引时走标量快路径，零 content 溢出页读取）。"""
+    if not force:
+        with _read_ctx(db):
+            fast_row = db._conn.execute(
+                """
+                SELECT doc.id,
+                       doc.title,
+                       length(doc.content) AS chars,
+                       meta.kb_mode,
+                       meta.summary_text,
+                       meta.outline_json,
+                       (SELECT count(*) FROM knowledge_document_chunks c WHERE c.doc_id = doc.id) AS existing_count
+                FROM inbox_documents doc
+                JOIN import_batches b ON b.id = doc.batch_id
+                LEFT JOIN knowledge_document_meta meta ON meta.doc_id = doc.id
+                WHERE doc.id = ? AND b.undone_at IS NULL
+                LIMIT 1
+                """,
+                (doc_id,),
+            ).fetchone()
+        if fast_row is None:
+            raise LookupError("目标参考文献不存在或所属导入批次已撤销")
+        existing_count = int(fast_row["existing_count"] or 0)
+        if existing_count > 0:
+            title = str(fast_row["title"] or "").strip() or "未命名文献"
+            existing_summary = str(fast_row["summary_text"] or "")
+            existing_outline_raw = str(fast_row["outline_json"] or "[]")
+            try:
+                outline = json.loads(existing_outline_raw)
+                if not isinstance(outline, list):
+                    outline = []
+            except (TypeError, ValueError):
+                outline = []
+            return {
+                "doc_id": doc_id,
+                "title": title,
+                "chars": int(fast_row["chars"] or 0),
+                "chunk_count": existing_count,
+                "summary_text": existing_summary,
+                "outline": outline,
+                "kb_mode": str(fast_row["kb_mode"] or "context"),
+            }
+
+    with _read_ctx(db):
         doc_row = db._conn.execute(
             """
             SELECT doc.id, doc.title, doc.content, doc.source_kind, doc.source_path, doc.created_at,
@@ -231,33 +404,8 @@ def index_reference_document(db: Any, doc_id: str, *, force: bool = False) -> di
     if doc_row is None:
         raise LookupError("目标参考文献不存在或所属导入批次已撤销")
 
-    with db._lock:
-        existing_count = db._conn.execute(
-            "SELECT count(*) FROM knowledge_document_chunks WHERE doc_id = ?",
-            (doc_id,),
-        ).fetchone()[0]
-
     title = str(doc_row["title"] or "").strip() or "未命名文献"
     content = str(doc_row["content"] or "")
-    existing_summary = str(doc_row["summary_text"] or "")
-    existing_outline_raw = str(doc_row["outline_json"] or "[]")
-
-    if existing_count > 0 and not force:
-        try:
-            outline = json.loads(existing_outline_raw)
-            if not isinstance(outline, list):
-                outline = []
-        except (TypeError, ValueError):
-            outline = []
-        return {
-            "doc_id": doc_id,
-            "title": title,
-            "chars": len(content),
-            "chunk_count": int(existing_count),
-            "summary_text": existing_summary,
-            "outline": outline,
-            "kb_mode": str(doc_row["kb_mode"] or "context"),
-        }
 
     chunks, outline, summary = split_document_chunks_with_offsets(title, content)
     now = now_iso()
@@ -297,6 +445,9 @@ def index_reference_document(db: Any, doc_id: str, *, force: bool = False) -> di
                     now,
                 ),
             )
+    with _REF_CHUNK_CACHE_LOCK:
+        for k in [ck for ck in _REF_DOC_CHUNK_INDEX_CACHE if ck[0] == doc_id]:
+            _REF_DOC_CHUNK_INDEX_CACHE.pop(k, None)
     return {
         "doc_id": doc_id,
         "title": title,
@@ -478,6 +629,51 @@ def list_node_references(
     return result
 
 
+def list_export_reference_citations(
+    db: Any,
+    diary_id: str,
+) -> list[dict[str, Any]]:
+    """单次只读快照读取画板/日记挂载的轻量参考文献引用元数据（跳过 doc.content 溢出页与分块统计）。"""
+    clean_id = (diary_id or "").strip()
+    if not clean_id:
+        return []
+    with db.read_snapshot():
+        rows = db._conn.execute(
+            """
+            SELECT r.node_id,
+                   r.doc_id,
+                   r.role,
+                   r.anchor_quote,
+                   r.anchor_start,
+                   r.anchor_end,
+                   doc.title,
+                   doc.source_path,
+                   COALESCE(meta.kb_mode, 'context') AS kb_mode
+            FROM thinking_node_references r
+            JOIN inbox_documents doc ON doc.id = r.doc_id
+            JOIN import_batches b ON b.id = doc.batch_id
+            LEFT JOIN knowledge_document_meta meta ON meta.doc_id = r.doc_id
+            WHERE r.diary_id = ? AND b.undone_at IS NULL
+            ORDER BY r.created_at ASC, r.rowid ASC
+            """,
+            (clean_id,),
+        ).fetchall()
+    return [
+        {
+            "node_id": str(r["node_id"] or ""),
+            "doc_id": str(r["doc_id"] or ""),
+            "role": str(r["role"] or "attached_ref"),
+            "anchor_quote": r["anchor_quote"],
+            "anchor_start": r["anchor_start"],
+            "anchor_end": r["anchor_end"],
+            "title": str(r["title"] or "未命名文献"),
+            "source_path": r["source_path"],
+            "kb_mode": str(r["kb_mode"] or "context"),
+        }
+        for r in rows
+    ]
+
+
 def get_reference_document_detail(db: Any, doc_id: str) -> dict[str, Any]:
     """返回参考文献全文、摘要、章节目录与偏移分块列表（供侧边文献阅读器高亮使用）。"""
     indexed = index_reference_document(db, doc_id)
@@ -613,7 +809,7 @@ def retrieve_reference_chunks(
     limit: int = 5,
     embedder: OptionalOnnxEmbedder | None = None,
 ) -> list[ReferenceChunkMatch]:
-    """在指定参考文献集合内检索与发散方向最相关的 Top-K 原文段落块。"""
+    """在指定参考文献集合内检索与发散/提问方向最相关的 Top-K 原文段落块（单次标量水位 + 不可变分块内存索引快路径）。"""
     unique_doc_ids: list[str] = []
     seen_docs: set[str] = set()
     for doc_id in doc_ids:
@@ -624,85 +820,339 @@ def retrieve_reference_chunks(
     if not unique_doc_ids:
         return []
 
-    # 确保所有目标文献均已完成偏移分块索引
-    for doc_id in unique_doc_ids:
-        try:
-            index_reference_document(db, doc_id)
-        except LookupError:
-            continue
-
     placeholders = ",".join("?" for _ in unique_doc_ids)
-    with db._lock:
-        rows = db._conn.execute(
+    with _read_ctx(db):
+        meta_rows = db._conn.execute(
             f"""
-            SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading,
-                   c.char_start, c.char_end, c.chunk_text, doc.title AS doc_title
-            FROM knowledge_document_chunks c
-            JOIN inbox_documents doc ON doc.id = c.doc_id
+            SELECT doc.id AS doc_id,
+                   doc.title AS doc_title,
+                   doc.content_hash AS content_hash,
+                   EXISTS(
+                       SELECT 1 FROM knowledge_document_chunks c WHERE c.doc_id = doc.id LIMIT 1
+                   ) AS has_chunks
+            FROM inbox_documents doc
             JOIN import_batches b ON b.id = doc.batch_id
-            WHERE c.doc_id IN ({placeholders}) AND b.undone_at IS NULL
-            ORDER BY c.doc_id ASC, c.chunk_index ASC
+            WHERE doc.id IN ({placeholders}) AND b.undone_at IS NULL
             """,
             unique_doc_ids,
         ).fetchall()
-    if not rows:
+    if not meta_rows:
         return []
 
-    chunks = [dict(r) for r in rows]
+    meta_by_doc: dict[str, tuple[str, str, bool]] = {
+        str(r["doc_id"]): (
+            str(r["doc_title"] or "未命名文献"),
+            str(r["content_hash"] or ""),
+            bool(r["has_chunks"]),
+        )
+        for r in meta_rows
+    }
+
+    # 仅对尚未切分分块的新文献按需建立偏移索引（已索引文献零 doc.content 溢出页读取、零分块计数扫描）
+    for doc_id in list(unique_doc_ids):
+        info = meta_by_doc.get(doc_id)
+        if info is not None and not info[2]:
+            try:
+                indexed = index_reference_document(db, doc_id)
+                meta_by_doc[doc_id] = (info[0], info[1], int(indexed["chunk_count"]) > 0)
+            except LookupError:
+                meta_by_doc.pop(doc_id, None)
+
+    active_doc_ids = [d for d in unique_doc_ids if d in meta_by_doc and meta_by_doc[d][2]]
+    if not active_doc_ids:
+        return []
+
+    cached_by_doc: dict[str, _CachedDocChunkIndex] = {}
+    missing_doc_ids: list[str] = []
+    with _REF_CHUNK_CACHE_LOCK:
+        for doc_id in active_doc_ids:
+            _, chash, _ = meta_by_doc[doc_id]
+            ckey = (doc_id, chash)
+            hit = _REF_DOC_CHUNK_INDEX_CACHE.get(ckey)
+            if hit is not None:
+                _REF_DOC_CHUNK_INDEX_CACHE.move_to_end(ckey)
+                cached_by_doc[doc_id] = hit
+            else:
+                missing_doc_ids.append(doc_id)
+
+    if missing_doc_ids:
+        miss_ph = ",".join("?" for _ in missing_doc_ids)
+        with _read_ctx(db):
+            chunk_rows = db._conn.execute(
+                f"""
+                SELECT chunk_id, doc_id, chunk_index, heading, char_start, char_end, chunk_text
+                FROM knowledge_document_chunks
+                WHERE doc_id IN ({miss_ph})
+                ORDER BY doc_id ASC, chunk_index ASC
+                """,
+                missing_doc_ids,
+            ).fetchall()
+        grouped_raw: dict[str, list[Any]] = {d: [] for d in missing_doc_ids}
+        for r in chunk_rows:
+            did = str(r["doc_id"])
+            if did in grouped_raw:
+                grouped_raw[did].append(r)
+
+        built_indices: dict[str, _CachedDocChunkIndex] = {}
+        for did in missing_doc_ids:
+            dtitle, _, _ = meta_by_doc[did]
+            built_indices[did] = _build_cached_doc_chunk_index(dtitle, grouped_raw.get(did, []), did)
+
+        with _REF_CHUNK_CACHE_LOCK:
+            for did in missing_doc_ids:
+                _, chash, _ = meta_by_doc[did]
+                doc_idx = built_indices[did]
+                cached_by_doc[did] = doc_idx
+                if doc_idx.entries:
+                    ckey = (did, chash)
+                    _REF_DOC_CHUNK_INDEX_CACHE[ckey] = doc_idx
+                    _REF_DOC_CHUNK_INDEX_CACHE.move_to_end(ckey)
+                    while len(_REF_DOC_CHUNK_INDEX_CACHE) > _REF_CHUNK_CACHE_MAX_DOCS:
+                        _REF_DOC_CHUNK_INDEX_CACHE.popitem(last=False)
+
+    ordered_doc_ids = sorted(active_doc_ids)
+    has_any_entries = any(bool(cached_by_doc.get(did) and cached_by_doc[did].entries) for did in ordered_doc_ids)
+    if not has_any_entries:
+        return []
+
     clean_query = (query or "").strip()
     query_tokens = tokenize_query(clean_query)
+    token_weights = tuple((tok, 1.2 if len(tok) >= 3 else 1.0) for tok in query_tokens)
+    inv_q_len = 1.0 / max(1, len(token_weights))
     query_lower = clean_query.lower()
 
-    active_embedder = embedder if embedder is not None else OptionalOnnxEmbedder()
+    active_embedder = embedder
+    if active_embedder is None and clean_query:
+        import os as _os
+        import time as _time
+
+        env_val = _os.environ.get("PENSIEVE_EMBEDDING_MODEL_PATH") or ""
+        now_m = _time.monotonic()
+        if _ONNX_PROBE_MEMO["env_val"] == env_val and now_m < float(_ONNX_PROBE_MEMO["expires_at"]):
+            onnx_ok = bool(_ONNX_PROBE_MEMO["ok"])
+        else:
+            from .index.embedder import probe_onnx_embedding_availability
+
+            onnx_ok, _ = probe_onnx_embedding_availability()
+            _ONNX_PROBE_MEMO.update({"env_val": env_val, "expires_at": now_m + 15.0, "ok": onnx_ok})
+        if onnx_ok:
+            active_embedder = OptionalOnnxEmbedder()
+
     query_vec: list[float] | None = None
     chunk_vectors: dict[str, list[float]] = {}
-    if clean_query and active_embedder.available:
+    if clean_query and active_embedder is not None and active_embedder.available:
         encoded_q = active_embedder.encode([clean_query[:260]])
         if encoded_q and encoded_q[0]:
             query_vec = encoded_q[0]
-            chunk_vectors = _load_or_compute_chunk_vectors(db, chunks, active_embedder)
+            all_entries = [
+                entry
+                for did in ordered_doc_ids
+                for entry in (cached_by_doc[did].entries if did in cached_by_doc else ())
+            ]
+            chunk_dicts_for_vec = [
+                {
+                    "chunk_id": e[0],
+                    "doc_title": e[2],
+                    "heading": e[4],
+                    "chunk_text": e[7],
+                }
+                for e in all_entries
+            ]
+            chunk_vectors = _load_or_compute_chunk_vectors(db, chunk_dicts_for_vec, active_embedder)
 
     scored: list[ReferenceChunkMatch] = []
-    for chunk in chunks:
-        doc_title = str(chunk["doc_title"] or "未命名文献")
-        heading = str(chunk["heading"] or "")
-        body = str(chunk["chunk_text"] or "")
-        searchable = f"{doc_title}\n{heading}\n{body}"
-        if query_tokens:
-            lex, _ = _lexical_score(query_tokens, searchable)
-            boost = _heading_exact_boost(query_lower, doc_title, heading)
-            lex_total = min(1.5, lex + boost)
-        else:
-            # 无明确查询词（例如刚挂文献直接点击「拆解核心论点」）时优先取开头与各章首块
-            lex_total = max(0.2, 0.8 - int(chunk["chunk_index"]) * 0.05)
-
-        vec = chunk_vectors.get(str(chunk["chunk_id"]))
-        if query_vec is not None and vec:
-            sim = _cosine_similarity(query_vec, vec)
-            total = 0.62 * sim + 0.38 * min(1.0, lex_total)
-        else:
-            total = lex_total
-
-        scored.append(
-            ReferenceChunkMatch(
-                chunk_id=str(chunk["chunk_id"]),
-                doc_id=str(chunk["doc_id"]),
-                doc_title=doc_title,
-                chunk_index=int(chunk["chunk_index"]),
-                heading=heading,
-                char_start=int(chunk["char_start"]),
-                char_end=int(chunk["char_end"]),
-                chunk_text=body,
-                score=total,
-            )
+    if token_weights and query_vec is None:
+        query_2grams = (
+            {query_lower[i : i + 2] for i in range(len(query_lower) - 1)}
+            if len(query_lower) >= 2
+            else set()
         )
+        num_active_docs = len(active_doc_ids)
+        for did in ordered_doc_ids:
+            doc_idx = cached_by_doc.get(did)
+            if doc_idx is None or not doc_idx.entries:
+                continue
+            entries = doc_idx.entries
+            num_chunks = len(entries)
+            bpost = doc_idx.boost_postings
+
+            matched_tokens: list[tuple[tuple[int, ...] | None, float]] = []
+            special_set: set[int] = set()
+            uniform_hits = 0
+            uniform_weight = 0.0
+
+            for tok, weight in token_weights:
+                cand = _lookup_doc_token_postings(doc_idx, tok)
+                c_len = len(cand)
+                if c_len == 0:
+                    continue
+                if c_len == num_chunks:
+                    matched_tokens.append((None, weight))
+                    uniform_hits += 1
+                    uniform_weight += weight
+                else:
+                    matched_tokens.append((cand, weight))
+                    special_set.update(cand)
+
+            boost_by_idx: dict[int, float] = {}
+            for bg in query_2grams:
+                b_entries = bpost.get(bg)
+                if b_entries:
+                    for term, tw, idxs in b_entries:
+                        if term in query_lower:
+                            if len(idxs) == num_chunks and not boost_by_idx and not special_set:
+                                # 全文标题统一加成：同样共享统一基准分，无需展开全部块
+                                pass
+                            for idx in idxs:
+                                if tw > boost_by_idx.get(idx, 0.0):
+                                    boost_by_idx[idx] = tw
+
+            # 若 boost 在整篇文献所有块上完全一致（如仅命中 doc_title），也可并入 uniform_boost
+            uniform_boost = 0.0
+            if boost_by_idx:
+                if len(boost_by_idx) == num_chunks:
+                    distinct_boosts = set(boost_by_idx.values())
+                    if len(distinct_boosts) == 1:
+                        uniform_boost = next(iter(distinct_boosts))
+                    else:
+                        special_set.update(boost_by_idx.keys())
+                else:
+                    special_set.update(boost_by_idx.keys())
+
+            if special_set:
+                special_sorted = sorted(special_set)
+                hit_counts: dict[int, int] = {idx: 0 for idx in special_sorted}
+                hit_weights: dict[int, float] = {idx: 0.0 for idx in special_sorted}
+                for cand_or_all, weight in matched_tokens:
+                    targets = special_sorted if cand_or_all is None else cand_or_all
+                    for idx in targets:
+                        hit_counts[idx] += 1
+                        hit_weights[idx] += weight
+
+                for idx in special_sorted:
+                    e = entries[idx]
+                    hits = hit_counts[idx]
+                    if hits > 0:
+                        lex = 0.65 * (hits * inv_q_len) + 0.35 * min(
+                            1.0, math.log1p(hit_weights[idx]) * _INV_LOG1P_8
+                        )
+                    else:
+                        lex = 0.0
+                    lex_total = min(1.5, lex + boost_by_idx.get(idx, uniform_boost))
+                    scored.append(
+                        ReferenceChunkMatch(
+                            chunk_id=e[0],
+                            doc_id=e[1],
+                            doc_title=e[2],
+                            chunk_index=e[3],
+                            heading=e[4],
+                            char_start=e[5],
+                            char_end=e[6],
+                            chunk_text=e[7],
+                            score=lex_total,
+                        )
+                    )
+
+            # 所有不在 special_set 中的块拥有完全相同的 uniform_total 得分且按 chunk_index 递增，
+            # 单篇文献至多前 limit 个非特化块可能进入全局 Top-limit（支配剪枝定理）。
+            non_special_needed = (
+                1
+                if (not special_set and uniform_hits == 0 and uniform_boost == 0.0 and num_active_docs >= limit)
+                else limit
+            )
+            if non_special_needed > 0 and len(special_set) < num_chunks:
+                if uniform_hits > 0:
+                    u_lex = 0.65 * (uniform_hits * inv_q_len) + 0.35 * min(
+                        1.0, math.log1p(uniform_weight) * _INV_LOG1P_8
+                    )
+                else:
+                    u_lex = 0.0
+                uniform_total = min(1.5, u_lex + uniform_boost)
+                added_u = 0
+                for idx, e in enumerate(entries):
+                    if idx in special_set:
+                        continue
+                    scored.append(
+                        ReferenceChunkMatch(
+                            chunk_id=e[0],
+                            doc_id=e[1],
+                            doc_title=e[2],
+                            chunk_index=e[3],
+                            heading=e[4],
+                            char_start=e[5],
+                            char_end=e[6],
+                            chunk_text=e[7],
+                            score=uniform_total,
+                        )
+                    )
+                    added_u += 1
+                    if added_u >= non_special_needed:
+                        break
+    else:
+        all_entries = [
+            entry
+            for did in ordered_doc_ids
+            for entry in (cached_by_doc[did].entries if did in cached_by_doc else ())
+        ]
+        for (
+            chunk_id,
+            doc_id,
+            doc_title,
+            chunk_index,
+            heading,
+            char_start,
+            char_end,
+            body,
+            searchable_lower,
+            boost_terms,
+        ) in all_entries:
+            if token_weights:
+                hits = 0
+                weighted_hits = 0.0
+                for tok, weight in token_weights:
+                    if tok in searchable_lower:
+                        hits += 1
+                        weighted_hits += weight
+                if hits > 0:
+                    lex = 0.65 * (hits * inv_q_len) + 0.35 * min(1.0, math.log1p(weighted_hits) * _INV_LOG1P_8)
+                else:
+                    lex = 0.0
+                boost = 0.0
+                for term, tw in boost_terms:
+                    if term in query_lower and tw > boost:
+                        boost = tw
+                lex_total = min(1.5, lex + boost)
+            else:
+                # 无明确查询词（例如刚挂文献直接点击「拆解核心论点」）时优先取开头与各章首块
+                lex_total = max(0.2, 0.8 - chunk_index * 0.05)
+
+            vec = chunk_vectors.get(chunk_id) if query_vec is not None else None
+            if query_vec is not None and vec:
+                sim = _cosine_similarity(query_vec, vec)
+                total = 0.62 * sim + 0.38 * min(1.0, lex_total)
+            else:
+                total = lex_total
+
+            scored.append(
+                ReferenceChunkMatch(
+                    chunk_id=chunk_id,
+                    doc_id=doc_id,
+                    doc_title=doc_title,
+                    chunk_index=chunk_index,
+                    heading=heading,
+                    char_start=char_start,
+                    char_end=char_end,
+                    chunk_text=body,
+                    score=total,
+                )
+            )
 
     scored.sort(key=lambda item: (-item.score, item.chunk_index))
     # 若多篇文献并存，先保证每篇至少有机会入选最高分 1 块，避免单篇长文献垄断全部名额
-    if len(unique_doc_ids) > 1 and limit >= 2:
+    if len(active_doc_ids) > 1 and limit >= 2:
         picked: list[ReferenceChunkMatch] = []
         picked_ids: set[str] = set()
-        for doc_id in unique_doc_ids:
+        for doc_id in active_doc_ids:
             best_for_doc = next((m for m in scored if m.doc_id == doc_id), None)
             if best_for_doc is not None and best_for_doc.chunk_id not in picked_ids:
                 picked.append(best_for_doc)

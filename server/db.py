@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS records (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_records_status ON records(reviewed, skipped, workflow);
+CREATE INDEX IF NOT EXISTS idx_records_group_observed ON records(group_id, observed_at);
 CREATE TABLE IF NOT EXISTS generation_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT NOT NULL,
@@ -142,6 +143,7 @@ class Database:
                 if self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
                     raise sqlite3.OperationalError("新数据库增量回收布局未生效")
             self._enable_wal()
+            self._conn.execute("PRAGMA busy_timeout = 15000")
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.executescript(SCHEMA_SQL)
             self._commit()
@@ -1846,23 +1848,128 @@ class Database:
         with self.transaction():
             from .capture import evidence_identity
             approved_ids = {i['id'] for i in self.list_dataset_items(status='approved')}
-            prior = [c for c in self.list_candidates() if c['id'] in approved_ids and c['revision_id'] != revision_id and self.evidence_is_current(c['revision_id'], c['evidence'])]
+            prior_candidates: list[dict[str, Any]] = []
+            if approved_ids:
+                approved_list = list(approved_ids)
+                for off in range(0, len(approved_list), 200):
+                    chunk = approved_list[off : off + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self._conn.execute(
+                        f"SELECT id, revision_id, kind, statement_type, payload_json, evidence_json FROM candidates WHERE id IN ({placeholders}) AND revision_id <> ?",
+                        [*chunk, revision_id],
+                    ).fetchall()
+                    for r in rows:
+                        prior_candidates.append(
+                            {
+                                "id": r["id"],
+                                "revision_id": r["revision_id"],
+                                "kind": r["kind"],
+                                "statement_type": r["statement_type"],
+                                "payload": json.loads(r["payload_json"]),
+                                "evidence": json.loads(r["evidence_json"]),
+                            }
+                        )
+            prior = [
+                c
+                for c in prior_candidates
+                if self.evidence_is_current(c["revision_id"], c["evidence"])
+            ]
+            revision_row = self.get_revision(revision_id) or {}
+            rev_diary_id = revision_row.get("diary_id", "")
+            rev_raw_text = str(revision_row.get("raw_text") or "")
+            rev_diary_date_row = (
+                self._conn.execute("SELECT diary_date FROM diaries WHERE id = ?", (rev_diary_id,)).fetchone()
+                if rev_diary_id
+                else None
+            )
+            rev_diary_date = rev_diary_date_row["diary_date"] if rev_diary_date_row else None
+
             def signature(rid, cand):
                 refs = evidence_identity(self, rid, cand.get('evidence', []))
                 if not refs:
                     return None
                 anchors = [(quote, tuple((sid, max(a, start)-a, min(b, end)-a) for sid, a, b in parts)) for quote, start, end, parts in refs]
                 return json.dumps([cand.get('kind'), cand.get('statement_type'), cand.get('payload'), anchors], ensure_ascii=False, sort_keys=True)
+
+            def semantic_quote_key(cand):
+                ev_list = cand.get("evidence") or []
+                quotes = [
+                    str(ev.get("quote") or "").strip()
+                    for ev in ev_list
+                    if isinstance(ev, dict) and str(ev.get("quote") or "").strip()
+                ]
+                if not quotes:
+                    return None
+                return json.dumps(
+                    [cand.get("kind"), cand.get("statement_type"), cand.get("payload"), quotes],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+
             preserved = {signature(c['revision_id'], c) for c in prior}
             preserved.discard(None)
+
+            # 同日记跨修订增量去重与已拒绝项复活抑制：
+            # 1) 同一篇日记旧修订上仍有效（evidence_is_current）的待审候选不重复入队；
+            # 2) 同一篇日记旧修订上已被用户显式判为 rejected 且原文摘录未改写的误提项不再复活。
+            suppressed_same_diary_keys: set[str] = set()
+            if rev_diary_id:
+                same_diary_rows = self._conn.execute(
+                    """
+                    SELECT c.id, c.revision_id, c.kind, c.statement_type,
+                           c.payload_json, c.evidence_json, c.status
+                    FROM candidates c
+                    JOIN diary_revisions r ON r.id = c.revision_id
+                    WHERE r.diary_id = ?
+                      AND c.revision_id <> ?
+                      AND c.status IN ('proposed', 'needs_clarification', 'ready_for_review', 'rejected')
+                    """,
+                    (rev_diary_id, revision_id),
+                ).fetchall()
+                for srow in same_diary_rows:
+                    scand = {
+                        "id": srow["id"],
+                        "revision_id": srow["revision_id"],
+                        "kind": srow["kind"],
+                        "statement_type": srow["statement_type"],
+                        "payload": json.loads(srow["payload_json"]),
+                        "evidence": json.loads(srow["evidence_json"]),
+                    }
+                    s_status = str(srow["status"])
+                    if s_status == "rejected":
+                        quotes = [
+                            str(ev.get("quote") or "").strip()
+                            for ev in scand["evidence"]
+                            if isinstance(ev, dict) and str(ev.get("quote") or "").strip()
+                        ]
+                        still_present = bool(quotes) and all(q in rev_raw_text for q in quotes)
+                        if not still_present and not self.evidence_is_current(scand["revision_id"], scand["evidence"]):
+                            continue
+                    else:
+                        if not self.evidence_is_current(scand["revision_id"], scand["evidence"]):
+                            continue
+                    sig = signature(scand["revision_id"], scand)
+                    if sig is not None:
+                        preserved.add(sig)
+                    sq_key = semantic_quote_key(scand)
+                    if sq_key is not None:
+                        suppressed_same_diary_keys.add(sq_key)
+
+            seen_batch_keys: set[str] = set()
             for cand in candidates:
-                if signature(revision_id, cand) in preserved:
+                cand_sig = signature(revision_id, cand)
+                if cand_sig in preserved:
                     continue
+                cand_sq_key = semantic_quote_key(cand)
+                if cand_sq_key is not None and (
+                    cand_sq_key in suppressed_same_diary_keys or cand_sq_key in seen_batch_keys
+                ):
+                    continue
+                if cand_sq_key is not None:
+                    seen_batch_keys.add(cand_sq_key)
                 metadata = {k: v for k, v in cand.items() if k not in {"id", "payload", "evidence", "status", "review_status"}}
-                revision = self.get_revision(revision_id) or {}
-                diary = self.get_diary(revision.get("diary_id", "")) or {}
                 metadata["source"] = {**(cand.get("source") or {}), "revision_id": revision_id,
-                                      "diary_id": revision.get("diary_id"), "diary_date": diary.get("diary_date")}
+                                      "diary_id": rev_diary_id or None, "diary_date": rev_diary_date}
                 fingerprint = self._body_hash(json.dumps([cand.get("kind"), cand.get("statement_type"), cand.get("payload"), cand.get("evidence")], ensure_ascii=False, sort_keys=True))
                 cand_id = cand.get("id") or f"cand-{uuid.uuid4().hex[:12]}"
                 payload = json.dumps(cand.get("payload") or {}, ensure_ascii=False)
@@ -1919,25 +2026,53 @@ class Database:
             self._commit()
         return inserted
 
-    def list_candidates(self, revision_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM candidates WHERE 1=1"
+    def list_candidates(
+        self,
+        revision_id: str | None = None,
+        status: str | None = None,
+        *,
+        statuses: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT c.*,
+                   r.diary_id AS _rev_diary_id,
+                   r.revision_no AS _rev_no,
+                   d.diary_date AS _rev_diary_date
+            FROM candidates c
+            LEFT JOIN diary_revisions r ON r.id = c.revision_id
+            LEFT JOIN diaries d ON d.id = r.diary_id
+            WHERE 1=1
+        """
         params: list[Any] = []
         if revision_id:
-            sql += " AND revision_id=?"
+            sql += " AND c.revision_id=?"
             params.append(revision_id)
-        if status:
-            sql += " AND status=?"
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            sql += f" AND c.status IN ({placeholders})"
+            params.extend(statuses)
+        elif status:
+            sql += " AND c.status=?"
             params.append(status)
-        sql += " ORDER BY created_at"
+        sql += " ORDER BY c.created_at"
         # 正文与 CAS 令牌同一读快照（否则并发写会让列表给出「旧状态 + 新版本」）。
         with self.read_snapshot():
             rows = self._conn.execute(sql, params).fetchall()
             versions = entity_versions(self, "candidate") if rows else {}
         items = []
         for row in rows:
+            meta = json.loads(row["metadata_json"] or "{}")
+            src = {
+                **(meta.get("source") or {}),
+                "diary_id": row["_rev_diary_id"],
+                "revision_id": row["revision_id"],
+                "diary_date": row["_rev_diary_date"],
+            }
+            if row["_rev_no"] is not None:
+                src["revision_no"] = row["_rev_no"]
             items.append(
                 {
-                    **json.loads(row["metadata_json"] or "{}"),
+                    **meta,
                     "id": row["id"],
                     "revision_id": row["revision_id"],
                     "kind": row["kind"],
@@ -1950,14 +2085,10 @@ class Database:
                     "extraction_run_id": row["extraction_run_id"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
+                    "source": src,
+                    "entity_version": versions.get(row["id"], 0),
                 }
             )
-        for item in items:
-            revision = self.get_revision(item["revision_id"]) or {}
-            diary = self.get_diary(revision.get("diary_id", "")) or {}
-            item["source"] = {**item.get("source", {}), "diary_id": revision.get("diary_id"),
-                              "revision_id": item["revision_id"], "diary_date": diary.get("diary_date")}
-            item["entity_version"] = versions.get(item["id"], 0)
         return items
 
     def set_candidate_status(self, candidate_id: str, status: str) -> bool:
@@ -2475,8 +2606,22 @@ class Database:
             if it["status"] in {"approved", "ready_for_review"}:
                 self.set_item_status(it["id"], "source_stale")
                 count += 1
-        revisions = {r["id"] for r in self.list_revisions(diary_id)} if diary_id else {revision_id}
-        candidate_ids = {c["id"] for c in self.list_candidates() if c["revision_id"] in revisions and (not preserve_unchanged or not self.evidence_is_current(c["revision_id"], c["evidence"]))}
+        revisions = {r["id"] for r in self.list_revisions(diary_id)} if diary_id else ({revision_id} if revision_id else set())
+        candidate_ids: set[str] = set()
+        if revisions:
+            rev_list = [r for r in revisions if r]
+            for off in range(0, len(rev_list), 200):
+                chunk = rev_list[off : off + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT id, revision_id, evidence_json FROM candidates WHERE revision_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    if not preserve_unchanged or not self.evidence_is_current(
+                        r["revision_id"], json.loads(r["evidence_json"])
+                    ):
+                        candidate_ids.add(r["id"])
         with self.transaction():
             # 来源失效的登记落在调用方外层事务的共享组里；这里不能 new 一个
             # SyncJournal，否则撤回会另开一个组（T13 事务收尾反例 3）。
@@ -3118,3 +3263,28 @@ def read_sync_metadata_row(database: Any) -> dict[str, Any] | None:
             " FROM sync_metadata WHERE id=1"
         ).fetchone()
     return dict(row) if row is not None else None
+
+
+def list_approved_dataset_item_summaries(
+    database: Any,
+    *,
+    owner_id: str = DEFAULT_OWNER,
+) -> list[dict[str, Any]]:
+    """在当前读快照或锁内读取已沉淀条目的轻量摘要（kind / display_text / payload），避免插件层触碰 ``_conn``。"""
+    with database._lock:
+        rows = database._conn.execute(
+            """
+            SELECT kind, display_text, payload_json
+            FROM dataset_items
+            WHERE owner_id = ? AND status = 'approved'
+            """,
+            (owner_id,),
+        ).fetchall()
+    return [
+        {
+            "kind": r["kind"],
+            "display_text": r["display_text"],
+            "payload": json.loads(r["payload_json"] or "{}"),
+        }
+        for r in rows
+    ]

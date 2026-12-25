@@ -805,6 +805,14 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
         "CREATE INDEX IF NOT EXISTS idx_lite_sync_conflicts_target ON lite_sync_conflicts(target_board_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_lite_sync_conflicts_source ON lite_sync_conflicts(store_key, source_board_id, status)",
     ]),
+    # 迁移 30：为大体量思考图谱活跃末端探测、待审候选、个人数据条目、收件箱与撤回路由补充高选择性复合索引。
+    (30, "composite indexes for active checkpoints, candidates, dataset items, inbox, and routing", [
+        "CREATE INDEX IF NOT EXISTS idx_thought_ckpts_active_parent ON thought_checkpoints(diary_id, status, parent_ckpt_id)",
+        "CREATE INDEX IF NOT EXISTS idx_candidates_status_created ON candidates(status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_dataset_items_owner_status_updated ON dataset_items(owner_id, status, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_inbox_docs_created_id ON inbox_documents(created_at DESC, id ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_thinking_routing_retract ON thinking_routing_cases(owner_id, diary_id, signal_kind, status)",
+    ]),
 ]
 
 

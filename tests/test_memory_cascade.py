@@ -127,7 +127,7 @@ def test_migration_26_backup_excludes_cascade_and_rebuilds_after_restore(tmp_pat
 
     upgraded = Database(legacy_path)
     try:
-        assert upgraded.migrations_applied == [26, 27, 28, 29]
+        assert upgraded.migrations_applied == [26, 27, 28, 29, 30]
         for table in ("memory_cascade_units", "memory_cascade_fts", "memory_cascade_vectors"):
             assert table in DERIVED_CACHE_TABLES
         assert "memory_cascade_fts_data" in DERIVED_CACHE_SHADOW_TABLES

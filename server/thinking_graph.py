@@ -21,12 +21,15 @@ import json
 import math
 import os
 import re
+import threading
 import time
+import unicodedata
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -48,6 +51,7 @@ TopologySource = Literal["manual_override", "sglang_gate", "structural_heuristic
 CardKind = Literal["issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"]
 NodeOrigin = Literal["body", "node_input", "reference", "ai_diverged"]
 NodeStage = Literal["committed", "candidate"]
+DevStatus = Literal["open", "investigating", "located", "verified", "pitfall"]
 DivergeMode = Literal["free_prompt", "drill_down", "challenge", "actionize", "broad_explore"]
 EngineTier = Literal["local", "deep_api", "auto"]
 EdgeKind = Literal["tree", "reference_link"]
@@ -70,6 +74,7 @@ VALID_SIBLING_ORDERS: frozenset[str] = frozenset({"document_order", "semantic_ki
 VALID_CARD_KINDS: frozenset[str] = frozenset({"issue", "conclusion", "formula", "fact", "action", "option", "pro", "con", "ghost_question", "source"})
 VALID_NODE_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
 VALID_NODE_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
+VALID_DEV_STATUSES: frozenset[str] = frozenset({"open", "investigating", "located", "verified", "pitfall"})
 VALID_DIVERGE_MODES: frozenset[str] = frozenset({"free_prompt", "drill_down", "challenge", "actionize", "broad_explore"})
 VALID_ENGINE_TIERS: frozenset[str] = frozenset({"local", "deep_api", "auto"})
 VALID_EDGE_KINDS: frozenset[str] = frozenset({"tree", "reference_link"})
@@ -80,6 +85,8 @@ MAX_GHOST_QUESTIONS = 2
 MAX_DIVERGE_CARDS = 4
 MAX_DIVERGE_CONTEXT_CHARS = 10_000
 MAX_NODE_ID_CHARS = 64
+MAX_TAG_CHARS = 12
+MAX_ICON_CHARS = 8
 MAX_LABEL_CHARS = 240
 MAX_NOTE_CHARS = 8000
 MAX_AI_REVIEW_CHARS = 2000
@@ -139,56 +146,59 @@ THINKING_SYSTEM_PROMPT = (
     "label 仍提炼为 6-18 字短标题（如「缩放点积注意力公式」），必填纯 LaTeX 字段 latex（不含外层 $/$$/\\[ \\] 定界符，如 \\operatorname{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V），"
     "quote 仍必须逐字取自正文原文（严禁把转写后的 LaTeX 塞进 quote）。\n"
     "   - action：明确要做的具体计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
-    "   - fact：纯客观背景、既有事实、状态感受或外部硬性约束（如当日状态、显存上限、客观现状；勿把用户的主观判断或建议标为 fact）。\n"
-    "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B）。\n"
+    "   - fact：纯客观背景、既有事实、日常状态心境或外部硬性约束（如当日状态、生活感悟、显存上限、核心定义、客观现状；勿把需要逻辑论证的主张建议标为 fact）。\n"
+    "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B、候选根因 A vs 候选根因 B）。\n"
     "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。\n"
     "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton（以冒号结尾的干净引导前缀，勿附带 ______ 等下划线填空符），绝不替用户下结论；"
     "严禁对正文中已有实质回答或画布已有同主题实线卡片的问题重复输出 ghost_question；当用户围绕某已有 issue 子议题补充判断或结论时，将新生成的实线卡片挂载在该议题 parent_id 下。\n"
-    "2. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
-    "3. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
+    "2. 动态主题标签 tag 与自选图标 icon（紧贴当前文章语境，拒绝千篇一律）：\n"
+    "   - 每张卡片除底层原型 kind（控制配色与交互机制）外，必须输出最贴合当前话题领域的短标签 tag（2–6 字，如故障排查用「故障现象/根因假设/日志佐证/止损补丁」，论文算法用「研究问题/核心定义/目标函数/收敛边界」，日常随笔用「今日主线/当下心境/核心计划」）与单个视觉图标 icon（1 个贴切 Emoji 或学科符号如 🩺/🧱/∑/🌿/⚡，严禁填英文字母或汉字）。\n"
+    "   - tag 点明卡片在当前主题中的角色定位，严禁复读 label 标题本身，严禁在 tag 内重复夹带 Emoji；同一父节点下并列比较的同类项（如多个候选方案或多项并行行动）应保持统一的 tag 词系，并与画布已有节点的标签风格衔接一致。\n"
+    "3. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
+    "4. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
     "必须复用原卡片 id 输出 upsert_node 更新 label 与完整 quote，禁止把同一分句拆成两张平行卡。\n"
-    "4. 删减对账：仅当本轮附带「本轮删减内容」时，对不再被正文支撑的卡片输出 remove_node。\n"
+    "5. 删减对账：仅当本轮附带「本轮删减内容」时，对不再被正文支撑的卡片输出 remove_node。\n"
     "\n"
-    "【对照范例 1 · 行动拆解（action_breakdown）：心情不作根，并行打算拆成同级 action】\n"
+    "【对照范例 1 · 行动拆解（action_breakdown）：心情不作根，并行打算拆成同级 action，标签贴合开发日常】\n"
     "正文：今天状态挺好。开始做 Pensieve Demo 第一天，打算先把输入输出跑通，晚上再学习 SGLang 具体用法。\n"
     '输出：{"topology":"action_breakdown","anchor_parent_id":null,"active_topic":"开发 Pensieve Demo（第 1 天）","is_new_topic":true,"ops":['
-    '{"op":"upsert_node","id":"n1","kind":"issue","label":"开发 Pensieve Demo（第 1 天）","parent_id":null,"quote":"开始做 Pensieve Demo 第一天"},'
-    '{"op":"upsert_node","id":"n2","kind":"action","label":"跑通输入输出链路","parent_id":"n1","quote":"打算先把输入输出跑通"},'
-    '{"op":"upsert_node","id":"n3","kind":"action","label":"晚上学习 SGLang 用法","parent_id":"n1","quote":"晚上再学习 SGLang 具体用法"},'
-    '{"op":"upsert_node","id":"n4","kind":"fact","label":"当日状态不错","parent_id":"n1","quote":"今天状态挺好"}'
+    '{"op":"upsert_node","id":"n1","kind":"issue","tag":"今日主线","icon":"🚀","label":"开发 Pensieve Demo（第 1 天）","parent_id":null,"quote":"开始做 Pensieve Demo 第一天"},'
+    '{"op":"upsert_node","id":"n2","kind":"action","tag":"开发待办","icon":"🔧","label":"跑通输入输出链路","parent_id":"n1","quote":"打算先把输入输出跑通"},'
+    '{"op":"upsert_node","id":"n3","kind":"action","tag":"开发待办","icon":"📖","label":"晚上学习 SGLang 用法","parent_id":"n1","quote":"晚上再学习 SGLang 具体用法"},'
+    '{"op":"upsert_node","id":"n4","kind":"fact","tag":"当下状态","icon":"🌿","label":"当日状态不错","parent_id":"n1","quote":"今天状态挺好"}'
     "]}\n"
     "\n"
-    "【对照范例 2 · 方案对比权衡（tradeoff_decision）：仅真实二选一用 option，明确利弊用 pro/con】\n"
+    "【对照范例 2 · 方案对比权衡（tradeoff_decision）：同级候选共用统一 tag，明确利弊用 pro/con】\n"
     "正文：本地推理选方案 A（4B 直出）还是方案 B（35B 思考），A 延迟低但容易漏细节。\n"
     '输出：{"topology":"tradeoff_decision","anchor_parent_id":null,"active_topic":"本地推理模型选型","is_new_topic":true,"ops":['
-    '{"op":"upsert_node","id":"n1","kind":"issue","label":"本地推理模型选型","parent_id":null,"quote":"本地推理选方案 A（4B 直出）还是方案 B（35B 思考）"},'
-    '{"op":"upsert_node","id":"n2","kind":"option","label":"方案 A：4B 直出","parent_id":"n1","quote":"方案 A（4B 直出）"},'
-    '{"op":"upsert_node","id":"n3","kind":"option","label":"方案 B：35B 思考","parent_id":"n1","quote":"方案 B（35B 思考）"},'
-    '{"op":"upsert_node","id":"n4","kind":"pro","label":"延迟低","parent_id":"n2","quote":"A 延迟低"},'
-    '{"op":"upsert_node","id":"n5","kind":"con","label":"容易漏细节","parent_id":"n2","quote":"容易漏细节"}'
+    '{"op":"upsert_node","id":"n1","kind":"issue","tag":"架构选型","icon":"🧭","label":"本地推理模型选型","parent_id":null,"quote":"本地推理选方案 A（4B 直出）还是方案 B（35B 思考）"},'
+    '{"op":"upsert_node","id":"n2","kind":"option","tag":"候选路线","icon":"⚡","label":"方案 A：4B 直出","parent_id":"n1","quote":"方案 A（4B 直出）"},'
+    '{"op":"upsert_node","id":"n3","kind":"option","tag":"候选路线","icon":"🧠","label":"方案 B：35B 思考","parent_id":"n1","quote":"方案 B（35B 思考）"},'
+    '{"op":"upsert_node","id":"n4","kind":"pro","tag":"性能优势","icon":"⏱️","label":"延迟低","parent_id":"n2","quote":"A 延迟低"},'
+    '{"op":"upsert_node","id":"n5","kind":"con","tag":"质量短板","icon":"⚠️","label":"容易漏细节","parent_id":"n2","quote":"容易漏细节"}'
     "]}\n"
     "\n"
     "【对照范例 3 · 多主题并行（已有画布含 n1「开发 Pensieve Demo」，空行新增无关话题 → 新建并列根）】\n"
     "已有画布含根：n1(issue, 开发 Pensieve Demo（第 1 天）)\n"
     "本轮新增段落：Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚，各自擅长场景不一样。\n"
     '输出：{"topology":"free_reflection","anchor_parent_id":null,"active_topic":"对比 Antigravity 与 Codex/Claude","is_new_topic":true,"ops":['
-    '{"op":"upsert_node","id":"n5","kind":"issue","label":"对比 Antigravity 与 Codex/Claude","parent_id":null,"quote":"Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚"},'
-    '{"op":"upsert_node","id":"n6","kind":"fact","label":"各工具擅长场景不同","parent_id":"n5","quote":"各自擅长场景不一样"}'
+    '{"op":"upsert_node","id":"n5","kind":"issue","tag":"工具评测","icon":"🔍","label":"对比 Antigravity 与 Codex/Claude","parent_id":null,"quote":"Antigravity 的好用程度我还没完全和 Codex、Claude 对比清楚"},'
+    '{"op":"upsert_node","id":"n6","kind":"fact","tag":"场景观察","icon":"🧩","label":"各工具擅长场景不同","parent_id":"n5","quote":"各自擅长场景不一样"}'
     "]}\n"
     "\n"
     "【对照范例 4 · 个人判断建议与 AI 客观评价（conclusion 必带直指盲区与前提假设的 ai_review）】\n"
     "已有画布含子议题：n4(issue, FDE 与产品团队的边界划分, parent_id=n1)\n"
     "正文：关于「FDE 与产品团队的边界划分」，我的判断是：FDE 应该能够促进产品团队的产品数据回流和迭代优化。\n"
     '输出：{"topology":"free_reflection","anchor_parent_id":"n4","active_topic":"FDE 与产品团队边界","is_new_topic":false,"ops":['
-    '{"op":"upsert_node","id":"n2","kind":"conclusion","label":"FDE 促进产品数据回流与迭代","parent_id":"n4","quote":"FDE 应该能够促进产品团队的产品数据回流和迭代优化。","ai_review":"抓住了前线反哺标准产品的正向飞轮，但尚未界定驻场定制代码与通用产品特性的拆分准入标准，交付高压下易退化为单向项目外包。"}'
+    '{"op":"upsert_node","id":"n2","kind":"conclusion","tag":"边界主张","icon":"💡","label":"FDE 促进产品数据回流与迭代","parent_id":"n4","quote":"FDE 应该能够促进产品团队的产品数据回流和迭代优化。","ai_review":"抓住了前线反哺标准产品的正向飞轮，但尚未界定驻场定制代码与通用产品特性的拆分准入标准，交付高压下易退化为单向项目外包。"}'
     "]}\n"
     "\n"
     "【对照范例 5 · 数学公式与推导（formula 必填纯 latex 且不含 $/$$，quote 逐字取自原文）】\n"
     "正文：缩放点积注意力要除以根号 d_k，否则点积方差等于 d_k 会导致 softmax 饱和。\n"
     '输出：{"topology":"causal_derivation","anchor_parent_id":null,"active_topic":"缩放点积注意力公式","is_new_topic":true,"ops":['
-    '{"op":"upsert_node","id":"n1","kind":"issue","label":"缩放点积注意力推导","parent_id":null,"quote":"缩放点积注意力要除以根号 d_k"},'
-    '{"op":"upsert_node","id":"n2","kind":"formula","label":"缩放点积注意力公式","parent_id":"n1","quote":"缩放点积注意力要除以根号 d_k","latex":"\\\\operatorname{Attention}(Q,K,V)=\\\\operatorname{softmax}\\\\left(\\\\frac{QK^T}{\\\\sqrt{d_k}}\\\\right)V"},'
-    '{"op":"upsert_node","id":"n3","kind":"fact","label":"点积方差随 d_k 线性增长","parent_id":"n2","quote":"点积方差等于 d_k 会导致 softmax 饱和"}'
+    '{"op":"upsert_node","id":"n1","kind":"issue","tag":"机制推导","icon":"📐","label":"缩放点积注意力推导","parent_id":null,"quote":"缩放点积注意力要除以根号 d_k"},'
+    '{"op":"upsert_node","id":"n2","kind":"formula","tag":"注意力定义","icon":"∑","label":"缩放点积注意力公式","parent_id":"n1","quote":"缩放点积注意力要除以根号 d_k","latex":"\\\\operatorname{Attention}(Q,K,V)=\\\\operatorname{softmax}\\\\left(\\\\frac{QK^T}{\\\\sqrt{d_k}}\\\\right)V"},'
+    '{"op":"upsert_node","id":"n3","kind":"fact","tag":"饱和机理","icon":"📊","label":"点积方差随 d_k 线性增长","parent_id":"n2","quote":"点积方差等于 d_k 会导致 softmax 饱和"}'
     "]}"
 )
 
@@ -202,11 +212,13 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "op": {"const": "upsert_node"},
                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "kind": {"enum": ["issue", "fact", "action", "option", "pro", "con"]},
+                "tag": {"type": "string", "minLength": 1, "maxLength": MAX_TAG_CHARS},
+                "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
                 "quote": {"type": ["string", "null"]},
             },
-            "required": ["op", "id", "kind", "label", "parent_id", "quote"],
+            "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote"],
             "additionalProperties": False,
         },
         {
@@ -215,12 +227,14 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "op": {"const": "upsert_node"},
                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "kind": {"const": "conclusion"},
+                "tag": {"type": "string", "minLength": 1, "maxLength": MAX_TAG_CHARS},
+                "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
                 "quote": {"type": ["string", "null"]},
                 "ai_review": {"type": "string", "minLength": 1, "maxLength": 280},
             },
-            "required": ["op", "id", "kind", "label", "parent_id", "quote", "ai_review"],
+            "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote", "ai_review"],
             "additionalProperties": False,
         },
         {
@@ -229,12 +243,14 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "op": {"const": "upsert_node"},
                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "kind": {"const": "formula"},
+                "tag": {"type": "string", "minLength": 1, "maxLength": MAX_TAG_CHARS},
+                "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
                 "quote": {"type": ["string", "null"]},
                 "latex": {"type": "string", "minLength": 1, "maxLength": MAX_LATEX_CHARS},
             },
-            "required": ["op", "id", "kind", "label", "parent_id", "quote", "latex"],
+            "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote", "latex"],
             "additionalProperties": False,
         },
         {
@@ -243,11 +259,13 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "op": {"const": "upsert_node"},
                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "kind": {"const": "ghost_question"},
+                "tag": {"type": "string", "minLength": 1, "maxLength": MAX_TAG_CHARS},
+                "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
                 "insert_skeleton": {"type": "string", "minLength": 1, "maxLength": 360},
             },
-            "required": ["op", "id", "kind", "label", "parent_id", "insert_skeleton"],
+            "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "insert_skeleton"],
             "additionalProperties": False,
         },
         {
@@ -741,6 +759,113 @@ def _clean_text(value: Any, *, max_len: int = 240) -> str:
     return re.sub(r"\s+", " ", value.strip())[:max_len]
 
 
+_GENERIC_EMPTY_TAGS: frozenset[str] = frozenset(
+    {
+        "卡片",
+        "节点",
+        "语义卡片",
+        "思考卡片",
+        "内容",
+        "条目",
+        "标签",
+        "card",
+        "node",
+        "tag",
+        "null",
+        "none",
+        "n/a",
+    }
+)
+_TAG_WRAP_CHARS = " \t\r\n[]【】「」『』（）()<>《》:：·-—_"
+_CJK_OR_HANGUL_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+
+
+def _is_regional_indicator(cp: int) -> bool:
+    return 0x1F1E6 <= cp <= 0x1F1FF
+
+
+def _is_icon_continuation(ch: str) -> bool:
+    cp = ord(ch)
+    if cp in (0xFE0E, 0xFE0F, 0x20E3):
+        return True
+    if 0x1F3FB <= cp <= 0x1F3FF:
+        return True
+    if 0xE0020 <= cp <= 0xE007F:
+        return True
+    return unicodedata.combining(ch) > 0
+
+
+def clean_card_icon(value: Any, *, max_len: int = MAX_ICON_CHARS) -> str:
+    """提取并校验单个视觉图标（Emoji 或学科符号）；若误填普通文字/字母或过长则安全回退为空串。"""
+    if not isinstance(value, str):
+        return ""
+    parts = value.strip().split()
+    if not parts:
+        return ""
+    token = parts[0]
+    if not token:
+        return ""
+
+    # 提取首个完整字素簇（支持变体选择符、肤色修饰、Keycap、国旗对与 ZWJ 组合 Emoji）
+    n = len(token)
+    end = 1
+    if _is_regional_indicator(ord(token[0])) and n >= 2 and _is_regional_indicator(ord(token[1])):
+        end = 2
+    else:
+        while end < n:
+            ch = token[end]
+            if _is_icon_continuation(ch):
+                end += 1
+                continue
+            if ord(ch) == 0x200D and end + 1 < n:
+                end += 2
+                continue
+            break
+
+    cluster = token[:end]
+    if not cluster or len(cluster) > max_len:
+        return ""
+    if _CJK_OR_HANGUL_KANA_RE.search(cluster):
+        return ""
+    # 拒绝无 Keycap(\u20e3) 的纯 ASCII 字母/数字/标点充当图标（允许 1️⃣ 等 Keycap Emoji 与 ∑/∆/⚡/🔬）
+    has_keycap = "\u20e3" in cluster
+    if not has_keycap and any(0x21 <= ord(ch) <= 0x7E for ch in cluster):
+        return ""
+    if all(unicodedata.category(ch).startswith("C") for ch in cluster):
+        return ""
+    return cluster
+
+
+def clean_card_tag(value: Any, *, max_len: int = MAX_TAG_CHARS) -> str:
+    """清洗动态卡片角色标签（剥离包裹括号、混入的前后 Emoji 与泛化废词，上限 12 字符）。"""
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"\s+", " ", value.strip()).strip(_TAG_WRAP_CHARS)
+    if not text:
+        return ""
+    # 剥离模型偶发混入 tag 首部的 Emoji（避免与 icon 重复渲染）
+    leading_icon = clean_card_icon(text)
+    if leading_icon and text.startswith(leading_icon):
+        rest = text[len(leading_icon) :].strip(_TAG_WRAP_CHARS)
+        if rest:
+            text = rest
+        else:
+            return ""
+    # 过滤残留的变体选择符与零宽连接符，仅保留文字、数字、常见连字符/斜杠/空格
+    cleaned_chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat.startswith(("L", "N")) or ch in (" ", "-", "/", "+", "&", "·"):
+            cleaned_chars.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip(" -/+&·")
+    if not cleaned:
+        return ""
+    cleaned = cleaned[:max_len].strip()
+    if not cleaned or cleaned.lower() in _GENERIC_EMPTY_TAGS:
+        return ""
+    return cleaned
+
+
 _MALFORMED_OFFSET_KEY_RE = re.compile(r'"(start|end):(\d+)"')
 
 
@@ -813,7 +938,9 @@ def parse_and_validate_graph_op(
         )  # type: ignore[assignment]
         raw_note = _clean_text(payload.get("note"), max_len=360)
         raw_ai_review = _clean_text(payload.get("ai_review"), max_len=280)
-        raw_latex = clean_latex_expression(payload.get("latex")) if kind == "formula" else ""
+        raw_latex = clean_latex_expression(payload.get("latex"))
+        raw_tag = clean_card_tag(payload.get("tag"))
+        raw_icon = clean_card_icon(payload.get("icon"))
         raw_ref_ids = payload.get("ref_doc_ids")
         ref_doc_ids = (
             [str(x).strip() for x in raw_ref_ids if isinstance(x, str) and x.strip()][:8]
@@ -838,6 +965,10 @@ def parse_and_validate_graph_op(
                 "label": label,
                 "parent_id": parent_id,
             }
+            if raw_tag:
+                result["tag"] = raw_tag
+            if raw_icon:
+                result["icon"] = raw_icon
             if skeleton:
                 result["insert_skeleton"] = skeleton
             if origin:
@@ -848,6 +979,8 @@ def parse_and_validate_graph_op(
 
         # 若某节点从 ghost_question 转为实线卡片，释放盲点名额
         existing_ghost_ids.discard(node_id)
+        if kind == "formula" and not raw_latex:
+            kind = "fact"
         raw_evidence = payload.get("evidence") if payload.get("evidence") is not None else payload.get("quote")
         if (
             isinstance(raw_evidence, str)
@@ -869,6 +1002,10 @@ def parse_and_validate_graph_op(
             "label": label,
             "parent_id": parent_id,
         }
+        if raw_tag:
+            result["tag"] = raw_tag
+        if raw_icon:
+            result["icon"] = raw_icon
         if evidence is not None:
             result["evidence"] = evidence
         if origin:
@@ -1293,6 +1430,20 @@ def _normalize_node_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
     raw_kind = node.get("kind")
     node["kind"] = raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_CARD_KINDS else "fact"
 
+    if "tag" in node:
+        cleaned_tag = clean_card_tag(node.get("tag"))
+        if cleaned_tag:
+            node["tag"] = cleaned_tag
+        else:
+            node.pop("tag", None)
+
+    if "icon" in node:
+        cleaned_icon = clean_card_icon(node.get("icon"))
+        if cleaned_icon:
+            node["icon"] = cleaned_icon
+        else:
+            node.pop("icon", None)
+
     raw_label = node.get("label")
     if isinstance(raw_label, str) and raw_label.strip():
         node["label"] = raw_label[:MAX_LABEL_CHARS]
@@ -1315,6 +1466,13 @@ def _normalize_node_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
     if "stage" in node and node["stage"] is not None:
         if not isinstance(node["stage"], str) or node["stage"] not in VALID_NODE_STAGES:
             node["stage"] = "committed"
+
+    if "dev_status" in node:
+        raw_ds = node.get("dev_status")
+        if isinstance(raw_ds, str) and raw_ds in VALID_DEV_STATUSES:
+            node["dev_status"] = raw_ds
+        else:
+            node.pop("dev_status", None)
 
     if "note" in node and node["note"] is not None:
         note_str = node["note"] if isinstance(node["note"], str) else str(node["note"])
@@ -1400,218 +1558,352 @@ def normalize_graph_state(graph: dict[str, Any] | None) -> dict[str, Any]:
     return {"nodes": nodes, "edges": edges}
 
 
-def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
-    """将单条校验过的 Graph Op 合并到图谱快照，保留用户手动拖拽锚定坐标。"""
+def update_checkpoint_graph_in_place(
+    db: Any,
+    ckpt_id: str,
+    graph: dict[str, Any],
+) -> None:
+    """原地更新已有活跃检查点的图谱坐标/折叠态（用于插件纯拖拽排版，避免产生冗余检查点膨胀）。"""
+    normalized = normalize_graph_state(graph)
+    encoded = json.dumps(normalized, ensure_ascii=False)
+    with db._lock:
+        db._conn.execute(
+            "UPDATE thought_checkpoints SET graph_json = ? WHERE ckpt_id = ? AND status = 'active'",
+            (encoded, ckpt_id),
+        )
+        db._conn.commit()
+    _invalidate_checkpoint_digest_cache(db, ckpt_id=ckpt_id)
+
+
+def apply_graph_ops_batch(
+    graph: dict[str, Any],
+    ops: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> dict[str, Any]:
+    """O(V + E + M) 批量图谱操作合并：仅在入口执行一次全图规范化，单步按 O(1) 哈希索引增量更新。"""
     state = normalize_graph_state(graph)
+    if not ops:
+        return state
     nodes: list[dict[str, Any]] = state["nodes"]
     edges: list[dict[str, Any]] = state["edges"]
+    node_idx_by_id: dict[str, int] = {
+        str(n["id"]): i for i, n in enumerate(nodes) if n.get("id")
+    }
+    tree_edge_pairs: set[tuple[str, str]] = {
+        (str(e["from"]), str(e["to"]))
+        for e in edges
+        if e.get("from") and e.get("to") and e.get("edge_kind") != "reference_link"
+    }
 
-    kind = op.get("op")
-    if kind == "upsert_node":
-        raw_node_id = op.get("id")
-        node_id = (raw_node_id if isinstance(raw_node_id, str) else str(raw_node_id or "")).strip()[:MAX_NODE_ID_CHARS]
-        if not node_id:
-            return {"nodes": nodes, "edges": edges}
-        idx = next((i for i, n in enumerate(nodes) if n.get("id") == node_id), -1)
-        raw_kind = op.get("kind")
-        resolved_kind = raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_CARD_KINDS else "fact"
-        raw_label = op.get("label")
-        resolved_label = (
-            raw_label[:MAX_LABEL_CHARS]
-            if isinstance(raw_label, str) and raw_label.strip()
-            else "未命名节点"
-        )
-        raw_parent = op.get("parent_id")
-        resolved_parent = (
-            raw_parent.strip()[:MAX_NODE_ID_CHARS]
-            if isinstance(raw_parent, str) and raw_parent.strip()
-            else None
-        )
-        if resolved_parent == node_id:
-            resolved_parent = None
-        next_node: dict[str, Any] = {
-            "id": node_id,
-            "kind": resolved_kind,
-            "label": resolved_label,
-            "parent_id": resolved_parent,
-        }
-        if "evidence" in op and op["evidence"] is not None:
-            clean_ev = _normalize_evidence_dict(op["evidence"])
-            if clean_ev is not None:
-                next_node["evidence"] = clean_ev
-        if "insert_skeleton" in op and isinstance(op["insert_skeleton"], str) and op["insert_skeleton"]:
-            next_node["insert_skeleton"] = op["insert_skeleton"]
-        if "origin" in op and op["origin"] is not None:
-            raw_origin = op["origin"]
-            next_node["origin"] = (
-                raw_origin
-                if isinstance(raw_origin, str) and raw_origin in VALID_NODE_ORIGINS
-                else ("reference" if resolved_kind == "source" else "body")
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        kind = op.get("op")
+        if kind == "upsert_node":
+            raw_node_id = op.get("id")
+            node_id = (raw_node_id if isinstance(raw_node_id, str) else str(raw_node_id or "")).strip()[:MAX_NODE_ID_CHARS]
+            if not node_id:
+                continue
+            idx = node_idx_by_id.get(node_id, -1)
+            raw_kind = op.get("kind")
+            resolved_kind = raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_CARD_KINDS else "fact"
+            raw_label = op.get("label")
+            resolved_label = (
+                raw_label[:MAX_LABEL_CHARS]
+                if isinstance(raw_label, str) and raw_label.strip()
+                else "未命名节点"
             )
-        if "stage" in op and op["stage"] is not None:
-            raw_stage = op["stage"]
-            next_node["stage"] = (
-                raw_stage
-                if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES
-                else "committed"
+            raw_parent = op.get("parent_id")
+            resolved_parent = (
+                raw_parent.strip()[:MAX_NODE_ID_CHARS]
+                if isinstance(raw_parent, str) and raw_parent.strip()
+                else None
             )
-        if "note" in op and op["note"] is not None:
-            note_val = op["note"] if isinstance(op["note"], str) else str(op["note"])
-            next_node["note"] = note_val[:MAX_NOTE_CHARS]
-        if "ai_review" in op and op["ai_review"] is not None:
-            review_val = op["ai_review"] if isinstance(op["ai_review"], str) else str(op["ai_review"])
-            next_node["ai_review"] = review_val[:MAX_AI_REVIEW_CHARS]
-        if "latex" in op and op["latex"] is not None:
-            latex_val = op["latex"] if isinstance(op["latex"], str) else str(op["latex"])
-            next_node["latex"] = latex_val[:MAX_LATEX_CHARS]
-        if "ref_doc_ids" in op and isinstance(op["ref_doc_ids"], list):
-            next_node["ref_doc_ids"] = [
-                str(x).strip() for x in op["ref_doc_ids"] if isinstance(x, str) and x.strip()
-            ]
-        for bool_key in ("collapsed", "personal_eligible", "pinned"):
-            if bool_key in op and isinstance(op[bool_key], bool):
-                next_node[bool_key] = op[bool_key]
-        if "x" in op and _is_finite_number(op["x"]):
-            next_node["x"] = float(op["x"])
-        if "y" in op and _is_finite_number(op["y"]):
-            next_node["y"] = float(op["y"])
-        if idx >= 0:
-            prev = nodes[idx]
-            # 保留用户拖拽微调锁定坐标与既有来源/折叠/样本资格元数据（不变量 #1 & #3）；
-            # 若 op 显式传 pinned=False 且未给新坐标，则释放旧坐标，不再从 prev 继承。
-            explicitly_unpinned = next_node.get("pinned") is False
-            for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "ref_doc_ids", "note", "personal_eligible"):
-                if explicitly_unpinned and keep_key in ("x", "y"):
-                    continue
-                if keep_key in prev and keep_key not in next_node:
-                    next_node[keep_key] = prev[keep_key]
-            if (
-                next_node.get("kind") == "conclusion"
-                and "ai_review" in prev
-                and "ai_review" not in next_node
-            ):
-                next_node["ai_review"] = prev["ai_review"]
-            if (
-                next_node.get("kind") == "formula"
-                and "latex" in prev
-                and "latex" not in next_node
-            ):
-                next_node["latex"] = prev["latex"]
-            nodes[idx] = next_node
-        else:
-            nodes.append(next_node)
-        # 单父树不变量（Spec v2 不变量 #2）：移除该节点此前指向旧父节点的历史 tree 结构边，仅保留虚线 reference_link
-        parent_id = next_node.get("parent_id")
-        edges = [
-            e
-            for e in edges
-            if not (
-                e.get("to") == node_id
-                and e.get("edge_kind") != "reference_link"
-                and e.get("from") != parent_id
-            )
-        ]
-        if parent_id and not any(
-            e.get("from") == parent_id and e.get("to") == node_id and e.get("edge_kind") != "reference_link"
-            for e in edges
-        ):
-            edges.append({"id": f"e_{parent_id}_{node_id}"[:MAX_EDGE_ID_CHARS], "from": parent_id, "to": node_id, "relation": ""})
-    elif kind == "upsert_edge":
-        src = str(op.get("from") or "").strip()[:MAX_NODE_ID_CHARS]
-        dst = str(op.get("to") or "").strip()[:MAX_NODE_ID_CHARS]
-        if not src or not dst or src == dst:
-            return {"nodes": nodes, "edges": edges}
-        edge_id = str(op.get("id") or f"e_{src}_{dst}").strip()[:MAX_EDGE_ID_CHARS] or f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
-        is_ref_link = op.get("edge_kind") == "reference_link"
-        flipped_from_reverse = False
-        if not is_ref_link:
-            dst_node = next((n for n in nodes if n.get("id") == dst), None)
-            if dst_node is not None and dst_node.get("parent_id") != src:
-                src_node = next((n for n in nodes if n.get("id") == src), None)
-                if src_node is not None and src_node.get("parent_id") == dst:
-                    # 模型将父子边方向写反（如子节点 -> 根节点）：自动翻转为正向父子边并保留 relation
-                    src, dst = dst, src
-                    edge_id = f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
-                    flipped_from_reverse = True
+            if resolved_parent == node_id:
+                resolved_parent = None
+            next_node: dict[str, Any] = {
+                "id": node_id,
+                "kind": resolved_kind,
+                "label": resolved_label,
+                "parent_id": resolved_parent,
+            }
+            explicitly_cleared_tag = False
+            if "tag" in op:
+                cleaned_tag = clean_card_tag(op.get("tag"))
+                if cleaned_tag:
+                    next_node["tag"] = cleaned_tag
                 else:
-                    # 拒绝指向根节点（parent_id=None）或与 parent_id 冲突的跨分支/同级实线边，维持单父树结构
-                    return {"nodes": nodes, "edges": edges}
-        idx = next(
-            (i for i, e in enumerate(edges) if e.get("id") == edge_id or (e.get("from") == src and e.get("to") == dst)),
-            -1,
-        )
-        raw_rel = op.get("relation", "")
-        relation = (raw_rel if isinstance(raw_rel, str) else str(raw_rel or ""))[:MAX_EDGE_RELATION_CHARS]
-        if flipped_from_reverse and not relation and idx >= 0 and edges[idx].get("relation"):
-            relation = str(edges[idx]["relation"])[:MAX_EDGE_RELATION_CHARS]
-        next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": relation}
-        if op.get("edge_kind") in VALID_EDGE_KINDS:
-            next_edge["edge_kind"] = op["edge_kind"]
-        if idx >= 0:
-            if "edge_kind" not in next_edge and edges[idx].get("edge_kind"):
-                next_edge["edge_kind"] = edges[idx]["edge_kind"]
-            edges[idx] = next_edge
-        else:
-            edges.append(next_edge)
-    elif kind == "remove_node":
-        node_id = op["id"]
-        cascade = bool(op.get("cascade"))
-        by_id = {str(n["id"]): n for n in nodes if n.get("id")}
-        removed_ids: set[str] = {node_id}
-        # 默认级联清理悬空 ghost_question/candidate 子节点；cascade=True 时级联删除整条分支
-        changed = True
-        while changed:
-            changed = False
+                    explicitly_cleared_tag = True
+            explicitly_cleared_icon = False
+            if "icon" in op:
+                cleaned_icon = clean_card_icon(op.get("icon"))
+                if cleaned_icon:
+                    next_node["icon"] = cleaned_icon
+                else:
+                    explicitly_cleared_icon = True
+            if "evidence" in op and op["evidence"] is not None:
+                clean_ev = _normalize_evidence_dict(op["evidence"])
+                if clean_ev is not None:
+                    next_node["evidence"] = clean_ev
+            if "insert_skeleton" in op and isinstance(op["insert_skeleton"], str) and op["insert_skeleton"]:
+                next_node["insert_skeleton"] = op["insert_skeleton"]
+            if "origin" in op and op["origin"] is not None:
+                raw_origin = op["origin"]
+                next_node["origin"] = (
+                    raw_origin
+                    if isinstance(raw_origin, str) and raw_origin in VALID_NODE_ORIGINS
+                    else ("reference" if resolved_kind == "source" else "body")
+                )
+            if "stage" in op and op["stage"] is not None:
+                raw_stage = op["stage"]
+                next_node["stage"] = (
+                    raw_stage
+                    if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES
+                    else "committed"
+                )
+            explicitly_cleared_dev_status = False
+            if "dev_status" in op:
+                raw_ds = op["dev_status"]
+                if raw_ds is None or (isinstance(raw_ds, str) and not raw_ds.strip()):
+                    explicitly_cleared_dev_status = True
+                elif isinstance(raw_ds, str) and raw_ds in VALID_DEV_STATUSES:
+                    next_node["dev_status"] = raw_ds
+                else:
+                    explicitly_cleared_dev_status = True
+            explicitly_cleared_note = False
+            if "note" in op:
+                if op["note"] is None:
+                    explicitly_cleared_note = True
+                else:
+                    note_val = op["note"] if isinstance(op["note"], str) else str(op["note"])
+                    if note_val:
+                        next_node["note"] = note_val[:MAX_NOTE_CHARS]
+                    else:
+                        explicitly_cleared_note = True
+            if "ai_review" in op and op["ai_review"] is not None:
+                review_val = op["ai_review"] if isinstance(op["ai_review"], str) else str(op["ai_review"])
+                next_node["ai_review"] = review_val[:MAX_AI_REVIEW_CHARS]
+            explicitly_cleared_latex = False
+            if "latex" in op:
+                if op["latex"] is None:
+                    explicitly_cleared_latex = True
+                else:
+                    latex_raw = op["latex"] if isinstance(op["latex"], str) else str(op["latex"])
+                    cleaned_latex = clean_latex_expression(latex_raw, max_len=MAX_LATEX_CHARS)
+                    if cleaned_latex:
+                        next_node["latex"] = cleaned_latex
+                    else:
+                        explicitly_cleared_latex = True
+            if "ref_doc_ids" in op and isinstance(op["ref_doc_ids"], list):
+                next_node["ref_doc_ids"] = [
+                    str(x).strip() for x in op["ref_doc_ids"] if isinstance(x, str) and x.strip()
+                ]
+            for bool_key in ("collapsed", "personal_eligible", "pinned"):
+                if bool_key in op and isinstance(op[bool_key], bool):
+                    next_node[bool_key] = op[bool_key]
+            if "x" in op and _is_finite_number(op["x"]):
+                next_node["x"] = float(op["x"])
+            if "y" in op and _is_finite_number(op["y"]):
+                next_node["y"] = float(op["y"])
+            old_parent_id: Any = None
+            if idx >= 0:
+                prev = nodes[idx]
+                old_parent_id = prev.get("parent_id")
+                explicitly_unpinned = next_node.get("pinned") is False
+                for keep_key in ("pinned", "x", "y", "collapsed", "origin", "stage", "dev_status", "ref_doc_ids", "note", "personal_eligible"):
+                    if explicitly_unpinned and keep_key in ("x", "y"):
+                        continue
+                    if explicitly_cleared_note and keep_key == "note":
+                        continue
+                    if explicitly_cleared_dev_status and keep_key == "dev_status":
+                        continue
+                    if keep_key in prev and keep_key not in next_node:
+                        next_node[keep_key] = prev[keep_key]
+                if prev.get("kind") == next_node.get("kind"):
+                    if not explicitly_cleared_tag and "tag" in prev and "tag" not in next_node:
+                        next_node["tag"] = prev["tag"]
+                    if not explicitly_cleared_icon and "icon" in prev and "icon" not in next_node:
+                        next_node["icon"] = prev["icon"]
+                    if not explicitly_cleared_latex and "latex" in prev and "latex" not in next_node:
+                        next_node["latex"] = prev["latex"]
+                if (
+                    next_node.get("kind") == "conclusion"
+                    and "ai_review" in prev
+                    and "ai_review" not in next_node
+                ):
+                    next_node["ai_review"] = prev["ai_review"]
+                if (
+                    next_node.get("kind") == "formula"
+                    and not explicitly_cleared_latex
+                    and "latex" in prev
+                    and "latex" not in next_node
+                ):
+                    next_node["latex"] = prev["latex"]
+                if next_node.get("kind") == "formula" and not str(next_node.get("latex") or "").strip():
+                    next_node["kind"] = "fact"
+                nodes[idx] = next_node
+            else:
+                if next_node.get("kind") == "formula" and not str(next_node.get("latex") or "").strip():
+                    next_node["kind"] = "fact"
+                node_idx_by_id[node_id] = len(nodes)
+                nodes.append(next_node)
+
+            parent_id = next_node.get("parent_id")
+            if idx >= 0 and old_parent_id != parent_id:
+                kept_edges: list[dict[str, Any]] = []
+                for e in edges:
+                    if (
+                        e.get("to") == node_id
+                        and e.get("edge_kind") != "reference_link"
+                        and e.get("from") != parent_id
+                    ):
+                        tree_edge_pairs.discard((str(e.get("from") or ""), node_id))
+                        continue
+                    kept_edges.append(e)
+                edges = kept_edges
+            elif idx < 0:
+                # 新插入节点若此前已有悬空 tree 入边且与当前 parent_id 不同，同步清理
+                if any(
+                    e.get("to") == node_id
+                    and e.get("edge_kind") != "reference_link"
+                    and e.get("from") != parent_id
+                    for e in edges
+                ):
+                    edges = [
+                        e
+                        for e in edges
+                        if not (
+                            e.get("to") == node_id
+                            and e.get("edge_kind") != "reference_link"
+                            and e.get("from") != parent_id
+                        )
+                    ]
+                    tree_edge_pairs = {
+                        (str(e["from"]), str(e["to"]))
+                        for e in edges
+                        if e.get("from") and e.get("to") and e.get("edge_kind") != "reference_link"
+                    }
+            if parent_id and (parent_id, node_id) not in tree_edge_pairs:
+                edges.append(
+                    {
+                        "id": f"e_{parent_id}_{node_id}"[:MAX_EDGE_ID_CHARS],
+                        "from": parent_id,
+                        "to": node_id,
+                        "relation": "",
+                    }
+                )
+                tree_edge_pairs.add((parent_id, node_id))
+        elif kind == "upsert_edge":
+            src = str(op.get("from") or "").strip()[:MAX_NODE_ID_CHARS]
+            dst = str(op.get("to") or "").strip()[:MAX_NODE_ID_CHARS]
+            if not src or not dst or src == dst:
+                continue
+            edge_id = str(op.get("id") or f"e_{src}_{dst}").strip()[:MAX_EDGE_ID_CHARS] or f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
+            is_ref_link = op.get("edge_kind") == "reference_link"
+            flipped_from_reverse = False
+            if not is_ref_link:
+                dst_idx = node_idx_by_id.get(dst, -1)
+                dst_node = nodes[dst_idx] if dst_idx >= 0 else None
+                if dst_node is not None and dst_node.get("parent_id") != src:
+                    src_idx = node_idx_by_id.get(src, -1)
+                    src_node = nodes[src_idx] if src_idx >= 0 else None
+                    if src_node is not None and src_node.get("parent_id") == dst:
+                        src, dst = dst, src
+                        edge_id = f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS]
+                        flipped_from_reverse = True
+                    else:
+                        continue
+            idx = next(
+                (i for i, e in enumerate(edges) if e.get("id") == edge_id or (e.get("from") == src and e.get("to") == dst)),
+                -1,
+            )
+            raw_rel = op.get("relation", "")
+            relation = (raw_rel if isinstance(raw_rel, str) else str(raw_rel or ""))[:MAX_EDGE_RELATION_CHARS]
+            if flipped_from_reverse and not relation and idx >= 0 and edges[idx].get("relation"):
+                relation = str(edges[idx]["relation"])[:MAX_EDGE_RELATION_CHARS]
+            next_edge: dict[str, Any] = {"id": edge_id, "from": src, "to": dst, "relation": relation}
+            if op.get("edge_kind") in VALID_EDGE_KINDS:
+                next_edge["edge_kind"] = op["edge_kind"]
+            if idx >= 0:
+                if "edge_kind" not in next_edge and edges[idx].get("edge_kind"):
+                    next_edge["edge_kind"] = edges[idx]["edge_kind"]
+                edges[idx] = next_edge
+            else:
+                edges.append(next_edge)
+            if next_edge.get("edge_kind") != "reference_link":
+                tree_edge_pairs.add((src, dst))
+        elif kind == "remove_node":
+            node_id = op.get("id")
+            if not isinstance(node_id, str) or not node_id:
+                continue
+            cascade = bool(op.get("cascade"))
+            by_id = {str(n["id"]): n for n in nodes if n.get("id")}
+            removed_ids: set[str] = {node_id}
+            changed = True
+            while changed:
+                changed = False
+                for n in nodes:
+                    nid = str(n.get("id") or "")
+                    if not nid or nid in removed_ids:
+                        continue
+                    should_cascade = (
+                        cascade
+                        or n.get("kind") == "ghost_question"
+                        or n.get("stage") == "candidate"
+                    )
+                    if should_cascade and n.get("parent_id") in removed_ids:
+                        removed_ids.add(nid)
+                        changed = True
+
+            def _surviving_ancestor(pid: Any) -> str | None:
+                cursor = pid if isinstance(pid, str) and pid else None
+                seen: set[str] = set()
+                while cursor and cursor not in seen:
+                    seen.add(cursor)
+                    if cursor not in removed_ids and cursor in by_id:
+                        return cursor
+                    parent_node = by_id.get(cursor)
+                    cursor = parent_node.get("parent_id") if parent_node else None
+                return None
+
+            next_nodes: list[dict[str, Any]] = []
+            reparented: list[tuple[str, str]] = []
             for n in nodes:
                 nid = str(n.get("id") or "")
-                if not nid or nid in removed_ids:
+                if nid in removed_ids:
                     continue
-                should_cascade = (
-                    cascade
-                    or n.get("kind") == "ghost_question"
-                    or n.get("stage") == "candidate"
-                )
-                if should_cascade and n.get("parent_id") in removed_ids:
-                    removed_ids.add(nid)
-                    changed = True
+                updated_node = dict(n)
+                if updated_node.get("parent_id") in removed_ids:
+                    promoted = _surviving_ancestor(updated_node.get("parent_id"))
+                    updated_node["parent_id"] = promoted
+                    if promoted:
+                        reparented.append((promoted, nid))
+                next_nodes.append(updated_node)
 
-        def _surviving_ancestor(pid: Any) -> str | None:
-            cursor = pid if isinstance(pid, str) and pid else None
-            seen: set[str] = set()
-            while cursor and cursor not in seen:
-                seen.add(cursor)
-                if cursor not in removed_ids and cursor in by_id:
-                    return cursor
-                parent_node = by_id.get(cursor)
-                cursor = parent_node.get("parent_id") if parent_node else None
-            return None
-
-        next_nodes: list[dict[str, Any]] = []
-        reparented: list[tuple[str, str]] = []
-        for n in nodes:
-            nid = str(n.get("id") or "")
-            if nid in removed_ids:
-                continue
-            updated_node = dict(n)
-            if updated_node.get("parent_id") in removed_ids:
-                promoted = _surviving_ancestor(updated_node.get("parent_id"))
-                updated_node["parent_id"] = promoted
-                if promoted:
-                    reparented.append((promoted, nid))
-            next_nodes.append(updated_node)
-
-        next_edges = [
-            e
-            for e in edges
-            if e.get("from") not in removed_ids and e.get("to") not in removed_ids
-        ]
-        for anc_id, child_id in reparented:
-            if not any(e.get("from") == anc_id and e.get("to") == child_id for e in next_edges):
-                next_edges.append({"id": f"e_{anc_id}_{child_id}", "from": anc_id, "to": child_id, "relation": ""})
-        nodes = next_nodes
-        edges = next_edges
+            next_edges = [
+                e
+                for e in edges
+                if e.get("from") not in removed_ids and e.get("to") not in removed_ids
+            ]
+            for anc_id, child_id in reparented:
+                if not any(e.get("from") == anc_id and e.get("to") == child_id for e in next_edges):
+                    next_edges.append({"id": f"e_{anc_id}_{child_id}", "from": anc_id, "to": child_id, "relation": ""})
+            nodes = next_nodes
+            edges = next_edges
+            node_idx_by_id = {
+                str(n["id"]): i for i, n in enumerate(nodes) if n.get("id")
+            }
+            tree_edge_pairs = {
+                (str(e["from"]), str(e["to"]))
+                for e in edges
+                if e.get("from") and e.get("to") and e.get("edge_kind") != "reference_link"
+            }
 
     return {"nodes": nodes, "edges": edges}
+
+
+def apply_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
+    """将单条校验过的 Graph Op 合并到图谱快照，保留用户手动拖拽锚定坐标。"""
+    return apply_graph_ops_batch(graph, (op,))
 
 
 @dataclass(frozen=True)
@@ -1629,7 +1921,9 @@ class BodyDeletionAnalysis:
 
 
 def _non_ws_len(text: str) -> int:
-    return len(re.sub(r"\s+", "", text or ""))
+    if not text:
+        return 0
+    return sum(1 for ch in text if not ch.isspace())
 
 
 def _normalize_for_quote_match(text: str) -> str:
@@ -1656,7 +1950,12 @@ def is_non_body_origin_node(node: dict[str, Any]) -> bool:
     return False
 
 
-def _is_body_quote_supported(raw_text: str, quote: str) -> bool:
+def _is_body_quote_supported(
+    raw_text: str,
+    quote: str,
+    *,
+    precomputed_norm_text: str | None = None,
+) -> bool:
     """判断带正文 evidence.quote 的卡片是否仍被当前正文明确支撑（与前端 prune.ts 对齐）。"""
     if not (raw_text or "").strip():
         return False
@@ -1664,7 +1963,11 @@ def _is_body_quote_supported(raw_text: str, quote: str) -> bool:
         return True
     if quote in raw_text:
         return True
-    norm_text = _normalize_for_quote_match(raw_text)
+    norm_text = (
+        precomputed_norm_text
+        if precomputed_norm_text is not None
+        else _normalize_for_quote_match(raw_text)
+    )
     norm_quote = _normalize_for_quote_match(quote)
     if not norm_text:
         return False
@@ -1688,6 +1991,7 @@ def collect_reconcile_candidate_nodes(
     """筛出正文删改后仍需语义对账的 body 节点（排除非正文节点、盲点卡与仍被原文强支撑的带引用卡）。"""
     state = normalize_graph_state(graph)
     candidates: list[dict[str, Any]] = []
+    cached_norm_body: str | None = None
     for node in state["nodes"]:
         if is_non_body_origin_node(node):
             continue
@@ -1695,8 +1999,17 @@ def collect_reconcile_candidate_nodes(
             continue
         ev = node.get("evidence")
         quote = str(ev.get("quote") or "").strip() if isinstance(ev, dict) else ""
-        if quote and _is_body_quote_supported(current_body, quote):
-            continue
+        if quote:
+            if quote in current_body:
+                continue
+            if cached_norm_body is None:
+                cached_norm_body = _normalize_for_quote_match(current_body)
+            if _is_body_quote_supported(
+                current_body,
+                quote,
+                precomputed_norm_text=cached_norm_body,
+            ):
+                continue
         candidates.append(node)
     return candidates
 
@@ -1717,20 +2030,21 @@ def analyze_body_deletion(previous_text: str, current_text: str) -> BodyDeletion
     """
     prev = previous_text or ""
     curr = current_text or ""
-    prev_len = _non_ws_len(prev)
-    curr_len = _non_ws_len(curr)
-    net_removed = max(0, prev_len - curr_len)
     if not prev or prev == curr:
+        curr_len = _non_ws_len(curr) if not prev else _non_ws_len(prev)
         return BodyDeletionAnalysis(
             is_significant=False,
             deleted_text="",
             added_text=curr.strip() if (not prev and curr.strip()) else "",
-            prev_non_ws_len=prev_len,
+            prev_non_ws_len=0 if not prev else curr_len,
             curr_non_ws_len=curr_len,
-            net_removed_chars=net_removed,
+            net_removed_chars=0,
             removed_chars=0,
             is_replacement=False,
         )
+    prev_len = _non_ws_len(prev)
+    curr_len = _non_ws_len(curr)
+    net_removed = max(0, prev_len - curr_len)
 
     # 先线性剥离公共前后缀，单处删除/插入零 SequenceMatcher 开销
     start = 0
@@ -2554,9 +2868,13 @@ def build_answered_ghost_pre_ops(
                     "parent_id": ghost_id,
                     "evidence": ev,
                 }
-                for keep in ("origin", "stage", "note", "ai_review", "ref_doc_ids"):
+                for keep in ("origin", "stage", "note", "ai_review", "latex", "ref_doc_ids"):
                     if keep in other and other[keep] is not None:
                         reparent_op[keep] = other[keep]
+                if upgraded_kind == other.get("kind"):
+                    for style_keep in ("tag", "icon"):
+                        if style_keep in other and other[style_keep] is not None:
+                            reparent_op[style_keep] = other[style_keep]
                 ops.append(reparent_op)
                 ops.append(
                     {
@@ -2788,6 +3106,10 @@ def _canonical_graph_summary(graph: dict[str, Any]) -> str:
             "label": str(n.get("label", "")),
             "parent_id": n.get("parent_id"),
         }
+        if isinstance(n.get("tag"), str) and n["tag"].strip():
+            item["tag"] = n["tag"].strip()[:MAX_TAG_CHARS]
+        if isinstance(n.get("icon"), str) and n["icon"].strip():
+            item["icon"] = n["icon"].strip()[:MAX_ICON_CHARS]
         ev = n.get("evidence")
         if isinstance(ev, dict) and isinstance(ev.get("quote"), str) and ev["quote"].strip():
             item["quote"] = ev["quote"].strip()[:64]
@@ -3152,6 +3474,20 @@ def build_fanout_guard_hint(
             "或先提炼中间子 issue 卡片分组，禁止全部平铺在根节点。"
         )
     return "结构护栏提示：" + " ".join(parts)
+
+
+DEFAULT_PREFIX_SEGMENT_SIZE = 12
+
+
+def resolve_default_prefix_segment_size() -> int | None:
+    raw = os.environ.get("PENSIEVE_PREFIX_SEGMENT_SIZE", "").strip()
+    if not raw:
+        return DEFAULT_PREFIX_SEGMENT_SIZE
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else None
+    except ValueError:
+        return DEFAULT_PREFIX_SEGMENT_SIZE
 
 
 def build_prefix_aligned_messages(
@@ -3540,7 +3876,10 @@ _ACTIVE_CHECKPOINT_ORDER_SQL = """
 
 
 def _has_logical_seq_column(conn: Any) -> bool:
-    return any(str(r[1]) == "logical_seq" for r in conn.execute("PRAGMA table_info(thought_checkpoints)").fetchall())
+    return any(
+        str(r[1]) == "logical_seq"
+        for r in conn.execute("PRAGMA table_info(thought_checkpoints)").fetchall()
+    )
 
 
 def next_checkpoint_logical_seq(conn: Any, diary_id: str, *, min_seq: int = 0) -> int:
@@ -3555,42 +3894,83 @@ def next_checkpoint_logical_seq(conn: Any, diary_id: str, *, min_seq: int = 0) -
     return max(current_max, min_seq) + 1
 
 
-def select_latest_active_checkpoint_row(conn: Any, diary_id: str) -> Any | None:
-    """统一选择指定画板/日记的唯一活动分支末端（活动叶优先，其次 logical_seq、created_at、rowid）。"""
-    if _has_logical_seq_column(conn):
-        return conn.execute(
+def select_latest_active_checkpoint_id(
+    conn: Any,
+    diary_id: str,
+    *,
+    has_logical_seq: bool | None = None,
+) -> str | None:
+    """仅投影 17 字节标量 ``ckpt_id`` 定位活动分支末端，彻底避免临时排序 B-tree 拉取全部历史 ``graph_json`` / ``diary_body_snapshot`` 溢出页。"""
+    resolved_has_lseq = _has_logical_seq_column(conn) if has_logical_seq is None else has_logical_seq
+    if resolved_has_lseq:
+        row = conn.execute(
             f"""
-            SELECT tc.* FROM thought_checkpoints tc
+            SELECT tc.ckpt_id FROM thought_checkpoints tc
             WHERE tc.diary_id = ? AND tc.status = 'active'
             ORDER BY {_ACTIVE_CHECKPOINT_ORDER_SQL}
             LIMIT 1
             """,
             (diary_id,),
         ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT tc.ckpt_id FROM thought_checkpoints tc
+            WHERE tc.diary_id = ? AND tc.status = 'active'
+            ORDER BY
+                CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM thought_checkpoints ch
+                    WHERE ch.diary_id = tc.diary_id
+                      AND ch.status = 'active'
+                      AND ch.parent_ckpt_id = tc.ckpt_id
+                ) THEN 1 ELSE 0 END DESC,
+                tc.created_at DESC,
+                tc.rowid DESC
+            LIMIT 1
+            """,
+            (diary_id,),
+        ).fetchone()
+    return str(row[0]) if row is not None and row[0] else None
+
+
+def select_latest_active_checkpoint_row(
+    conn: Any,
+    diary_id: str,
+    *,
+    has_logical_seq: bool | None = None,
+) -> Any | None:
+    """统一选择指定画板/日记的唯一活动分支末端（两段式标量主键定位，仅读取单条命中行溢出页）。"""
+    tip_id = select_latest_active_checkpoint_id(
+        conn,
+        diary_id,
+        has_logical_seq=has_logical_seq,
+    )
+    if tip_id is None:
+        return None
     return conn.execute(
-        """
-        SELECT tc.* FROM thought_checkpoints tc
-        WHERE tc.diary_id = ? AND tc.status = 'active'
-        ORDER BY
-            CASE WHEN NOT EXISTS (
-                SELECT 1 FROM thought_checkpoints ch
-                WHERE ch.diary_id = tc.diary_id
-                  AND ch.status = 'active'
-                  AND ch.parent_ckpt_id = tc.ckpt_id
-            ) THEN 1 ELSE 0 END DESC,
-            tc.created_at DESC,
-            tc.rowid DESC
-        LIMIT 1
-        """,
-        (diary_id,),
+        "SELECT * FROM thought_checkpoints WHERE ckpt_id = ? LIMIT 1",
+        (tip_id,),
     ).fetchone()
 
 
 def _count_board_active_nodes(conn: Any, board_id: str) -> int:
-    row = select_latest_active_checkpoint_row(conn, board_id)
-    if row is None:
+    tip_id = select_latest_active_checkpoint_id(conn, board_id)
+    if tip_id is None:
         return 0
-    return _count_graph_nodes_json(row["graph_json"])
+    row = conn.execute(
+        """
+        SELECT CASE
+            WHEN graph_json IS NOT NULL AND json_valid(graph_json)
+            THEN COALESCE(json_array_length(graph_json, '$.nodes'), 0)
+            ELSE 0
+        END
+        FROM thought_checkpoints
+        WHERE ckpt_id = ?
+        LIMIT 1
+        """,
+        (tip_id,),
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
 
 
 def _row_to_board_detail(row: Any, node_count: int = 0) -> dict[str, Any]:
@@ -3610,51 +3990,126 @@ def _row_to_board_detail(row: Any, node_count: int = 0) -> dict[str, Any]:
     }
 
 
-def list_thinking_boards(db: Any, *, limit: int | None = None) -> list[dict[str, Any]]:
-    """按目标画板范围的单条关联子查询读取思考画板与最新活跃检查点节点数。
+def _tg_read_ctx(db: Any) -> Any:
+    return db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
 
-    仅按 ``thinking_boards`` 目标集合通过索引定位最新 active 活动末端，不扫描无关日记的历史检查点，
-    严格遵循活动叶优先 + logical_seq + created_at + rowid 顺序以免疫时钟回拨。
+
+_LOGICAL_SEQ_SCOPE_MEMO: dict[str, bool] = {}
+
+
+def _db_has_logical_seq(db: Any) -> bool:
+    scope = f"{id(db)}:{getattr(db, 'path', '')}"
+    if _LOGICAL_SEQ_SCOPE_MEMO.get(scope):
+        return True
+    with _tg_read_ctx(db):
+        ok = _has_logical_seq_column(db._conn)
+    if ok:
+        if len(_LOGICAL_SEQ_SCOPE_MEMO) > 256:
+            _LOGICAL_SEQ_SCOPE_MEMO.clear()
+        _LOGICAL_SEQ_SCOPE_MEMO[scope] = True
+    return ok
+
+
+def list_thinking_boards(db: Any, *, limit: int | None = None) -> list[dict[str, Any]]:
+    """按目标画板范围的单条标量关联子查询读取思考画板与最新活跃检查点节点数。
+
+    优先命中不可变检查点节点计数缓存 ``_BOARD_TIP_COUNT_CACHE``（零 ``graph_json`` 溢出页读取、零写锁占用），
+    仅对首次见到的末端 ``ckpt_id`` 按主键批量计算 ``json_array_length``。
     """
-    with db._lock:
-        order_sql = (
-            _ACTIVE_CHECKPOINT_ORDER_SQL
-            if _has_logical_seq_column(db._conn)
-            else """
-                CASE WHEN NOT EXISTS (
-                    SELECT 1 FROM thought_checkpoints ch
-                    WHERE ch.diary_id = tc.diary_id
-                      AND ch.status = 'active'
-                      AND ch.parent_ckpt_id = tc.ckpt_id
-                ) THEN 1 ELSE 0 END DESC,
-                tc.created_at DESC,
-                tc.rowid DESC
-            """
-        )
-        sql = f"""
-            SELECT b.board_id, b.title, b.body, b.mood, b.energy, b.archived_at,
-                   b.created_at, b.updated_at,
-                   (
-                       SELECT tc.graph_json
-                       FROM thought_checkpoints tc
-                       WHERE tc.diary_id = b.board_id AND tc.status = 'active'
-                       ORDER BY {order_sql}
-                       LIMIT 1
-                   ) AS latest_graph_json
-            FROM thinking_boards b
-            ORDER BY b.updated_at DESC, b.rowid DESC
+    has_lseq = _db_has_logical_seq(db)
+    order_sql = (
+        _ACTIVE_CHECKPOINT_ORDER_SQL
+        if has_lseq
+        else """
+            CASE WHEN NOT EXISTS (
+                SELECT 1 FROM thought_checkpoints ch
+                WHERE ch.diary_id = tc.diary_id
+                  AND ch.status = 'active'
+                  AND ch.parent_ckpt_id = tc.ckpt_id
+            ) THEN 1 ELSE 0 END DESC,
+            tc.created_at DESC,
+            tc.rowid DESC
         """
-        params: tuple[Any, ...] = ()
-        if limit is not None:
-            sql += " LIMIT ?"
-            params = (max(0, int(limit)),)
+    )
+    sql = f"""
+        SELECT b.board_id, b.title, substr(b.body, 1, 512) AS body_head, b.archived_at,
+               b.created_at, b.updated_at,
+               (
+                   SELECT tc.ckpt_id
+                   FROM thought_checkpoints tc
+                   WHERE tc.diary_id = b.board_id AND tc.status = 'active'
+                   ORDER BY {order_sql}
+                   LIMIT 1
+               ) AS tip_ckpt_id
+        FROM thinking_boards b
+        ORDER BY b.updated_at DESC, b.rowid DESC
+    """
+    params: tuple[Any, ...] = ()
+    if limit is not None:
+        sql += " LIMIT ?"
+        params = (max(0, int(limit)),)
+    with _tg_read_ctx(db):
         rows = db._conn.execute(sql, params).fetchall()
+
+    if not rows:
+        return []
+
+    scope = _db_digest_cache_scope(db)
+    counts_by_ckpt: dict[str, int] = {}
+    missing_ckpts: list[str] = []
+    with _CKPT_DIGEST_CACHE_LOCK:
+        for row in rows:
+            cid = row["tip_ckpt_id"]
+            if not cid:
+                continue
+            cid_s = str(cid)
+            if cid_s in counts_by_ckpt:
+                continue
+            ckey = (scope, cid_s)
+            hit = _BOARD_TIP_COUNT_CACHE.get(ckey)
+            if hit is not None:
+                _BOARD_TIP_COUNT_CACHE.move_to_end(ckey)
+                counts_by_ckpt[cid_s] = hit[1]
+            else:
+                missing_ckpts.append(cid_s)
+
+    if missing_ckpts:
+        fetched: list[tuple[str, str, int]] = []
+        with _tg_read_ctx(db):
+            for off in range(0, len(missing_ckpts), 200):
+                batch = missing_ckpts[off : off + 200]
+                placeholders = ",".join("?" for _ in batch)
+                c_rows = db._conn.execute(
+                    f"""
+                    SELECT ckpt_id, diary_id,
+                           CASE
+                               WHEN graph_json IS NOT NULL AND json_valid(graph_json)
+                               THEN COALESCE(json_array_length(graph_json, '$.nodes'), 0)
+                               ELSE 0
+                           END AS node_cnt
+                    FROM thought_checkpoints
+                    WHERE ckpt_id IN ({placeholders})
+                    """,
+                    batch,
+                ).fetchall()
+                for cr in c_rows:
+                    fetched.append((str(cr["ckpt_id"]), str(cr["diary_id"] or ""), int(cr["node_cnt"] or 0)))
+
+        with _CKPT_DIGEST_CACHE_LOCK:
+            for cid_s, did_s, cnt in fetched:
+                counts_by_ckpt[cid_s] = cnt
+                ckey = (scope, cid_s)
+                _BOARD_TIP_COUNT_CACHE[ckey] = (did_s, cnt)
+                _BOARD_TIP_COUNT_CACHE.move_to_end(ckey)
+                while len(_BOARD_TIP_COUNT_CACHE) > _CKPT_DIGEST_CACHE_MAX:
+                    _BOARD_TIP_COUNT_CACHE.popitem(last=False)
+
     return [
         {
             "board_id": row["board_id"],
             "title": row["title"] or DEFAULT_BOARD_TITLE,
-            "preview": _board_preview(row["body"] or ""),
-            "node_count": _count_graph_nodes_json(row["latest_graph_json"]) if row["latest_graph_json"] is not None else 0,
+            "preview": _board_preview(row["body_head"] or ""),
+            "node_count": counts_by_ckpt.get(str(row["tip_ckpt_id"]), 0) if row["tip_ckpt_id"] else 0,
             "archived_at": row["archived_at"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -3827,6 +4282,7 @@ def delete_thinking_board(db: Any, board_id: str) -> bool:
                 "DELETE FROM lite_sync_conflicts WHERE target_board_id = ?",
                 (clean_id,),
             )
+    _invalidate_checkpoint_digest_cache(db, diary_id=clean_id)
     return True
 
 
@@ -3878,31 +4334,1825 @@ def _order_checkpoints_topologically(items: list[dict[str, Any]]) -> list[dict[s
     return ordered
 
 
-def list_checkpoints(db: Any, diary_id: str) -> list[dict[str, Any]]:
-    with db._lock:
-        if _has_logical_seq_column(db._conn):
-            rows = db._conn.execute(
-                """
-                SELECT * FROM thought_checkpoints
-                WHERE diary_id = ?
-                ORDER BY
-                    CASE WHEN logical_seq > 0 THEN 0 ELSE 1 END ASC,
-                    logical_seq ASC,
-                    created_at ASC,
-                    rowid ASC
-                """,
-                (diary_id,),
-            ).fetchall()
+_DELTA_KIND_PRIORITY: dict[str, int] = {
+    "option": 1,
+    "conclusion": 2,
+    "formula": 3,
+    "issue": 4,
+    "action": 5,
+    "pro": 6,
+    "con": 7,
+    "fact": 8,
+    "source": 9,
+    "ghost_question": 10,
+}
+
+_CKPT_DIGEST_CACHE_LOCK = threading.Lock()
+_CKPT_DIGEST_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_CKPT_PAIR_DELTA_CACHE: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
+_CKPT_PAYLOAD_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_ATLAS_CKPT_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_SEARCH_CKPT_NODE_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_BOARD_TIP_COUNT_CACHE: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
+_CKPT_DIGEST_CACHE_MAX = 2048
+_CKPT_PAIR_DELTA_CACHE_MAX = 4096
+_CKPT_PAYLOAD_CACHE_MAX = 1536
+_ATLAS_CKPT_CACHE_MAX = 2048
+_SEARCH_CKPT_NODE_CACHE_MAX = 2048
+
+
+def _fast_parse_json_list(raw: Any) -> list[Any]:
+    if not raw or raw == "[]":
+        return []
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    return list(parsed) if isinstance(parsed, list) else []
+
+
+def _fast_parse_json_obj(raw: Any) -> dict[str, Any]:
+    if not raw or raw == "{}":
+        return {}
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _clone_cached_graph(graph: dict[str, Any]) -> dict[str, Any]:
+    cloned_nodes: list[dict[str, Any]] = []
+    for n in graph.get("nodes") or ():
+        nd = dict(n)
+        ev = nd.get("evidence")
+        if isinstance(ev, dict):
+            nd["evidence"] = dict(ev)
+        refs = nd.get("ref_doc_ids")
+        if isinstance(refs, list):
+            nd["ref_doc_ids"] = list(refs)
+        cloned_nodes.append(nd)
+    cloned_edges = [dict(e) for e in (graph.get("edges") or ())]
+    return {"nodes": cloned_nodes, "edges": cloned_edges}
+
+
+def _db_digest_cache_scope(db: Any) -> str:
+    db_path = getattr(db, "path", None) or getattr(db, "_path", None) or ""
+    return f"{id(db)}:{db_path}"
+
+
+def _invalidate_checkpoint_digest_cache(
+    db: Any,
+    *,
+    diary_id: str | None = None,
+    ckpt_id: str | None = None,
+) -> None:
+    scope = _db_digest_cache_scope(db)
+    with _CKPT_DIGEST_CACHE_LOCK:
+        if ckpt_id is not None:
+            _CKPT_DIGEST_CACHE.pop((scope, ckpt_id), None)
+            _CKPT_PAYLOAD_CACHE.pop((scope, ckpt_id), None)
+            _ATLAS_CKPT_CACHE.pop((scope, ckpt_id), None)
+            _SEARCH_CKPT_NODE_CACHE.pop((scope, ckpt_id), None)
+            _BOARD_TIP_COUNT_CACHE.pop((scope, ckpt_id), None)
+            stale_pairs = [
+                k for k in _CKPT_PAIR_DELTA_CACHE
+                if k[0] == scope and (k[1] == ckpt_id or k[2] == ckpt_id)
+            ]
+            for k in stale_pairs:
+                _CKPT_PAIR_DELTA_CACHE.pop(k, None)
+        elif diary_id is not None:
+            stale_digests = [
+                k for k, v in _CKPT_DIGEST_CACHE.items()
+                if k[0] == scope and v.get("diary_id") == diary_id
+            ]
+            stale_payloads = [
+                k for k, v in _CKPT_PAYLOAD_CACHE.items()
+                if k[0] == scope and v.get("diary_id") == diary_id
+            ]
+            stale_atlas = [
+                k for k, v in _ATLAS_CKPT_CACHE.items()
+                if k[0] == scope and v.get("diary_id") == diary_id
+            ]
+            stale_search = [
+                k for k, v in _SEARCH_CKPT_NODE_CACHE.items()
+                if k[0] == scope and v.get("diary_id") == diary_id
+            ]
+            stale_tips = [
+                k for k, v in _BOARD_TIP_COUNT_CACHE.items()
+                if k[0] == scope and v[0] == diary_id
+            ]
+            stale_ids = (
+                {k[1] for k in stale_digests}
+                | {k[1] for k in stale_payloads}
+                | {k[1] for k in stale_atlas}
+                | {k[1] for k in stale_search}
+                | {k[1] for k in stale_tips}
+            )
+            for k in stale_digests:
+                _CKPT_DIGEST_CACHE.pop(k, None)
+            for k in stale_payloads:
+                _CKPT_PAYLOAD_CACHE.pop(k, None)
+            for k in stale_atlas:
+                _ATLAS_CKPT_CACHE.pop(k, None)
+            for k in stale_search:
+                _SEARCH_CKPT_NODE_CACHE.pop(k, None)
+            for k in stale_tips:
+                _BOARD_TIP_COUNT_CACHE.pop(k, None)
+            if stale_ids:
+                stale_pairs = [
+                    k for k in _CKPT_PAIR_DELTA_CACHE
+                    if k[0] == scope and (k[1] in stale_ids or k[2] in stale_ids)
+                ]
+                for k in stale_pairs:
+                    _CKPT_PAIR_DELTA_CACHE.pop(k, None)
+
+
+def _truncate_delta_snippet(raw: str, max_chars: int = 108) -> str:
+    normalized = " ".join((raw or "").split())
+    if len(normalized) <= max_chars:
+        return normalized
+    return f"{normalized[: max(1, max_chars - 1)].rstrip()}…"
+
+
+def _compute_body_text_diff_summary(
+    prev_body: str,
+    curr_body: str,
+    max_chars: int = 108,
+) -> tuple[str, str]:
+    if curr_body == prev_body:
+        return ("unchanged", "")
+    min_len = min(len(prev_body), len(curr_body))
+    prefix = 0
+    while prefix < min_len and prev_body[prefix] == curr_body[prefix]:
+        prefix += 1
+    suffix = 0
+    max_suffix = min_len - prefix
+    while (
+        suffix < max_suffix
+        and prev_body[len(prev_body) - 1 - suffix] == curr_body[len(curr_body) - 1 - suffix]
+    ):
+        suffix += 1
+    inserted = curr_body[prefix : len(curr_body) - suffix].strip()
+    removed = prev_body[prefix : len(prev_body) - suffix].strip()
+    if inserted:
+        return ("modified" if removed else "added", _truncate_delta_snippet(inserted, max_chars))
+    if removed:
+        return ("deleted", _truncate_delta_snippet(removed, max_chars))
+    return ("unchanged", "")
+
+
+def _build_checkpoint_digest_entry(
+    diary_id: str,
+    raw_body: Any,
+    raw_graph_json: Any,
+) -> dict[str, Any]:
+    body_str = str(raw_body or "")
+    parsed: Any = None
+    if isinstance(raw_graph_json, str) and raw_graph_json:
+        try:
+            parsed = json.loads(raw_graph_json)
+        except (TypeError, ValueError):
+            parsed = None
+    elif isinstance(raw_graph_json, dict):
+        parsed = raw_graph_json
+
+    raw_nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+    raw_edges = parsed.get("edges") if isinstance(parsed, dict) else None
+    node_list = raw_nodes if isinstance(raw_nodes, list) else []
+    edge_list = raw_edges if isinstance(raw_edges, list) else []
+
+    node_sigs: dict[str, tuple[str, str, str, str, str, str, str]] = {}
+    node_order: list[str] = []
+    for item in node_list:
+        if not isinstance(item, dict):
+            continue
+        nid = str(item.get("id") or "").strip()
+        if not nid or nid in node_sigs:
+            continue
+        kind = str(item.get("kind") or "fact").strip() or "fact"
+        label = str(item.get("label") or "").strip()
+        tag = str(item.get("tag") or "").strip()
+        icon = str(item.get("icon") or "").strip()
+        stage = str(item.get("stage") or "committed").strip() or "committed"
+        latex = str(item.get("latex") or "").strip()
+        parent_id = str(item.get("parent_id") or "").strip()
+        node_sigs[nid] = (kind, label, tag, icon, stage, latex, parent_id)
+        node_order.append(nid)
+
+    edge_count = sum(1 for e in edge_list if isinstance(e, dict))
+    return {
+        "diary_id": diary_id,
+        "node_count": len(node_order),
+        "edge_count": edge_count,
+        "body_text": body_str,
+        "node_sigs": node_sigs,
+        "node_order": node_order,
+    }
+
+
+def _compute_checkpoint_delta_summary_from_digests(
+    curr_digest: dict[str, Any],
+    parent_digest: dict[str, Any] | None,
+    focus_node_id: str | None,
+) -> dict[str, Any]:
+    curr_sigs: dict[str, tuple[str, str, str, str, str, str, str]] = curr_digest["node_sigs"]
+    curr_order: list[str] = curr_digest["node_order"]
+    parent_sigs: dict[str, tuple[str, str, str, str, str, str, str]] = (
+        parent_digest["node_sigs"] if parent_digest is not None else {}
+    )
+
+    added_ids: list[str] = []
+    updated_ids: list[str] = []
+    reparented_count = 0
+
+    for nid in curr_order:
+        sig = curr_sigs[nid]
+        prev = parent_sigs.get(nid)
+        if prev is None:
+            added_ids.append(nid)
         else:
-            rows = db._conn.execute(
+            content_changed = (
+                prev[0] != sig[0]
+                or prev[1] != sig[1]
+                or prev[2] != sig[2]
+                or prev[3] != sig[3]
+                or prev[4] != sig[4]
+                or prev[5] != sig[5]
+            )
+            parent_changed = prev[6] != sig[6]
+            if parent_changed:
+                reparented_count += 1
+            if content_changed or parent_changed:
+                updated_ids.append(nid)
+
+    removed_count = sum(1 for pid in parent_sigs if pid not in curr_sigs)
+
+    def _sort_key(nid: str) -> tuple[int, int, int]:
+        kind, _label, _tag, _icon, stage, _latex, _pid = curr_sigs[nid]
+        is_focus = 0 if (focus_node_id and nid == focus_node_id) else 1
+        is_committed = 0 if stage != "candidate" else 1
+        return (is_focus, is_committed, _DELTA_KIND_PRIORITY.get(kind, 99))
+
+    added_sorted = sorted(added_ids, key=_sort_key)
+    updated_sorted = sorted(updated_ids, key=_sort_key)
+
+    def _to_digest_node(nid: str) -> dict[str, Any]:
+        kind, label, tag, icon, stage, _latex, _pid = curr_sigs[nid]
+        out: dict[str, Any] = {
+            "id": nid,
+            "kind": kind,
+            "label": label[:96],
+        }
+        if tag:
+            out["tag"] = tag[:32]
+        if icon:
+            out["icon"] = icon[:16]
+        if stage:
+            out["stage"] = stage
+        return out
+
+    curr_body = str(curr_digest.get("body_text") or "")
+    if parent_digest is not None:
+        prev_body = str(parent_digest.get("body_text") or "")
+        text_kind, text_snippet = _compute_body_text_diff_summary(prev_body, curr_body, 108)
+    else:
+        trimmed = curr_body.strip()
+        text_kind = "added" if trimmed else "unchanged"
+        text_snippet = _truncate_delta_snippet(curr_body, 108) if trimmed else ""
+
+    return {
+        "added_count": len(added_ids),
+        "updated_count": len(updated_ids),
+        "removed_count": removed_count,
+        "reparented_count": reparented_count,
+        "added_nodes": [_to_digest_node(nid) for nid in added_sorted[:4]],
+        "updated_nodes": [_to_digest_node(nid) for nid in updated_sorted[:4]],
+        "text_diff_kind": text_kind,
+        "text_snippet": text_snippet,
+    }
+
+
+def _row_to_checkpoint_summary(
+    row: Any,
+    *,
+    node_count: int = 0,
+    edge_count: int = 0,
+    delta_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    raw_prefix_pinned = row["prefix_pinned_rag_json"] if "prefix_pinned_rag_json" in keys else None
+    body_preview = row["body_preview"] if "body_preview" in keys else _board_preview(str(row["diary_body_snapshot"] or ""))
+    resolved_nodes = int(row["node_count"] or 0) if "node_count" in keys else int(node_count)
+    resolved_edges = int(row["edge_count"] or 0) if "edge_count" in keys else int(edge_count)
+    return {
+        "ckpt_id": row["ckpt_id"],
+        "diary_id": row["diary_id"],
+        "parent_ckpt_id": row["parent_ckpt_id"],
+        "branch_name": row["branch_name"],
+        "status": row["status"],
+        "diary_body_snapshot": "",
+        "body_preview": _board_preview(str(body_preview or "")),
+        "graph": {"nodes": [], "edges": []},
+        "summary_only": True,
+        "node_count": resolved_nodes,
+        "edge_count": resolved_edges,
+        "delta_summary": delta_summary,
+        "pinned_rag": _fast_parse_json_list(row["pinned_rag_json"]),
+        "prefix_pinned_rag": _fast_parse_json_list(raw_prefix_pinned) if raw_prefix_pinned is not None else None,
+        "archive_note": row["archive_note"],
+        "metrics": _fast_parse_json_obj(row["metrics_json"]),
+        "profile_snapshot": row["profile_snapshot"] if "profile_snapshot" in keys else None,
+        "trigger_kind": row["trigger_kind"] if "trigger_kind" in keys and row["trigger_kind"] else "text_milestone",
+        "focus_node_id": row["focus_node_id"] if "focus_node_id" in keys else None,
+        "created_at": row["created_at"],
+    }
+
+
+def _build_search_checkpoint_nodes_entry(diary_id: str, raw_graph_json: Any) -> dict[str, Any]:
+    """将不可变活跃末端检查点的 graph_json 一次性解码为紧凑内存检索元组（避免重复溢出页读取与 JSON 反序列化）。"""
+    try:
+        parsed = json.loads(raw_graph_json or "{}") if isinstance(raw_graph_json, str) else raw_graph_json
+    except (TypeError, ValueError):
+        parsed = {}
+    raw_nodes = parsed.get("nodes") if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list) else []
+    records: list[tuple[str, str, str, str, str, str, str, str | None, tuple[str, ...], str]] = []
+    for nd in raw_nodes:
+        if not isinstance(nd, dict):
+            continue
+        nid = str(nd.get("id") or "").strip()
+        label = str(nd.get("label") or "").strip()
+        if not nid or not label:
+            continue
+        kind = str(nd.get("kind") or "fact").strip()
+        tag = str(nd.get("tag") or "").strip()
+        icon = str(nd.get("icon") or "").strip()
+        note = str(nd.get("note") or "").strip()
+        latex = str(nd.get("latex") or "").strip()
+        raw_ds = nd.get("dev_status")
+        dev_status = str(raw_ds).strip() if isinstance(raw_ds, str) and raw_ds in VALID_DEV_STATUSES else None
+        raw_refs = nd.get("ref_doc_ids")
+        ref_ids = (
+            tuple(str(r).strip() for r in raw_refs if isinstance(r, str) and str(r).strip())
+            if isinstance(raw_refs, list)
+            else ()
+        )
+        haystack_lower = f"{label}\n{tag}\n{note}\n{latex}\n{dev_status or ''}".lower()
+        records.append((nid, kind, tag, icon, label, note, latex, dev_status, ref_ids, haystack_lower))
+    return {"diary_id": diary_id, "nodes": tuple(records)}
+
+
+def query_workspace_cards_and_boards(
+    db: Any,
+    *,
+    like_pat: str,
+    raw_json_like_pat: str,
+    include_cards: bool,
+    include_boards: bool,
+    card_limit: int,
+    board_limit: int,
+    needle_lower: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """标量窗口函数定位活跃末端 ckpt_id + 不可变检查点 LRU 索引检索全工作区语义卡片与思考画板。"""
+    card_items: list[dict[str, Any]] = []
+    board_items: list[dict[str, Any]] = []
+
+    resolved_needle = (needle_lower or "").strip().lower()
+    if not resolved_needle:
+        stripped = like_pat[1:-1] if len(like_pat) >= 2 and like_pat.startswith("%") and like_pat.endswith("%") else like_pat
+        resolved_needle = (
+            stripped.replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\").lower()
+        )
+
+    scope = _db_digest_cache_scope(db)
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+
+    with snap_ctx:
+        if include_cards and card_limit > 0 and resolved_needle:
+            has_seq = _has_logical_seq_column(db._conn)
+            seq_clause = "tc.logical_seq DESC," if has_seq else ""
+            head_rows = db._conn.execute(
+                f"""
+                WITH active_parents AS (
+                    SELECT DISTINCT diary_id, parent_ckpt_id
+                    FROM thought_checkpoints
+                    WHERE status = 'active' AND parent_ckpt_id IS NOT NULL
+                ),
+                ranked_heads AS (
+                    SELECT tc.diary_id,
+                           tc.ckpt_id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY tc.diary_id
+                               ORDER BY
+                                   CASE WHEN ap.parent_ckpt_id IS NULL THEN 1 ELSE 0 END DESC,
+                                   {seq_clause}
+                                   tc.created_at DESC,
+                                   tc.rowid DESC
+                           ) AS rn
+                    FROM thought_checkpoints tc
+                    LEFT JOIN active_parents ap
+                      ON ap.diary_id = tc.diary_id AND ap.parent_ckpt_id = tc.ckpt_id
+                    WHERE tc.status = 'active'
+                )
+                SELECT rh.diary_id,
+                       rh.ckpt_id,
+                       b.board_id AS matched_board_id,
+                       b.title AS board_title,
+                       COALESCE(
+                           d.diary_date,
+                           CASE
+                               WHEN b.board_id IS NULL
+                                AND rh.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                               THEN substr(rh.diary_id, 7)
+                               ELSE NULL
+                           END
+                       ) AS matched_diary_date,
+                       d.withdrawn AS diary_withdrawn
+                FROM ranked_heads rh
+                LEFT JOIN thinking_boards b ON b.board_id = rh.diary_id
+                LEFT JOIN diaries d ON (
+                    d.id = rh.diary_id
+                    OR (
+                        rh.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND d.diary_date = substr(rh.diary_id, 7)
+                    )
+                )
+                WHERE rh.rn = 1
+                  AND (
+                      b.board_id IS NOT NULL
+                      OR (d.id IS NOT NULL AND COALESCE(d.withdrawn, 0) = 0)
+                      OR (
+                          d.id IS NULL
+                          AND b.board_id IS NULL
+                          AND rh.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                      )
+                  )
+                ORDER BY COALESCE(b.updated_at, d.updated_at, rh.diary_id) DESC
                 """
-                SELECT * FROM thought_checkpoints
-                WHERE diary_id = ?
-                ORDER BY created_at ASC, rowid ASC
-                """,
-                (diary_id,),
             ).fetchall()
-    return _order_checkpoints_topologically([_row_to_checkpoint(row) for row in rows])
+
+            ckpt_ids_needed = [str(r["ckpt_id"]) for r in head_rows]
+            with _CKPT_DIGEST_CACHE_LOCK:
+                missing_ckpts = [
+                    cid for cid in ckpt_ids_needed if (scope, cid) not in _SEARCH_CKPT_NODE_CACHE
+                ]
+
+            if missing_ckpts:
+                fetched: list[tuple[str, str, Any]] = []
+                for start in range(0, len(missing_ckpts), 400):
+                    chunk = missing_ckpts[start : start + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for grow in db._conn.execute(
+                        f"SELECT ckpt_id, diary_id, graph_json FROM thought_checkpoints WHERE ckpt_id IN ({placeholders})",
+                        tuple(chunk),
+                    ).fetchall():
+                        fetched.append((str(grow["ckpt_id"]), str(grow["diary_id"]), grow["graph_json"]))
+                built_entries = {
+                    cid: _build_search_checkpoint_nodes_entry(did, gjson)
+                    for cid, did, gjson in fetched
+                }
+                with _CKPT_DIGEST_CACHE_LOCK:
+                    for cid, entry in built_entries.items():
+                        key = (scope, cid)
+                        _SEARCH_CKPT_NODE_CACHE.pop(key, None)
+                        _SEARCH_CKPT_NODE_CACHE[key] = entry
+                        while len(_SEARCH_CKPT_NODE_CACHE) > _SEARCH_CKPT_NODE_CACHE_MAX:
+                            _SEARCH_CKPT_NODE_CACHE.popitem(last=False)
+
+            cached_by_ckpt: dict[str, dict[str, Any]] = {}
+            with _CKPT_DIGEST_CACHE_LOCK:
+                for cid in ckpt_ids_needed:
+                    key = (scope, cid)
+                    entry = _SEARCH_CKPT_NODE_CACHE.get(key)
+                    if entry is not None:
+                        _SEARCH_CKPT_NODE_CACHE.move_to_end(key)
+                        cached_by_ckpt[cid] = entry
+
+            for hrow in head_rows:
+                if len(card_items) >= card_limit:
+                    break
+                cid = str(hrow["ckpt_id"])
+                entry = cached_by_ckpt.get(cid)
+                if entry is None:
+                    continue
+                for (
+                    nid,
+                    nkind,
+                    ntag,
+                    nicon,
+                    nlabel,
+                    nnote,
+                    nlatex,
+                    ndev,
+                    nrefs,
+                    haystack,
+                ) in entry["nodes"]:
+                    if resolved_needle in haystack:
+                        card_items.append(
+                            {
+                                "diary_id": str(hrow["diary_id"]),
+                                "matched_board_id": hrow["matched_board_id"],
+                                "board_title": hrow["board_title"],
+                                "matched_diary_date": hrow["matched_diary_date"],
+                                "diary_withdrawn": hrow["diary_withdrawn"],
+                                "node_id": nid,
+                                "node_kind": nkind,
+                                "node_tag": ntag or None,
+                                "node_icon": nicon or None,
+                                "node_label": nlabel,
+                                "node_note": nnote or None,
+                                "node_latex": nlatex or None,
+                                "node_dev_status": ndev,
+                                "node_ref_doc_ids": list(nrefs),
+                            }
+                        )
+                        if len(card_items) >= card_limit:
+                            break
+
+        if include_boards and board_limit > 0:
+            board_rows = db._conn.execute(
+                """
+                SELECT board_id, title, substr(body, 1, 400) AS body_head
+                FROM thinking_boards
+                WHERE LOWER(title) LIKE LOWER(?) ESCAPE '\\'
+                   OR LOWER(body) LIKE LOWER(?) ESCAPE '\\'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, board_limit),
+            ).fetchall()
+            board_items = [dict(r) for r in board_rows]
+
+    return card_items, board_items
+
+
+_ATLAS_DEFAULT_TAG_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "事实",
+        "问题",
+        "核心问题",
+        "子问题",
+        "结论",
+        "核心结论",
+        "方案",
+        "备选方案",
+        "优势",
+        "正向论据",
+        "风险",
+        "反方论据",
+        "公式",
+        "数学公式",
+        "行动",
+        "下一步",
+        "追问",
+        "文献",
+        "参考文献",
+        "参考",
+        "候选",
+        "推理",
+        "思考",
+        "笔记",
+        "总结",
+        "思考画板",
+        "未命名思考画板",
+        "未命名画板",
+        "日记图谱",
+        "问题分析",
+        "方案对比",
+        "学习笔记",
+        "fact",
+        "issue",
+        "conclusion",
+        "option",
+        "pro",
+        "con",
+        "formula",
+        "action",
+        "source",
+        "ghost_question",
+    }
+)
+
+_ATLAS_EN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "over",
+        "under",
+        "when",
+        "where",
+        "what",
+        "which",
+        "while",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "could",
+        "should",
+        "true",
+        "false",
+        "null",
+        "none",
+        "todo",
+        "note",
+        "test",
+        "data",
+        "item",
+        "list",
+        "node",
+        "nodes",
+        "card",
+        "cards",
+        "board",
+        "boards",
+        "graph",
+        "diary",
+        "http",
+        "https",
+        "json",
+        "text",
+        "file",
+        "line",
+        "code",
+        "step",
+        "mode",
+        "type",
+        "kind",
+        "frac",
+        "sqrt",
+        "left",
+        "right",
+        "cdot",
+        "times",
+        "sum",
+        "prod",
+        "int",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "theta",
+        "lambda",
+        "sigma",
+        "omega",
+        "begin",
+        "end",
+        "mathrm",
+        "mathbf",
+        "mathcal",
+    }
+)
+
+_ATLAS_BRACKET_CONCEPT_RE = re.compile(
+    r"`([^`\n]{2,28})`|《([^》\n]{2,28})》|「([^」\n]{2,28})」|\[\[([^\]\n]{2,28})\]\]|#([A-Za-z0-9_\u4e00-\u9fff-]{2,24})"
+)
+_ATLAS_EN_TERM_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_+.-]{2,25})\b")
+_ATLAS_ID_NOISE_RE = re.compile(
+    r"^(?:board|ckpt|diary|doc|batch|node|edge|cell|run|case|item|rev|bind)-[0-9a-z_-]+$|^[nv]\d+$|^[0-9a-f]{8,}$",
+    re.IGNORECASE,
+)
+_ATLAS_CJK_TITLE_SPLIT_RE = re.compile(
+    r"[：:、，,。；;！？!?·/|—\-()\uff08\uff09\[\]【】《》「」\s]+|(?:与|及|和|的|之|在|从|对|向|关于|基于|面向)"
+)
+_ATLAS_PURE_CJK_RE = re.compile(r"^[\u4e00-\u9fff]{3,10}$")
+_ATLAS_ISO_DIARY_KEY_RE = re.compile(r"^diary-(\d{4}-\d{2}-\d{2})$")
+_ATLAS_PORTAL_CHILD_RE = re.compile(r"\[↗\s*子画板\s+board:(board-[A-Za-z0-9_-]{4,64})\]")
+_ATLAS_PORTAL_SOURCE_RE = re.compile(r"\[portal:source=([A-Za-z0-9_:-]{4,80})")
+
+
+def _normalize_atlas_concept_token(raw: str) -> tuple[str, str] | None:
+    clean = " ".join((raw or "").strip().split()).strip(".,;:!?()[]{}'\"/\\")
+    if len(clean) < 2 or len(clean) > 28:
+        return None
+    lower = clean.lower()
+    if lower in _ATLAS_DEFAULT_TAG_STOPWORDS or clean in _ATLAS_DEFAULT_TAG_STOPWORDS:
+        return None
+    if lower in _ATLAS_EN_STOPWORDS:
+        return None
+    if _ATLAS_ID_NOISE_RE.match(clean):
+        return None
+    if clean.isdigit():
+        return None
+    return (lower, clean)
+
+
+def _accumulate_text_concepts(
+    text: str,
+    scores: dict[str, float],
+    display_by_norm: dict[str, str],
+    *,
+    bracket_weight: float = 2.2,
+    term_weight: float = 1.2,
+) -> None:
+    if not text:
+        return
+    for match in _ATLAS_BRACKET_CONCEPT_RE.finditer(text):
+        token = next((g for g in match.groups() if g), "")
+        normed = _normalize_atlas_concept_token(token)
+        if normed is not None:
+            nk, disp = normed
+            scores[nk] = scores.get(nk, 0.0) + bracket_weight
+            display_by_norm.setdefault(nk, disp)
+    for match in _ATLAS_EN_TERM_RE.finditer(text):
+        normed = _normalize_atlas_concept_token(match.group(1))
+        if normed is not None:
+            nk, disp = normed
+            scores[nk] = scores.get(nk, 0.0) + term_weight
+            # 优先保留含大写字母的专有名词写法（如 RadixAttention / SGLang）
+            prev = display_by_norm.get(nk)
+            if prev is None or (any(c.isupper() for c in disp) and not any(c.isupper() for c in prev)):
+                display_by_norm[nk] = disp
+
+
+def _extract_title_cjk_phrases(title: str) -> list[tuple[str, str]]:
+    if not title:
+        return []
+    out: list[tuple[str, str]] = []
+    for part in _ATLAS_CJK_TITLE_SPLIT_RE.split(title):
+        cand = part.strip()
+        if not _ATLAS_PURE_CJK_RE.match(cand):
+            continue
+        normed = _normalize_atlas_concept_token(cand)
+        if normed is not None:
+            out.append(normed)
+    return out
+
+
+def _build_atlas_checkpoint_digest(
+    diary_id: str,
+    raw_graph_json: Any,
+) -> dict[str, Any]:
+    """对不可变检查点快照执行单遍 O(V+E) 拓扑摘要，提取结论/公式/未闭环问题、内联文献与领域概念。"""
+    parsed: Any = None
+    if isinstance(raw_graph_json, str) and raw_graph_json:
+        try:
+            parsed = json.loads(raw_graph_json)
+        except (TypeError, ValueError):
+            parsed = None
+    elif isinstance(raw_graph_json, dict):
+        parsed = raw_graph_json
+
+    raw_nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+    raw_edges = parsed.get("edges") if isinstance(parsed, dict) else None
+    node_list = raw_nodes if isinstance(raw_nodes, list) else []
+    edge_list = raw_edges if isinstance(raw_edges, list) else []
+
+    active_nodes: list[dict[str, Any]] = []
+    node_by_id: dict[str, dict[str, Any]] = {}
+    downstream: dict[str, list[str]] = {}
+    inline_doc_nodes: dict[str, list[str]] = {}
+
+    conclusion_count = 0
+    formula_count = 0
+    issue_count = 0
+    source_count = 0
+    candidate_count = 0
+
+    concept_scores: dict[str, float] = {}
+    concept_display: dict[str, str] = {}
+    portal_targets: set[str] = set()
+
+    for raw_item in node_list:
+        if not isinstance(raw_item, dict):
+            continue
+        nid = str(raw_item.get("id") or "").strip()
+        if not nid or nid in node_by_id:
+            continue
+        stage = str(raw_item.get("stage") or "committed").strip() or "committed"
+        if stage == "dismissed":
+            continue
+        kind = str(raw_item.get("kind") or "fact").strip() or "fact"
+        label = " ".join(str(raw_item.get("label") or "").split())
+        tag = " ".join(str(raw_item.get("tag") or "").split())
+        latex = " ".join(str(raw_item.get("latex") or "").split())
+        note_raw = str(raw_item.get("note") or "")
+        parent_id = str(raw_item.get("parent_id") or "").strip()
+
+        for m_child in _ATLAS_PORTAL_CHILD_RE.finditer(note_raw):
+            portal_targets.add(m_child.group(1))
+        for m_src in _ATLAS_PORTAL_SOURCE_RE.finditer(note_raw):
+            portal_targets.add(m_src.group(1))
+
+        item_norm = {
+            "id": nid,
+            "kind": kind,
+            "stage": stage,
+            "label": label,
+            "tag": tag,
+            "latex": latex,
+            "parent_id": parent_id,
+        }
+        node_by_id[nid] = item_norm
+        active_nodes.append(item_norm)
+        if parent_id:
+            downstream.setdefault(parent_id, []).append(nid)
+
+        if stage == "candidate":
+            candidate_count += 1
+        else:
+            if kind == "conclusion":
+                conclusion_count += 1
+            elif kind == "formula":
+                formula_count += 1
+            elif kind == "issue":
+                issue_count += 1
+            elif kind == "source":
+                source_count += 1
+
+        if latex and kind != "formula" and stage != "candidate":
+            formula_count += 1
+
+        # 收集节点内联的参考文献 ID（与 thinking_node_references 表绑定互补）
+        raw_refs = raw_item.get("ref_doc_ids")
+        if isinstance(raw_refs, list):
+            for rdoc in raw_refs:
+                doc_id = str(rdoc or "").strip()
+                if doc_id:
+                    bucket = inline_doc_nodes.setdefault(doc_id, [])
+                    if nid not in bucket:
+                        bucket.append(nid)
+        single_doc = str(raw_item.get("doc_id") or "").strip()
+        if single_doc:
+            bucket = inline_doc_nodes.setdefault(single_doc, [])
+            if nid not in bucket:
+                bucket.append(nid)
+
+        # 提取节点领域概念（自定义 tag 权重最高，其次为核心语义卡里的专有技术术语）
+        if tag:
+            normed_tag = _normalize_atlas_concept_token(tag)
+            if normed_tag is not None:
+                nk, disp = normed_tag
+                concept_scores[nk] = concept_scores.get(nk, 0.0) + 3.2
+                concept_display.setdefault(nk, disp)
+        if kind in ("issue", "conclusion", "option", "formula", "fact", "action"):
+            weight_mul = 1.25 if kind in ("issue", "conclusion", "formula", "option") else 0.85
+            _accumulate_text_concepts(
+                label,
+                concept_scores,
+                concept_display,
+                bracket_weight=2.2 * weight_mul,
+                term_weight=1.15 * weight_mul,
+            )
+
+    valid_edge_count = 0
+    for edge in edge_list:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("from") or edge.get("source") or "").strip()
+        dst = str(edge.get("to") or edge.get("target") or "").strip()
+        if src in node_by_id and dst in node_by_id:
+            valid_edge_count += 1
+            if src != dst:
+                downstream.setdefault(src, []).append(dst)
+
+    # 判定每个已确认 issue 是否已闭环（其下游子树/支持链中是否存在已确认的 conclusion 或 action）
+    open_issue_ids: set[str] = set()
+    for item in active_nodes:
+        if item["stage"] == "candidate" or item["kind"] != "issue":
+            continue
+        start_id = item["id"]
+        visited: set[str] = {start_id}
+        queue: list[str] = list(downstream.get(start_id, ()))
+        resolved = False
+        while queue:
+            curr_id = queue.pop()
+            if curr_id in visited:
+                continue
+            visited.add(curr_id)
+            curr_node = node_by_id.get(curr_id)
+            if curr_node is None:
+                continue
+            if curr_node["stage"] != "candidate" and curr_node["kind"] in ("conclusion", "action"):
+                resolved = True
+                break
+            for nxt in downstream.get(curr_id, ()):
+                if nxt not in visited:
+                    queue.append(nxt)
+        if not resolved:
+            open_issue_ids.add(start_id)
+
+    def _highlight_priority(item: dict[str, Any]) -> tuple[int, int]:
+        nid = item["id"]
+        kind = item["kind"]
+        is_cand = 1 if item["stage"] == "candidate" else 0
+        if nid in open_issue_ids:
+            rank = 0
+        elif kind == "conclusion":
+            rank = 1
+        elif kind == "formula" or item["latex"]:
+            rank = 2
+        elif kind == "action":
+            rank = 3
+        elif kind == "option":
+            rank = 4
+        elif kind == "issue":
+            rank = 5
+        else:
+            rank = 9
+        return (is_cand, rank)
+
+    highlight_candidates = [
+        item
+        for item in active_nodes
+        if item["label"]
+        and (
+            item["id"] in open_issue_ids
+            or item["kind"] in ("conclusion", "formula", "action", "option", "issue")
+            or bool(item["latex"])
+        )
+    ]
+    highlight_candidates.sort(key=_highlight_priority)
+
+    highlights: list[dict[str, Any]] = []
+    for item in highlight_candidates[:8]:
+        highlights.append(
+            {
+                "node_id": item["id"],
+                "kind": item["kind"],
+                "label": item["label"][:140],
+                "tag": item["tag"][:32] if item["tag"] else None,
+                "latex": item["latex"][:140] if item["latex"] else None,
+                "is_open_issue": item["id"] in open_issue_ids,
+            }
+        )
+
+    node_meta_by_id: dict[str, tuple[str, str]] = {
+        item["id"]: (item["kind"], item["label"][:110])
+        for item in active_nodes
+    }
+
+    ranked_concepts = sorted(
+        concept_scores.items(),
+        key=lambda kv: (-kv[1], kv[0]),
+    )[:16]
+    concept_pairs = [
+        (nk, concept_display.get(nk, nk), round(score, 3))
+        for nk, score in ranked_concepts
+    ]
+
+    return {
+        "diary_id": diary_id,
+        "node_count": len(active_nodes),
+        "edge_count": valid_edge_count,
+        "conclusion_count": conclusion_count,
+        "formula_count": formula_count,
+        "issue_count": issue_count,
+        "open_issue_count": len(open_issue_ids),
+        "source_count": source_count,
+        "candidate_count": candidate_count,
+        "highlights": highlights,
+        "inline_doc_nodes": inline_doc_nodes,
+        "node_meta_by_id": node_meta_by_id,
+        "concept_pairs": concept_pairs,
+        "portal_targets": tuple(sorted(portal_targets)),
+        "corpus_sample": " ".join(
+            f"{item['tag']} {item['label']}" for item in active_nodes[:80]
+        )[:2400],
+    }
+
+
+def build_workspace_knowledge_atlas(
+    db: Any,
+    *,
+    include_archived: bool = False,
+    include_diaries: bool = True,
+    limit: int = 120,
+) -> dict[str, Any]:
+    """单次只读快照构建全工作区跨画板宏观知识谱系、共引文献网络与高特异度概念桥接。
+
+    性能与隔离不变量：
+    1. 全程运行于 ``db.read_snapshot()`` 只读快照，零数据库写入、零模型调用、零个人数据集污染；
+    2. 窗口函数单扫 ``thought_checkpoints`` 标量列定位每个画板/日记的活跃末端 ``ckpt_id``，
+       命中 ``_ATLAS_CKPT_CACHE`` 时零 ``graph_json`` 溢出页读取与零 JSON 反序列化；
+    3. 跨画板桥接边权重综合共享文献共引（权重 3.0）与逆文档频率概念重叠（IDF 加权），确定性无抖动。
+    """
+    max_hubs = max(1, min(int(limit), 240))
+    scope = _db_digest_cache_scope(db)
+
+    with db.read_snapshot():
+        has_seq = _has_logical_seq_column(db._conn)
+        seq_clause = "tc.logical_seq DESC," if has_seq else ""
+        active_head_rows = db._conn.execute(
+            f"""
+            WITH active_parents AS (
+                SELECT DISTINCT diary_id, parent_ckpt_id
+                FROM thought_checkpoints
+                WHERE status = 'active' AND parent_ckpt_id IS NOT NULL
+            ),
+            ranked_active AS (
+                SELECT tc.diary_id,
+                       tc.ckpt_id,
+                       tc.created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY tc.diary_id
+                           ORDER BY
+                               CASE WHEN ap.parent_ckpt_id IS NULL THEN 1 ELSE 0 END DESC,
+                               {seq_clause}
+                               tc.created_at DESC,
+                               tc.rowid DESC
+                       ) AS rn
+                FROM thought_checkpoints tc
+                LEFT JOIN active_parents ap
+                  ON ap.diary_id = tc.diary_id AND ap.parent_ckpt_id = tc.ckpt_id
+                WHERE tc.status = 'active'
+            )
+            SELECT diary_id, ckpt_id, created_at
+            FROM ranked_active
+            WHERE rn = 1
+            """
+        ).fetchall()
+        active_head_by_key: dict[str, tuple[str, str]] = {
+            str(r["diary_id"]): (str(r["ckpt_id"]), str(r["created_at"] or ""))
+            for r in active_head_rows
+        }
+
+        board_sql = """
+            SELECT board_id, title, substr(body, 1, 200) AS body_head, archived_at, updated_at
+            FROM thinking_boards
+        """
+        if not include_archived:
+            board_sql += " WHERE archived_at IS NULL"
+        board_sql += " ORDER BY updated_at DESC, rowid DESC"
+        board_rows = db._conn.execute(board_sql).fetchall()
+
+        diary_rows: list[Any] = []
+        withdrawn_dates: set[str] = set()
+        if include_diaries:
+            diary_rows = db._conn.execute(
+                """
+                SELECT d.id,
+                       d.diary_date,
+                       substr(d.content, 1, 200) AS content_head,
+                       COALESCE(d.withdrawn, 0) AS withdrawn,
+                       ds.archived_at AS archived_at,
+                       d.updated_at
+                FROM diaries d
+                LEFT JOIN diary_states ds ON ds.diary_id = d.id
+                ORDER BY d.diary_date DESC
+                """
+            ).fetchall()
+            for drow in diary_rows:
+                if int(drow["withdrawn"] or 0) != 0:
+                    withdrawn_dates.add(str(drow["diary_date"]))
+
+        raw_hubs: list[dict[str, Any]] = []
+        seen_diary_dates: set[str] = set()
+
+        for brow in board_rows:
+            bid = str(brow["board_id"])
+            head = active_head_by_key.get(bid)
+            raw_hubs.append(
+                {
+                    "hub_id": bid,
+                    "hub_kind": "board",
+                    "board_id": bid,
+                    "diary_date": None,
+                    "title": str(brow["title"] or DEFAULT_BOARD_TITLE),
+                    "preview": _board_preview(str(brow["body_head"] or "")),
+                    "archived": bool(brow["archived_at"]),
+                    "updated_at": str(brow["updated_at"] or ""),
+                    "latest_ckpt_id": head[0] if head else None,
+                    "graph_keys": (bid,),
+                }
+            )
+
+        if include_diaries:
+            for drow in diary_rows:
+                if int(drow["withdrawn"] or 0) != 0:
+                    continue
+                if not include_archived and drow["archived_at"]:
+                    seen_diary_dates.add(str(drow["diary_date"]))
+                    continue
+                ddate = str(drow["diary_date"])
+                did = str(drow["id"])
+                seen_diary_dates.add(ddate)
+                date_key = f"diary-{ddate}"
+                cand_heads: list[tuple[str, str]] = []
+                if date_key in active_head_by_key:
+                    cand_heads.append(active_head_by_key[date_key])
+                if did != date_key and did in active_head_by_key:
+                    cand_heads.append(active_head_by_key[did])
+                if not cand_heads:
+                    continue
+                best_ckpt_id, best_ts = max(cand_heads, key=lambda pair: pair[1])
+                raw_hubs.append(
+                    {
+                        "hub_id": f"diary:{ddate}",
+                        "hub_kind": "diary",
+                        "board_id": None,
+                        "diary_date": ddate,
+                        "title": f"{ddate} 日记图谱",
+                        "preview": _board_preview(str(drow["content_head"] or "")),
+                        "archived": bool(drow["archived_at"]),
+                        "updated_at": str(drow["updated_at"] or best_ts or ddate),
+                        "latest_ckpt_id": best_ckpt_id,
+                        "graph_keys": (date_key, did) if did != date_key else (date_key,),
+                    }
+                )
+
+            # 兼顾尚未提交正文、但已在当日画布上建立思考检查点的 diary-YYYY-MM-DD 草稿图谱
+            for gkey, (ckpt_id, ckpt_ts) in active_head_by_key.items():
+                m = _ATLAS_ISO_DIARY_KEY_RE.match(gkey)
+                if not m:
+                    continue
+                ddate = m.group(1)
+                if ddate in seen_diary_dates or ddate in withdrawn_dates:
+                    continue
+                seen_diary_dates.add(ddate)
+                raw_hubs.append(
+                    {
+                        "hub_id": f"diary:{ddate}",
+                        "hub_kind": "diary",
+                        "board_id": None,
+                        "diary_date": ddate,
+                        "title": f"{ddate} 日记图谱",
+                        "preview": "",
+                        "archived": False,
+                        "updated_at": ckpt_ts or ddate,
+                        "latest_ckpt_id": ckpt_id,
+                        "graph_keys": (gkey,),
+                    }
+                )
+
+        raw_hubs.sort(key=lambda h: h["updated_at"], reverse=True)
+        selected_hubs = raw_hubs[:max_hubs]
+
+        ckpt_ids_needed = [
+            str(h["latest_ckpt_id"])
+            for h in selected_hubs
+            if h["latest_ckpt_id"]
+        ]
+        with _CKPT_DIGEST_CACHE_LOCK:
+            missing_ckpts = [
+                cid for cid in ckpt_ids_needed if (scope, cid) not in _ATLAS_CKPT_CACHE
+            ]
+
+        fetched_graphs: list[tuple[str, str, Any]] = []
+        if missing_ckpts:
+            for start in range(0, len(missing_ckpts), 400):
+                chunk = missing_ckpts[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db._conn.execute(
+                    f"""
+                    SELECT ckpt_id, diary_id, graph_json
+                    FROM thought_checkpoints
+                    WHERE ckpt_id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    fetched_graphs.append(
+                        (str(r["ckpt_id"]), str(r["diary_id"]), r["graph_json"])
+                    )
+
+        if fetched_graphs:
+            built = {
+                cid: _build_atlas_checkpoint_digest(did, raw_json)
+                for cid, did, raw_json in fetched_graphs
+            }
+            with _CKPT_DIGEST_CACHE_LOCK:
+                for cid, entry in built.items():
+                    key = (scope, cid)
+                    _ATLAS_CKPT_CACHE.pop(key, None)
+                    _ATLAS_CKPT_CACHE[key] = entry
+                    while len(_ATLAS_CKPT_CACHE) > _ATLAS_CKPT_CACHE_MAX:
+                        _ATLAS_CKPT_CACHE.popitem(last=False)
+
+        digests_by_ckpt: dict[str, dict[str, Any]] = {}
+        with _CKPT_DIGEST_CACHE_LOCK:
+            for cid in ckpt_ids_needed:
+                key = (scope, cid)
+                entry = _ATLAS_CKPT_CACHE.get(key)
+                if entry is not None:
+                    _ATLAS_CKPT_CACHE.move_to_end(key)
+                    digests_by_ckpt[cid] = entry
+
+        # 读取选定图谱关联的所有节点文献绑定与文档元数据
+        key_to_hub_id: dict[str, str] = {}
+        for h in selected_hubs:
+            for gk in h["graph_keys"]:
+                key_to_hub_id[gk] = h["hub_id"]
+
+        all_graph_keys = list(key_to_hub_id.keys())
+        ref_rows: list[Any] = []
+        if all_graph_keys:
+            for start in range(0, len(all_graph_keys), 400):
+                chunk = all_graph_keys[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                ref_rows.extend(
+                    db._conn.execute(
+                        f"""
+                        SELECT r.diary_id,
+                               r.node_id,
+                               r.doc_id,
+                               r.role,
+                               r.anchor_quote,
+                               d.title AS doc_title,
+                               d.source_kind AS source_kind,
+                               COALESCE(m.kb_mode, 'context') AS kb_mode
+                        FROM thinking_node_references r
+                        JOIN inbox_documents d ON d.id = r.doc_id
+                        LEFT JOIN knowledge_document_meta m ON m.doc_id = d.id
+                        WHERE r.diary_id IN ({placeholders})
+                        ORDER BY r.created_at ASC
+                        """,
+                        tuple(chunk),
+                    ).fetchall()
+                )
+
+        # 补充仅出现在节点 inline ref_doc_ids 中的收件箱文献元数据
+        known_doc_meta: dict[str, dict[str, str]] = {}
+        for rr in ref_rows:
+            doc_id = str(rr["doc_id"])
+            known_doc_meta[doc_id] = {
+                "doc_id": doc_id,
+                "title": str(rr["doc_title"] or doc_id),
+                "source_kind": str(rr["source_kind"] or "paste"),
+                "kb_mode": str(rr["kb_mode"] or "context"),
+            }
+
+        extra_inline_doc_ids: set[str] = set()
+        for h in selected_hubs:
+            cid = h["latest_ckpt_id"]
+            digest = digests_by_ckpt.get(cid) if cid else None
+            if digest:
+                for doc_id in digest["inline_doc_nodes"]:
+                    if doc_id not in known_doc_meta:
+                        extra_inline_doc_ids.add(doc_id)
+
+        if extra_inline_doc_ids:
+            extra_list = sorted(extra_inline_doc_ids)
+            for start in range(0, len(extra_list), 400):
+                chunk = extra_list[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                doc_rows = db._conn.execute(
+                    f"""
+                    SELECT d.id AS doc_id,
+                           d.title AS doc_title,
+                           d.source_kind AS source_kind,
+                           COALESCE(m.kb_mode, 'context') AS kb_mode
+                    FROM inbox_documents d
+                    LEFT JOIN knowledge_document_meta m ON m.doc_id = d.id
+                    WHERE d.id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for dr in doc_rows:
+                    doc_id = str(dr["doc_id"])
+                    known_doc_meta[doc_id] = {
+                        "doc_id": doc_id,
+                        "title": str(dr["doc_title"] or doc_id),
+                        "source_kind": str(dr["source_kind"] or "paste"),
+                        "kb_mode": str(dr["kb_mode"] or "context"),
+                    }
+
+    # 快照外纯内存聚合：组装 Hub、共引文献节点与跨画板桥接网络
+    empty_digest: dict[str, Any] = {
+        "node_count": 0,
+        "edge_count": 0,
+        "conclusion_count": 0,
+        "formula_count": 0,
+        "issue_count": 0,
+        "open_issue_count": 0,
+        "source_count": 0,
+        "candidate_count": 0,
+        "highlights": [],
+        "inline_doc_nodes": {},
+        "node_meta_by_id": {},
+        "concept_pairs": [],
+        "portal_targets": (),
+        "corpus_sample": "",
+    }
+
+    # 收集全局标题中文领域短语，以便在多张中文画板正文/卡片中交叉识别共享主题
+    global_cjk_phrases: dict[str, str] = {}
+    for h in selected_hubs:
+        for nk, disp in _extract_title_cjk_phrases(h["title"]):
+            global_cjk_phrases.setdefault(nk, disp)
+
+    hub_by_id: dict[str, dict[str, Any]] = {}
+    hub_doc_citations: dict[str, dict[str, list[tuple[str | None, str | None]]]] = {}
+    hub_concepts_map: dict[str, dict[str, str]] = {}
+    hub_portals_map: dict[str, set[str]] = {}
+    hubs_out: list[dict[str, Any]] = []
+
+    for h in selected_hubs:
+        hub_id = h["hub_id"]
+        cid = h["latest_ckpt_id"]
+        digest = digests_by_ckpt.get(cid, empty_digest) if cid else empty_digest
+        # 过滤完全没有语义卡片的空日记（独立思考画板即使为空也保留在谱系中）
+        if h["hub_kind"] == "diary" and int(digest["node_count"]) == 0:
+            continue
+        raw_portals = digest.get("portal_targets") or ()
+        if raw_portals:
+            hub_portals_map[hub_id] = {key_to_hub_id.get(str(pt), str(pt)) for pt in raw_portals}
+
+        if h["hub_kind"] == "board" and h["board_id"]:
+            base_route = f"/write?board={quote(str(h['board_id']), safe='')}"
+        else:
+            base_route = f"/write?date={quote(str(h['diary_date']), safe='')}"
+
+        c_scores: dict[str, float] = {}
+        c_disp: dict[str, str] = {}
+        for nk, disp, sc in digest["concept_pairs"]:
+            c_scores[nk] = c_scores.get(nk, 0.0) + float(sc)
+            c_disp.setdefault(nk, disp)
+        _accumulate_text_concepts(
+            h["title"],
+            c_scores,
+            c_disp,
+            bracket_weight=2.8,
+            term_weight=1.8,
+        )
+        for nk, disp in _extract_title_cjk_phrases(h["title"]):
+            c_scores[nk] = c_scores.get(nk, 0.0) + 2.4
+            c_disp.setdefault(nk, disp)
+        corpus_haystack = f"{h['title']} {digest['corpus_sample']}"
+        for nk, disp in global_cjk_phrases.items():
+            if nk not in c_scores and disp in corpus_haystack:
+                c_scores[nk] = 1.8
+                c_disp.setdefault(nk, disp)
+
+        top_concepts = sorted(c_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        hub_concepts_map[hub_id] = {nk: c_disp.get(nk, nk) for nk, _ in top_concepts}
+
+        # 初始化内联文献引用
+        doc_map = hub_doc_citations.setdefault(hub_id, {})
+        for doc_id, node_ids in digest["inline_doc_nodes"].items():
+            if doc_id not in known_doc_meta:
+                continue
+            bucket = doc_map.setdefault(doc_id, [])
+            for nid in node_ids:
+                pair = (nid, None)
+                if pair not in bucket:
+                    bucket.append(pair)
+
+        highlights_with_routes = [
+            {
+                **hl,
+                "route": f"{base_route}&focus_node={quote(str(hl['node_id']), safe='')}",
+            }
+            for hl in digest["highlights"]
+        ]
+
+        hub_entry = {
+            "hub_id": hub_id,
+            "hub_kind": h["hub_kind"],
+            "board_id": h["board_id"],
+            "diary_date": h["diary_date"],
+            "title": h["title"],
+            "preview": h["preview"],
+            "route": base_route,
+            "archived": h["archived"],
+            "updated_at": h["updated_at"],
+            "latest_ckpt_id": cid,
+            "node_count": int(digest["node_count"]),
+            "edge_count": int(digest["edge_count"]),
+            "conclusion_count": int(digest["conclusion_count"]),
+            "formula_count": int(digest["formula_count"]),
+            "issue_count": int(digest["issue_count"]),
+            "open_issue_count": int(digest["open_issue_count"]),
+            "cited_doc_count": 0,
+            "shared_bridge_count": 0,
+            "concepts": [c_disp.get(nk, nk) for nk, _ in top_concepts],
+            "highlights": highlights_with_routes,
+            "cited_docs": [],
+            "_node_meta": digest["node_meta_by_id"],
+        }
+        hub_by_id[hub_id] = hub_entry
+        hubs_out.append(hub_entry)
+
+    # 合并 thinking_node_references 表级文献绑定（带原文引用锚点 quote）
+    for rr in ref_rows:
+        hub_id = key_to_hub_id.get(str(rr["diary_id"]))
+        if not hub_id or hub_id not in hub_by_id:
+            continue
+        doc_id = str(rr["doc_id"])
+        node_id = str(rr["node_id"] or "").strip() or None
+        quote_text = " ".join(str(rr["anchor_quote"] or "").split())[:140] or None
+        bucket = hub_doc_citations.setdefault(hub_id, {}).setdefault(doc_id, [])
+        # 若已有无 quote 的同节点内联记录，升级为带 quote 的记录
+        replaced = False
+        for idx, (existing_nid, existing_quote) in enumerate(bucket):
+            if existing_nid == node_id:
+                if quote_text and not existing_quote:
+                    bucket[idx] = (node_id, quote_text)
+                replaced = True
+                break
+        if not replaced:
+            bucket.append((node_id, quote_text))
+
+    # 构建文献共引节点与每个 Hub 的 cited_docs 摘要
+    doc_citations_index: dict[str, list[dict[str, Any]]] = {}
+    for hub in hubs_out:
+        hub_id = hub["hub_id"]
+        node_meta: dict[str, tuple[str, str]] = hub["_node_meta"]
+        doc_map = hub_doc_citations.get(hub_id, {})
+        cited_docs_list: list[dict[str, Any]] = []
+        for doc_id, pairs in doc_map.items():
+            meta = known_doc_meta.get(doc_id)
+            if not meta:
+                continue
+            # 优先保留当前活跃检查点中仍存活的节点引用；若节点已被重构，回退到画板根路由
+            live_pairs = [(nid, qt) for nid, qt in pairs if not nid or nid in node_meta]
+            effective_pairs = live_pairs if live_pairs else pairs[:1]
+            first_nid = next((nid for nid, _ in effective_pairs if nid and nid in node_meta), None)
+            jump_route = (
+                f"{hub['route']}&focus_node={quote(first_nid, safe='')}"
+                if first_nid
+                else hub["route"]
+            )
+            cited_docs_list.append(
+                {
+                    "doc_id": doc_id,
+                    "title": meta["title"],
+                    "kb_mode": meta["kb_mode"],
+                    "node_id": first_nid,
+                    "route": jump_route,
+                }
+            )
+            for nid, qt in effective_pairs[:4]:
+                n_label = node_meta[nid][1] if (nid and nid in node_meta) else None
+                c_route = (
+                    f"{hub['route']}&focus_node={quote(nid, safe='')}"
+                    if (nid and nid in node_meta)
+                    else hub["route"]
+                )
+                doc_citations_index.setdefault(doc_id, []).append(
+                    {
+                        "hub_id": hub_id,
+                        "hub_title": hub["title"],
+                        "hub_kind": hub["hub_kind"],
+                        "node_id": nid if (nid and nid in node_meta) else None,
+                        "node_label": n_label,
+                        "anchor_quote": qt,
+                        "route": c_route,
+                    }
+                )
+        hub["cited_docs"] = cited_docs_list
+        hub["cited_doc_count"] = len(cited_docs_list)
+
+    documents_out: list[dict[str, Any]] = []
+    for doc_id, citations in doc_citations_index.items():
+        meta = known_doc_meta.get(doc_id)
+        if not meta:
+            continue
+        distinct_hubs = {c["hub_id"] for c in citations}
+        documents_out.append(
+            {
+                "doc_id": doc_id,
+                "title": meta["title"],
+                "source_kind": meta["source_kind"],
+                "kb_mode": meta["kb_mode"],
+                "cited_hub_count": len(distinct_hubs),
+                "is_co_cited": len(distinct_hubs) >= 2,
+                "citations": citations,
+            }
+        )
+    documents_out.sort(
+        key=lambda d: (-int(d["cited_hub_count"]), -len(d["citations"]), d["title"])
+    )
+
+    # 计算概念文档频率（DF）并抑制过于泛化的高频词
+    total_active_hubs = len(hubs_out)
+    concept_df: dict[str, int] = {}
+    for hub_id, cmap in hub_concepts_map.items():
+        for nk in cmap:
+            concept_df[nk] = concept_df.get(nk, 0) + 1
+    max_allowed_df = (
+        max(3, int(math.ceil(total_active_hubs * 0.65)))
+        if total_active_hubs >= 6
+        else total_active_hubs
+    )
+
+    # 构建跨画板父子专题拆分 + 共引文献 + 概念桥接边
+    raw_bridges: list[dict[str, Any]] = []
+    for i in range(total_active_hubs):
+        hu = hubs_out[i]
+        uid = hu["hub_id"]
+        u_docs = set(hub_doc_citations.get(uid, {}).keys()) & set(known_doc_meta.keys())
+        u_concepts = hub_concepts_map.get(uid, {})
+        u_portals = hub_portals_map.get(uid, set())
+        for j in range(i + 1, total_active_hubs):
+            hv = hubs_out[j]
+            vid = hv["hub_id"]
+            v_docs = set(hub_doc_citations.get(vid, {}).keys()) & set(known_doc_meta.keys())
+            v_concepts = hub_concepts_map.get(vid, {})
+            v_portals = hub_portals_map.get(vid, set())
+            is_subboard_portal = (vid in u_portals) or (uid in v_portals)
+
+            shared_doc_ids = sorted(u_docs & v_docs)
+            shared_concept_keys = [
+                nk
+                for nk in u_concepts
+                if nk in v_concepts and concept_df.get(nk, 0) <= max_allowed_df
+            ]
+            if not is_subboard_portal and not shared_doc_ids and not shared_concept_keys:
+                continue
+
+            concept_idf_sum = sum(
+                1.0 / math.log(1.0 + max(2, concept_df.get(nk, 2)))
+                for nk in shared_concept_keys
+            )
+            weight = (
+                (4.5 if is_subboard_portal else 0.0)
+                + 3.0 * len(shared_doc_ids)
+                + 1.25 * concept_idf_sum
+            )
+            # 纯概念桥接需至少具备足够特异度，防止单字缩写造成弱噪声连线
+            if not is_subboard_portal and not shared_doc_ids and len(shared_concept_keys) == 1:
+                only_disp = u_concepts[shared_concept_keys[0]]
+                if len(only_disp) < 3 or weight < 0.95:
+                    continue
+
+            if is_subboard_portal:
+                b_kind = "subboard"
+            elif shared_doc_ids and shared_concept_keys:
+                b_kind = "hybrid"
+            elif shared_doc_ids:
+                b_kind = "co_citation"
+            else:
+                b_kind = "concept"
+
+            raw_bridges.append(
+                {
+                    "edge_id": f"{uid}::{vid}",
+                    "source_hub_id": uid,
+                    "target_hub_id": vid,
+                    "bridge_kind": b_kind,
+                    "weight": round(weight, 3),
+                    "shared_doc_ids": shared_doc_ids,
+                    "shared_doc_titles": [
+                        known_doc_meta[did]["title"] for did in shared_doc_ids[:4]
+                    ],
+                    "shared_concepts": [
+                        u_concepts[nk] for nk in shared_concept_keys[:5]
+                    ],
+                }
+            )
+
+    raw_bridges.sort(
+        key=lambda e: (
+            0 if (e["bridge_kind"] == "subboard" or e["shared_doc_ids"]) else 1,
+            -float(e["weight"]),
+            e["edge_id"],
+        )
+    )
+    max_bridges = max(80, total_active_hubs * 4)
+    bridges_out = raw_bridges[:max_bridges]
+
+    bridge_degree: dict[str, int] = {}
+    for br in bridges_out:
+        bridge_degree[br["source_hub_id"]] = bridge_degree.get(br["source_hub_id"], 0) + 1
+        bridge_degree[br["target_hub_id"]] = bridge_degree.get(br["target_hub_id"], 0) + 1
+
+    for hub in hubs_out:
+        hub["shared_bridge_count"] = bridge_degree.get(hub["hub_id"], 0)
+        hub.pop("_node_meta", None)
+
+    summary = {
+        "total_hubs": total_active_hubs,
+        "board_hubs": sum(1 for h in hubs_out if h["hub_kind"] == "board"),
+        "diary_hubs": sum(1 for h in hubs_out if h["hub_kind"] == "diary"),
+        "total_cards": sum(int(h["node_count"]) for h in hubs_out),
+        "total_conclusions": sum(int(h["conclusion_count"]) for h in hubs_out),
+        "total_formulas": sum(int(h["formula_count"]) for h in hubs_out),
+        "total_open_issues": sum(int(h["open_issue_count"]) for h in hubs_out),
+        "cited_doc_count": len(documents_out),
+        "co_cited_doc_count": sum(1 for d in documents_out if d["is_co_cited"]),
+        "bridge_edge_count": len(bridges_out),
+        "isolated_hub_count": sum(
+            1 for h in hubs_out if h["shared_bridge_count"] == 0 and h["cited_doc_count"] == 0
+        ),
+    }
+
+    return {
+        "summary": summary,
+        "hubs": hubs_out,
+        "documents": documents_out,
+        "bridges": bridges_out,
+    }
+
+
+def list_checkpoints(db: Any, diary_id: str, *, summary_only: bool = False) -> list[dict[str, Any]]:
+    if not summary_only:
+        with db._lock:
+            if _has_logical_seq_column(db._conn):
+                rows = db._conn.execute(
+                    """
+                    SELECT * FROM thought_checkpoints
+                    WHERE diary_id = ?
+                    ORDER BY
+                        CASE WHEN logical_seq > 0 THEN 0 ELSE 1 END ASC,
+                        logical_seq ASC,
+                        created_at ASC,
+                        rowid ASC
+                    """,
+                    (diary_id,),
+                ).fetchall()
+            else:
+                rows = db._conn.execute(
+                    """
+                    SELECT * FROM thought_checkpoints
+                    WHERE diary_id = ?
+                    ORDER BY created_at ASC, rowid ASC
+                    """,
+                    (diary_id,),
+                ).fetchall()
+        return _order_checkpoints_topologically([_row_to_checkpoint(row) for row in rows])
+
+    scope = _db_digest_cache_scope(db)
+    has_lseq = _db_has_logical_seq(db)
+    order_clause = (
+        "CASE WHEN logical_seq > 0 THEN 0 ELSE 1 END ASC, logical_seq ASC, created_at ASC, rowid ASC"
+        if has_lseq
+        else "created_at ASC, rowid ASC"
+    )
+    with _tg_read_ctx(db):
+        active_id = select_latest_active_checkpoint_id(
+            db._conn,
+            diary_id,
+            has_logical_seq=has_lseq,
+        )
+        # 仅扫描标量元数据列，彻底绕过已缓存检查点在 SQLite 溢出页上的大体积 graph_json / 全文解析
+        summary_rows = db._conn.execute(
+            f"""
+            SELECT ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
+                   substr(diary_body_snapshot, 1, 240) AS body_preview,
+                   pinned_rag_json, prefix_pinned_rag_json, archive_note,
+                   metrics_json, profile_snapshot, trigger_kind, focus_node_id, created_at
+            FROM thought_checkpoints
+            WHERE diary_id = ?
+            ORDER BY {order_clause}
+            """,
+            (diary_id,),
+        ).fetchall()
+
+        all_ids = [str(r["ckpt_id"]) for r in summary_rows]
+        cached_active_payload: dict[str, Any] | None = None
+        with _CKPT_DIGEST_CACHE_LOCK:
+            missing_digest_ids = [cid for cid in all_ids if (scope, cid) not in _CKPT_DIGEST_CACHE]
+            if active_id is not None:
+                hit_payload = _CKPT_PAYLOAD_CACHE.get((scope, active_id))
+                if hit_payload is not None:
+                    _CKPT_PAYLOAD_CACHE.move_to_end((scope, active_id))
+                    cached_active_payload = hit_payload
+
+        need_payload_set = set(missing_digest_ids)
+        if active_id is not None and cached_active_payload is None:
+            need_payload_set.add(active_id)
+        to_query = [cid for cid in all_ids if cid in need_payload_set]
+
+        fetched_payloads: dict[str, tuple[Any, Any]] = {}
+        if to_query:
+            # SQLite 变量上限安全分批（<= 400 / 批）
+            for start in range(0, len(to_query), 400):
+                chunk = to_query[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                payload_rows = db._conn.execute(
+                    f"""
+                    SELECT ckpt_id, diary_body_snapshot, graph_json
+                    FROM thought_checkpoints
+                    WHERE diary_id = ? AND ckpt_id IN ({placeholders})
+                    """,
+                    (diary_id, *chunk),
+                ).fetchall()
+                for pr in payload_rows:
+                    fetched_payloads[str(pr["ckpt_id"])] = (
+                        pr["diary_body_snapshot"],
+                        pr["graph_json"],
+                    )
+
+    if fetched_payloads:
+        missing_digest_set = set(missing_digest_ids)
+        built_entries: dict[str, dict[str, Any]] = {
+            cid: _build_checkpoint_digest_entry(diary_id, raw_body, raw_graph)
+            for cid, (raw_body, raw_graph) in fetched_payloads.items()
+            if cid in missing_digest_set
+        }
+        newly_cached_active: dict[str, Any] | None = None
+        if active_id is not None and active_id in fetched_payloads and cached_active_payload is None:
+            raw_act_body, raw_act_graph = fetched_payloads[active_id]
+            newly_cached_active = {
+                "diary_id": diary_id,
+                "body": str(raw_act_body or ""),
+                "graph": normalize_graph_state(json.loads(raw_act_graph or "{}")),
+            }
+            cached_active_payload = newly_cached_active
+
+        with _CKPT_DIGEST_CACHE_LOCK:
+            for cid, digest_entry in built_entries.items():
+                key = (scope, cid)
+                _CKPT_DIGEST_CACHE.pop(key, None)
+                _CKPT_DIGEST_CACHE[key] = digest_entry
+                while len(_CKPT_DIGEST_CACHE) > _CKPT_DIGEST_CACHE_MAX:
+                    _CKPT_DIGEST_CACHE.popitem(last=False)
+            if active_id is not None and newly_cached_active is not None:
+                pkey = (scope, active_id)
+                _CKPT_PAYLOAD_CACHE.pop(pkey, None)
+                _CKPT_PAYLOAD_CACHE[pkey] = newly_cached_active
+                while len(_CKPT_PAYLOAD_CACHE) > _CKPT_PAYLOAD_CACHE_MAX:
+                    _CKPT_PAYLOAD_CACHE.popitem(last=False)
+
+    empty_digest = {
+        "diary_id": diary_id,
+        "node_count": 0,
+        "edge_count": 0,
+        "body_text": "",
+        "node_sigs": {},
+        "node_order": [],
+    }
+
+    digests_by_id: dict[str, dict[str, Any]] = {}
+    delta_by_cid: dict[str, dict[str, Any]] = {}
+    pending_deltas: list[tuple[str, tuple[str, str, str, str], dict[str, Any], dict[str, Any] | None, str | None]] = []
+
+    with _CKPT_DIGEST_CACHE_LOCK:
+        for cid in all_ids:
+            key = (scope, cid)
+            entry = _CKPT_DIGEST_CACHE.get(key)
+            if entry is not None:
+                _CKPT_DIGEST_CACHE.move_to_end(key)
+                digests_by_id[cid] = entry
+        for row in summary_rows:
+            cid = str(row["ckpt_id"])
+            pid = str(row["parent_ckpt_id"]) if row["parent_ckpt_id"] else ""
+            focus_id = str(row["focus_node_id"]) if row["focus_node_id"] else ""
+            pair_key = (scope, cid, pid, focus_id)
+            hit_delta = _CKPT_PAIR_DELTA_CACHE.get(pair_key)
+            if hit_delta is not None:
+                _CKPT_PAIR_DELTA_CACHE.move_to_end(pair_key)
+                delta_by_cid[cid] = hit_delta
+            else:
+                pending_deltas.append(
+                    (
+                        cid,
+                        pair_key,
+                        digests_by_id.get(cid, empty_digest),
+                        digests_by_id.get(pid) if pid else None,
+                        focus_id or None,
+                    )
+                )
+
+    if pending_deltas:
+        computed_deltas: list[tuple[tuple[str, str, str, str], dict[str, Any]]] = []
+        for cid, pair_key, c_dig, p_dig, foc in pending_deltas:
+            d_val = _compute_checkpoint_delta_summary_from_digests(c_dig, p_dig, foc)
+            delta_by_cid[cid] = d_val
+            computed_deltas.append((pair_key, d_val))
+        with _CKPT_DIGEST_CACHE_LOCK:
+            for pair_key, d_val in computed_deltas:
+                _CKPT_PAIR_DELTA_CACHE[pair_key] = d_val
+                while len(_CKPT_PAIR_DELTA_CACHE) > _CKPT_PAIR_DELTA_CACHE_MAX:
+                    _CKPT_PAIR_DELTA_CACHE.popitem(last=False)
+
+    items: list[dict[str, Any]] = []
+    for row in summary_rows:
+        cid = str(row["ckpt_id"])
+        curr_digest = digests_by_id.get(cid, empty_digest)
+        cached_delta = delta_by_cid[cid]
+
+        if active_id is not None and cid == active_id and cached_active_payload is not None:
+            keys = row.keys() if hasattr(row, "keys") else ()
+            raw_prefix_pinned = row["prefix_pinned_rag_json"] if "prefix_pinned_rag_json" in keys else None
+            act_graph = _clone_cached_graph(cached_active_payload["graph"])
+            act_body = cached_active_payload["body"]
+            items.append(
+                {
+                    "ckpt_id": row["ckpt_id"],
+                    "diary_id": row["diary_id"],
+                    "parent_ckpt_id": row["parent_ckpt_id"],
+                    "branch_name": row["branch_name"],
+                    "status": row["status"],
+                    "diary_body_snapshot": act_body,
+                    "body_preview": _board_preview(act_body),
+                    "graph": act_graph,
+                    "summary_only": False,
+                    "node_count": len(act_graph["nodes"]),
+                    "edge_count": len(act_graph["edges"]),
+                    "delta_summary": cached_delta,
+                    "pinned_rag": _fast_parse_json_list(row["pinned_rag_json"]),
+                    "prefix_pinned_rag": _fast_parse_json_list(raw_prefix_pinned) if raw_prefix_pinned is not None else None,
+                    "archive_note": row["archive_note"],
+                    "metrics": _fast_parse_json_obj(row["metrics_json"]),
+                    "profile_snapshot": row["profile_snapshot"] if "profile_snapshot" in keys else None,
+                    "trigger_kind": row["trigger_kind"] if "trigger_kind" in keys and row["trigger_kind"] else "text_milestone",
+                    "focus_node_id": row["focus_node_id"] if "focus_node_id" in keys else None,
+                    "created_at": row["created_at"],
+                }
+            )
+        else:
+            items.append(
+                _row_to_checkpoint_summary(
+                    row,
+                    node_count=int(curr_digest["node_count"]),
+                    edge_count=int(curr_digest["edge_count"]),
+                    delta_summary=cached_delta,
+                )
+            )
+    return _order_checkpoints_topologically(items)
 
 
 def get_checkpoint(db: Any, ckpt_id: str) -> dict[str, Any] | None:
@@ -3915,7 +6165,9 @@ def get_checkpoint(db: Any, ckpt_id: str) -> dict[str, Any] | None:
 
 
 def get_latest_active_checkpoint_summary(db: Any, diary_id: str) -> tuple[dict[str, Any] | None, int]:
-    """单次读快照内仅解码最新一条 active 检查点并返回该日记/画板的检查点总数（避免全量解码历史图谱）。"""
+    """单次读快照内仅解码最新一条 active 检查点并返回该日记/画板的检查点总数（命中 _CKPT_PAYLOAD_CACHE 零溢出页读取）。"""
+    scope = _db_digest_cache_scope(db)
+    has_lseq = _db_has_logical_seq(db)
     with db.read_snapshot():
         total = int(
             db._conn.execute(
@@ -3923,8 +6175,70 @@ def get_latest_active_checkpoint_summary(db: Any, diary_id: str) -> tuple[dict[s
                 (diary_id,),
             ).fetchone()[0]
         )
-        row = select_latest_active_checkpoint_row(db._conn, diary_id)
-    return (_row_to_checkpoint(row) if row is not None else None), total
+        tip_id = select_latest_active_checkpoint_id(
+            db._conn,
+            diary_id,
+            has_logical_seq=has_lseq,
+        )
+        if tip_id is None:
+            return None, total
+        meta_row = db._conn.execute(
+            """
+            SELECT ckpt_id, diary_id, parent_ckpt_id, branch_name, status,
+                   pinned_rag_json, prefix_pinned_rag_json, archive_note,
+                   metrics_json, profile_snapshot, trigger_kind, focus_node_id, created_at
+            FROM thought_checkpoints
+            WHERE ckpt_id = ?
+            LIMIT 1
+            """,
+            (tip_id,),
+        ).fetchone()
+        if meta_row is None:
+            return None, total
+        with _CKPT_DIGEST_CACHE_LOCK:
+            payload = _CKPT_PAYLOAD_CACHE.get((scope, tip_id))
+            if payload is not None:
+                _CKPT_PAYLOAD_CACHE.move_to_end((scope, tip_id))
+        if payload is None:
+            raw_row = db._conn.execute(
+                "SELECT diary_body_snapshot, graph_json FROM thought_checkpoints WHERE ckpt_id = ? LIMIT 1",
+                (tip_id,),
+            ).fetchone()
+            if raw_row is None:
+                return None, total
+            payload = {
+                "diary_id": diary_id,
+                "body": str(raw_row["diary_body_snapshot"] or ""),
+                "graph": normalize_graph_state(json.loads(raw_row["graph_json"] or "{}")),
+            }
+            with _CKPT_DIGEST_CACHE_LOCK:
+                _CKPT_PAYLOAD_CACHE[(scope, tip_id)] = payload
+                _CKPT_PAYLOAD_CACHE.move_to_end((scope, tip_id))
+                while len(_CKPT_PAYLOAD_CACHE) > _CKPT_PAYLOAD_CACHE_MAX:
+                    _CKPT_PAYLOAD_CACHE.popitem(last=False)
+
+    keys = meta_row.keys() if hasattr(meta_row, "keys") else ()
+    raw_prefix = meta_row["prefix_pinned_rag_json"] if "prefix_pinned_rag_json" in keys else None
+    return (
+        {
+            "ckpt_id": meta_row["ckpt_id"],
+            "diary_id": meta_row["diary_id"],
+            "parent_ckpt_id": meta_row["parent_ckpt_id"],
+            "branch_name": meta_row["branch_name"],
+            "status": meta_row["status"],
+            "diary_body_snapshot": payload["body"],
+            "graph": _clone_cached_graph(payload["graph"]),
+            "pinned_rag": _fast_parse_json_list(meta_row["pinned_rag_json"]),
+            "prefix_pinned_rag": _fast_parse_json_list(raw_prefix) if raw_prefix is not None else None,
+            "archive_note": meta_row["archive_note"],
+            "metrics": _fast_parse_json_obj(meta_row["metrics_json"]),
+            "profile_snapshot": meta_row["profile_snapshot"] if "profile_snapshot" in keys else None,
+            "trigger_kind": meta_row["trigger_kind"] if "trigger_kind" in keys and meta_row["trigger_kind"] else "text_milestone",
+            "focus_node_id": meta_row["focus_node_id"] if "focus_node_id" in keys else None,
+            "created_at": meta_row["created_at"],
+        },
+        total,
+    )
 
 
 def get_ancestor_chain(
@@ -3934,14 +6248,24 @@ def get_ancestor_chain(
     diary_id: str | None = None,
     max_depth: int | None = None,
 ) -> list[dict[str, Any]]:
-    """按根 → 叶顺序返回从根检查点到 ``ckpt_id`` 的完整祖先链（单快照单条递归 CTE，防环并隔离跨日记引用）。"""
+    """按根 → 叶顺序返回从根检查点到 ``ckpt_id`` 的完整祖先链（单快照单条递归 CTE + 已缓存检查点零溢出页跳过）。"""
     if not ckpt_id:
         return []
     depth_clause = "AND c.depth < ?" if max_depth is not None else ""
-    params: tuple[Any, ...] = (ckpt_id, max(0, int(max_depth))) if max_depth is not None else (ckpt_id,)
-    with db.read_snapshot():
-        rows = db._conn.execute(
-            f"""
+    cte_params: tuple[Any, ...] = (ckpt_id, max(0, int(max_depth))) if max_depth is not None else (ckpt_id,)
+    scope = _db_digest_cache_scope(db)
+
+    with _CKPT_DIGEST_CACHE_LOCK:
+        local_payload_snap: dict[str, dict[str, Any]] = {
+            cid: entry
+            for (sc, cid), entry in _CKPT_PAYLOAD_CACHE.items()
+            if sc == scope
+        }
+
+    cached_cids = tuple(local_payload_snap.keys())
+    if cached_cids:
+        in_placeholders = ",".join("?" for _ in cached_cids)
+        sql = f"""
             WITH RECURSIVE chain(ckpt_id, parent_ckpt_id, diary_id, depth, visited) AS (
                 SELECT ckpt_id, parent_ckpt_id, diary_id, 0, ',' || ckpt_id || ','
                 FROM thought_checkpoints
@@ -3954,17 +6278,401 @@ def get_ancestor_chain(
                   {depth_clause}
                   AND instr(c.visited, ',' || p.ckpt_id || ',') = 0
             )
-            SELECT tc.*
+            SELECT tc.ckpt_id, tc.diary_id, tc.parent_ckpt_id, tc.branch_name, tc.status,
+                   CASE WHEN base.is_cached THEN NULL ELSE tc.diary_body_snapshot END AS raw_body,
+                   CASE WHEN base.is_cached THEN NULL ELSE tc.graph_json END AS raw_graph,
+                   tc.pinned_rag_json, tc.prefix_pinned_rag_json, tc.archive_note,
+                   tc.metrics_json, tc.profile_snapshot, tc.trigger_kind, tc.focus_node_id, tc.created_at
+            FROM (
+                SELECT ckpt_id, depth, (ckpt_id IN ({in_placeholders})) AS is_cached
+                FROM chain
+            ) base
+            JOIN thought_checkpoints tc ON tc.ckpt_id = base.ckpt_id
+            ORDER BY base.depth DESC
+        """
+        full_params: tuple[Any, ...] = (*cte_params, *cached_cids)
+    else:
+        sql = f"""
+            WITH RECURSIVE chain(ckpt_id, parent_ckpt_id, diary_id, depth, visited) AS (
+                SELECT ckpt_id, parent_ckpt_id, diary_id, 0, ',' || ckpt_id || ','
+                FROM thought_checkpoints
+                WHERE ckpt_id = ?
+                UNION ALL
+                SELECT p.ckpt_id, p.parent_ckpt_id, p.diary_id, c.depth + 1, c.visited || p.ckpt_id || ','
+                FROM thought_checkpoints p
+                JOIN chain c ON p.ckpt_id = c.parent_ckpt_id
+                WHERE c.parent_ckpt_id IS NOT NULL
+                  {depth_clause}
+                  AND instr(c.visited, ',' || p.ckpt_id || ',') = 0
+            )
+            SELECT tc.ckpt_id, tc.diary_id, tc.parent_ckpt_id, tc.branch_name, tc.status,
+                   tc.diary_body_snapshot AS raw_body,
+                   tc.graph_json AS raw_graph,
+                   tc.pinned_rag_json, tc.prefix_pinned_rag_json, tc.archive_note,
+                   tc.metrics_json, tc.profile_snapshot, tc.trigger_kind, tc.focus_node_id, tc.created_at
             FROM chain c
             JOIN thought_checkpoints tc ON tc.ckpt_id = c.ckpt_id
             ORDER BY c.depth DESC
-            """,
-            params,
-        ).fetchall()
-    items = [_row_to_checkpoint(row) for row in rows]
-    if diary_id and any(item["diary_id"] != diary_id for item in items):
+        """
+        full_params = cte_params
+
+    with db.read_snapshot():
+        rows = db._conn.execute(sql, full_params).fetchall()
+
+    if not rows:
         return []
+    if diary_id and any(str(r["diary_id"]) != diary_id for r in rows):
+        return []
+
+    newly_built: dict[str, dict[str, Any]] = {}
+    touched_cids: list[str] = []
+    items: list[dict[str, Any]] = []
+
+    for row in rows:
+        cid = str(row["ckpt_id"])
+        pl = local_payload_snap.get(cid)
+        if pl is not None and row["raw_graph"] is None:
+            touched_cids.append(cid)
+        else:
+            pl = {
+                "diary_id": str(row["diary_id"] or ""),
+                "body": str(row["raw_body"] or ""),
+                "graph": normalize_graph_state(json.loads(row["raw_graph"] or "{}")),
+            }
+            local_payload_snap[cid] = pl
+            newly_built[cid] = pl
+
+        keys = row.keys() if hasattr(row, "keys") else ()
+        raw_prefix = row["prefix_pinned_rag_json"] if "prefix_pinned_rag_json" in keys else None
+        items.append(
+            {
+                "ckpt_id": row["ckpt_id"],
+                "diary_id": row["diary_id"],
+                "parent_ckpt_id": row["parent_ckpt_id"],
+                "branch_name": row["branch_name"],
+                "status": row["status"],
+                "diary_body_snapshot": pl["body"],
+                "graph": _clone_cached_graph(pl["graph"]),
+                "pinned_rag": _fast_parse_json_list(row["pinned_rag_json"]),
+                "prefix_pinned_rag": _fast_parse_json_list(raw_prefix) if raw_prefix is not None else None,
+                "archive_note": row["archive_note"],
+                "metrics": _fast_parse_json_obj(row["metrics_json"]),
+                "profile_snapshot": row["profile_snapshot"] if "profile_snapshot" in keys else None,
+                "trigger_kind": row["trigger_kind"] if "trigger_kind" in keys and row["trigger_kind"] else "text_milestone",
+                "focus_node_id": row["focus_node_id"] if "focus_node_id" in keys else None,
+                "created_at": row["created_at"],
+            }
+        )
+
+    if newly_built or touched_cids:
+        with _CKPT_DIGEST_CACHE_LOCK:
+            for cid in touched_cids:
+                pkey = (scope, cid)
+                if pkey in _CKPT_PAYLOAD_CACHE:
+                    _CKPT_PAYLOAD_CACHE.move_to_end(pkey)
+            for cid, entry in newly_built.items():
+                pkey = (scope, cid)
+                _CKPT_PAYLOAD_CACHE.pop(pkey, None)
+                _CKPT_PAYLOAD_CACHE[pkey] = entry
+                while len(_CKPT_PAYLOAD_CACHE) > _CKPT_PAYLOAD_CACHE_MAX:
+                    _CKPT_PAYLOAD_CACHE.popitem(last=False)
+
     return items
+
+
+def split_subtree_to_board(
+    db: Any,
+    *,
+    source_diary_id: str,
+    root_node_id: str,
+    ckpt_id: str | None = None,
+    title: str | None = None,
+    replace_with_portal: bool = True,
+) -> dict[str, Any]:
+    """将庞大思考图谱中的指定节点子树原子拆分为独立专题子画板，可选将父画板原子树折叠为单张双向穿梭传送门卡。
+
+    数据完整性与隔离红线：
+    1. 完整继承子树全部节点、内部连线、LaTeX 公式、``origin``/``stage``/``personal_eligible`` 数据围栏；
+    2. 同事务克隆子树涉及的全部 ``thinking_node_references`` 文献绑定与原文引用区间；
+    3. 对 ``origin == 'body'`` 原文切片重新锚定到子画板合成正文的精确 Unicode 码点区间 ``[start, end)``；
+    4. 仅写入 ``thinking_boards`` / ``thought_checkpoints`` / ``thinking_node_references``，零污染 ``diaries``、``dataset_items`` 与 ``thinking_routing_cases``。
+    """
+    clean_source_id = (source_diary_id or "").replace("\0", "").strip()
+    clean_root_id = (root_node_id or "").replace("\0", "").strip()
+    if not clean_source_id:
+        raise ThinkingBoardError("source_diary_id 不能为空")
+    if not clean_root_id:
+        raise ThinkingBoardError("root_node_id 不能为空")
+
+    with db.transaction():
+        if ckpt_id and ckpt_id.strip():
+            src_ckpt_row = db._conn.execute(
+                "SELECT * FROM thought_checkpoints WHERE ckpt_id = ? AND diary_id = ? LIMIT 1",
+                (ckpt_id.strip(), clean_source_id),
+            ).fetchone()
+        else:
+            src_ckpt_row = select_latest_active_checkpoint_row(db._conn, clean_source_id)
+
+        if src_ckpt_row is None:
+            raise ThinkingCheckpointNotFound(f"源画板 {clean_source_id} 尚未包含可拆分的活跃检查点")
+
+        src_board_row = db._conn.execute(
+            "SELECT board_id, title, mood, energy FROM thinking_boards WHERE board_id = ? LIMIT 1",
+            (clean_source_id,),
+        ).fetchone()
+        if src_board_row is not None:
+            source_title = str(src_board_row["title"] or DEFAULT_BOARD_TITLE)
+            source_mood = src_board_row["mood"]
+            source_energy = src_board_row["energy"]
+        elif clean_source_id.startswith("diary-"):
+            source_title = f"{clean_source_id[6:]} 日记图谱"
+            source_mood = None
+            source_energy = None
+        else:
+            source_title = clean_source_id
+            source_mood = None
+            source_energy = None
+
+        source_body = str(src_ckpt_row["diary_body_snapshot"] or "")
+        src_graph = normalize_graph_state(json.loads(src_ckpt_row["graph_json"] or "{}"))
+        nodes_by_id: dict[str, dict[str, Any]] = {
+            str(n["id"]): n for n in src_graph["nodes"] if isinstance(n, dict) and n.get("id")
+        }
+        root_orig = nodes_by_id.get(clean_root_id)
+        if root_orig is None:
+            raise ThinkingBoardError(f"目标节点 {clean_root_id} 不存在于当前思考图谱")
+
+        # 构建防环树邻接表（与前端 layout.ts buildForestTrees 语义严格一致）
+        parent_by_id: dict[str, str | None] = {}
+        for nid, nd in nodes_by_id.items():
+            pid = str(nd.get("parent_id") or "").strip() or None
+            parent_by_id[nid] = pid if (pid and pid != nid and pid in nodes_by_id) else None
+        for edge in src_graph["edges"]:
+            if edge.get("edge_kind") == "reference_link":
+                continue
+            efrom = str(edge.get("from") or "").strip()
+            eto = str(edge.get("to") or "").strip()
+            t_node = nodes_by_id.get(eto)
+            if (
+                efrom
+                and eto
+                and efrom != eto
+                and efrom in nodes_by_id
+                and t_node is not None
+                and t_node.get("kind") not in ("issue", "source")
+                and parent_by_id.get(eto) is None
+            ):
+                parent_by_id[eto] = efrom
+
+        children_map: dict[str, list[str]] = {}
+        for nid, pid in parent_by_id.items():
+            if pid is not None:
+                children_map.setdefault(pid, []).append(nid)
+
+        subtree_ids: list[str] = []
+        subtree_set: set[str] = set()
+        stack: list[str] = [clean_root_id]
+        while stack:
+            curr = stack.pop(0)
+            if curr in subtree_set:
+                continue
+            subtree_set.add(curr)
+            subtree_ids.append(curr)
+            kids = children_map.get(curr) or []
+            stack[0:0] = kids
+
+        resolved_sub_title = _normalize_board_title(
+            (title or "").strip() or str(root_orig.get("label") or "")[:80]
+        )
+
+        # 合成子画板正文并重锚定所有非文献原文证据切片，确保 sub_body[start:end] == quote 100% 成立
+        header_lines = [
+            f"# {resolved_sub_title}",
+            "",
+            f"> 源自《{source_title}》模块化拆分的专题子画板（共收纳 {len(subtree_ids)} 张卡片）。",
+        ]
+        sub_body = "\n".join(header_lines)
+        quote_spans: dict[str, tuple[int, int]] = {}
+        extracted_nodes: list[dict[str, Any]] = []
+
+        for nid in subtree_ids:
+            nd_copy = dict(nodes_by_id[nid])
+            # 清除原父画板上的绝对锁定坐标，使新专题子画板以自身根节点为中心自动舒展排版
+            nd_copy.pop("position", None)
+            if isinstance(nd_copy.get("ref_doc_ids"), list):
+                nd_copy["ref_doc_ids"] = list(nd_copy["ref_doc_ids"])
+            ev = nd_copy.get("evidence")
+            if isinstance(ev, dict):
+                ev_copy = dict(ev)
+                src_type = str(ev_copy.get("source_type") or "").strip()
+                qt = str(ev_copy.get("quote") or "")
+                if src_type != "inbox_doc" and qt:
+                    span = quote_spans.get(qt)
+                    if span is None:
+                        sep = "\n\n" if sub_body else ""
+                        start_idx = len(sub_body) + len(sep)
+                        sub_body = f"{sub_body}{sep}{qt}"
+                        span = (start_idx, start_idx + len(qt))
+                        quote_spans[qt] = span
+                    ev_copy["start"] = span[0]
+                    ev_copy["end"] = span[1]
+                nd_copy["evidence"] = ev_copy
+
+            if nid == clean_root_id:
+                nd_copy["parent_id"] = None
+                back_marker = f"[portal:source={clean_source_id}&focus={clean_root_id}] ↖ 源自父画板《{source_title[:42]}》"
+                prev_note = str(nd_copy.get("note") or "").strip()
+                combined_note = f"{back_marker}\n{prev_note}".strip() if prev_note else back_marker
+                nd_copy["note"] = combined_note[:MAX_NOTE_CHARS]
+            extracted_nodes.append(nd_copy)
+
+        sub_body = _normalize_board_body(sub_body)
+        extracted_edges = [
+            dict(e)
+            for e in src_graph["edges"]
+            if str(e.get("from") or "") in subtree_set and str(e.get("to") or "") in subtree_set
+        ]
+        child_graph = normalize_graph_state({"nodes": extracted_nodes, "edges": extracted_edges})
+
+        new_board_id = f"board-{uuid.uuid4().hex[:12]}"
+        ts = now_iso()
+        db._conn.execute(
+            """
+            INSERT INTO thinking_boards(board_id, title, body, mood, energy, archived_at, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (
+                new_board_id,
+                resolved_sub_title,
+                sub_body,
+                source_mood,
+                source_energy,
+                None,
+                ts,
+                ts,
+            ),
+        )
+
+        # 同事务克隆子树内所有节点的参考文献挂载记录
+        placeholders = ",".join("?" for _ in subtree_ids)
+        ref_rows = db._conn.execute(
+            f"""
+            SELECT node_id, doc_id, role, anchor_quote, anchor_start, anchor_end
+            FROM thinking_node_references
+            WHERE diary_id = ? AND node_id IN ({placeholders})
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (clean_source_id, *subtree_ids),
+        ).fetchall()
+        copied_doc_ids: set[str] = set()
+        copied_ref_count = 0
+        for rrow in ref_rows:
+            doc_id_s = str(rrow["doc_id"])
+            copied_doc_ids.add(doc_id_s)
+            copied_ref_count += 1
+            db._conn.execute(
+                """
+                INSERT INTO thinking_node_references(
+                    bind_id, diary_id, node_id, doc_id, role,
+                    anchor_quote, anchor_start, anchor_end, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    f"nref-{uuid.uuid4().hex[:12]}",
+                    new_board_id,
+                    str(rrow["node_id"]),
+                    doc_id_s,
+                    str(rrow["role"] or "attached_ref"),
+                    rrow["anchor_quote"],
+                    rrow["anchor_start"],
+                    rrow["anchor_end"],
+                    ts,
+                ),
+            )
+        for nd in extracted_nodes:
+            for rdoc in nd.get("ref_doc_ids") or ():
+                if isinstance(rdoc, str) and rdoc.strip():
+                    copied_doc_ids.add(rdoc.strip())
+
+        child_ckpt = create_checkpoint(
+            db,
+            diary_id=new_board_id,
+            parent_ckpt_id=None,
+            diary_body_snapshot=sub_body,
+            graph=child_graph,
+            metrics={
+                "source": "subtree_split_child",
+                "parent_diary_id": clean_source_id,
+                "origin_node_id": clean_root_id,
+                "extracted_nodes": len(subtree_ids),
+            },
+            trigger_kind="manual",
+            focus_node_id=clean_root_id,
+        )
+
+        updated_source_ckpt: dict[str, Any] | None = None
+        strict_descendants = subtree_set - {clean_root_id}
+        if replace_with_portal:
+            portal_summary = (
+                f"[↗ 子画板 board:{new_board_id}] 已收纳 {len(subtree_ids)} 张卡片"
+                + (f" · {len(copied_doc_ids)} 篇文献" if copied_doc_ids else "")
+            )
+            compacted_nodes: list[dict[str, Any]] = []
+            for nd in src_graph["nodes"]:
+                nid = str(nd.get("id") or "")
+                if nid in strict_descendants:
+                    continue
+                if nid == clean_root_id:
+                    portal_nd = dict(nd)
+                    portal_nd["stage"] = "committed"
+                    portal_nd["tag"] = "专题子板"
+                    portal_nd["icon"] = "🧭"
+                    old_note = str(portal_nd.get("note") or "").strip()
+                    # 移除旧的同方向子画板标记，避免重复叠加
+                    cleaned_old = _ATLAS_PORTAL_CHILD_RE.sub("", old_note).strip()
+                    portal_nd["note"] = (
+                        f"{portal_summary}\n{cleaned_old}".strip()[:MAX_NOTE_CHARS]
+                        if cleaned_old
+                        else portal_summary[:MAX_NOTE_CHARS]
+                    )
+                    compacted_nodes.append(portal_nd)
+                else:
+                    compacted_nodes.append(dict(nd))
+
+            compacted_edges = [
+                dict(e)
+                for e in src_graph["edges"]
+                if str(e.get("from") or "") not in strict_descendants
+                and str(e.get("to") or "") not in strict_descendants
+            ]
+            updated_source_ckpt = create_checkpoint(
+                db,
+                diary_id=clean_source_id,
+                parent_ckpt_id=str(src_ckpt_row["ckpt_id"]),
+                diary_body_snapshot=source_body,
+                graph={"nodes": compacted_nodes, "edges": compacted_edges},
+                metrics={
+                    "source": "subtree_split_portal",
+                    "child_board_id": new_board_id,
+                    "compacted_descendants": len(strict_descendants),
+                },
+                trigger_kind="manual",
+                focus_node_id=clean_root_id,
+            )
+
+    _invalidate_checkpoint_digest_cache(db, diary_id=clean_source_id)
+    _invalidate_checkpoint_digest_cache(db, diary_id=new_board_id)
+    child_board = get_thinking_board(db, new_board_id)
+    return {
+        "child_board": child_board,
+        "child_checkpoint": child_ckpt,
+        "source_checkpoint": updated_source_ckpt,
+        "extracted_node_count": len(subtree_ids),
+        "compacted_descendant_count": len(strict_descendants) if replace_with_portal else 0,
+        "copied_reference_count": copied_ref_count,
+        "replace_with_portal": bool(replace_with_portal),
+        "portal_node_id": clean_root_id,
+    }
 
 
 def create_checkpoint(
@@ -5991,7 +8699,7 @@ DIVERGENCE_SYSTEM_PROMPT = (
     "请严格按 JSON Schema 输出 {\"focus_angle\":\"...\",\"ops\":[...]}，禁止输出 Markdown 代码块或额外解释。\n"
     "核心规则：\n"
     "1. 每次严格只生成 2–4 张聚焦的直接子节点（防画布过载），每条节点操作必须使用 \"op\":\"upsert_node\"，全部用全新唯一 id（以 d_ 开头），parent_id 必须严格等于当前目标节点 id，严禁挂载到其他节点下，也严禁在同级子节点或跨分支节点之间输出顺序/依赖连线 upsert_edge（父子树边由系统自动建立）。\n"
-    "2. 卡片 kind 仅限 issue / conclusion / formula / fact / action / option / pro / con / ghost_question；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据（若输出 conclusion 则附上客观审视 ai_review；若输出 formula 则必填不含 $/$$ 的纯 LaTeX 字段 latex）。\n"
+    "2. 卡片 kind 仅限 issue / conclusion / formula / fact / action / option / pro / con / ghost_question，同时每张卡片必须结合当前探讨主题自选精准的短标签 tag（2–6 字角色定位，如「根因假设」「收敛边界」「止损预案」「实验佐证」，同级同类项共用统一 tag，勿含 Emoji 或复读标题）与单个视觉图标 icon（1 个贴切 Emoji 或学科符号如 🩺 / ∑ / 🛡️ / 📊，严禁填字母或汉字）；标题 label 精炼为 8–22 字高信息密度结论/细分机制/关键追问，杜绝空泛套话；可在 note 补充 1 句 30–80 字具体依据（若输出核心观点或高风险方案可附上客观审视 ai_review；若涉及数学公式、方程或定量不等式，可附带不含 $/$$ 的纯 LaTeX 字段 latex）。\n"
     "3. 若上下文提供了【参考文献原文片段】：优先基于文献原文进行开卷深挖，quote 必须逐字摘自所提供文献段落并填对应 source_doc_id，绝不可编造文献未写的数据或结论。\n"
     "4. 若当前处于 challenge 模式，重点揭示隐含前提、边界失效条件与潜在代价（优先 con / fact）；"
     "actionize 模式重点拆出可验证的落地步骤（优先 action）；drill_down 模式逐层拆解核心机制与细分子议题（issue / fact / option）；"
@@ -5999,8 +8707,8 @@ DIVERGENCE_SYSTEM_PROMPT = (
     "\n"
     "【输出格式示例】\n"
     '{"focus_angle":"审视核心前提与边界失效条件","ops":['
-    '{"op":"upsert_node","id":"d_1","kind":"con","label":"弱网与断网场景缺乏本地兜底","parent_id":"n2","note":"仅依赖云端接口在高铁或 API 波动时会直接中断，应补充本地回退验证。"},'
-    '{"op":"upsert_node","id":"d_2","kind":"fact","label":"敏感私密正文需明确脱敏边界","parent_id":"n2","note":"隔离测试库验证不了真实日记上传公网的隐私顾虑，需在选型前界定适用范围。"}'
+    '{"op":"upsert_node","id":"d_1","kind":"con","tag":"离线风险","icon":"📡","label":"弱网与断网场景缺乏本地兜底","parent_id":"n2","note":"仅依赖云端接口在高铁或 API 波动时会直接中断，应补充本地回退验证。"},'
+    '{"op":"upsert_node","id":"d_2","kind":"fact","tag":"合规边界","icon":"🔒","label":"敏感私密正文需明确脱敏边界","parent_id":"n2","note":"隔离测试库验证不了真实日记上传公网的隐私顾虑，需在选型前界定适用范围。"}'
     "]}"
 )
 
@@ -6073,6 +8781,8 @@ def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
                                 "op": {"const": "upsert_node"},
                                 "id": {"type": "string", "minLength": 1, "maxLength": 64},
                                 "kind": {"enum": ["issue", "conclusion", "formula", "fact", "action", "option", "pro", "con"]},
+                                "tag": {"type": "string", "minLength": 1, "maxLength": MAX_TAG_CHARS},
+                                "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                                 "parent_id": {"type": "string", "minLength": 1, "maxLength": 64},
                                 "note": {"type": ["string", "null"], "maxLength": 360},
@@ -6081,7 +8791,7 @@ def build_divergence_ops_json_schema(*, max_items: int = 8) -> dict[str, Any]:
                                 "quote": {"type": ["string", "null"]},
                                 "source_doc_id": {"type": ["string", "null"]},
                             },
-                            "required": ["op", "id", "kind", "label", "parent_id"],
+                            "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id"],
                             "additionalProperties": False,
                         },
                         {
@@ -6338,23 +9048,36 @@ def synthesize_graph_to_markdown(
             "excluded_candidate_count": excluded_candidate_count,
         }
 
+    all_by_id: dict[str, dict[str, Any]] = {str(n.get("id")): n for n in nodes if n.get("id")}
+    resolved_parent_cache: dict[str, str | None] = {}
     children_map: dict[str, list[dict[str, Any]]] = {}
     roots: list[dict[str, Any]] = []
-    for node in by_id.values():
-        pid = node.get("parent_id")
-        # 若父节点是 source 文献源节点而被隔离，向上找最近保留的个人祖先，否则升为顶层
-        cursor = str(pid) if isinstance(pid, str) and pid else None
-        all_by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
+
+    def _resolve_nearest_kept_ancestor(raw_pid: Any) -> str | None:
+        cursor = str(raw_pid) if isinstance(raw_pid, str) and raw_pid else None
+        if not cursor:
+            return None
+        trail: list[str] = []
         seen: set[str] = set()
-        resolved_parent: str | None = None
+        resolved: str | None = None
         while cursor and cursor not in seen:
+            if cursor in resolved_parent_cache:
+                resolved = resolved_parent_cache[cursor]
+                break
             seen.add(cursor)
             if cursor in by_id:
-                resolved_parent = cursor
+                resolved = cursor
                 break
+            trail.append(cursor)
             parent_obj = all_by_id.get(cursor)
             raw_next = parent_obj.get("parent_id") if parent_obj else None
             cursor = str(raw_next) if isinstance(raw_next, str) and raw_next else None
+        for intermediate in trail:
+            resolved_parent_cache[intermediate] = resolved
+        return resolved
+
+    for node in by_id.values():
+        resolved_parent = _resolve_nearest_kept_ancestor(node.get("parent_id"))
         if resolved_parent is None:
             roots.append(node)
         else:
@@ -7426,6 +10149,47 @@ def _extract_mock_latex(sentence: str) -> str:
     return ""
 
 
+def _infer_mock_tag_and_icon(sentence: str, kind: CardKind) -> tuple[str, str]:
+    """为离线 Mock 引擎推断贴合主题语境的动态短标签与视觉图标。"""
+    if kind == "formula":
+        return "核心公式", "∑"
+    if kind == "conclusion":
+        if any(k in sentence for k in ("架构", "方案", "选型", "路线")):
+            return "选型拍板", "🧭"
+        return "核心主张", "💡"
+    if kind == "issue":
+        if any(k in sentence for k in ("报错", "崩溃", "异常", "超时", "故障", "bug", "Bug")):
+            return "故障现象", "🩺"
+        if any(k in sentence for k in ("论文", "定理", "推导", "公式", "能量", "注意力")):
+            return "核心课题", "📐"
+        if any(k in sentence for k in ("选", "对比", "方案", "架构")):
+            return "选型议题", "🧭"
+        return "核心主线", "🎯"
+    if kind == "option":
+        if any(k in sentence for k in ("根因", "排查", "怀疑", "泄漏")):
+            return "根因假设", "🔬"
+        return "候选路线", "⚡"
+    if kind == "pro":
+        if any(k in sentence for k in ("延迟", "快", "吞吐", "命中", "零重算", "性能")):
+            return "性能收益", "⏱️"
+        return "支撑依据", "📈"
+    if kind == "con":
+        if any(k in sentence for k in ("显存", "OOM", "溢出", "内存")):
+            return "资源隐患", "🧱"
+        return "边界风险", "⚠️"
+    if kind == "action":
+        if any(k in sentence for k in ("验证", "测试", "压测", "跑通", "实验")):
+            return "验证步骤", "🧪"
+        return "推进计划", "🔧"
+    if any(k in sentence for k in ("状态", "心情", "放松", "开心", "不错", "疲惫")):
+        return "当下状态", "🌿"
+    if any(k in sentence for k in ("显存", "GB", "上限", "预算", "离线", "断网")):
+        return "硬性约束", "🧱"
+    if any(k in sentence for k in ("定义", "方程", "方差", "饱和", "收敛")):
+        return "机制原理", "📊"
+    return "背景脉络", "📌"
+
+
 def _classify_sentence(sentence: str, *, is_first: bool) -> CardKind:
     if is_first:
         return "issue"
@@ -7783,10 +10547,13 @@ class MockThinkingEngine:
                     continue
 
                 ev = _locate_slice(raw_text, seg)
+                mock_tag, mock_icon = _infer_mock_tag_and_icon(seg, kind)
                 op: dict[str, Any] = {
                     "op": "upsert_node",
                     "id": node_id,
                     "kind": kind,
+                    "tag": mock_tag,
+                    "icon": mock_icon,
                     "label": label,
                     "parent_id": parent_id,
                 }
@@ -8398,3 +11165,125 @@ def build_default_thinking_engine() -> ThinkingEngineBundle:
         stream_client=stream_client,
         deep_stream_client=deep_client,
     )
+
+
+def recall_desktop_pitfalls(
+    db: Any,
+    keywords: list[str],
+    *,
+    exclude_board_id: str | None = None,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """从主库历史思考画板最新检查点踩坑/根因卡与旁路收件箱召回高相关经验（严禁扫描个人日记或数据集）。"""
+    cleaned_kws = [k.strip().lower() for k in keywords if isinstance(k, str) and len(k.strip()) >= 2]
+    if not cleaned_kws:
+        return []
+    cap = max(1, min(limit, 5))
+    scored: list[tuple[int, dict[str, Any]]] = []
+    seen_labels: set[str] = set()
+
+    with db.read_snapshot():
+        board_rows = db._conn.execute(
+            """
+            SELECT b.board_id, b.title, c.graph_json
+            FROM thinking_boards b
+            JOIN thought_checkpoints c ON c.ckpt_id = (
+                SELECT c2.ckpt_id
+                FROM thought_checkpoints c2
+                WHERE c2.diary_id = b.board_id
+                ORDER BY c2.created_at DESC, c2.rowid DESC
+                LIMIT 1
+            )
+            WHERE b.archived_at IS NULL
+            ORDER BY b.updated_at DESC
+            LIMIT 60
+            """
+        ).fetchall()
+        inbox_rows = db._conn.execute(
+            """
+            SELECT d.id AS doc_id, d.title, d.content, d.source_path,
+                   COALESCE(m.kb_mode, 'context') AS kb_mode
+            FROM inbox_documents d
+            LEFT JOIN knowledge_document_meta m ON m.doc_id = d.id
+            WHERE COALESCE(m.kb_mode, 'context') != 'off'
+            ORDER BY d.created_at DESC, d.rowid DESC
+            LIMIT 60
+            """
+        ).fetchall()
+
+    for row in board_rows:
+        bid = str(row["board_id"])
+        if exclude_board_id and bid == exclude_board_id:
+            continue
+        btitle = str(row["title"] or "思考画板")
+        try:
+            graph = json.loads(row["graph_json"] or "{}")
+        except ValueError:
+            continue
+        for node in (graph.get("nodes") or []) if isinstance(graph, dict) else []:
+            if not isinstance(node, dict) or node.get("stage") == "candidate":
+                continue
+            ds = str(node.get("dev_status") or "")
+            kind = str(node.get("kind") or "")
+            if ds not in ("pitfall", "verified", "located") and kind not in ("con", "conclusion"):
+                continue
+            label = str(node.get("label") or "").strip()
+            if not label or label.lower() in seen_labels:
+                continue
+            hay = f"{label} {node.get('tag') or ''} {node.get('note') or ''} {btitle}".lower()
+            matched = [kw for kw in cleaned_kws if kw in hay]
+            if not matched:
+                continue
+            score = sum(3 if len(kw) >= 5 else 1 for kw in matched) + (2 if ds == "pitfall" else 1)
+            seen_labels.add(label.lower())
+            scored.append(
+                (
+                    score,
+                    {
+                        "source_kind": "card",
+                        "board_id": bid,
+                        "board_title": btitle,
+                        "node_id": str(node.get("id") or ""),
+                        "label": label,
+                        "note": str(node.get("note") or ""),
+                        "dev_status": "pitfall" if (ds == "pitfall" or kind == "con") else "verified",
+                        "matched_keywords": matched[:4],
+                    },
+                )
+            )
+
+    for r in inbox_rows:
+        rtitle = str(r["title"] or "资料收件箱").strip()
+        if not rtitle or rtitle.lower() in seen_labels:
+            continue
+        rcontent = str(r["content"] or "")
+        src_path = str(r["source_path"] or "")
+        hay = f"{rtitle} {src_path} {rcontent[:1500]}".lower()
+        matched = [kw for kw in cleaned_kws if kw in hay]
+        if not matched:
+            continue
+        score = sum(3 if len(kw) >= 5 else 1 for kw in matched)
+        pos = rcontent.lower().find(matched[0])
+        snippet = (
+            rcontent[max(0, pos - 20) : pos + 120].replace("\n", " ").strip()
+            if pos >= 0
+            else rcontent[:120].replace("\n", " ").strip()
+        )
+        seen_labels.add(rtitle.lower())
+        scored.append(
+            (
+                score,
+                {
+                    "source_kind": "inbox",
+                    "doc_id": str(r["doc_id"]),
+                    "board_title": "资料收件箱",
+                    "label": rtitle,
+                    "note": (f"{src_path} · " if src_path else "") + snippet,
+                    "dev_status": "pitfall" if ("踩坑" in hay or "pitfall" in hay) else "verified",
+                    "matched_keywords": matched[:4],
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[:cap]]

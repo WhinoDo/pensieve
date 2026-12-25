@@ -44,6 +44,41 @@ def document_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def normalize_safe_source_path(raw: Any) -> str | None:
+    """Normalize arbitrary external paths/URLs into a backup-safe relative path (privacy & SchemaError guard)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.replace("\0", "").strip()
+    if not text:
+        return None
+    # Strip URL scheme and query/fragment while keeping readable host/path
+    scheme_match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(.*)$", text)
+    if scheme_match:
+        text = scheme_match.group(1).split("?", 1)[0].split("#", 1)[0]
+    text = text.replace("\\", "/")
+    # Strip Windows drive prefixes such as C:
+    text = re.sub(r"^[A-Za-z]:+", "", text)
+    # Strip personal OS home directory prefix (/Users/<name>/ or /home/<name>/) for open-source privacy
+    text = re.sub(r"^/(?:Users|home)/[^/]+/", "", text)
+    parts = [part.strip() for part in text.split("/") if part.strip() and part.strip() not in (".", "..")]
+    if not parts:
+        return None
+    cleaned = "/".join(parts)
+    if len(cleaned) > 2048:
+        cleaned = cleaned[:2048].rstrip("/")
+        parts = [p for p in cleaned.split("/") if p and p not in (".", "..")]
+        cleaned = "/".join(parts)
+    if (
+        not cleaned
+        or cleaned.startswith("/")
+        or "\\" in cleaned
+        or PureWindowsPath(cleaned).drive
+        or any(part in ("", ".", "..") for part in cleaned.split("/"))
+    ):
+        return None
+    return cleaned
+
+
 def validate_document(value: Any) -> dict[str, Any]:
     """Pure validation shared by import and backup restore; preserve original text."""
     if not isinstance(value, dict):
@@ -179,7 +214,16 @@ def _insert_batch_documents_in_tx(
     return batch_id, doc_ids
 
 
-def apply_documents(database, documents: list[Any], content_hash: str, accept_indices: list[int]) -> dict[str, Any]:
+def apply_documents(
+    database,
+    documents: list[Any],
+    content_hash: str,
+    accept_indices: list[int],
+    *,
+    kb_mode: str | None = None,
+) -> dict[str, Any]:
+    if kb_mode is not None and kb_mode not in ("context", "sidecar", "off"):
+        raise SchemaError("不支持的知识库参与模式")
     if _request_hash(documents) != content_hash:
         raise PreviewChanged("资料已变化，请重新预览后再导入")
     if (not isinstance(accept_indices, list) or not 1 <= len(accept_indices) <= MAX_DOCUMENTS
@@ -193,6 +237,7 @@ def apply_documents(database, documents: list[Any], content_hash: str, accept_in
         except SchemaError as exc:
             raise SchemaError(f"第 {index + 1} 份资料无效：{exc}") from exc
         selected.append({**document, "content_hash": document_hash(document["content"])})
+    new_doc_ids: list[str] = []
     with database.transaction():
         seen = _existing_hashes(database, [item["content_hash"] for item in selected])
         new = []
@@ -202,7 +247,26 @@ def apply_documents(database, documents: list[Any], content_hash: str, accept_in
                 seen.add(document["content_hash"])
         batch_id = None
         if new:
-            batch_id, _ = _insert_batch_documents_in_tx(database._conn, new)
+            batch_id, new_doc_ids = _insert_batch_documents_in_tx(database._conn, new)
+            if kb_mode is not None and new_doc_ids:
+                ts = datetime.now(timezone.utc).isoformat()
+                database._conn.executemany(
+                    """
+                    INSERT INTO knowledge_document_meta(doc_id, kb_mode, updated_at)
+                    VALUES (?,?,?)
+                    ON CONFLICT(doc_id) DO UPDATE SET
+                        kb_mode = excluded.kb_mode,
+                        updated_at = excluded.updated_at
+                    """,
+                    [(did, kb_mode, ts) for did in new_doc_ids],
+                )
+    if kb_mode in ("context", "sidecar") and new_doc_ids:
+        try:
+            from .memory.index import CascadeIndexer
+
+            CascadeIndexer.sync_inbox_documents(database)
+        except Exception:
+            pass
     return {"ok": True, "batch_id": batch_id, "added": len(new),
             "skipped": len(documents) - len(new), "total": len(documents)}
 
@@ -274,15 +338,51 @@ _SUMMARY = """id,batch_id,title,source_kind,source_path,source_modified_at,creat
               length(content) AS chars,substr(content,1,160) AS preview"""
 
 
-def list_inbox(database) -> dict[str, Any]:
+def _escape_inbox_like(raw_q: str) -> str:
+    return raw_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def list_inbox(database, *, query: str | None = None) -> dict[str, Any]:
+    clean_q = (query or "").replace("\0", "").strip()[:200]
     with database._lock:
-        documents = database._conn.execute(
-            f"SELECT {_SUMMARY} FROM inbox_documents ORDER BY created_at DESC,id"
-        ).fetchall()
+        if not clean_q:
+            documents = database._conn.execute(
+                f"SELECT {_SUMMARY} FROM inbox_documents ORDER BY created_at DESC,id"
+            ).fetchall()
+            docs_out = [dict(row) for row in documents]
+        else:
+            needle_low = clean_q.lower()
+            like_pat = f"%{_escape_inbox_like(needle_low)}%"
+            rows = database._conn.execute(
+                f"""
+                SELECT {_SUMMARY},
+                       instr(lower(content), ?) AS hit_pos,
+                       CASE
+                           WHEN instr(lower(content), ?) > 0
+                           THEN substr(content, max(1, instr(lower(content), ?) - 36), 160)
+                           ELSE NULL
+                       END AS raw_hit_snippet
+                FROM inbox_documents
+                WHERE lower(title) LIKE ? ESCAPE '\\'
+                   OR lower(COALESCE(source_path, '')) LIKE ? ESCAPE '\\'
+                   OR lower(content) LIKE ? ESCAPE '\\'
+                ORDER BY created_at DESC, id
+                """,
+                (needle_low, needle_low, needle_low, like_pat, like_pat, like_pat),
+            ).fetchall()
+            docs_out = []
+            for row in rows:
+                d = dict(row)
+                hit_pos = int(d.pop("hit_pos", 0) or 0)
+                raw_snip = d.pop("raw_hit_snippet", None)
+                if raw_snip:
+                    compact_snip = re.sub(r"\s+", " ", str(raw_snip).strip())
+                    d["match_snippet"] = ("…" if hit_pos > 37 else "") + compact_snip
+                docs_out.append(d)
         batches = database._conn.execute(
             "SELECT id,created_at,document_count,undone_at FROM import_batches ORDER BY created_at DESC,id"
         ).fetchall()
-    return {"documents": [dict(row) for row in documents], "batches": [dict(row) for row in batches]}
+    return {"documents": docs_out, "batches": [dict(row) for row in batches]}
 
 
 def get_document(database, document_id: str) -> dict[str, Any]:

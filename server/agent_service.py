@@ -239,13 +239,16 @@ def ingest_inbox_knowledge(
     sync_index: bool = True,
 ) -> dict[str, Any]:
     """一步完成文本哈希去重、收件箱不可变入库与知识库模式应用。"""
-    source_kind: Literal["file", "paste"] = "file" if (source_path and source_path.strip()) else "paste"
+    from .inbox import normalize_safe_source_path
+
+    safe_source_path = normalize_safe_source_path(source_path)
+    source_kind: Literal["file", "paste"] = "file" if safe_source_path else "paste"
     result = find_or_ingest_document(
         db,
         title=title,
         content=content,
         source_kind=source_kind,
-        source_path=source_path.strip() if source_kind == "file" and source_path else None,
+        source_path=safe_source_path,
     )
     doc_id = str(result.get("doc_id") or "") or None
     batch_id = str(result.get("batch_id") or "") or None

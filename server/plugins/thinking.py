@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
@@ -27,15 +28,21 @@ from ..inbox import PreviewChanged, find_or_ingest_document
 from ..lite_sync import (
     LiteConflictError,
     LiteConflictNotFound,
+    build_lite_conflict_preview,
     count_open_lite_sync_conflicts,
     find_duplicate_lite_board_candidates,
     list_lite_sync_conflicts,
     resolve_lite_sync_conflict,
+    sync_lite_stores_to_db,
 )
+from ..memory.index.embedder import probe_onnx_embedding_availability
 from ..memory.profile_kb import (
+    batch_set_knowledge_document_mode,
     compile_personal_profile_block,
+    count_knowledge_documents_by_mode,
     get_personal_profile,
     list_knowledge_documents,
+    preview_memory_recall,
     retrieve_knowledge_context,
     save_personal_profile,
     set_knowledge_document_mode,
@@ -43,6 +50,7 @@ from ..memory.profile_kb import (
 from ..memory.reference_store import (
     attach_reference_to_node,
     get_reference_document_detail,
+    list_export_reference_citations,
     list_node_references,
     retrieve_reference_chunks,
 )
@@ -63,6 +71,7 @@ from ..thinking_graph import (
     ThinkingTopology,
     analyze_body_deletion,
     apply_graph_op,
+    apply_graph_ops_batch,
     auto_title_thinking_board_if_untitled,
     build_answered_ghost_fallback_child_ops,
     build_answered_ghost_pre_ops,
@@ -72,6 +81,7 @@ from ..thinking_graph import (
     build_node_divergence_messages,
     build_prefix_aligned_messages,
     build_thinking_tour_messages,
+    build_workspace_knowledge_atlas,
     collect_answered_ghost_spans,
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
@@ -83,7 +93,9 @@ from ..thinking_graph import (
     describe_engine_runtime,
     extract_active_sentence,
     extract_node_ancestor_path,
+    split_subtree_to_board,
     get_ancestor_chain,
+    get_checkpoint,
     get_latest_active_checkpoint_summary,
     get_thinking_board,
     is_action_breakdown_under_split,
@@ -95,6 +107,7 @@ from ..thinking_graph import (
     normalize_graph_state,
     pin_reference_to_checkpoint,
     plan_structural_tour_stops,
+    query_workspace_cards_and_boards,
     reconcile_deletion_lexical,
     resolve_divergence_client,
     rollback_to_checkpoint,
@@ -139,6 +152,26 @@ class PinnedReferenceItem(BaseModel):
     pinned_at: str | None = None
 
 
+class CheckpointDeltaNodeDigestModel(BaseModel):
+    id: str
+    kind: str
+    label: str
+    tag: str | None = None
+    icon: str | None = None
+    stage: str | None = None
+
+
+class CheckpointDeltaSummaryModel(BaseModel):
+    added_count: int = 0
+    updated_count: int = 0
+    removed_count: int = 0
+    reparented_count: int = 0
+    added_nodes: list[CheckpointDeltaNodeDigestModel] = Field(default_factory=list)
+    updated_nodes: list[CheckpointDeltaNodeDigestModel] = Field(default_factory=list)
+    text_diff_kind: Literal["unchanged", "added", "modified", "deleted"] = "unchanged"
+    text_snippet: str = ""
+
+
 class CheckpointItem(BaseModel):
     ckpt_id: str
     diary_id: str
@@ -146,7 +179,12 @@ class CheckpointItem(BaseModel):
     branch_name: str
     status: Literal["active", "archived"]
     diary_body_snapshot: str
+    body_preview: str | None = None
     graph: dict[str, Any]
+    summary_only: bool = False
+    node_count: int | None = None
+    edge_count: int | None = None
+    delta_summary: CheckpointDeltaSummaryModel | None = None
     pinned_rag: list[dict[str, Any]]
     archive_note: str | None = None
     metrics: dict[str, Any]
@@ -252,6 +290,19 @@ class UpdateKnowledgeModeRequest(BaseModel):
     kb_mode: Literal["context", "sidecar", "off"]
 
 
+class BatchUpdateKnowledgeModeRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list, max_length=300)
+    kb_mode: Literal["context", "sidecar", "off"]
+
+
+class BatchUpdateKnowledgeModeResponse(BaseModel):
+    ok: bool = True
+    updated: int
+    kb_mode: Literal["context", "sidecar", "off"]
+    documents: list[KnowledgeDocumentItem]
+    counts: dict[str, int]
+
+
 class QuickAddKnowledgeRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1, max_length=200_000)
@@ -263,6 +314,41 @@ class QuickAddKnowledgeResponse(BaseModel):
     added: int
     skipped: int
     document: KnowledgeDocumentItem | None = None
+
+
+class MemoryContextChunkHit(BaseModel):
+    doc_id: str
+    title: str
+    heading: str
+    snippet: str
+    score: float
+
+
+class MemorySidecarPreviewItem(BaseModel):
+    ref_id: str
+    source_type: Literal["dataset_item", "diary_revision", "inbox_document"]
+    source_id: str
+    title: str
+    snippet: str
+    full_excerpt: str
+    score: float
+    created_at: str
+    diary_date: str | None = None
+    doc_id: str | None = None
+    kb_mode: str | None = None
+    item_kind: str | None = None
+    heading: str | None = None
+
+
+class MemoryRecallPreviewResponse(BaseModel):
+    query: str
+    profile_enabled: bool
+    profile_chars: int
+    profile_budget_max: int
+    compiled_profile: str
+    kb_counts: dict[str, int]
+    context_chunks: list[MemoryContextChunkHit]
+    sidecar_items: list[MemorySidecarPreviewItem]
 
 
 def _format_sse(event: str | ThinkingEvent, payload: dict[str, Any] | None = None) -> str:
@@ -300,10 +386,11 @@ async def stream_thinking_graph(
 def get_thinking_checkpoints(
     request: Request,
     diary_id: str = Query(..., min_length=1, max_length=128),
+    summary_only: bool = Query(default=False),
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
     db = request.app.state.db
-    items = list_checkpoints(db, diary_id)
+    items = list_checkpoints(db, diary_id, summary_only=summary_only)
     latest_active, _ = get_latest_active_checkpoint_summary(db, diary_id)
     active_id = latest_active["ckpt_id"] if latest_active is not None else None
     return {
@@ -311,6 +398,23 @@ def get_thinking_checkpoints(
         "active_ckpt_id": active_id,
         "checkpoints": items,
     }
+
+
+@router.get("/api/thinking/checkpoints/{ckpt_id}", response_model=CheckpointItem)
+def get_single_thinking_checkpoint(
+    ckpt_id: str,
+    request: Request,
+    diary_id: str | None = Query(default=None, max_length=128),
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    item = get_checkpoint(db, ckpt_id)
+    if item is None or (diary_id and str(item.get("diary_id") or "") != diary_id):
+        raise HTTPException(404, f"检查点 {ckpt_id} 不存在")
+    item["summary_only"] = False
+    item["node_count"] = len((item.get("graph") or {}).get("nodes") or [])
+    item["edge_count"] = len((item.get("graph") or {}).get("edges") or [])
+    return item
 
 
 @router.post("/api/thinking/checkpoints", response_model=CheckpointItem)
@@ -442,8 +546,14 @@ def update_thinking_profile(
 @router.get("/api/thinking/knowledge", response_model=KnowledgeListResponse)
 def get_thinking_knowledge(
     request: Request,
+    counts_only: bool = Query(default=False),
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
+    if counts_only:
+        return {
+            "documents": [],
+            "counts": count_knowledge_documents_by_mode(request.app.state.db),
+        }
     docs = list_knowledge_documents(request.app.state.db)
     counts = {"context": 0, "sidecar": 0, "off": 0}
     for doc in docs:
@@ -464,6 +574,19 @@ def update_thinking_knowledge_mode(
         return set_knowledge_document_mode(request.app.state.db, doc_id, body.kb_mode)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/api/thinking/knowledge/batch-mode", response_model=BatchUpdateKnowledgeModeResponse)
+def batch_update_thinking_knowledge_mode(
+    body: BatchUpdateKnowledgeModeRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        res = batch_set_knowledge_document_mode(request.app.state.db, body.doc_ids, body.kb_mode)
+        return {"ok": True, **res}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -493,6 +616,25 @@ def quick_add_thinking_knowledge(
         }
     except (PreviewChanged, SchemaError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/api/thinking/memory/preview", response_model=MemoryRecallPreviewResponse)
+def preview_thinking_memory_recall(
+    request: Request,
+    q: str = Query(default="", max_length=600),
+    exclude_diary_id: str | None = Query(default=None),
+    exclude_date: str | None = Query(default=None),
+    limit: int = Query(default=6, ge=1, le=12),
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    """零副作用预演指定话题下的双轨记忆召回（LIVE_TURN 背景注入块与 📎 旁路长期记忆候选）。"""
+    return preview_memory_recall(
+        request.app.state.db,
+        q,
+        exclude_diary_id=exclude_diary_id,
+        exclude_date=exclude_date,
+        limit=limit,
+    )
 
 
 # ———————————————————— 节点级自由发散、文献源挂载与笔记汇编 API ————————————————————
@@ -571,6 +713,10 @@ class AttachReferenceRequest(BaseModel):
     source_path: str | None = Field(default=None, max_length=2048)
     role: Literal["source_node", "attached_ref"] = "source_node"
     create_source_node: bool = True
+    spawn_card_kind: Literal["source", "fact", "formula", "conclusion", "con"] = "source"
+    spawn_label: str | None = Field(default=None, max_length=240)
+    spawn_latex: str | None = Field(default=None, max_length=1200)
+    spawn_tag: str | None = Field(default=None, max_length=32)
     anchor_quote: str | None = Field(default=None, max_length=600)
     anchor_start: int | None = Field(default=None, ge=0)
     anchor_end: int | None = Field(default=None, gt=0)
@@ -647,14 +793,14 @@ def get_thinking_capabilities(
 ) -> dict[str, Any]:
     engine = _resolve_engine(request)
     deep_client = getattr(engine, "deep_stream_client", None)
-    embedder = OptionalOnnxEmbedder()
+    embedding_available, embedding_model_id = probe_onnx_embedding_availability()
     runtime = describe_engine_runtime(engine)
     deep_active = bool(runtime["deep_api_active"])
     return {
         "deep_api_configured": deep_active,
         "deep_model": getattr(deep_client, "model", None) if (deep_active and deep_client is not None) else None,
-        "embedding_available": embedder.available,
-        "embedding_model_id": embedder.model_id,
+        "embedding_available": embedding_available,
+        "embedding_model_id": embedding_model_id,
         "mock_mode": runtime["runtime_mode"] == "mock",
         "runtime_mode": runtime["runtime_mode"],
         "gate_mode": runtime["gate_mode"],
@@ -715,34 +861,86 @@ def attach_thinking_reference(
         ops: list[dict[str, Any]] = []
         if body.create_source_node:
             parent_id = body.parent_node_id or body.node_id
-            seed = f"{doc_id}:{parent_id or 'root'}:{body.anchor_start or ''}:{body.anchor_quote or ''}"
-            source_node_id = f"src_{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:8]}"
+            spawn_kind = body.spawn_card_kind or "source"
+            seed = f"{doc_id}:{parent_id or 'root'}:{spawn_kind}:{body.anchor_start or ''}:{body.anchor_quote or ''}"
+            prefix = "src_" if spawn_kind == "source" else "study_"
+            source_node_id = f"{prefix}{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:8]}"
+            effective_role: Literal["source_node", "attached_ref"] = (
+                "source_node" if spawn_kind == "source" else "attached_ref"
+            )
             bound = attach_reference_to_node(
                 db,
                 diary_id=body.diary_id,
                 node_id=source_node_id,
                 doc_id=doc_id,
-                role="source_node",
+                role=effective_role,
                 anchor_quote=body.anchor_quote,
                 anchor_start=body.anchor_start,
                 anchor_end=body.anchor_end,
             )
-            label = (
-                f"摘录：{bound['anchor_quote'][:22]}"
-                if bound.get("anchor_quote")
-                else bound["title"][:42]
+            custom_label = (body.spawn_label or "").strip()
+            if custom_label:
+                label = custom_label[:220]
+            elif spawn_kind == "source":
+                label = (
+                    f"摘录：{bound['anchor_quote'][:22]}"
+                    if bound.get("anchor_quote")
+                    else bound["title"][:42]
+                )
+            else:
+                raw_q = re.sub(r"\$\$[\s\S]*?\$\$", " ", str(bound.get("anchor_quote") or "")).strip()
+                raw_q = re.sub(r"\s+", " ", raw_q)
+                label = (raw_q[:76] if raw_q else f"{bound['title'][:36]} 核心摘录")[:220]
+
+            study_meta: dict[str, tuple[str, str, str | None, str]] = {
+                "source": ("文献源", "📚", None, "参考文献"),
+                "fact": ("文献要点", "📖", None, "文献依据"),
+                "formula": ("核心公式", "∑", None, "公式摘录"),
+                "conclusion": ("精读结论", "💡", "verified", "文献结论"),
+                "con": ("边界风险", "🕳️", "pitfall", "边界警示"),
+            }
+            def_tag, def_icon, def_dev, edge_rel = study_meta[spawn_kind]
+            resolved_latex = (body.spawn_latex or "").strip()
+            if spawn_kind == "formula" and not resolved_latex and bound.get("anchor_quote"):
+                aq = str(bound["anchor_quote"])
+                m_disp = re.search(r"\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]", aq)
+                m_inl = re.search(r"\$([^$\n]{2,240})\$|\\\(([^\n]{2,240})\\\)", aq)
+                if m_disp:
+                    resolved_latex = (m_disp.group(1) or m_disp.group(2) or "").strip()
+                elif m_inl:
+                    resolved_latex = (m_inl.group(1) or m_inl.group(2) or "").strip()
+                elif re.search(r"\\[a-zA-Z]+|[=<>_^]", aq):
+                    resolved_latex = aq.splitlines()[0].strip()[:240]
+
+            note_text = (
+                (bound.get("summary_text") or "")[:220]
+                if spawn_kind == "source"
+                else f"摘自《{bound['title'][:48]}》"
+                + (
+                    f"（第 {int(bound['anchor_start']) + 1}–{int(bound['anchor_end'])} 字）"
+                    if bound.get("anchor_start") is not None and bound.get("anchor_end") is not None
+                    else ""
+                )
             )
             node_op: dict[str, Any] = {
                 "op": "upsert_node",
                 "id": source_node_id,
-                "kind": "source",
+                "kind": spawn_kind,
                 "label": label,
                 "parent_id": parent_id,
                 "origin": "reference",
                 "stage": "committed",
+                "personal_eligible": False,
                 "ref_doc_ids": [doc_id],
-                "note": (bound.get("summary_text") or "")[:220],
+                "note": note_text,
             }
+            if spawn_kind != "source":
+                node_op["tag"] = (body.spawn_tag or "").strip()[:24] or def_tag
+                node_op["icon"] = def_icon
+            if def_dev:
+                node_op["dev_status"] = def_dev
+            if resolved_latex:
+                node_op["latex"] = resolved_latex[:1200]
             if bound.get("anchor_quote") and bound.get("anchor_start") is not None and bound.get("anchor_end") is not None:
                 node_op["evidence"] = {
                     "start": int(bound["anchor_start"]),
@@ -759,7 +957,7 @@ def attach_thinking_reference(
                         "id": f"e_{parent_id}_{source_node_id}",
                         "from": parent_id,
                         "to": source_node_id,
-                        "relation": "参考文献",
+                        "relation": edge_rel,
                         "edge_kind": "tree",
                     }
                 )
@@ -780,9 +978,7 @@ def attach_thinking_reference(
 
         saved_ckpt: dict[str, Any] | None = None
         if body.auto_checkpoint and body.current_graph is not None:
-            working = normalize_graph_state(body.current_graph.to_wire_dict())
-            for op in ops:
-                working = apply_graph_op(working, op)
+            working = apply_graph_ops_batch(body.current_graph.to_wire_dict(), ops)
             if not body.create_source_node:
                 for node in working["nodes"]:
                     if node.get("id") == bound["node_id"]:
@@ -823,7 +1019,7 @@ async def diverge_thinking_node(
     db = request.app.state.db
     engine = _resolve_engine(request)
     try:
-        prevalidated = validate_diverge_target(body)
+        prevalidated = validate_diverge_target(body, db=db)
     except ThinkingTargetNodeNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -872,11 +1068,13 @@ def adopt_thinking_nodes(
         ):
             dismiss_set.add(nid)
 
-    removed_ids: list[str] = []
-    for rem_id in sorted(dismiss_set):
-        if any(n.get("id") == rem_id for n in working["nodes"]):
-            working = apply_graph_op(working, {"op": "remove_node", "id": rem_id})
-            removed_ids.append(rem_id)
+    existing_ids = {str(n.get("id") or "") for n in working["nodes"]}
+    removed_ids = [rem_id for rem_id in sorted(dismiss_set) if rem_id in existing_ids]
+    if removed_ids:
+        working = apply_graph_ops_batch(
+            working,
+            [{"op": "remove_node", "id": rem_id} for rem_id in removed_ids],
+        )
 
     saved_ckpt: dict[str, Any] | None = None
     if adopted_ids and len(working["nodes"]) > 0:
@@ -931,7 +1129,8 @@ def synthesize_thinking_graph(
 class ThinkingTourRequest(BaseModel):
     diary_id: str = Field(min_length=1, max_length=128)
     body: str = Field(default="", max_length=200_000)
-    graph: GraphStateModel
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+    base_ckpt_id: str | None = Field(default=None, max_length=64)
     root_node_id: str | None = Field(default=None, max_length=64)
     engine_tier: Literal["local", "deep_api", "auto"] = "local"
     seq: int = Field(default=1, ge=1)
@@ -947,10 +1146,20 @@ class CardChatRequest(BaseModel):
     target_node_id: str = Field(min_length=1, max_length=64)
     question: str = Field(min_length=1, max_length=4000)
     body: str = Field(default="", max_length=200_000)
-    graph: GraphStateModel
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+    base_ckpt_id: str | None = Field(default=None, max_length=64)
     history: list[CardChatTurn] = Field(default_factory=list, max_length=20)
     engine_tier: Literal["local", "deep_api", "auto"] = "local"
     seq: int = Field(default=1, ge=1)
+
+
+def _resolve_request_graph(db: Any, diary_id: str, graph_model: GraphStateModel, base_ckpt_id: str | None) -> dict[str, Any]:
+    wire = graph_model.to_wire_dict()
+    if not wire["nodes"] and base_ckpt_id:
+        ckpt = get_checkpoint(db, base_ckpt_id)
+        if ckpt is not None and str(ckpt.get("diary_id") or "") == diary_id:
+            wire = ckpt.get("graph") or {"nodes": [], "edges": []}
+    return normalize_graph_state(wire)
 
 
 @router.post("/api/thinking/tour")
@@ -962,7 +1171,7 @@ async def stream_thinking_tour(
     """AI 全局镜头导读流（纯只读 SSE）：分析整棵树结构，逐站推送镜头焦点与实时讲解文本，不修改任何数据。"""
     db = request.app.state.db
     engine = _resolve_engine(request)
-    initial_graph = normalize_graph_state(body.graph.to_wire_dict())
+    initial_graph = _resolve_request_graph(db, body.diary_id, body.graph, body.base_ckpt_id)
     solid_nodes = [n for n in initial_graph["nodes"] if n.get("kind") != "ghost_question" and n.get("id")]
     if not solid_nodes:
         raise HTTPException(422, "当前画布暂无可导读的思考卡片")
@@ -1129,7 +1338,7 @@ async def stream_thinking_card_chat(
     """选卡提问流（纯对话只读 SSE）：围绕选中卡片总结全文并作答，绝不修改卡片、图谱或正文。"""
     db = request.app.state.db
     engine = _resolve_engine(request)
-    initial_graph = normalize_graph_state(body.graph.to_wire_dict())
+    initial_graph = _resolve_request_graph(db, body.diary_id, body.graph, body.base_ckpt_id)
     ancestor_path = extract_node_ancestor_path(initial_graph, body.target_node_id, max_hops=12)
     if not ancestor_path:
         raise HTTPException(404, f"目标节点 {body.target_node_id} 不存在于当前画布")
@@ -1202,6 +1411,21 @@ async def stream_thinking_card_chat(
         )
         profile = select_reasoning_profile(3, 0.88)
 
+        citation_items = [
+            {
+                "chunk_id": str(c.get("chunk_id") or ""),
+                "doc_id": str(c.get("doc_id") or ""),
+                "doc_title": str(c.get("doc_title") or "未命名文献"),
+                "heading": str(c.get("heading") or ""),
+                "char_start": int(c.get("char_start") or 0),
+                "char_end": int(c.get("char_end") or 0),
+                "snippet": str(c.get("chunk_text") or "")[:180],
+                "score": float(c.get("score") or 0.0),
+            }
+            for c in chunk_dicts
+            if c.get("doc_id") and int(c.get("char_end") or 0) > int(c.get("char_start") or 0)
+        ]
+
         yield _format_sse(
             "chat_meta",
             {
@@ -1212,6 +1436,7 @@ async def stream_thinking_card_chat(
                 "effort": profile.effort,
                 "ref_count": len(inherited_doc_ids),
                 "chunk_hits": len(chunk_dicts),
+                "citations": citation_items,
                 "read_only": True,
             },
         )
@@ -1266,6 +1491,7 @@ async def stream_thinking_card_chat(
                         "effort": fallback_profile.effort,
                         "ref_count": len(inherited_doc_ids),
                         "chunk_hits": len(chunk_dicts),
+                        "citations": citation_items,
                         "read_only": True,
                     },
                 )
@@ -1371,6 +1597,378 @@ def get_thinking_boards(
     return {"boards": list_thinking_boards(request.app.state.db)}
 
 
+class AtlasCardHighlightItem(BaseModel):
+    node_id: str
+    kind: str
+    label: str
+    tag: str | None = None
+    latex: str | None = None
+    is_open_issue: bool = False
+    route: str
+
+
+class AtlasHubDocRefItem(BaseModel):
+    doc_id: str
+    title: str
+    kb_mode: str
+    node_id: str | None = None
+    route: str
+
+
+class AtlasGraphHubItem(BaseModel):
+    hub_id: str
+    hub_kind: Literal["board", "diary"]
+    board_id: str | None = None
+    diary_date: str | None = None
+    title: str
+    preview: str
+    route: str
+    archived: bool = False
+    updated_at: str
+    latest_ckpt_id: str | None = None
+    node_count: int
+    edge_count: int
+    conclusion_count: int
+    formula_count: int
+    issue_count: int
+    open_issue_count: int
+    cited_doc_count: int
+    shared_bridge_count: int
+    concepts: list[str] = Field(default_factory=list)
+    highlights: list[AtlasCardHighlightItem] = Field(default_factory=list)
+    cited_docs: list[AtlasHubDocRefItem] = Field(default_factory=list)
+
+
+class AtlasDocCitationItem(BaseModel):
+    hub_id: str
+    hub_title: str
+    hub_kind: Literal["board", "diary"]
+    node_id: str | None = None
+    node_label: str | None = None
+    anchor_quote: str | None = None
+    route: str
+
+
+class AtlasReferenceDocItem(BaseModel):
+    doc_id: str
+    title: str
+    source_kind: str
+    kb_mode: str
+    cited_hub_count: int
+    is_co_cited: bool = False
+    citations: list[AtlasDocCitationItem] = Field(default_factory=list)
+
+
+class AtlasBridgeEdgeItem(BaseModel):
+    edge_id: str
+    source_hub_id: str
+    target_hub_id: str
+    bridge_kind: Literal["co_citation", "concept", "hybrid", "subboard"]
+    weight: float
+    shared_doc_ids: list[str] = Field(default_factory=list)
+    shared_doc_titles: list[str] = Field(default_factory=list)
+    shared_concepts: list[str] = Field(default_factory=list)
+
+
+class AtlasWorkspaceSummaryItem(BaseModel):
+    total_hubs: int
+    board_hubs: int
+    diary_hubs: int
+    total_cards: int
+    total_conclusions: int
+    total_formulas: int
+    total_open_issues: int
+    cited_doc_count: int
+    co_cited_doc_count: int
+    bridge_edge_count: int
+    isolated_hub_count: int
+
+
+class WorkspaceKnowledgeAtlasResponse(BaseModel):
+    summary: AtlasWorkspaceSummaryItem
+    hubs: list[AtlasGraphHubItem]
+    documents: list[AtlasReferenceDocItem]
+    bridges: list[AtlasBridgeEdgeItem]
+
+
+@router.get("/api/thinking/atlas", response_model=WorkspaceKnowledgeAtlasResponse)
+def get_workspace_knowledge_atlas(
+    request: Request,
+    include_archived: bool = Query(default=False),
+    include_diaries: bool = Query(default=True),
+    limit: int = Query(default=120, ge=1, le=240),
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    """跨思考画板与日记图谱的宏观知识谱系：单次读快照聚合共引文献网络、共享概念桥接与未闭环议题分布。"""
+    return build_workspace_knowledge_atlas(
+        request.app.state.db,
+        include_archived=include_archived,
+        include_diaries=include_diaries,
+        limit=limit,
+    )
+
+
+class WorkspaceSearchHitItem(BaseModel):
+    kind: Literal["card", "board", "diary", "inbox", "personal_item"]
+    id: str
+    title: str
+    snippet: str
+    badge: str
+    route: str
+    board_id: str | None = None
+    diary_date: str | None = None
+    node_id: str | None = None
+    doc_id: str | None = None
+    card_kind: str | None = None
+    dev_status: str | None = None
+    latex: str | None = None
+    note: str | None = None
+    ref_doc_ids: list[str] = Field(default_factory=list)
+
+
+class WorkspaceSearchResponse(BaseModel):
+    query: str
+    hits: list[WorkspaceSearchHitItem]
+
+
+@router.get("/api/thinking/workspace-search", response_model=WorkspaceSearchResponse)
+def search_workspace_knowledge(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=200),
+    scope: Literal["all", "cards", "boards", "diaries", "inbox", "items"] = Query(default="all"),
+    limit: int = Query(default=24, ge=1, le=60),
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    """跨思考画板、全库语义卡片（SQLite C 层 json_each 扫描活跃末端）、历史日记、收件箱文献与个人数据条目的秒级全局直达检索。"""
+    from ..memory.index.cascade import CascadeIndexer, hybrid_search
+
+    clean_q = q.replace("\0", "").strip()
+    if not clean_q:
+        return {"query": "", "hits": []}
+    db = request.app.state.db
+    needle_lower = clean_q.lower()
+    def _escape_like(raw_s: str) -> str:
+        return (
+            raw_s.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+
+    like_pat = f"%{_escape_like(clean_q)}%"
+    json_escaped_q = json.dumps(clean_q, ensure_ascii=False)[1:-1]
+    raw_json_like_pat = f"%{_escape_like(json_escaped_q)}%"
+    hits: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add_hit(item: dict[str, Any]) -> None:
+        dedup = f"{item['kind']}:{item['id']}"
+        if dedup not in seen_keys and len(hits) < limit:
+            seen_keys.add(dedup)
+            hits.append(item)
+
+    # 1. 检索全部活跃末端检查点内的语义卡片与思考画板标题/正文（标量窗口函数 + 不可变检查点 LRU 缓存，零历史溢出页扫描）
+    card_rows, board_rows = query_workspace_cards_and_boards(
+        db,
+        like_pat=like_pat,
+        raw_json_like_pat=raw_json_like_pat,
+        include_cards=scope in ("all", "cards"),
+        include_boards=scope in ("all", "boards"),
+        card_limit=min(limit, 24),
+        board_limit=min(12, limit),
+        needle_lower=needle_lower,
+    )
+
+    if scope in ("all", "cards"):
+        for row in card_rows:
+            nid = str(row["node_id"] or "").strip()
+            label = str(row["node_label"] or "").strip()
+            if not nid or not label:
+                continue
+            bid = row["matched_board_id"]
+            ddate = row["matched_diary_date"]
+            if bid:
+                route = f"/write?board={quote(str(bid), safe='')}&focus_node={quote(nid, safe='')}"
+                host_label = f"画板《{row['board_title'] or '思考画板'}》"
+            elif ddate:
+                route = f"/write?date={quote(str(ddate), safe='')}&focus_node={quote(nid, safe='')}"
+                host_label = f"{ddate} 日记图谱"
+            else:
+                continue
+            icon = str(row["node_icon"] or "").strip()
+            tag = str(row["node_tag"] or row["node_kind"] or "卡片").strip()
+            badge = f"{icon} {tag}".strip()
+            extra = str(row["node_latex"] or row["node_note"] or "").strip()
+            snippet = f"{host_label}" + (f" · {extra[:90]}" if extra else "")
+            _add_hit(
+                {
+                    "kind": "card",
+                    "id": f"{bid or ddate}:{nid}",
+                    "title": label[:140],
+                    "snippet": snippet[:180],
+                    "badge": badge[:24] or "语义卡片",
+                    "route": route,
+                    "board_id": str(bid) if bid else None,
+                    "diary_date": str(ddate) if ddate else None,
+                    "node_id": nid,
+                    "doc_id": None,
+                    "card_kind": str(row.get("node_kind") or "fact"),
+                    "dev_status": row.get("node_dev_status"),
+                    "latex": row.get("node_latex"),
+                    "note": row.get("node_note"),
+                    "ref_doc_ids": list(row.get("node_ref_doc_ids") or []),
+                }
+            )
+
+    # 2. 检索思考画板标题与正文
+    if scope in ("all", "boards") and len(hits) < limit:
+        for row in board_rows:
+            bid = str(row["board_id"])
+            _add_hit(
+                {
+                    "kind": "board",
+                    "id": bid,
+                    "title": str(row["title"] or "思考画板"),
+                    "snippet": " ".join(str(row["body_head"] or "").split())[:140] or "独立思考画板",
+                    "badge": "思考画板",
+                    "route": f"/write?board={quote(bid, safe='')}",
+                    "board_id": bid,
+                    "diary_date": None,
+                    "node_id": None,
+                    "doc_id": None,
+                }
+            )
+
+    # 3. 复用 Cascade FTS5 检索收件箱文献、历史日记全文与已确认数据条目（含水位门控与状态守卫）
+    cascade_kinds: list[Any] = []
+    if scope in ("all", "inbox"):
+        CascadeIndexer.sync_inbox_documents(db)
+        cascade_kinds.append("inbox_chunk")
+    if scope in ("all", "diaries"):
+        CascadeIndexer.sync_diary_revisions(db)
+        cascade_kinds.append("diary_chunk")
+    if scope in ("all", "items"):
+        CascadeIndexer.sync_dataset_items(db)
+        cascade_kinds.append("dataset_item")
+
+    if cascade_kinds and len(hits) < limit:
+        query_terms = [tok for tok in needle_lower.split() if tok]
+        fts_hits = hybrid_search(
+            db,
+            clean_q,
+            unit_kinds=tuple(cascade_kinds),
+            lex_top_k=min(24, limit * 2),
+            include_heading_boost=True,
+        )
+        for h in fts_hits:
+            if len(hits) >= limit:
+                break
+            meta = h.metadata or {}
+            text_compact = " ".join((h.body_text or "").split())
+            haystack_lower = (
+                f"{h.title or ''}\n{h.heading or ''}\n{text_compact}\n{meta.get('diary_date') or ''}".lower()
+            )
+            if query_terms and not all(term in haystack_lower for term in query_terms):
+                continue
+            pos = text_compact.lower().find(query_terms[0] if query_terms else needle_lower)
+            if pos >= 40:
+                excerpt = "…" + text_compact[pos - 28 : pos + 100]
+            else:
+                excerpt = text_compact[:130]
+            if h.unit_kind == "inbox_chunk":
+                doc_id = str(meta.get("doc_id") or h.source_id)
+                _add_hit(
+                    {
+                        "kind": "inbox",
+                        "id": doc_id,
+                        "title": h.title or "资料收件箱文档",
+                        "snippet": (f"{h.heading} · {excerpt}" if h.heading and h.heading != h.title else excerpt)[:180],
+                        "badge": "📚 资料库",
+                        "route": "/inbox",
+                        "board_id": None,
+                        "diary_date": None,
+                        "node_id": None,
+                        "doc_id": doc_id,
+                    }
+                )
+            elif h.unit_kind == "diary_chunk":
+                ddate = str(meta.get("diary_date") or "")
+                if not ddate:
+                    continue
+                _add_hit(
+                    {
+                        "kind": "diary",
+                        "id": ddate,
+                        "title": f"{ddate} 日记",
+                        "snippet": excerpt[:180],
+                        "badge": "📝 日记原文",
+                        "route": f"/write?date={quote(ddate, safe='')}",
+                        "board_id": None,
+                        "diary_date": ddate,
+                        "node_id": None,
+                        "doc_id": None,
+                    }
+                )
+            elif h.unit_kind == "dataset_item":
+                _add_hit(
+                    {
+                        "kind": "personal_item",
+                        "id": str(h.source_id),
+                        "title": (h.title or excerpt[:60] or "个人数据条目")[:120],
+                        "snippet": excerpt[:180],
+                        "badge": "💎 数据条目",
+                        "route": "/more",
+                        "board_id": None,
+                        "diary_date": None,
+                        "node_id": None,
+                        "doc_id": None,
+                    }
+                )
+
+    return {"query": clean_q, "hits": hits[:limit]}
+
+
+class SplitSubtreeToBoardRequest(BaseModel):
+    source_diary_id: str = Field(..., min_length=1, max_length=128)
+    root_node_id: str = Field(..., min_length=1, max_length=64)
+    ckpt_id: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=120)
+    replace_with_portal: bool = True
+
+
+class SplitSubtreeToBoardResponse(BaseModel):
+    child_board: ThinkingBoardDetail
+    child_checkpoint: dict[str, Any]
+    source_checkpoint: dict[str, Any] | None = None
+    extracted_node_count: int
+    compacted_descendant_count: int
+    copied_reference_count: int
+    replace_with_portal: bool
+    portal_node_id: str
+
+
+@router.post("/api/thinking/boards/split-subtree", response_model=SplitSubtreeToBoardResponse, status_code=201)
+def split_subtree_to_board_route(
+    body: SplitSubtreeToBoardRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    """将庞大知识图谱中的指定节点子树原子拆分为独立专题子画板，并可选将原画板对应分支折叠为单张双向穿梭传送门卡。"""
+    db = request.app.state.db
+    try:
+        return split_subtree_to_board(
+            db,
+            source_diary_id=body.source_diary_id,
+            root_node_id=body.root_node_id,
+            ckpt_id=body.ckpt_id,
+            title=body.title,
+            replace_with_portal=body.replace_with_portal,
+        )
+    except ThinkingCheckpointNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ThinkingBoardError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.post("/api/thinking/boards/import", response_model=ImportThinkingBoardResponse, status_code=201)
 def import_thinking_board_route(
     body: ImportThinkingBoardRequest,
@@ -1428,13 +2026,64 @@ def import_thinking_board_route(
     }
 
 
+class LiveThinkingExportRequest(BaseModel):
+    format: Literal["dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = "dossier"
+    diary_id: str | None = Field(default=None, max_length=128)
+    title: str = Field(default="思考画板", max_length=160)
+    body: str = Field(default="", max_length=200_000)
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+    mood: str | None = Field(default=None, max_length=40)
+    energy: str | None = Field(default=None, max_length=40)
+    include_candidates: bool = False
+    direction: Literal["TD", "LR"] = "TD"
+    svg_theme: Literal["adaptive", "light", "dark"] = "adaptive"
+
+
+@router.post("/api/thinking/export")
+def export_live_thinking_graph_route(
+    body: LiveThinkingExportRequest,
+    request: Request,
+    _: str = Depends(require_session),
+) -> Response:
+    """无写副作用的实时思考图谱与日记图谱全格式导出（支持出版级研究汇编 .dossier.md 与自适应矢量 SVG）。"""
+    db = request.app.state.db
+    refs = (
+        list_export_reference_citations(db, body.diary_id)
+        if body.diary_id and body.format == "dossier"
+        else None
+    )
+    try:
+        data, mime, filename = export_board_payload(
+            fmt=body.format,
+            board_id=body.diary_id,
+            title=body.title,
+            body=body.body,
+            graph=normalize_graph_state(body.graph.to_wire_dict()),
+            mood=body.mood,
+            energy=body.energy,
+            include_candidates=body.include_candidates or (body.format == "json"),
+            direction=body.direction,
+            references=refs,
+            svg_theme=body.svg_theme,
+        )
+    except ThinkingIOError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    encoded_name = quote(filename, safe="")
+    headers = {
+        "Content-Disposition": f"attachment; filename=\"board.{filename.rsplit('.', 1)[-1]}\"; filename*=UTF-8''{encoded_name}",
+    }
+    return Response(content=data, media_type=mime, headers=headers)
+
+
 @router.get("/api/thinking/boards/{board_id}/export")
 def export_thinking_board_route(
     board_id: str,
     request: Request,
-    format: Literal["json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = Query(default="md"),
+    format: Literal["dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"] = Query(default="md"),
     include_candidates: bool = Query(default=False),
     direction: Literal["TD", "LR"] = Query(default="TD"),
+    svg_theme: Literal["adaptive", "light", "dark"] = Query(default="adaptive"),
     _: str = Depends(require_session),
 ) -> Response:
     db = request.app.state.db
@@ -1443,14 +2092,13 @@ def export_thinking_board_route(
     except ThinkingBoardNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
 
-    checkpoints = list_checkpoints(db, board_id)
-    active_ckpts = [item for item in checkpoints if item.get("status") == "active"]
-    latest_ckpt = active_ckpts[-1] if active_ckpts else None
+    latest_ckpt, _ = get_latest_active_checkpoint_summary(db, board_id)
     graph = (
         normalize_graph_state(latest_ckpt.get("graph") or {})
         if latest_ckpt is not None
         else {"nodes": [], "edges": []}
     )
+    refs = list_export_reference_citations(db, board_id) if format == "dossier" else None
     try:
         data, mime, filename = export_board_payload(
             fmt=format,
@@ -1462,6 +2110,8 @@ def export_thinking_board_route(
             energy=board.get("energy"),
             include_candidates=include_candidates or (format == "json"),
             direction=direction,
+            references=refs,
+            svg_theme=svg_theme,
         )
     except ThinkingIOError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -1612,6 +2262,100 @@ class ResolveLiteConflictResponse(BaseModel):
     active_ckpt_id: str | None = None
 
 
+class LiteConflictDesktopSnapshotModel(BaseModel):
+    board_exists: bool = True
+    title: str = ""
+    body: str = ""
+    mood: str | None = None
+    energy: str | None = None
+    ckpt_id: str | None = None
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+
+
+class LiteConflictLiteSnapshotModel(BaseModel):
+    title: str = ""
+    body: str = ""
+    mood: str | None = None
+    energy: str | None = None
+    ckpt_id: str | None = None
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+    source_graph_changed: bool = True
+    unresolved_lite_doc_ids: list[str] = Field(default_factory=list)
+
+
+class LiteConflictModifiedCardModel(BaseModel):
+    node_id: str
+    changed_fields: list[str] = Field(default_factory=list)
+    desktop_node: GraphNodeModel
+    lite_node: GraphNodeModel
+
+
+class LiteConflictDiffModel(BaseModel):
+    title_changed: bool = False
+    body_changed: bool = False
+    mood_changed: bool = False
+    energy_changed: bool = False
+    shared_unchanged_count: int = 0
+    desktop_only_cards: list[GraphNodeModel] = Field(default_factory=list)
+    lite_only_cards: list[GraphNodeModel] = Field(default_factory=list)
+    modified_cards: list[LiteConflictModifiedCardModel] = Field(default_factory=list)
+    desktop_only_paragraphs: list[str] = Field(default_factory=list)
+    lite_only_paragraphs: list[str] = Field(default_factory=list)
+
+
+class LiteConflictSuggestedMergeModel(BaseModel):
+    title: str = ""
+    body: str = ""
+    mood: str | None = None
+    energy: str | None = None
+    graph: GraphStateModel = Field(default_factory=GraphStateModel)
+
+
+class LiteConflictPreviewResponse(BaseModel):
+    conflict: LiteSyncConflictItem
+    desktop: LiteConflictDesktopSnapshotModel
+    lite: LiteConflictLiteSnapshotModel
+    diff: LiteConflictDiffModel
+    suggested_merge: LiteConflictSuggestedMergeModel
+
+
+class TriggerLiteSyncResponse(BaseModel):
+    ok: bool = True
+    scanned_stores: int = 0
+    boards_created: int = 0
+    boards_updated: int = 0
+    checkpoints_imported: int = 0
+    checkpoints_repaired: int = 0
+    references_imported: int = 0
+    inbox_imported: int = 0
+    open_conflict_count: int = 0
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+@router.post("/api/thinking/lite-sync", response_model=TriggerLiteSyncResponse)
+def trigger_thinking_lite_sync(
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    """桌面端按需增量拉取已登记的插件离线副库（画板、检查点、挂载文献与收件箱沉淀条目）。"""
+    db = request.app.state.db
+    summary = sync_lite_stores_to_db(db)
+    return {
+        "ok": True,
+        "scanned_stores": int(summary.get("scanned_stores", 0)),
+        "boards_created": int(summary.get("boards_created", 0)),
+        "boards_updated": int(summary.get("boards_updated", 0)),
+        "checkpoints_imported": int(summary.get("checkpoints_imported", 0)),
+        "checkpoints_repaired": int(summary.get("checkpoints_repaired", 0)),
+        "references_imported": int(summary.get("references_imported", 0)),
+        "inbox_imported": int(summary.get("inbox_imported", 0)),
+        "open_conflict_count": count_open_lite_sync_conflicts(db),
+        "conflicts": list(summary.get("conflicts") or []),
+        "errors": list(summary.get("errors") or []),
+    }
+
+
 @router.get("/api/thinking/lite-conflicts", response_model=LiteSyncConflictListResponse)
 def get_thinking_lite_conflicts(
     request: Request,
@@ -1620,9 +2364,16 @@ def get_thinking_lite_conflicts(
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     include_body: bool = Query(default=True),
+    counts_only: bool = Query(default=False),
     _: str = Depends(require_session),
 ) -> dict[str, Any]:
     db = request.app.state.db
+    if counts_only:
+        return {
+            "conflicts": [],
+            "open_count": count_open_lite_sync_conflicts(db),
+            "duplicate_candidates": [],
+        }
     conflicts = list_lite_sync_conflicts(
         db,
         status=status,
@@ -1641,6 +2392,21 @@ def get_thinking_lite_conflicts(
         "open_count": open_count,
         "duplicate_candidates": find_duplicate_lite_board_candidates(db),
     }
+
+
+@router.get(
+    "/api/thinking/lite-conflicts/{conflict_id}/preview",
+    response_model=LiteConflictPreviewResponse,
+)
+def get_thinking_lite_conflict_preview(
+    conflict_id: str,
+    request: Request,
+    _: str = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        return build_lite_conflict_preview(request.app.state.db, conflict_id)
+    except LiteConflictNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.post(

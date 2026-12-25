@@ -158,7 +158,7 @@ def test_thinking_boards_migration_23_rollback_and_v14_v15_backup_restore(tmp_pa
     # 3. 正常升级到 v23/v24，创建思维导图并做 v16 备份与空库恢复
     upgraded = Database(db_path)
     try:
-        assert upgraded.migrations_applied == [23, 24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [23, 24, 25, 26, 27, 28, 29, 30]
         with upgraded.transaction():
             upgraded._conn.execute(
                 """
@@ -244,7 +244,7 @@ def test_archival_metadata_diary_purge_checkpoint_closure_and_v15_compat(tmp_pat
 
     upgraded = Database(v23_path)
     try:
-        assert upgraded.migrations_applied == [24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [24, 25, 26, 27, 28, 29, 30]
     finally:
         upgraded.close()
 

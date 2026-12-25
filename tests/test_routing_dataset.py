@@ -352,7 +352,7 @@ def test_migration_22_backup_v14_roundtrip_v13_compat_and_tamper_rejection(tmp_p
 
     upgraded = Database(v13_path)
     try:
-        assert upgraded.migrations_applied == [22, 23, 24, 25, 26, 27, 28, 29]
+        assert upgraded.migrations_applied == [22, 23, 24, 25, 26, 27, 28, 29, 30]
         rec = build_ibis_option_weighing_record(
             diary_id=d13["id"],
             issue_node_id="n_issue_1",

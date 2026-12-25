@@ -278,3 +278,79 @@ def test_formula_card_roundtrip_across_json_markdown_canvas_and_svg():
     assert "公式" in svg_text
     assert "softmax" in svg_text
 
+
+def test_adaptive_card_tag_and_icon_roundtrip_across_all_formats():
+    graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "tag": "故障现象",
+                "icon": "🩺",
+                "label": "连接池超时导致请求雪崩",
+                "parent_id": None,
+            },
+            {
+                "id": "n2",
+                "kind": "option",
+                "tag": "根因假设",
+                "icon": "🔬",
+                "label": "异常流未释放连接句柄",
+                "parent_id": "n1",
+            },
+            {
+                "id": "n3",
+                "kind": "fact",
+                "tag": "显存预算",
+                "icon": "🧱",
+                "label": "单卡 KV 预算上限",
+                "parent_id": "n1",
+                "latex": r"M_{kv} \le 27\text{ GB}",
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "n1", "to": "n2", "relation": "排查", "edge_kind": "tree"},
+            {"id": "e2", "from": "n1", "to": "n3", "relation": "约束", "edge_kind": "tree"},
+        ],
+    }
+
+    # 1) Markdown 往返保留 tag、icon 与非 formula 节点的 latex
+    md_bytes, _, _ = export_board_payload(fmt="md", board_id="b-tag", title="故障复盘", body="", graph=graph)
+    md_text = md_bytes.decode("utf-8")
+    assert "🩺 [故障现象] 连接池超时导致请求雪崩" in md_text
+    assert "🔬 [根因假设] 异常流未释放连接句柄" in md_text
+    md_imp = import_markdown(md_text)
+    by_label_md = {n["label"]: n for n in md_imp.graph["nodes"]}
+    assert by_label_md["连接池超时导致请求雪崩"]["tag"] == "故障现象"
+    assert by_label_md["连接池超时导致请求雪崩"]["icon"] == "🩺"
+    assert by_label_md["单卡 KV 预算上限"]["tag"] == "显存预算"
+    assert by_label_md["单卡 KV 预算上限"]["latex"] == r"M_{kv} \le 27\text{ GB}"
+
+    # 2) XMind 往返保留底层 kind 与自定义 tag/icon
+    xm_bytes, _, _ = export_board_payload(fmt="xmind", board_id="b-tag", title="故障复盘", body="", graph=graph)
+    xm_imp = import_xmind_bytes(xm_bytes)
+    by_label_xm = {n["label"]: n for n in xm_imp.graph["nodes"]}
+    assert by_label_xm["异常流未释放连接句柄"]["kind"] == "option"
+    assert by_label_xm["异常流未释放连接句柄"]["tag"] == "根因假设"
+    assert by_label_xm["异常流未释放连接句柄"]["icon"] == "🔬"
+
+    # 3) Canvas & OPML 往返保留动态 tag
+    cv_bytes, _, cv_name = export_board_payload(fmt="canvas", board_id="b-tag", title="故障复盘", body="", graph=graph)
+    cv_imp = import_board_payload(filename=cv_name, content_text=cv_bytes.decode("utf-8"))
+    by_label_cv = {n["label"]: n for n in cv_imp.graph["nodes"]}
+    assert by_label_cv["连接池超时导致请求雪崩"]["tag"] == "故障现象"
+    assert by_label_cv["连接池超时导致请求雪崩"]["icon"] == "🩺"
+
+    op_bytes, _, _ = export_board_payload(fmt="opml", board_id="b-tag", title="故障复盘", body="", graph=graph)
+    op_imp = import_opml(op_bytes.decode("utf-8"))
+    by_label_op = {n["label"]: n for n in op_imp.graph["nodes"]}
+    assert by_label_op["异常流未释放连接句柄"]["tag"] == "根因假设"
+
+    # 4) SVG 渲染包含动态图标、标签及非 formula 卡片的 latex 预览
+    svg_bytes, _, _ = export_board_payload(fmt="svg", board_id="b-tag", title="故障复盘", body="", graph=graph)
+    svg_text = svg_bytes.decode("utf-8")
+    assert "🩺 故障现象" in svg_text
+    assert "🧱 显存预算" in svg_text
+    assert "M_{kv}" in svg_text
+
+

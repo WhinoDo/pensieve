@@ -2,6 +2,7 @@
 import json
 import re
 import uuid
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from ..auth import require_session
 from ..pensieve import PensieveModule
@@ -29,14 +30,31 @@ def invoke(fn, *args):
 
 
 @router.get('/api/judgment-cases')
-def list_cases(request: Request, offset: int=Query(0,ge=0), limit: int=Query(20,ge=1,le=100)):
-    db=request.app.state.db
-    owner='pensieve'
-    repo=JudgmentRepository(db)
-    with db.transaction():
-        rows=repo.list_latest_cases(owner, limit=limit, offset=offset)
-        total=repo.count_latest_cases(owner)
-        return dict(total=total,cases=[dict(case=json.loads(r['payload_json']),source_state=r['source_state']) for r in rows])
+def list_cases(
+    request: Request,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    status_filter: Literal['all', 'todo', 'approved'] = Query('all'),
+):
+    db = request.app.state.db
+    owner = 'pensieve'
+    repo = JudgmentRepository(db)
+    with db.read_snapshot():
+        page_data = repo.list_latest_cases_page_with_counts(
+            owner,
+            limit=limit,
+            offset=offset,
+            status_filter=status_filter,
+        )
+        return dict(
+            total=page_data['total'],
+            filtered_total=page_data['filtered_total'],
+            status_counts=page_data['status_counts'],
+            cases=[
+                dict(case=json.loads(r['payload_json']), source_state=r['source_state'])
+                for r in page_data['rows']
+            ],
+        )
 
 
 @router.post('/api/judgment-cases/{case_id}/answers',response_model=JudgmentCase)
@@ -54,7 +72,7 @@ def case_preview(case_id: str, request: Request, case_version: int=Query(ge=1), 
     if target_format not in {'agentjev','pensieve-judgment/1','decision-v2'}:
         raise HTTPException(422,'格式不支持')
     db=request.app.state.db
-    with db.transaction():
+    with db.read_snapshot():
         stored=invoke(current,db,case_id,'pensieve',case_version)
         return exports.preview_case(stored,target_format)
 

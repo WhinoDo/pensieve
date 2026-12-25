@@ -136,7 +136,7 @@ def test_v3_upgrade_and_restore(tmp_path, monkeypatch):
         assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 3
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='judgment_case_versions'").fetchone()
     report = dry_run(path)
-    assert report['applied'] == list(range(4, 30)) and report['before'] == report['after']
+    assert report['applied'] == list(range(4, 31)) and report['before'] == report['after']
     assert report['restore']['content_verified']
     target = Database(tmp_path / 'restored.db')
     try:

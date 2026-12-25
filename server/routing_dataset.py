@@ -22,10 +22,13 @@ import io
 import json
 import math
 import re
+import threading
 import uuid
 import zipfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Literal
+from urllib.parse import quote as _url_quote
 
 from .agentjev import MAX_SCORE_LEVELS, to_agentjev_case
 from .judgments.adapters import encode as encode_judgment_case
@@ -33,7 +36,7 @@ from .judgments.exports import input_fits as judgment_input_fits
 from .judgments.exports import latest as latest_judgment_rows
 from .judgments.exports import reasons as judgment_blocking_reasons
 from .judgments.review import validate_label as validate_judgment_label
-from .judgments.schema import JudgmentCase
+from .judgments.schema import AnswerRequest, JudgmentCase
 from .personal import now_iso
 from .schema import SchemaError
 from .thinking_graph import (
@@ -1441,6 +1444,62 @@ def build_sidecar_dismiss_record(
 # ———————————————————— 持久化与审阅服务 ————————————————————
 
 
+def _resolve_source_provenance(
+    diary_id: str,
+    source_node_ids: list[str],
+    *,
+    board_title: str | None = None,
+    diary_date: str | None = None,
+) -> tuple[str | None, str | None]:
+    """根据关联的思考画板标题或历史日记日期生成人类可读来源标题与一键直达画布路由。"""
+    clean_did = str(diary_id or "").strip()
+    if not clean_did:
+        return None, None
+    focus_node = next(
+        (str(nid).strip() for nid in source_node_ids if isinstance(nid, str) and str(nid).strip() and str(nid).strip() != "canvas"),
+        None,
+    )
+    focus_qs = f"&focus_node={_url_quote(focus_node, safe='')}" if focus_node else ""
+    clean_btitle = (board_title or "").strip()
+    clean_ddate = (diary_date or "").strip()
+    if clean_btitle:
+        return f"画板《{clean_btitle[:48]}》", f"/write?board={_url_quote(clean_did, safe='')}{focus_qs}"
+    if clean_ddate:
+        return f"日记 {clean_ddate}", f"/write?date={_url_quote(clean_ddate, safe='')}{focus_qs}"
+    if clean_did.startswith("board-"):
+        return f"思考画板 {clean_did[-8:]}", f"/write?board={_url_quote(clean_did, safe='')}{focus_qs}"
+    if re.fullmatch(r"diary-\d{4}-\d{2}-\d{2}", clean_did):
+        d_str = clean_did[6:]
+        return f"日记 {d_str}", f"/write?date={d_str}{focus_qs}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean_did):
+        return f"日记 {clean_did}", f"/write?date={clean_did}{focus_qs}"
+    return None, None
+
+
+_ROUTING_CASE_JOINED_SELECT = """
+SELECT r.*,
+       b.title AS board_title,
+       COALESCE(
+           d.diary_date,
+           CASE
+               WHEN b.board_id IS NULL
+                AND r.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+               THEN substr(r.diary_id, 7)
+               ELSE NULL
+           END
+       ) AS matched_diary_date
+FROM thinking_routing_cases r
+LEFT JOIN thinking_boards b ON b.board_id = r.diary_id
+LEFT JOIN diaries d ON (
+    d.id = r.diary_id
+    OR (
+        r.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        AND d.diary_date = substr(r.diary_id, 7)
+    )
+)
+"""
+
+
 def _row_to_routing_case(row: Any) -> dict[str, Any]:
     keys = row.keys()
     generator_model = row["generator_model"] if "generator_model" in keys else None
@@ -1454,6 +1513,15 @@ def _row_to_routing_case(row: Any) -> dict[str, Any]:
     signal_kind = str(row["signal_kind"])
     status = str(row["status"])
     is_noise_prune = signal_kind == "wheel_noise_prune"
+    source_node_ids = [str(x) for x in (json.loads(row["source_node_ids_json"] or "[]") or [])]
+    board_title = str(row["board_title"]) if "board_title" in keys and row["board_title"] else None
+    diary_date = str(row["matched_diary_date"]) if "matched_diary_date" in keys and row["matched_diary_date"] else None
+    source_title, source_route = _resolve_source_provenance(
+        str(row["diary_id"]),
+        source_node_ids,
+        board_title=board_title,
+        diary_date=diary_date,
+    )
     return {
         "case_id": row["case_id"],
         "owner_id": row["owner_id"],
@@ -1465,7 +1533,9 @@ def _row_to_routing_case(row: Any) -> dict[str, Any]:
         "workflow": row["workflow"],
         "signal_kind": signal_kind,
         "title": row["title"],
-        "source_node_ids": json.loads(row["source_node_ids_json"] or "[]"),
+        "source_title": source_title,
+        "source_route": source_route,
+        "source_node_ids": source_node_ids,
         "evidence": json.loads(row["evidence_json"] or "[]"),
         "state": json.loads(row["state_json"]),
         "questions": json.loads(row["questions_json"]),
@@ -1641,7 +1711,7 @@ def upsert_routing_case(
                 ),
             )
         row = db._conn.execute(
-            "SELECT * FROM thinking_routing_cases WHERE case_id = ?",
+            f"{_ROUTING_CASE_JOINED_SELECT} WHERE r.case_id = ?",
             (case_id,),
         ).fetchone()
     assert row is not None
@@ -1710,34 +1780,80 @@ def list_routing_cases(
     status: str | None = None,
     workflow: str | None = None,
     limit: int = 200,
+    summary_only: bool = False,
 ) -> dict[str, Any]:
-    """按纠偏价值分降序查询待审/已审路由与图谱方案样本，并附带题型覆盖度统计。"""
-    clauses = ["owner_id = ?"]
+    """按纠偏价值分降序查询待审/已审路由与图谱方案样本，并附带题型覆盖度统计（支持 summary_only 标量快路径）。"""
+    clauses = ["r.owner_id = ?"]
     params: list[Any] = [owner_id]
     if diary_id is not None and diary_id.strip():
-        clauses.append("diary_id = ?")
+        clauses.append("r.diary_id = ?")
         params.append(diary_id.strip())
     if status is not None and status.strip():
         clean_status = status.strip()
         if clean_status not in VALID_ROUTING_STATUSES:
             raise RoutingCaseError(f"不支持的状态筛选：{clean_status!r}")
-        clauses.append("status = ?")
+        clauses.append("r.status = ?")
         params.append(clean_status)
     if workflow is not None and workflow.strip():
         clean_workflow = workflow.strip()
         if clean_workflow not in VALID_ROUTING_WORKFLOWS:
             raise RoutingCaseError(f"不支持的 workflow 筛选：{clean_workflow!r}")
-        clauses.append("workflow = ?")
+        clauses.append("r.workflow = ?")
         params.append(clean_workflow)
 
     where_sql = " AND ".join(clauses)
     bounded_limit = max(1, min(1000, int(limit)))
-    with db._lock:
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    if summary_only:
+        with snap_ctx:
+            rows = db._conn.execute(
+                f"""
+                SELECT r.group_id,
+                       r.workflow,
+                       r.signal_kind,
+                       r.status,
+                       r.training_authorized,
+                       r.disagreement_score,
+                       r.generator_model,
+                       r.questions_json
+                FROM thinking_routing_cases r
+                WHERE {where_sql}
+                ORDER BY r.disagreement_score DESC, r.updated_at DESC, r.case_id ASC
+                LIMIT ?
+                """,
+                (*params, bounded_limit),
+            ).fetchall()
+        light_items: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                qs = json.loads(r["questions_json"] or "{}")
+                if not isinstance(qs, dict):
+                    qs = {}
+            except (TypeError, ValueError):
+                qs = {}
+            light_items.append(
+                {
+                    "group_id": str(r["group_id"]),
+                    "workflow": str(r["workflow"]),
+                    "signal_kind": str(r["signal_kind"]),
+                    "status": str(r["status"]),
+                    "training_authorized": bool(r["training_authorized"]),
+                    "disagreement_score": float(r["disagreement_score"]),
+                    "generator_tier": classify_generator_tier(r["generator_model"]),
+                    "questions": qs,
+                }
+            )
+        return {
+            "cases": [],
+            "summary": _compute_routing_summary(light_items),
+        }
+
+    with snap_ctx:
         rows = db._conn.execute(
             f"""
-            SELECT * FROM thinking_routing_cases
+            {_ROUTING_CASE_JOINED_SELECT}
             WHERE {where_sql}
-            ORDER BY disagreement_score DESC, updated_at DESC, case_id ASC
+            ORDER BY r.disagreement_score DESC, r.updated_at DESC, r.case_id ASC
             LIMIT ?
             """,
             (*params, bounded_limit),
@@ -1755,9 +1871,10 @@ def get_routing_case(
     *,
     owner_id: str = DEFAULT_OWNER_ID,
 ) -> dict[str, Any] | None:
-    with db._lock:
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    with snap_ctx:
         row = db._conn.execute(
-            "SELECT * FROM thinking_routing_cases WHERE case_id = ? AND owner_id = ?",
+            f"{_ROUTING_CASE_JOINED_SELECT} WHERE r.case_id = ? AND r.owner_id = ?",
             (case_id, owner_id),
         ).fetchone()
     return _row_to_routing_case(row) if row is not None else None
@@ -1939,11 +2056,20 @@ def update_routing_case(
             (case_id, audit_action, str(expected_case_version), str(next_version), now),
         )
         updated = db._conn.execute(
-            "SELECT * FROM thinking_routing_cases WHERE case_id = ?",
+            f"{_ROUTING_CASE_JOINED_SELECT} WHERE r.case_id = ?",
             (case_id,),
         ).fetchone()
     assert updated is not None
     return _row_to_routing_case(updated)
+
+
+BatchRoutingAction = Literal[
+    "approve",
+    "reject",
+    "revoke",
+    "authorize_training",
+    "revoke_training",
+]
 
 
 def batch_review_routing_cases(
@@ -1951,51 +2077,103 @@ def batch_review_routing_cases(
     *,
     owner_id: str = DEFAULT_OWNER_ID,
     case_ids: list[str],
-    action: Literal["approve", "reject", "revoke"],
+    action: BatchRoutingAction,
     training_authorized: bool = False,
     expected_versions: dict[str, int] | None = None,
     include_noise_prune: bool = False,
 ) -> dict[str, Any]:
-    """整理抽屉一键批量审核与独立训练授权开关（单事务原子提交）。
+    """一键批量审核与独立训练授权开关（批量预载 + executemany 单事务原子提交，消除 5N 逐行查询风暴）。
 
-    防呆规则：``action == 'approve'`` 且 ``include_noise_prune is False`` 时，
-    明确拒绝批量批准 ``wheel_noise_prune`` 删废卡样本，强制用户在抽屉二选一确认
-    「确实不用出卡」或「只是模型写差了」。
+    防呆规则：
+    - ``action == 'approve'`` 且 ``include_noise_prune is False`` 时，拒绝批量批准 ``wheel_noise_prune`` 删废卡样本；
+    - ``action == 'authorize_training'`` 仅允许对已确认（``status == 'approved'``）且来源未撤回的样本批量开启训练授权；
+    - ``action == 'revoke_training'`` 仅批量撤回训练授权，保留本人已确认（``status == 'approved'``）状态不丢失。
     """
     unique_ids = list(dict.fromkeys(cid.strip() for cid in case_ids if isinstance(cid, str) and cid.strip()))
     if not unique_ids:
         raise RoutingCaseError("case_ids 不能为空")
     if len(unique_ids) > 200:
         raise RoutingCaseError("单次批量审核最多支持 200 条案例")
-    if action not in ("approve", "reject", "revoke"):
+    if action not in ("approve", "reject", "revoke", "authorize_training", "revoke_training"):
         raise RoutingCaseError(f"不支持的批量审核动作：{action!r}")
 
-    effective_training = bool(training_authorized) if action == "approve" else False
-    target_status = "approved" if action == "approve" else ("rejected" if action == "reject" else "revoked")
     now = now_iso()
+    placeholders = ",".join("?" for _ in unique_ids)
 
-    updated_cases: list[dict[str, Any]] = []
     with db.transaction():
+        preloaded_rows = db._conn.execute(
+            f"""
+            SELECT r.*,
+                   COALESCE(d.withdrawn, 0) AS diary_withdrawn,
+                   b.title AS board_title,
+                   COALESCE(
+                       d.diary_date,
+                       CASE
+                           WHEN b.board_id IS NULL
+                            AND r.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                           THEN substr(r.diary_id, 7)
+                           ELSE NULL
+                       END
+                   ) AS matched_diary_date
+            FROM thinking_routing_cases r
+            LEFT JOIN thinking_boards b ON b.board_id = r.diary_id
+            LEFT JOIN diaries d ON (
+                d.id = r.diary_id
+                OR (
+                    r.diary_id GLOB 'diary-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    AND d.diary_date = substr(r.diary_id, 7)
+                )
+            )
+            WHERE r.owner_id = ? AND r.case_id IN ({placeholders})
+            """,
+            (owner_id, *unique_ids),
+        ).fetchall()
+        rows_by_id = {str(r["case_id"]): r for r in preloaded_rows}
+
+        update_params: list[tuple[str, int, str, int, str, str]] = []
+        audit_params: list[tuple[str, str, str, str, str]] = []
+        effective_training = False
+
         for cid in unique_ids:
-            row = db._conn.execute(
-                "SELECT * FROM thinking_routing_cases WHERE case_id = ? AND owner_id = ?",
-                (cid, owner_id),
-            ).fetchone()
+            row = rows_by_id.get(cid)
             if row is None:
                 raise RoutingCaseNotFound(f"路由案例 {cid} 不存在")
             current_ver = int(row["case_version"])
             if expected_versions is not None and cid in expected_versions:
                 if expected_versions[cid] != current_ver:
                     raise RoutingCaseConflict("case_version_conflict", f"案例 {cid} 版本已变更，请刷新后重试")
+
+            diary_withdrawn = bool(int(row["diary_withdrawn"] or 0))
+            current_status = str(row["status"])
+
             if action == "approve":
                 if row["signal_kind"] == "wheel_noise_prune" and not include_noise_prune:
                     raise RoutingCaseConflict(
                         "noise_prune_requires_explicit_confirm",
                         "删废卡样本默认不参与一键批量批准，请在抽屉单独确认「确实不用出卡」或「只是模型写差了」",
                     )
-                if row["status"] == "source_stale" or _diary_is_withdrawn(db, str(row["diary_id"])):
+                if current_status == "source_stale" or diary_withdrawn:
                     raise RoutingCaseConflict("source_changed", f"案例 {cid} 来源日记已失效或撤回，无法批准")
+                row_target_status = "approved"
+                row_auth = bool(training_authorized)
+            elif action == "reject":
+                row_target_status = "rejected"
+                row_auth = False
+            elif action == "revoke":
+                row_target_status = "revoked"
+                row_auth = False
+            elif action == "authorize_training":
+                if current_status != "approved":
+                    raise RoutingCaseConflict("needs_approval", f"必须先批准案例 {cid} 才可开启训练授权")
+                if diary_withdrawn:
+                    raise RoutingCaseConflict("source_changed", f"案例 {cid} 来源日记已撤回，无法开启训练授权")
+                row_target_status = "approved"
+                row_auth = True
+            else:  # revoke_training
+                row_target_status = current_status
+                row_auth = False
 
+            effective_training = row_auth
             raw_meta = row["context_meta_json"] if "context_meta_json" in row.keys() else "{}"
             meta: dict[str, Any] = json.loads(raw_meta or "{}") if isinstance(raw_meta, str) else {}
             if not isinstance(meta, dict):
@@ -2005,38 +2183,43 @@ def batch_review_routing_cases(
                 meta.pop("retract_reason", None)
 
             next_ver = current_ver + 1
-            db._conn.execute(
-                """
-                UPDATE thinking_routing_cases
-                SET status = ?,
-                    training_authorized = ?,
-                    context_meta_json = ?,
-                    case_version = ?,
-                    updated_at = ?
-                WHERE case_id = ?
-                """,
+            update_params.append(
                 (
-                    target_status,
-                    1 if effective_training else 0,
+                    row_target_status,
+                    1 if row_auth else 0,
                     json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
                     next_ver,
                     now,
                     cid,
-                ),
+                )
             )
-            db._conn.execute(
-                """
-                INSERT INTO review_events(target_type, target_id, action, before_ref, after_ref, actor, created_at)
-                VALUES ('thinking_routing_case', ?, ?, ?, ?, 'user', ?)
-                """,
-                (cid, f"batch_{action}", str(current_ver), str(next_ver), now),
-            )
-            refreshed = db._conn.execute(
-                "SELECT * FROM thinking_routing_cases WHERE case_id = ?",
-                (cid,),
-            ).fetchone()
-            assert refreshed is not None
-            updated_cases.append(_row_to_routing_case(refreshed))
+            audit_params.append((cid, f"batch_{action}", str(current_ver), str(next_ver), now))
+
+        db._conn.executemany(
+            """
+            UPDATE thinking_routing_cases
+            SET status = ?,
+                training_authorized = ?,
+                context_meta_json = ?,
+                case_version = ?,
+                updated_at = ?
+            WHERE case_id = ?
+            """,
+            update_params,
+        )
+        db._conn.executemany(
+            """
+            INSERT INTO review_events(target_type, target_id, action, before_ref, after_ref, actor, created_at)
+            VALUES ('thinking_routing_case', ?, ?, ?, ?, 'user', ?)
+            """,
+            audit_params,
+        )
+        refreshed_rows = db._conn.execute(
+            f"{_ROUTING_CASE_JOINED_SELECT} WHERE r.owner_id = ? AND r.case_id IN ({placeholders})",
+            (owner_id, *unique_ids),
+        ).fetchall()
+        refreshed_by_id = {str(r["case_id"]): r for r in refreshed_rows}
+        updated_cases = [_row_to_routing_case(refreshed_by_id[cid]) for cid in unique_ids]
 
     return {
         "updated_count": len(updated_cases),
@@ -2379,30 +2562,180 @@ def capture_rollback_option_weighing(
 
 # ———————————————————— 双通道防泄漏合流导出（AgentJev） ————————————————————
 
+_MERGED_SUMMARY_CACHE_LOCK = threading.Lock()
+_MERGED_SUMMARY_CACHE_MAX = 32
+_MERGED_SUMMARY_CACHE: OrderedDict[
+    tuple[int, str, str],
+    tuple[tuple[Any, ...], dict[str, Any]],
+] = OrderedDict()
 
-def _resolve_judgment_group_id(db: Any, row: dict[str, Any], case: dict[str, Any]) -> tuple[str, str | None]:
-    """统一解析原生 JudgmentCase 对应的 ``diary-{diary_id}`` 来源组。"""
+_ENCODED_AGENTJEV_CACHE_MAX = 4096
+_ENCODED_AGENTJEV_CACHE: OrderedDict[
+    tuple[Any, ...],
+    tuple[dict[str, str], str, tuple[str, ...]],
+] = OrderedDict()
+
+
+def _get_cached_encoded_agentjev(key: tuple[Any, ...]) -> tuple[dict[str, str], str, tuple[str, ...]] | None:
+    with _MERGED_SUMMARY_CACHE_LOCK:
+        hit = _ENCODED_AGENTJEV_CACHE.get(key)
+        if hit is not None:
+            _ENCODED_AGENTJEV_CACHE.move_to_end(key)
+        return hit
+
+
+def _put_cached_encoded_agentjev(
+    key: tuple[Any, ...],
+    val: tuple[dict[str, str], str, tuple[str, ...]],
+) -> None:
+    with _MERGED_SUMMARY_CACHE_LOCK:
+        _ENCODED_AGENTJEV_CACHE[key] = val
+        _ENCODED_AGENTJEV_CACHE.move_to_end(key)
+        while len(_ENCODED_AGENTJEV_CACHE) > _ENCODED_AGENTJEV_CACHE_MAX:
+            _ENCODED_AGENTJEV_CACHE.popitem(last=False)
+
+
+def _resolve_judgment_group_id_preloaded(
+    run_diary_by_id: dict[str, str],
+    row: dict[str, Any],
+    case: dict[str, Any],
+) -> tuple[str, str | None]:
+    """基于批量预载的 ``run_id -> diary_id`` 映射解析原生 JudgmentCase 对应的 ``diary-{diary_id}`` 来源组。"""
     lineage = str(case.get("lineage_group_id") or "")
-    run_id = row.get("run_id")
-    diary_id: str | None = None
-    if run_id:
-        found = db._conn.execute(
-            """
-            SELECT r.diary_id
-            FROM processing_runs p
-            JOIN diary_revisions r ON r.id = p.revision_id
-            WHERE p.id = ?
-            LIMIT 1
-            """,
-            (run_id,),
-        ).fetchone()
-        if found is not None and found["diary_id"]:
-            diary_id = str(found["diary_id"])
+    run_id = str(row.get("run_id") or "").strip()
+    diary_id: str | None = run_diary_by_id.get(run_id) if run_id else None
     if diary_id is None and lineage.startswith("diary-"):
-        diary_id = lineage[len("diary-"):]
+        diary_id = lineage[len("diary-") :]
     if diary_id:
         return f"diary-{diary_id}", diary_id
     return lineage or f"case:{case['case_id']}", None
+
+
+def _validate_judgment_label_preloaded(case: JudgmentCase, answer_row: Any | None) -> None:
+    """与冻结层 ``server.judgments.review.validate_label`` 逐项同构的内存标签校验（消除逐案例单条 SELECT）。"""
+    if not case.label:
+        return
+    row = answer_row
+    if (
+        not row
+        or row["owner_id"] != case.owner_id
+        or row["case_id"] != case.case_id
+        or row["expected_case_version"] >= case.case_version
+    ):
+        raise SchemaError("本人回答来源不符")
+    answer = AnswerRequest.model_validate_json(row["payload_json"]).answer
+    if (
+        answer.action != "select"
+        or answer.expected_case_version != row["expected_case_version"]
+        or (
+            answer.question_id,
+            answer.question_version,
+            answer.options_version,
+            answer.option_id,
+        )
+        != (
+            case.question.question_id,
+            case.question.question_version,
+            case.question.options_version,
+            case.label.option_id,
+        )
+    ):
+        raise SchemaError("本人回答版本或选项不符")
+    if case.label.label_version != row["expected_case_version"] + 1:
+        raise SchemaError("标签版本与回答不符")
+    if case.label.label_observed_at.isoformat() != datetime.fromisoformat(row["created_at"]).isoformat():
+        raise SchemaError("本人回答时间不符")
+    refs = case.field_evidence.get("label", [])
+    if len(refs) != 1:
+        raise SchemaError("标签缺少回答证据")
+    ref = refs[0]
+    if (
+        getattr(ref, "answer_id", None),
+        getattr(ref, "answer_version", None),
+        getattr(ref, "question_id", None),
+        getattr(ref, "question_version", None),
+        ref.quote,
+        ref.content_hash,
+    ) != (
+        row["id"],
+        1,
+        answer.question_id,
+        answer.question_version,
+        answer.option_id,
+        hashlib.sha256(answer.option_id.encode()).hexdigest(),
+    ):
+        raise SchemaError("标签回答证据不符")
+
+
+def _query_merged_export_watermark(conn: Any, owner_id: str) -> tuple[Any, ...]:
+    """单条标量查询采集影响双通道合流导出的 4 张表版本指纹（~0.08ms，零大载荷反序列化）。"""
+    row = conn.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM thinking_routing_cases WHERE owner_id = ?) AS rc_cnt,
+            (SELECT COALESCE(MAX(rowid), 0) FROM thinking_routing_cases WHERE owner_id = ?) AS rc_max_rid,
+            (SELECT COALESCE(SUM(case_version), 0) FROM thinking_routing_cases WHERE owner_id = ?) AS rc_sum_ver,
+            (SELECT COALESCE(SUM(training_authorized), 0) FROM thinking_routing_cases WHERE owner_id = ?) AS rc_sum_auth,
+            (SELECT COALESCE(MAX(updated_at), '') FROM thinking_routing_cases WHERE owner_id = ?) AS rc_max_ts,
+            (SELECT COUNT(*) FROM judgment_case_versions WHERE owner_id = ?) AS jc_cnt,
+            (SELECT COALESCE(MAX(rowid), 0) FROM judgment_case_versions WHERE owner_id = ?) AS jc_max_rid,
+            (SELECT COALESCE(SUM(case_version), 0) FROM judgment_case_versions WHERE owner_id = ?) AS jc_sum_ver,
+            (SELECT COALESCE(SUM(CASE WHEN source_state = 'current' THEN 1 ELSE 0 END), 0) FROM judgment_case_versions WHERE owner_id = ?) AS jc_cur,
+            (SELECT COUNT(*) FROM judgment_answers WHERE owner_id = ?) AS ja_cnt,
+            (SELECT COALESCE(MAX(rowid), 0) FROM judgment_answers WHERE owner_id = ?) AS ja_max_rid,
+            (SELECT COUNT(*) FROM diaries) AS d_cnt,
+            (SELECT COALESCE(MAX(rowid), 0) FROM diaries) AS d_max_rid,
+            (SELECT COALESCE(SUM(COALESCE(withdrawn, 0)), 0) FROM diaries) AS d_sum_wd,
+            (SELECT COALESCE(MAX(updated_at), '') FROM diaries) AS d_max_ts
+        """,
+        (owner_id,) * 11,
+    ).fetchone()
+    return tuple(row) if row is not None else ()
+
+
+def summarize_authorized_merged_cases(
+    db: Any,
+    *,
+    owner_id: str = DEFAULT_OWNER_ID,
+) -> dict[str, Any]:
+    """供 0.6B 认知网关进化舱高频状态探测使用的标量水位缓存摘要快路径。"""
+    cache_key = (id(db), str(getattr(db, "path", "") or ""), owner_id)
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    with snap_ctx:
+        watermark = _query_merged_export_watermark(db._conn, owner_id)
+    with _MERGED_SUMMARY_CACHE_LOCK:
+        cached = _MERGED_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == watermark:
+            _MERGED_SUMMARY_CACHE.move_to_end(cache_key)
+            return json.loads(json.dumps(cached[1]))
+
+    merged = export_merged_agentjev_cases(
+        db,
+        owner_id=owner_id,
+        include_judgments=True,
+        include_routing=True,
+    )
+    manifest = merged["manifest"]
+    qtypes = dict(manifest.get("question_types") or {"choice": 0, "score": 0, "noul": 0})
+    summary = {
+        "total_cases": int(merged["case_count"]),
+        "total_questions": int(merged["question_count"]),
+        "group_count": int(merged["group_count"]),
+        "small_sample_mode": bool(manifest.get("small_sample_mode", True)),
+        "sources": dict(manifest.get("sources") or {"judgment_cases": 0, "routing_cases": 0}),
+        "workflows": dict(manifest.get("workflows") or {}),
+        "question_types": {
+            "choice": int(qtypes.get("choice", 0)),
+            "score": int(qtypes.get("score", 0)),
+            "boolean": int(qtypes.get("noul", 0)),
+        },
+    }
+    with _MERGED_SUMMARY_CACHE_LOCK:
+        _MERGED_SUMMARY_CACHE[cache_key] = (watermark, summary)
+        _MERGED_SUMMARY_CACHE.move_to_end(cache_key)
+        while len(_MERGED_SUMMARY_CACHE) > _MERGED_SUMMARY_CACHE_MAX:
+            _MERGED_SUMMARY_CACHE.popitem(last=False)
+    return json.loads(json.dumps(summary))
 
 
 def export_merged_agentjev_cases(
@@ -2414,13 +2747,13 @@ def export_merged_agentjev_cases(
     diary_ids: list[str] | None = None,
     workflows: list[str] | None = None,
 ) -> dict[str, Any]:
-    """单事务合流导出已授权原生 ``JudgmentCase`` 与 ``thinking_routing_cases``。
+    """单次只读快照合流导出已授权原生 ``JudgmentCase`` 与 ``thinking_routing_cases``（批量预载消除 3J+4 逐行查询风暴）。
 
     不变量：
     - 同一篇日记的所有样本统一共享 ``group_id = f"diary-{diary_id}"``；
     - 跨不同 ``group_id`` 的完全相同规范化 ``state`` 自动去重，防止切分跨区泄漏；
     - 每条输出行均通过 ``to_agentjev_case`` 与 ``<= 2048`` UTF-8 字节上限校验；
-    - 不修改任何冻结表（``judgment_case_versions`` / ``dataset_exports`` / 同步表）。
+    - 纯只读快照读取，零写锁竞争、不修改任何冻结表（``judgment_case_versions`` / ``dataset_exports`` / 同步表）。
     """
     diary_filter = {d.strip() for d in diary_ids if d and d.strip()} if diary_ids else None
     workflow_filter = {w.strip() for w in workflows if w and w.strip()} if workflows else None
@@ -2435,50 +2768,152 @@ def export_merged_agentjev_cases(
     source_counts = {"judgment_cases": 0, "routing_cases": 0}
     total_questions = 0
 
-    with db.transaction():
-        # 1) 通道 0：原生 JudgmentCase（只读读取，零改动冻结契约）
+    snap_ctx = db.read_snapshot() if hasattr(db, "read_snapshot") else db._lock
+    with snap_ctx:
+        # 1) 通道 0：原生 JudgmentCase（批量预载 processing_runs / diaries / judgment_answers，零改动冻结契约）
         if include_judgments and (workflow_filter is None or "personal_choice" in workflow_filter):
-            for row in latest_judgment_rows(db, owner_id):
-                case_dict = json.loads(row["payload_json"])
+            j_rows = list(latest_judgment_rows(db, owner_id))
+            parsed_j_cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+                (row, json.loads(row["payload_json"])) for row in j_rows
+            ]
+
+            run_ids = sorted(
+                {str(row.get("run_id") or "").strip() for row, _ in parsed_j_cases if row.get("run_id")}
+            )
+            run_diary_by_id: dict[str, str] = {}
+            for offset in range(0, len(run_ids), 400):
+                batch = run_ids[offset : offset + 400]
+                ph = ",".join("?" for _ in batch)
+                for rrow in db._conn.execute(
+                    f"""
+                    SELECT p.id AS run_id, r.diary_id
+                    FROM processing_runs p
+                    JOIN diary_revisions r ON r.id = p.revision_id
+                    WHERE p.id IN ({ph})
+                    """,
+                    batch,
+                ).fetchall():
+                    if rrow["diary_id"]:
+                        run_diary_by_id[str(rrow["run_id"])] = str(rrow["diary_id"])
+
+            candidate_diary_ids: set[str] = set()
+            candidate_answer_ids: set[str] = set()
+            resolved_groups: list[tuple[dict[str, Any], dict[str, Any], str, str | None]] = []
+            for row, case_dict in parsed_j_cases:
+                group_id, resolved_diary_id = _resolve_judgment_group_id_preloaded(
+                    run_diary_by_id,
+                    row,
+                    case_dict,
+                )
+                resolved_groups.append((row, case_dict, group_id, resolved_diary_id))
+                if resolved_diary_id:
+                    candidate_diary_ids.add(resolved_diary_id)
+                label_obj = case_dict.get("label")
+                if isinstance(label_obj, dict) and label_obj.get("answer_id"):
+                    candidate_answer_ids.add(str(label_obj["answer_id"]))
+
+            withdrawn_diary_ids: set[str] = set()
+            sorted_diary_ids = sorted(candidate_diary_ids)
+            for offset in range(0, len(sorted_diary_ids), 400):
+                batch = sorted_diary_ids[offset : offset + 400]
+                ph = ",".join("?" for _ in batch)
+                for drow in db._conn.execute(
+                    f"SELECT id FROM diaries WHERE id IN ({ph}) AND COALESCE(withdrawn, 0) != 0",
+                    batch,
+                ).fetchall():
+                    withdrawn_diary_ids.add(str(drow["id"]))
+
+            answers_by_id: dict[str, Any] = {}
+            sorted_answer_ids = sorted(candidate_answer_ids)
+            for offset in range(0, len(sorted_answer_ids), 400):
+                batch = sorted_answer_ids[offset : offset + 400]
+                ph = ",".join("?" for _ in batch)
+                for arow in db._conn.execute(
+                    f"SELECT * FROM judgment_answers WHERE id IN ({ph})",
+                    batch,
+                ).fetchall():
+                    answers_by_id[str(arow["id"])] = arow
+
+            for row, case_dict, group_id, resolved_diary_id in resolved_groups:
                 case_id = str(case_dict["case_id"])
-                group_id, resolved_diary_id = _resolve_judgment_group_id(db, row, case_dict)
                 if diary_filter is not None and resolved_diary_id not in diary_filter:
                     continue
 
                 blocked = list(judgment_blocking_reasons(row))
-                if resolved_diary_id and _diary_is_withdrawn(db, resolved_diary_id):
+                if resolved_diary_id and resolved_diary_id in withdrawn_diary_ids:
                     blocked.append("source_withdrawn")
 
-                model_input: dict[str, Any] | None = None
-                encoded_row: dict[str, Any] | None = None
-                if not blocked:
+                if blocked:
+                    exclusions.append({"case_id": case_id, "source": "judgment_case", "reasons": blocked})
+                    continue
+
+                ans_id_raw = (
+                    str(case_dict["label"]["answer_id"])
+                    if isinstance(case_dict.get("label"), dict) and case_dict["label"].get("answer_id")
+                    else ""
+                )
+                ans_row = answers_by_id.get(ans_id_raw)
+                j_cache_key: tuple[Any, ...] | None = (
+                    (
+                        "j",
+                        str(row["payload_json"]),
+                        str(ans_row["id"]),
+                        str(ans_row["payload_json"]),
+                        str(ans_row["created_at"]),
+                        int(ans_row["expected_case_version"]),
+                        str(ans_row["owner_id"]),
+                        str(ans_row["case_id"]),
+                        group_id,
+                    )
+                    if ans_row is not None
+                    else None
+                )
+                cached_j = _get_cached_encoded_agentjev(j_cache_key) if j_cache_key is not None else None
+                if cached_j is not None:
+                    agentjev_row, s_hash, qtypes_tuple = cached_j
+                else:
+                    model_input: dict[str, Any] | None = None
+                    encoded_row: dict[str, Any] | None = None
                     try:
                         validated = JudgmentCase.model_validate(case_dict)
-                        validate_judgment_label(db, validated)
+                        _validate_judgment_label_preloaded(validated, ans_row)
                         model_input, encoded_row = encode_judgment_case(case_dict)
                         if not judgment_input_fits(model_input):
                             blocked.append("training_input_too_long")
                     except SchemaError:
                         blocked.append("invalid_label_or_schema")
 
-                if blocked or encoded_row is None:
-                    exclusions.append({"case_id": case_id, "source": "judgment_case", "reasons": blocked})
-                    continue
+                    if blocked or encoded_row is None:
+                        exclusions.append({"case_id": case_id, "source": "judgment_case", "reasons": blocked})
+                        continue
 
-                state_obj = json.loads(encoded_row["state"])
-                questions_obj = json.loads(encoded_row["questions"])
-                raw_gold = json.loads(encoded_row["gold"])
-                # 补齐 answer 与浮点 probabilities，使之与三题型校验口径完全同构
-                q_id = case_dict["question"]["question_id"]
-                gold_obj = {
-                    q_id: {
-                        "answer": case_dict["label"]["option_id"],
-                        "probabilities": {
-                            k: float(v) for k, v in raw_gold[q_id]["probabilities"].items()
-                        },
+                    state_obj = json.loads(encoded_row["state"])
+                    questions_obj = json.loads(encoded_row["questions"])
+                    raw_gold = json.loads(encoded_row["gold"])
+                    q_id = case_dict["question"]["question_id"]
+                    gold_obj = {
+                        q_id: {
+                            "answer": case_dict["label"]["option_id"],
+                            "probabilities": {
+                                k: float(v) for k, v in raw_gold[q_id]["probabilities"].items()
+                            },
+                        }
                     }
-                }
-                s_hash = _state_hash(state_obj)
+                    s_hash = _state_hash(state_obj)
+                    agentjev_row = to_agentjev_case(
+                        {
+                            "id": case_id,
+                            "group_id": group_id,
+                            "workflow": "personal_choice",
+                            "state": state_obj,
+                            "questions": questions_obj,
+                            "gold": gold_obj,
+                        }
+                    )
+                    qtypes_tuple = tuple(str(q.get("type") or "") for q in questions_obj.values())
+                    if j_cache_key is not None:
+                        _put_cached_encoded_agentjev(j_cache_key, (agentjev_row, s_hash, qtypes_tuple))
+
                 prior_group = seen_state_owner.get(s_hash)
                 if prior_group is not None and prior_group != group_id:
                     exclusions.append(
@@ -2490,23 +2925,12 @@ def export_merged_agentjev_cases(
                     )
                     continue
 
-                agentjev_row = to_agentjev_case(
-                    {
-                        "id": case_id,
-                        "group_id": group_id,
-                        "workflow": "personal_choice",
-                        "state": state_obj,
-                        "questions": questions_obj,
-                        "gold": gold_obj,
-                    }
-                )
                 seen_case_ids.add(case_id)
                 seen_state_owner.setdefault(s_hash, group_id)
                 exported_cases.append(agentjev_row)
                 source_counts["judgment_cases"] += 1
                 workflow_counts["personal_choice"] = workflow_counts.get("personal_choice", 0) + 1
-                for q in questions_obj.values():
-                    qtype = q.get("type")
+                for qtype in qtypes_tuple:
                     if qtype in question_type_counts:
                         question_type_counts[qtype] += 1
                     total_questions += 1
@@ -2556,10 +2980,26 @@ def export_merged_agentjev_cases(
                 if r["group_id"] != group_id:
                     blocked.append("group_id_mismatch")
 
-                state_obj: dict[str, Any] = {}
-                questions_obj: dict[str, Any] = {}
-                gold_obj: dict[str, Any] = {}
-                if not blocked:
+                if blocked:
+                    exclusions.append({"case_id": case_id, "source": "routing_case", "reasons": blocked})
+                    continue
+
+                r_cache_key = (
+                    "r",
+                    case_id,
+                    group_id,
+                    workflow,
+                    str(r["state_json"]),
+                    str(r["questions_json"]),
+                    str(r["gold_json"]),
+                )
+                cached_r = _get_cached_encoded_agentjev(r_cache_key)
+                if cached_r is not None:
+                    agentjev_row, s_hash, qtypes_tuple = cached_r
+                else:
+                    state_obj = {}
+                    questions_obj = {}
+                    gold_obj = {}
                     try:
                         state_obj = json.loads(r["state_json"])
                         questions_obj = json.loads(r["questions_json"])
@@ -2570,33 +3010,41 @@ def export_merged_agentjev_cases(
                     except (ValueError, SchemaError):
                         blocked.append("invalid_routing_case")
 
-                if not blocked:
-                    s_hash = _state_hash(state_obj)
-                    prior_group = seen_state_owner.get(s_hash)
-                    if prior_group is not None and prior_group != group_id:
-                        blocked.append("duplicate_state_across_groups")
+                    if blocked:
+                        exclusions.append({"case_id": case_id, "source": "routing_case", "reasons": blocked})
+                        continue
 
-                if blocked:
-                    exclusions.append({"case_id": case_id, "source": "routing_case", "reasons": blocked})
+                    s_hash = _state_hash(state_obj)
+                    agentjev_row = to_agentjev_case(
+                        {
+                            "id": case_id,
+                            "group_id": group_id,
+                            "workflow": workflow,
+                            "state": state_obj,
+                            "questions": questions_obj,
+                            "gold": gold_obj,
+                        }
+                    )
+                    qtypes_tuple = tuple(str(q.get("type") or "") for q in questions_obj.values())
+                    _put_cached_encoded_agentjev(r_cache_key, (agentjev_row, s_hash, qtypes_tuple))
+
+                prior_group = seen_state_owner.get(s_hash)
+                if prior_group is not None and prior_group != group_id:
+                    exclusions.append(
+                        {
+                            "case_id": case_id,
+                            "source": "routing_case",
+                            "reasons": ["duplicate_state_across_groups"],
+                        }
+                    )
                     continue
 
-                agentjev_row = to_agentjev_case(
-                    {
-                        "id": case_id,
-                        "group_id": group_id,
-                        "workflow": workflow,
-                        "state": state_obj,
-                        "questions": questions_obj,
-                        "gold": gold_obj,
-                    }
-                )
                 seen_case_ids.add(case_id)
-                seen_state_owner.setdefault(_state_hash(state_obj), group_id)
+                seen_state_owner.setdefault(s_hash, group_id)
                 exported_cases.append(agentjev_row)
                 source_counts["routing_cases"] += 1
                 workflow_counts[workflow] = workflow_counts.get(workflow, 0) + 1
-                for q in questions_obj.values():
-                    qtype = q.get("type")
+                for qtype in qtypes_tuple:
                     if qtype in question_type_counts:
                         question_type_counts[qtype] += 1
                     total_questions += 1

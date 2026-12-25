@@ -1460,6 +1460,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/checkpoints/{ckpt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Single Thinking Checkpoint */
+        get: operations["get_single_thinking_checkpoint_api_thinking_checkpoints__ckpt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/rollback": {
         parameters: {
             query?: never;
@@ -1546,6 +1563,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/knowledge/batch-mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Batch Update Thinking Knowledge Mode */
+        post: operations["batch_update_thinking_knowledge_mode_api_thinking_knowledge_batch_mode_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/knowledge/quick-add": {
         parameters: {
             query?: never;
@@ -1560,6 +1594,26 @@ export interface paths {
          * @description 快捷录入一条文本知识卡片：复用资料收件箱不可变存储与去重，并立即应用知识库模式。
          */
         post: operations["quick_add_thinking_knowledge_api_thinking_knowledge_quick_add_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/memory/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview Thinking Memory Recall
+         * @description 零副作用预演指定话题下的双轨记忆召回（LIVE_TURN 背景注入块与 📎 旁路长期记忆候选）。
+         */
+        get: operations["preview_thinking_memory_recall_api_thinking_memory_preview_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1752,6 +1806,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/atlas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workspace Knowledge Atlas
+         * @description 跨思考画板与日记图谱的宏观知识谱系：单次读快照聚合共引文献网络、共享概念桥接与未闭环议题分布。
+         */
+        get: operations["get_workspace_knowledge_atlas_api_thinking_atlas_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/workspace-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search Workspace Knowledge
+         * @description 跨思考画板、全库语义卡片（SQLite C 层 json_each 扫描活跃末端）、历史日记、收件箱文献与个人数据条目的秒级全局直达检索。
+         */
+        get: operations["search_workspace_knowledge_api_thinking_workspace_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/boards/split-subtree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Split Subtree To Board Route
+         * @description 将庞大知识图谱中的指定节点子树原子拆分为独立专题子画板，并可选将原画板对应分支折叠为单张双向穿梭传送门卡。
+         */
+        post: operations["split_subtree_to_board_route_api_thinking_boards_split_subtree_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/boards/import": {
         parameters: {
             query?: never;
@@ -1763,6 +1877,26 @@ export interface paths {
         put?: never;
         /** Import Thinking Board Route */
         post: operations["import_thinking_board_route_api_thinking_boards_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export Live Thinking Graph Route
+         * @description 无写副作用的实时思考图谱与日记图谱全格式导出（支持出版级研究汇编 .dossier.md 与自适应矢量 SVG）。
+         */
+        post: operations["export_live_thinking_graph_route_api_thinking_export_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1805,6 +1939,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/thinking/lite-sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger Thinking Lite Sync
+         * @description 桌面端按需增量拉取已登记的插件离线副库（画板、检查点、挂载文献与收件箱沉淀条目）。
+         */
+        post: operations["trigger_thinking_lite_sync_api_thinking_lite_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/thinking/lite-conflicts": {
         parameters: {
             query?: never;
@@ -1814,6 +1968,23 @@ export interface paths {
         };
         /** Get Thinking Lite Conflicts */
         get: operations["get_thinking_lite_conflicts_api_thinking_lite_conflicts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/thinking/lite-conflicts/{conflict_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Thinking Lite Conflict Preview */
+        get: operations["get_thinking_lite_conflict_preview_api_thinking_lite_conflicts__conflict_id__preview_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1888,7 +2059,7 @@ export interface paths {
         };
         /**
          * Get Thinking Routing Cases
-         * @description 按纠偏价值分降序查询待审/已审路由与图谱方案样本，附带三题型覆盖度统计。
+         * @description 按纠偏价值分降序查询待审/已审路由与图谱方案样本，附带三题型覆盖度统计（支持 summary_only 折叠态轻载快路径）。
          */
         get: operations["get_thinking_routing_cases_api_thinking_routing_cases_get"];
         put?: never;
@@ -2088,6 +2259,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Search Knowledge
+         * @description 供外部 Coding Agent 按关键词秒级检索全工作区语义卡片、思考画板、资料收件箱与历史记录。
+         */
+        get: operations["agent_search_knowledge_api_agent_v1_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/references/{doc_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Read Reference Detail
+         * @description 供外部 Agent 或插件侧栏精读已挂载文献/收件箱资料的目录大纲与精确字符偏移分块。
+         */
+        get: operations["agent_read_reference_detail_api_agent_v1_references__doc_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agent/v1/boards/upsert": {
         parameters: {
             query?: never;
@@ -2184,6 +2395,26 @@ export interface paths {
         put?: never;
         /** Agent Summarize */
         post: operations["agent_summarize_api_agent_v1_thinking_summarize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/v1/thinking/triage-diagnostic": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agent Triage Diagnostic
+         * @description 零模型确定性解析报错堆栈 / 编译器输出 / git diff 为金字塔排障卡片树，并自动召回历史踩坑候选。
+         */
+        post: operations["agent_triage_diagnostic_api_agent_v1_thinking_triage_diagnostic_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2356,7 +2587,7 @@ export interface components {
             content: string;
             /**
              * Kb Mode
-             * @default context
+             * @default sidecar
              * @enum {string}
              */
             kb_mode: "context" | "sidecar" | "off";
@@ -2525,6 +2756,18 @@ export interface components {
             active_ckpt_id?: string | null;
             /** Checkpoint Count */
             checkpoint_count: number;
+            /**
+             * View
+             * @default full
+             * @enum {string}
+             */
+            view: "full" | "outline" | "open_blockers";
+            /** Outline Markdown */
+            outline_markdown?: string | null;
+            /** Open Blockers */
+            open_blockers?: {
+                [key: string]: unknown;
+            }[] | null;
             /** Graph */
             graph: {
                 [key: string]: unknown;
@@ -2843,6 +3086,88 @@ export interface components {
             /** Tokens */
             tokens: components["schemas"]["AgentTokenItem"][];
         };
+        /** AgentTriageDiagnosticRequest */
+        AgentTriageDiagnosticRequest: {
+            /** Raw Text */
+            raw_text: string;
+            /** Board Id */
+            board_id?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Parent Node Id */
+            parent_node_id?: string | null;
+            /**
+             * Recall Pitfalls
+             * @default true
+             */
+            recall_pitfalls: boolean;
+            /**
+             * Persist
+             * @default true
+             */
+            persist: boolean;
+        };
+        /** AgentTriageDiagnosticResponse */
+        AgentTriageDiagnosticResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Mode
+             * @default desktop
+             */
+            mode: string;
+            /** Persisted */
+            persisted: boolean;
+            /** Created */
+            created: boolean;
+            /**
+             * Diagnostic Kind
+             * @enum {string}
+             */
+            diagnostic_kind: "python_traceback" | "js_stack" | "compiler_diag" | "test_report" | "call_flow" | "git_diff" | "generic_log";
+            /** Summary Title */
+            summary_title: string;
+            /** Root Node Id */
+            root_node_id: string;
+            /** Anchors */
+            anchors?: {
+                [key: string]: unknown;
+            }[];
+            /** Keywords */
+            keywords?: string[];
+            /**
+             * Risk Count
+             * @default 0
+             */
+            risk_count: number;
+            /** Recalled Pitfalls */
+            recalled_pitfalls?: {
+                [key: string]: unknown;
+            }[];
+            /** Applied Ops */
+            applied_ops: number;
+            /** Ops */
+            ops?: {
+                [key: string]: unknown;
+            }[];
+            /** Board */
+            board?: {
+                [key: string]: unknown;
+            } | null;
+            /** Boards */
+            boards?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Checkpoint Id */
+            checkpoint_id?: string | null;
+            /** Graph */
+            graph?: {
+                [key: string]: unknown;
+            };
+        };
         /** AnswerBody */
         AnswerBody: {
             /** Response */
@@ -2921,6 +3246,179 @@ export interface components {
             content_hash: string;
             /** Accept Indices */
             accept_indices: number[];
+            /** Kb Mode */
+            kb_mode?: ("context" | "sidecar" | "off") | null;
+        };
+        /** AtlasBridgeEdgeItem */
+        AtlasBridgeEdgeItem: {
+            /** Edge Id */
+            edge_id: string;
+            /** Source Hub Id */
+            source_hub_id: string;
+            /** Target Hub Id */
+            target_hub_id: string;
+            /**
+             * Bridge Kind
+             * @enum {string}
+             */
+            bridge_kind: "co_citation" | "concept" | "hybrid" | "subboard";
+            /** Weight */
+            weight: number;
+            /** Shared Doc Ids */
+            shared_doc_ids?: string[];
+            /** Shared Doc Titles */
+            shared_doc_titles?: string[];
+            /** Shared Concepts */
+            shared_concepts?: string[];
+        };
+        /** AtlasCardHighlightItem */
+        AtlasCardHighlightItem: {
+            /** Node Id */
+            node_id: string;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label: string;
+            /** Tag */
+            tag?: string | null;
+            /** Latex */
+            latex?: string | null;
+            /**
+             * Is Open Issue
+             * @default false
+             */
+            is_open_issue: boolean;
+            /** Route */
+            route: string;
+        };
+        /** AtlasDocCitationItem */
+        AtlasDocCitationItem: {
+            /** Hub Id */
+            hub_id: string;
+            /** Hub Title */
+            hub_title: string;
+            /**
+             * Hub Kind
+             * @enum {string}
+             */
+            hub_kind: "board" | "diary";
+            /** Node Id */
+            node_id?: string | null;
+            /** Node Label */
+            node_label?: string | null;
+            /** Anchor Quote */
+            anchor_quote?: string | null;
+            /** Route */
+            route: string;
+        };
+        /** AtlasGraphHubItem */
+        AtlasGraphHubItem: {
+            /** Hub Id */
+            hub_id: string;
+            /**
+             * Hub Kind
+             * @enum {string}
+             */
+            hub_kind: "board" | "diary";
+            /** Board Id */
+            board_id?: string | null;
+            /** Diary Date */
+            diary_date?: string | null;
+            /** Title */
+            title: string;
+            /** Preview */
+            preview: string;
+            /** Route */
+            route: string;
+            /**
+             * Archived
+             * @default false
+             */
+            archived: boolean;
+            /** Updated At */
+            updated_at: string;
+            /** Latest Ckpt Id */
+            latest_ckpt_id?: string | null;
+            /** Node Count */
+            node_count: number;
+            /** Edge Count */
+            edge_count: number;
+            /** Conclusion Count */
+            conclusion_count: number;
+            /** Formula Count */
+            formula_count: number;
+            /** Issue Count */
+            issue_count: number;
+            /** Open Issue Count */
+            open_issue_count: number;
+            /** Cited Doc Count */
+            cited_doc_count: number;
+            /** Shared Bridge Count */
+            shared_bridge_count: number;
+            /** Concepts */
+            concepts?: string[];
+            /** Highlights */
+            highlights?: components["schemas"]["AtlasCardHighlightItem"][];
+            /** Cited Docs */
+            cited_docs?: components["schemas"]["AtlasHubDocRefItem"][];
+        };
+        /** AtlasHubDocRefItem */
+        AtlasHubDocRefItem: {
+            /** Doc Id */
+            doc_id: string;
+            /** Title */
+            title: string;
+            /** Kb Mode */
+            kb_mode: string;
+            /** Node Id */
+            node_id?: string | null;
+            /** Route */
+            route: string;
+        };
+        /** AtlasReferenceDocItem */
+        AtlasReferenceDocItem: {
+            /** Doc Id */
+            doc_id: string;
+            /** Title */
+            title: string;
+            /** Source Kind */
+            source_kind: string;
+            /** Kb Mode */
+            kb_mode: string;
+            /** Cited Hub Count */
+            cited_hub_count: number;
+            /**
+             * Is Co Cited
+             * @default false
+             */
+            is_co_cited: boolean;
+            /** Citations */
+            citations?: components["schemas"]["AtlasDocCitationItem"][];
+        };
+        /** AtlasWorkspaceSummaryItem */
+        AtlasWorkspaceSummaryItem: {
+            /** Total Hubs */
+            total_hubs: number;
+            /** Board Hubs */
+            board_hubs: number;
+            /** Diary Hubs */
+            diary_hubs: number;
+            /** Total Cards */
+            total_cards: number;
+            /** Total Conclusions */
+            total_conclusions: number;
+            /** Total Formulas */
+            total_formulas: number;
+            /** Total Open Issues */
+            total_open_issues: number;
+            /** Cited Doc Count */
+            cited_doc_count: number;
+            /** Co Cited Doc Count */
+            co_cited_doc_count: number;
+            /** Bridge Edge Count */
+            bridge_edge_count: number;
+            /** Isolated Hub Count */
+            isolated_hub_count: number;
         };
         /** AttachReferenceRequest */
         AttachReferenceRequest: {
@@ -2955,6 +3453,18 @@ export interface components {
              * @default true
              */
             create_source_node: boolean;
+            /**
+             * Spawn Card Kind
+             * @default source
+             * @enum {string}
+             */
+            spawn_card_kind: "source" | "fact" | "formula" | "conclusion" | "con";
+            /** Spawn Label */
+            spawn_label?: string | null;
+            /** Spawn Latex */
+            spawn_latex?: string | null;
+            /** Spawn Tag */
+            spawn_tag?: string | null;
             /** Anchor Quote */
             anchor_quote?: string | null;
             /** Anchor Start */
@@ -3008,7 +3518,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "approve" | "reject" | "revoke";
+            action: "approve" | "reject" | "revoke" | "authorize_training" | "revoke_training";
             /**
              * Training Authorized
              * @default false
@@ -3032,12 +3542,43 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "approve" | "reject" | "revoke";
+            action: "approve" | "reject" | "revoke" | "authorize_training" | "revoke_training";
             /** Training Authorized */
             training_authorized: boolean;
             /** Cases */
             cases: components["schemas"]["RoutingCaseItem"][];
             summary: components["schemas"]["RoutingCaseSummary"];
+        };
+        /** BatchUpdateKnowledgeModeRequest */
+        BatchUpdateKnowledgeModeRequest: {
+            /** Doc Ids */
+            doc_ids?: string[];
+            /**
+             * Kb Mode
+             * @enum {string}
+             */
+            kb_mode: "context" | "sidecar" | "off";
+        };
+        /** BatchUpdateKnowledgeModeResponse */
+        BatchUpdateKnowledgeModeResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Updated */
+            updated: number;
+            /**
+             * Kb Mode
+             * @enum {string}
+             */
+            kb_mode: "context" | "sidecar" | "off";
+            /** Documents */
+            documents: components["schemas"]["KnowledgeDocumentItem"][];
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
         };
         /** CaptureProcessingStatusResponse */
         CaptureProcessingStatusResponse: {
@@ -3116,7 +3657,9 @@ export interface components {
              * @default
              */
             body: string;
-            graph: components["schemas"]["GraphStateModel"];
+            graph?: components["schemas"]["GraphStateModel"];
+            /** Base Ckpt Id */
+            base_ckpt_id?: string | null;
             /** History */
             history?: components["schemas"]["CardChatTurn"][];
             /**
@@ -3160,6 +3703,59 @@ export interface components {
             /** Case Version */
             case_version: number;
         };
+        /** CheckpointDeltaNodeDigestModel */
+        CheckpointDeltaNodeDigestModel: {
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label: string;
+            /** Tag */
+            tag?: string | null;
+            /** Icon */
+            icon?: string | null;
+            /** Stage */
+            stage?: string | null;
+        };
+        /** CheckpointDeltaSummaryModel */
+        CheckpointDeltaSummaryModel: {
+            /**
+             * Added Count
+             * @default 0
+             */
+            added_count: number;
+            /**
+             * Updated Count
+             * @default 0
+             */
+            updated_count: number;
+            /**
+             * Removed Count
+             * @default 0
+             */
+            removed_count: number;
+            /**
+             * Reparented Count
+             * @default 0
+             */
+            reparented_count: number;
+            /** Added Nodes */
+            added_nodes?: components["schemas"]["CheckpointDeltaNodeDigestModel"][];
+            /** Updated Nodes */
+            updated_nodes?: components["schemas"]["CheckpointDeltaNodeDigestModel"][];
+            /**
+             * Text Diff Kind
+             * @default unchanged
+             * @enum {string}
+             */
+            text_diff_kind: "unchanged" | "added" | "modified" | "deleted";
+            /**
+             * Text Snippet
+             * @default
+             */
+            text_snippet: string;
+        };
         /** CheckpointItem */
         CheckpointItem: {
             /** Ckpt Id */
@@ -3177,10 +3773,22 @@ export interface components {
             status: "active" | "archived";
             /** Diary Body Snapshot */
             diary_body_snapshot: string;
+            /** Body Preview */
+            body_preview?: string | null;
             /** Graph */
             graph: {
                 [key: string]: unknown;
             };
+            /**
+             * Summary Only
+             * @default false
+             */
+            summary_only: boolean;
+            /** Node Count */
+            node_count?: number | null;
+            /** Edge Count */
+            edge_count?: number | null;
+            delta_summary?: components["schemas"]["CheckpointDeltaSummaryModel"] | null;
             /** Pinned Rag */
             pinned_rag: {
                 [key: string]: unknown;
@@ -3496,12 +4104,14 @@ export interface components {
             target_node_id: string;
             /** Parent Ckpt Id */
             parent_ckpt_id?: string | null;
+            /** Base Ckpt Id */
+            base_ckpt_id?: string | null;
             /**
              * Body
              * @default
              */
             body: string;
-            current_graph: components["schemas"]["GraphStateModel"];
+            current_graph?: components["schemas"]["GraphStateModel"];
             /**
              * Mode
              * @default drill_down
@@ -4001,6 +4611,10 @@ export interface components {
              * @enum {string}
              */
             kind: "issue" | "conclusion" | "formula" | "fact" | "action" | "option" | "pro" | "con" | "ghost_question" | "source";
+            /** Tag */
+            tag?: string | null;
+            /** Icon */
+            icon?: string | null;
             /** Label */
             label: string;
             /** Parent Id */
@@ -4018,6 +4632,8 @@ export interface components {
             origin?: ("body" | "node_input" | "reference" | "ai_diverged") | null;
             /** Stage */
             stage?: ("committed" | "candidate") | null;
+            /** Dev Status */
+            dev_status?: ("open" | "investigating" | "located" | "verified" | "pitfall") | null;
             /** Collapsed */
             collapsed?: boolean | null;
             /** Note */
@@ -4393,6 +5009,131 @@ export interface components {
              */
             label_observed_at: string;
         };
+        /** LiteConflictDesktopSnapshotModel */
+        LiteConflictDesktopSnapshotModel: {
+            /**
+             * Board Exists
+             * @default true
+             */
+            board_exists: boolean;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            graph?: components["schemas"]["GraphStateModel"];
+        };
+        /** LiteConflictDiffModel */
+        LiteConflictDiffModel: {
+            /**
+             * Title Changed
+             * @default false
+             */
+            title_changed: boolean;
+            /**
+             * Body Changed
+             * @default false
+             */
+            body_changed: boolean;
+            /**
+             * Mood Changed
+             * @default false
+             */
+            mood_changed: boolean;
+            /**
+             * Energy Changed
+             * @default false
+             */
+            energy_changed: boolean;
+            /**
+             * Shared Unchanged Count
+             * @default 0
+             */
+            shared_unchanged_count: number;
+            /** Desktop Only Cards */
+            desktop_only_cards?: components["schemas"]["GraphNodeModel"][];
+            /** Lite Only Cards */
+            lite_only_cards?: components["schemas"]["GraphNodeModel"][];
+            /** Modified Cards */
+            modified_cards?: components["schemas"]["LiteConflictModifiedCardModel"][];
+            /** Desktop Only Paragraphs */
+            desktop_only_paragraphs?: string[];
+            /** Lite Only Paragraphs */
+            lite_only_paragraphs?: string[];
+        };
+        /** LiteConflictLiteSnapshotModel */
+        LiteConflictLiteSnapshotModel: {
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            graph?: components["schemas"]["GraphStateModel"];
+            /**
+             * Source Graph Changed
+             * @default true
+             */
+            source_graph_changed: boolean;
+            /** Unresolved Lite Doc Ids */
+            unresolved_lite_doc_ids?: string[];
+        };
+        /** LiteConflictModifiedCardModel */
+        LiteConflictModifiedCardModel: {
+            /** Node Id */
+            node_id: string;
+            /** Changed Fields */
+            changed_fields?: string[];
+            desktop_node: components["schemas"]["GraphNodeModel"];
+            lite_node: components["schemas"]["GraphNodeModel"];
+        };
+        /** LiteConflictPreviewResponse */
+        LiteConflictPreviewResponse: {
+            conflict: components["schemas"]["LiteSyncConflictItem"];
+            desktop: components["schemas"]["LiteConflictDesktopSnapshotModel"];
+            lite: components["schemas"]["LiteConflictLiteSnapshotModel"];
+            diff: components["schemas"]["LiteConflictDiffModel"];
+            suggested_merge: components["schemas"]["LiteConflictSuggestedMergeModel"];
+        };
+        /** LiteConflictSuggestedMergeModel */
+        LiteConflictSuggestedMergeModel: {
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            graph?: components["schemas"]["GraphStateModel"];
+        };
         /** LiteSyncConflictItem */
         LiteSyncConflictItem: {
             /** Conflict Id */
@@ -4528,10 +5269,119 @@ export interface components {
              */
             has_independent_desktop_edits: boolean;
         };
+        /** LiveThinkingExportRequest */
+        LiveThinkingExportRequest: {
+            /**
+             * Format
+             * @default dossier
+             * @enum {string}
+             */
+            format: "dossier" | "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
+            /** Diary Id */
+            diary_id?: string | null;
+            /**
+             * Title
+             * @default 思考画板
+             */
+            title: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            graph?: components["schemas"]["GraphStateModel"];
+            /** Mood */
+            mood?: string | null;
+            /** Energy */
+            energy?: string | null;
+            /**
+             * Include Candidates
+             * @default false
+             */
+            include_candidates: boolean;
+            /**
+             * Direction
+             * @default TD
+             * @enum {string}
+             */
+            direction: "TD" | "LR";
+            /**
+             * Svg Theme
+             * @default adaptive
+             * @enum {string}
+             */
+            svg_theme: "adaptive" | "light" | "dark";
+        };
         /** LoginBody */
         LoginBody: {
             /** Password */
             password: string;
+        };
+        /** MemoryContextChunkHit */
+        MemoryContextChunkHit: {
+            /** Doc Id */
+            doc_id: string;
+            /** Title */
+            title: string;
+            /** Heading */
+            heading: string;
+            /** Snippet */
+            snippet: string;
+            /** Score */
+            score: number;
+        };
+        /** MemoryRecallPreviewResponse */
+        MemoryRecallPreviewResponse: {
+            /** Query */
+            query: string;
+            /** Profile Enabled */
+            profile_enabled: boolean;
+            /** Profile Chars */
+            profile_chars: number;
+            /** Profile Budget Max */
+            profile_budget_max: number;
+            /** Compiled Profile */
+            compiled_profile: string;
+            /** Kb Counts */
+            kb_counts: {
+                [key: string]: number;
+            };
+            /** Context Chunks */
+            context_chunks: components["schemas"]["MemoryContextChunkHit"][];
+            /** Sidecar Items */
+            sidecar_items: components["schemas"]["MemorySidecarPreviewItem"][];
+        };
+        /** MemorySidecarPreviewItem */
+        MemorySidecarPreviewItem: {
+            /** Ref Id */
+            ref_id: string;
+            /**
+             * Source Type
+             * @enum {string}
+             */
+            source_type: "dataset_item" | "diary_revision" | "inbox_document";
+            /** Source Id */
+            source_id: string;
+            /** Title */
+            title: string;
+            /** Snippet */
+            snippet: string;
+            /** Full Excerpt */
+            full_excerpt: string;
+            /** Score */
+            score: number;
+            /** Created At */
+            created_at: string;
+            /** Diary Date */
+            diary_date?: string | null;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Kb Mode */
+            kb_mode?: string | null;
+            /** Item Kind */
+            item_kind?: string | null;
+            /** Heading */
+            heading?: string | null;
         };
         /** ModelInput */
         ModelInput: {
@@ -5002,6 +5852,10 @@ export interface components {
             signal_kind: "ibis_option_weighing" | "wheel_diverge_escalation" | "wheel_noise_prune" | "sidecar_pin" | "sidecar_dismiss";
             /** Title */
             title: string;
+            /** Source Title */
+            source_title?: string | null;
+            /** Source Route */
+            source_route?: string | null;
             /** Source Node Ids */
             source_node_ids: string[];
             /** Evidence */
@@ -5296,6 +6150,44 @@ export interface components {
              */
             initial_status: "draft" | "needs_review";
         };
+        /** SplitSubtreeToBoardRequest */
+        SplitSubtreeToBoardRequest: {
+            /** Source Diary Id */
+            source_diary_id: string;
+            /** Root Node Id */
+            root_node_id: string;
+            /** Ckpt Id */
+            ckpt_id?: string | null;
+            /** Title */
+            title?: string | null;
+            /**
+             * Replace With Portal
+             * @default true
+             */
+            replace_with_portal: boolean;
+        };
+        /** SplitSubtreeToBoardResponse */
+        SplitSubtreeToBoardResponse: {
+            child_board: components["schemas"]["ThinkingBoardDetail"];
+            /** Child Checkpoint */
+            child_checkpoint: {
+                [key: string]: unknown;
+            };
+            /** Source Checkpoint */
+            source_checkpoint?: {
+                [key: string]: unknown;
+            } | null;
+            /** Extracted Node Count */
+            extracted_node_count: number;
+            /** Compacted Descendant Count */
+            compacted_descendant_count: number;
+            /** Copied Reference Count */
+            copied_reference_count: number;
+            /** Replace With Portal */
+            replace_with_portal: boolean;
+            /** Portal Node Id */
+            portal_node_id: string;
+        };
         /** SubmitBody */
         SubmitBody: {
             /** Body */
@@ -5557,7 +6449,9 @@ export interface components {
              * @default
              */
             body: string;
-            graph: components["schemas"]["GraphStateModel"];
+            graph?: components["schemas"]["GraphStateModel"];
+            /** Base Ckpt Id */
+            base_ckpt_id?: string | null;
             /** Root Node Id */
             root_node_id?: string | null;
             /**
@@ -5571,6 +6465,60 @@ export interface components {
              * @default 1
              */
             seq: number;
+        };
+        /** TriggerLiteSyncResponse */
+        TriggerLiteSyncResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Scanned Stores
+             * @default 0
+             */
+            scanned_stores: number;
+            /**
+             * Boards Created
+             * @default 0
+             */
+            boards_created: number;
+            /**
+             * Boards Updated
+             * @default 0
+             */
+            boards_updated: number;
+            /**
+             * Checkpoints Imported
+             * @default 0
+             */
+            checkpoints_imported: number;
+            /**
+             * Checkpoints Repaired
+             * @default 0
+             */
+            checkpoints_repaired: number;
+            /**
+             * References Imported
+             * @default 0
+             */
+            references_imported: number;
+            /**
+             * Inbox Imported
+             * @default 0
+             */
+            inbox_imported: number;
+            /**
+             * Open Conflict Count
+             * @default 0
+             */
+            open_conflict_count: number;
+            /** Conflicts */
+            conflicts?: {
+                [key: string]: unknown;
+            }[];
+            /** Errors */
+            errors?: string[];
         };
         /** UndoBody */
         UndoBody: {
@@ -5785,6 +6733,59 @@ export interface components {
             reason?: string | null;
             /** Expected Version */
             expected_version?: number | null;
+        };
+        /** WorkspaceKnowledgeAtlasResponse */
+        WorkspaceKnowledgeAtlasResponse: {
+            summary: components["schemas"]["AtlasWorkspaceSummaryItem"];
+            /** Hubs */
+            hubs: components["schemas"]["AtlasGraphHubItem"][];
+            /** Documents */
+            documents: components["schemas"]["AtlasReferenceDocItem"][];
+            /** Bridges */
+            bridges: components["schemas"]["AtlasBridgeEdgeItem"][];
+        };
+        /** WorkspaceSearchHitItem */
+        WorkspaceSearchHitItem: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "card" | "board" | "diary" | "inbox" | "personal_item";
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+            /** Snippet */
+            snippet: string;
+            /** Badge */
+            badge: string;
+            /** Route */
+            route: string;
+            /** Board Id */
+            board_id?: string | null;
+            /** Diary Date */
+            diary_date?: string | null;
+            /** Node Id */
+            node_id?: string | null;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Card Kind */
+            card_kind?: string | null;
+            /** Dev Status */
+            dev_status?: string | null;
+            /** Latex */
+            latex?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Ref Doc Ids */
+            ref_doc_ids?: string[];
+        };
+        /** WorkspaceSearchResponse */
+        WorkspaceSearchResponse: {
+            /** Query */
+            query: string;
+            /** Hits */
+            hits: components["schemas"]["WorkspaceSearchHitItem"][];
         };
         /** AcceptedSpan */
         server__judgments__api_schema__AcceptedSpan: {
@@ -7125,6 +8126,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 limit?: number;
+                status_filter?: "all" | "todo" | "approved";
             };
             header?: never;
             path?: never;
@@ -9461,7 +10463,9 @@ export interface operations {
     };
     listing_api_inbox_get: {
         parameters: {
-            query?: never;
+            query?: {
+                q?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: {
@@ -9599,6 +10603,7 @@ export interface operations {
         parameters: {
             query: {
                 diary_id: string;
+                summary_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -9642,6 +10647,41 @@ export interface operations {
                 "application/json": components["schemas"]["CreateCheckpointRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckpointItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_single_thinking_checkpoint_api_thinking_checkpoints__ckpt_id__get: {
+        parameters: {
+            query?: {
+                diary_id?: string | null;
+            };
+            header?: never;
+            path: {
+                ckpt_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -9801,7 +10841,9 @@ export interface operations {
     };
     get_thinking_knowledge_api_thinking_knowledge_get: {
         parameters: {
-            query?: never;
+            query?: {
+                counts_only?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: {
@@ -9867,6 +10909,41 @@ export interface operations {
             };
         };
     };
+    batch_update_thinking_knowledge_mode_api_thinking_knowledge_batch_mode_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchUpdateKnowledgeModeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchUpdateKnowledgeModeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     quick_add_thinking_knowledge_api_thinking_knowledge_quick_add_post: {
         parameters: {
             query?: never;
@@ -9889,6 +10966,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QuickAddKnowledgeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_thinking_memory_recall_api_thinking_memory_preview_get: {
+        parameters: {
+            query?: {
+                q?: string;
+                exclude_diary_id?: string | null;
+                exclude_date?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryRecallPreviewResponse"];
                 };
             };
             /** @description Validation Error */
@@ -10276,6 +11389,111 @@ export interface operations {
             };
         };
     };
+    get_workspace_knowledge_atlas_api_thinking_atlas_get: {
+        parameters: {
+            query?: {
+                include_archived?: boolean;
+                include_diaries?: boolean;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceKnowledgeAtlasResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    search_workspace_knowledge_api_thinking_workspace_search_get: {
+        parameters: {
+            query: {
+                q: string;
+                scope?: "all" | "cards" | "boards" | "diaries" | "inbox" | "items";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSearchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    split_subtree_to_board_route_api_thinking_boards_split_subtree_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SplitSubtreeToBoardRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SplitSubtreeToBoardResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     import_thinking_board_route_api_thinking_boards_import_post: {
         parameters: {
             query?: never;
@@ -10311,12 +11529,48 @@ export interface operations {
             };
         };
     };
+    export_live_thinking_graph_route_api_thinking_export_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LiveThinkingExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     export_thinking_board_route_api_thinking_boards__board_id__export_get: {
         parameters: {
             query?: {
-                format?: "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
+                format?: "dossier" | "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
                 include_candidates?: boolean;
                 direction?: "TD" | "LR";
+                svg_theme?: "adaptive" | "light" | "dark";
             };
             header?: never;
             path: {
@@ -10451,6 +11705,37 @@ export interface operations {
             };
         };
     };
+    trigger_thinking_lite_sync_api_thinking_lite_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerLiteSyncResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_thinking_lite_conflicts_api_thinking_lite_conflicts_get: {
         parameters: {
             query?: {
@@ -10459,6 +11744,7 @@ export interface operations {
                 limit?: number | null;
                 offset?: number;
                 include_body?: boolean;
+                counts_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -10475,6 +11761,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteSyncConflictListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_thinking_lite_conflict_preview_api_thinking_lite_conflicts__conflict_id__preview_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conflict_id: string;
+            };
+            cookie?: {
+                pensieve_session?: string | null;
+            };
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiteConflictPreviewResponse"];
                 };
             };
             /** @description Validation Error */
@@ -10602,6 +11921,7 @@ export interface operations {
                 status?: string | null;
                 workflow?: string | null;
                 limit?: number;
+                summary_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -10958,7 +12278,9 @@ export interface operations {
     };
     agent_read_board_api_agent_v1_boards__board_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                view?: "full" | "outline" | "open_blockers";
+            };
             header?: never;
             path: {
                 board_id: string;
@@ -10974,6 +12296,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentBoardDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_search_knowledge_api_agent_v1_search_get: {
+        parameters: {
+            query: {
+                q: string;
+                scope?: "all" | "cards" | "boards" | "diaries" | "inbox" | "items";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSearchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_read_reference_detail_api_agent_v1_references__doc_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -11185,6 +12573,39 @@ export interface operations {
             };
         };
     };
+    agent_triage_diagnostic_api_agent_v1_thinking_triage_diagnostic_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentTriageDiagnosticRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentTriageDiagnosticResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agent_push_cards_api_agent_v1_boards_push_cards_post: {
         parameters: {
             query?: never;
@@ -11289,9 +12710,10 @@ export interface operations {
     agent_export_board_api_agent_v1_boards__board_id__export_get: {
         parameters: {
             query?: {
-                format?: "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
+                format?: "dossier" | "json" | "md" | "xmind" | "canvas" | "opml" | "mermaid" | "svg";
                 include_candidates?: boolean;
                 direction?: "TD" | "LR";
+                svg_theme?: "adaptive" | "light" | "dark";
             };
             header?: never;
             path: {

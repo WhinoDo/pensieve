@@ -79,7 +79,7 @@ def sync_tables(db):
 def test_new_database_creates_sync_foundation(tmp_path):
     db = Database(tmp_path / 'new.db')
     try:
-        assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert db.migrations_applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         assert sync_tables(db) == set(SYNC_TABLES)
         indexes = {
             row[0]
@@ -98,7 +98,7 @@ def test_v5_upgrade_applies_sync_migration_and_preserves_data(tmp_path, monkeypa
     path, diary_id = make_v5_database(tmp_path, monkeypatch)
     db = Database(path)
     try:
-        assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         assert db.get_diary(diary_id) is not None
         backup = db.full_backup()
         assert backup['version'] == VERSION == 19
@@ -128,7 +128,7 @@ def test_migration_six_rolls_back_all_ddl_on_failure(tmp_path, monkeypatch):
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='sync_metadata'").fetchall() == []
         assert conn.execute('SELECT count(*) FROM diaries').fetchone()[0] == 1
     db = Database(path)
-    assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    assert db.migrations_applied == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     db.close()
 
 
@@ -158,7 +158,7 @@ def test_migration_gap_is_rejected_and_real_v6_history_only_adds_seven(tmp_path,
         db.close()
     db = Database(path)
     try:
-        assert db.migrations_applied == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        assert db.migrations_applied == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
         assert sync_tables(db) == set(SYNC_TABLES)
     finally:
         db.close()
