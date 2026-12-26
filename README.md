@@ -5,7 +5,7 @@
 在桌面端自由落笔，或在 Claude Code / Codex / Antigravity 右侧栏推演方案，停笔瞬间自动长出带原文 Unicode 切片证据强校验的 IBIS **语义卡片**、符号代数恒等验算的**公式卡片**与可无损分叉回退的**检查点**。全部记录默认保存在本地 SQLite，结合本地 SGLang 双模型协同（`:30001` 毫秒级零输出门控 + `:30000` `RadixAttention` 前缀复用）或单云端 API Key 开箱即用，还能将经本人确认的日常权衡伴随沉淀为训练专属 `0.6B` 认知网关的可溯源个人判断数据集。
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.2.7-brightgreen.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.2.8-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
