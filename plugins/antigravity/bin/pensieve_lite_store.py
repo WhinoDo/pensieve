@@ -766,6 +766,8 @@ class LiteBoardStore:
             board_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(boards)").fetchall()}
             if "content_version" not in board_cols:
                 conn.execute("ALTER TABLE boards ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1")
+            if "workspace_root" not in board_cols:
+                conn.execute("ALTER TABLE boards ADD COLUMN workspace_root TEXT")
             if "node_count" not in board_cols:
                 conn.execute("ALTER TABLE boards ADD COLUMN node_count INTEGER DEFAULT NULL")
                 conn.execute(
@@ -837,6 +839,30 @@ class LiteBoardStore:
             conn.commit()
         return new_id
 
+    def get_last_workspace_root(self) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM store_meta WHERE key = 'last_workspace_root' LIMIT 1"
+            ).fetchone()
+        val = str(row["value"]).strip() if row is not None and row["value"] else ""
+        return val or None
+
+    def set_board_workspace_root(self, board_id: str, workspace_root: str) -> None:
+        clean_bid = (board_id or "").strip()
+        clean_ws = (workspace_root or "").strip()[:1024]
+        if not clean_bid or not clean_ws:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE boards SET workspace_root = ? WHERE board_id = ?",
+                (clean_ws, clean_bid),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES ('last_workspace_root', ?)",
+                (clean_ws,),
+            )
+            conn.commit()
+
     def list_boards(self) -> list[dict[str, Any]]:
         """零 graph_json / body 溢出页反序列化快路径读取画板列表（对裸 SQL 插入的旧行自动回退 json_array_length）。"""
         with self._lock, self._connect() as conn:
@@ -875,7 +901,7 @@ class LiteBoardStore:
     def get_board(self, board_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT board_id, title, body, mood, energy, graph_json, content_version, created_at, updated_at FROM boards WHERE board_id = ? LIMIT 1",
+                "SELECT board_id, title, body, mood, energy, workspace_root, graph_json, content_version, created_at, updated_at FROM boards WHERE board_id = ? LIMIT 1",
                 (board_id,),
             ).fetchone()
             ref_rows = conn.execute(
@@ -888,6 +914,7 @@ class LiteBoardStore:
             graph = _normalize_graph(json.loads(row["graph_json"] or "{}"))
         except ValueError:
             graph = {"nodes": [], "edges": []}
+        ws_val = str(row["workspace_root"]).strip() if row["workspace_root"] else None
         return {
             "board": {
                 "board_id": row["board_id"],
@@ -895,6 +922,7 @@ class LiteBoardStore:
                 "body": row["body"],
                 "mood": row["mood"],
                 "energy": row["energy"],
+                **({"workspace_root": ws_val} if ws_val else {}),
                 "node_count": len(graph["nodes"]),
                 "content_version": int(row["content_version"] or 1),
                 "created_at": row["created_at"],
@@ -912,16 +940,18 @@ class LiteBoardStore:
         body: str | None = None,
         mood: str | None = None,
         energy: str | None = None,
+        workspace_root: str | None = None,
         graph: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         create_ckpt: bool = True,
     ) -> dict[str, Any]:
         ts = _now_iso()
+        clean_ws_arg = (workspace_root or "").strip()[:1024] or None
         with self._lock, self._connect() as conn:
             existing = None
             if board_id:
                 existing = conn.execute(
-                    "SELECT board_id, title, body, mood, energy, graph_json, content_version, created_at FROM boards WHERE board_id = ?",
+                    "SELECT board_id, title, body, mood, energy, workspace_root, graph_json, content_version, created_at FROM boards WHERE board_id = ?",
                     (board_id,),
                 ).fetchone()
             if existing is None:
@@ -930,13 +960,14 @@ class LiteBoardStore:
                 final_body = (body or "")[:50_000]
                 final_mood = mood
                 final_energy = energy
+                final_ws = clean_ws_arg
                 final_graph = _normalize_graph(graph)
                 final_node_count = len(final_graph["nodes"])
                 next_version = 1
                 conn.execute(
                     """
-                    INSERT INTO boards(board_id, title, body, mood, energy, graph_json, node_count, content_version, created_at, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    INSERT INTO boards(board_id, title, body, mood, energy, workspace_root, graph_json, node_count, content_version, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         bid,
@@ -944,6 +975,7 @@ class LiteBoardStore:
                         final_body,
                         final_mood,
                         final_energy,
+                        final_ws,
                         json.dumps(final_graph, ensure_ascii=False),
                         final_node_count,
                         next_version,
@@ -958,6 +990,8 @@ class LiteBoardStore:
                 final_body = (body[:50_000] if body is not None else str(existing["body"]))
                 final_mood = mood if mood is not None else existing["mood"]
                 final_energy = energy if energy is not None else existing["energy"]
+                existing_ws = str(existing["workspace_root"]).strip() if existing["workspace_root"] else None
+                final_ws = clean_ws_arg if clean_ws_arg is not None else existing_ws
                 next_version = int(existing["content_version"] or 1) + 1
                 if graph is not None:
                     final_graph = _normalize_graph(graph)
@@ -970,7 +1004,7 @@ class LiteBoardStore:
                 conn.execute(
                     """
                     UPDATE boards
-                    SET title = ?, body = ?, mood = ?, energy = ?, graph_json = ?, node_count = ?, content_version = ?, updated_at = ?
+                    SET title = ?, body = ?, mood = ?, energy = ?, workspace_root = ?, graph_json = ?, node_count = ?, content_version = ?, updated_at = ?
                     WHERE board_id = ?
                     """,
                     (
@@ -978,6 +1012,7 @@ class LiteBoardStore:
                         final_body,
                         final_mood,
                         final_energy,
+                        final_ws,
                         json.dumps(final_graph, ensure_ascii=False),
                         final_node_count,
                         next_version,
@@ -986,6 +1021,12 @@ class LiteBoardStore:
                     ),
                 )
                 created_at = str(existing["created_at"])
+
+            if final_ws:
+                conn.execute(
+                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES ('last_workspace_root', ?)",
+                    (final_ws,),
+                )
 
             ckpt_id: str | None = None
             if create_ckpt:
@@ -1030,6 +1071,7 @@ class LiteBoardStore:
                 "body": final_body,
                 "mood": final_mood,
                 "energy": final_energy,
+                **({"workspace_root": final_ws} if final_ws else {}),
                 "node_count": len(final_graph["nodes"]),
                 "content_version": next_version,
                 "created_at": created_at,
@@ -1045,6 +1087,7 @@ class LiteBoardStore:
         board_id: str | None = None,
         title: str | None = None,
         body: str | None = None,
+        workspace_root: str | None = None,
         ops: list[dict[str, Any]] | None = None,
         replace_graph: bool = False,
     ) -> dict[str, Any]:
@@ -1059,6 +1102,7 @@ class LiteBoardStore:
             board_id=existing["board"]["board_id"] if existing else board_id,
             title=title,
             body=body,
+            workspace_root=workspace_root,
             graph=working,
             metrics={
                 "source": "agent_push_cards",
@@ -1851,6 +1895,7 @@ class LiteBoardStore:
         parent_node_id: str | None = None,
         recall_pitfalls: bool = True,
         persist: bool = True,
+        workspace_root: str | None = None,
     ) -> dict[str, Any]:
         """离线零模型确定性解析堆栈 / 编译器报错 / git diff，并自动挂载历史踩坑候选卡片。"""
         plan = parse_diagnostic_to_graph_ops(raw_text, parent_node_id=parent_node_id)
@@ -1903,6 +1948,7 @@ class LiteBoardStore:
         saved = self.save_board(
             board_id=existing["board"]["board_id"] if existing else clean_bid,
             title=resolved_title,
+            workspace_root=workspace_root,
             graph=merged_graph,
             metrics={
                 "source": "diagnostic_triage",

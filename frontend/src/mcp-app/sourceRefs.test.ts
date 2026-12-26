@@ -4,6 +4,7 @@ import {
   extractNodeSourceAnchors,
   extractSourceAnchorsFromText,
   resolveAnchorFileUri,
+  resolveVerifiedAnchorUris,
 } from './sourceRefs.ts';
 
 test('extractSourceAnchorsFromText parses multiple file:line-endLine anchors across mainstream extensions', () => {
@@ -39,4 +40,32 @@ test('resolveAnchorFileUri never turns relative path into broken root /server/..
   assert.ok(abs);
   assert.equal(abs.isAbsolute, true);
   assert.equal(resolveAnchorFileUri(abs), 'file:///opt/app/worker.rs#L88-L92');
+
+  // 绝不把插件安装目录 ~/.gemini/config/plugins/pensieve 误当作代码仓根路径
+  assert.equal(
+    resolveAnchorFileUri(rel, '/Users/demo/.gemini/config/plugins/pensieve'),
+    null,
+  );
+
+  // 预核验存在字典优先生成带行号 URI 与纯文件保底 URI；明确缺失文件返回 status='missing'
+  const verifiedHit = resolveVerifiedAnchorUris(rel, {
+    workspaceRoot: '/Users/demo/.gemini/config/plugins/pensieve',
+    resolvedAnchors: { 'server/db.py': '/workspace/pensieve/server/db.py' },
+  });
+  assert.deepEqual(verifiedHit, {
+    status: 'resolved',
+    uriWithLine: 'file:///workspace/pensieve/server/db.py#L142',
+    plainFileUri: 'file:///workspace/pensieve/server/db.py',
+    absPath: '/workspace/pensieve/server/db.py',
+  });
+
+  const [missingRef] = extractSourceAnchorsFromText('TrendChartViewModel.cs:552-554');
+  assert.ok(missingRef);
+  assert.deepEqual(
+    resolveVerifiedAnchorUris(missingRef, {
+      workspaceRoot: '/workspace/pensieve',
+      missingAnchors: new Set(['TrendChartViewModel.cs']),
+    }),
+    { status: 'missing' },
+  );
 });

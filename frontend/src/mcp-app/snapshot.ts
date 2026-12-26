@@ -14,10 +14,13 @@ export interface BoardSummaryItem {
 export interface BoardSnapshotPayload {
   mode?: 'desktop' | 'lite';
   workspace_root?: string;
+  resolved_anchors?: Record<string, string>;
+  missing_anchors?: string[];
   board?: {
     board_id: string;
     title: string;
     body?: string;
+    workspace_root?: string;
   };
   board_id?: string;
   boards?: BoardSummaryItem[];
@@ -67,12 +70,37 @@ export function extractSnapshot(raw: unknown): BoardSnapshotPayload | null {
   if (typeof raw.workspace_root === 'string' && raw.workspace_root.trim()) {
     payload.workspace_root = raw.workspace_root.trim();
   }
+  if (isRecord(raw.resolved_anchors)) {
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.resolved_anchors)) {
+      if (typeof v === 'string' && k.trim() && v.trim()) {
+        map[k.trim()] = v.trim();
+      }
+    }
+    if (Object.keys(map).length > 0) {
+      payload.resolved_anchors = map;
+    }
+  }
+  if (Array.isArray(raw.missing_anchors)) {
+    const missing = raw.missing_anchors
+      .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+      .map((s) => s.trim());
+    if (missing.length > 0) {
+      payload.missing_anchors = missing;
+    }
+  }
   if (isRecord(raw.board) && typeof raw.board.board_id === 'string' && raw.board.board_id.trim()) {
     payload.board = {
       board_id: raw.board.board_id.trim(),
       title: typeof raw.board.title === 'string' ? raw.board.title : '未命名思考画板',
       ...(typeof raw.board.body === 'string' ? { body: raw.board.body } : {}),
+      ...(typeof raw.board.workspace_root === 'string' && raw.board.workspace_root.trim()
+        ? { workspace_root: raw.board.workspace_root.trim() }
+        : {}),
     };
+    if (!payload.workspace_root && payload.board.workspace_root) {
+      payload.workspace_root = payload.board.workspace_root;
+    }
   }
   if (typeof raw.board_id === 'string' && raw.board_id.trim()) {
     payload.board_id = raw.board_id.trim();

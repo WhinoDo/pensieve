@@ -17,7 +17,7 @@ description: 在右侧副栏打开 Pensieve IBIS 思考画板，把复杂排查�
 2. **无需本地 SGLang 直接推演建图（首选）**：`pensieve_push_cards`。将你分析出的结构化节点与边以 `ops` 数组提交：
    - 根节点用 `kind: "issue"`（`parent_id: null`）；
    - 论文 PDF / 本地文档精读先调用 `pensieve_attach_reference`（传 `file_path`，默认 `kb_mode: "sidecar"`）自动提取分块并生成 `source` **文献源节点**，再在 `fact` / `formula` 卡片上传入 `ref_doc_ids: [doc_id]` 与逐字 `quote` 以联动侧边原文阅读器高亮；
-   - 客观事实/证据/源码位置用 `kind: "fact"`，把 `文件:行号`（支持多处 `path/to/file.py:120-145`）写进 `note` 字段以便右侧栏一键打开或复制源码锚点；
+   - 客观事实/证据/源码位置用 `kind: "fact"`，把 `文件:行号`（支持多处 `path/to/file.py:120-145`）写进 `note` 字段以便右侧栏一键打开或复制源码锚点（推卡或打开画板时建议同时传入当前仓库绝对路径 `workspace_root`，使画板跨会话精准绑定对应项目源码）；
    - **代码开发卡点与踩坑追踪**：当遇到报错堆栈（Python Traceback / JS 栈 / tsc / rustc / pytest）或审查 `git diff` 补丁时，可优先调用零模型确定性工具 `pensieve_triage_diagnostic`（毫秒级拆出金字塔排障子树、提取 `file:line` 源码锚点并自动召回历史踩坑虚线候选，无需本地 SGLang）；也可在 `pensieve_push_cards` 中为节点附上 `dev_status`（`"open"` 待排查、`"investigating"` 排查中、`"located"` 已定位、`"verified"` 已验证、`"pitfall"` 踩坑点），右侧副栏「≡ 大纲 ⇄ ⬡ 图谱」双视图可按 `🔴 卡点` / `🕳️ 踩坑` 一键分诊、点击相对路径 `file:line` 直接打开源码行，并以 `sidecar` 旁路模式沉淀至资料收件箱；
    - 核心数学定义与目标函数用 `kind: "formula"`（传纯 `latex` 字段，不含外层 `$`）；
    - 竞争备选方案用 `kind: "option"`，利弊分别用 `pro` / `con`；

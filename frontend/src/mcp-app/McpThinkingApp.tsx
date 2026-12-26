@@ -1,15 +1,15 @@
 import {
   App,
   applyDocumentTheme,
-  applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BoardIoMenu, type ExportPreviewPayload } from '../features/thinking/BoardIoMenu';
+import { BrandMark, EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../ui/motion';
 import {
   buildClientResearchDossier,
   buildDistilledInboxMarkdown,
   buildGraphSvgMarkup,
-  buildSelectedNodesContextText,
   exportGraphAsSvgOrPng,
   sanitizeFileStem,
   triggerBase64Download,
@@ -44,6 +44,7 @@ import {
 } from '../features/thinking/types';
 import {
   extractSnapshot,
+  isRecord,
   parseEnvelopeJson,
   resolveSnapshotTransition,
   type BoardSnapshotPayload,
@@ -52,7 +53,7 @@ import {
 } from './snapshot';
 import {
   extractNodeSourceAnchors,
-  resolveAnchorFileUri,
+  resolveVerifiedAnchorUris,
   type SourceAnchor,
 } from './sourceRefs';
 import {
@@ -70,6 +71,25 @@ import {
   pickNextBlockerId,
   type DevBriefMode,
 } from './devLogicBrief';
+import {
+  appendComposeQuickPreset,
+  buildComposeAgentMessageText,
+  buildNodePillUiMeta,
+  buildStagedModelContextBlocks,
+  COMPOSE_QUICK_PRESETS,
+  countStagedContextItems,
+  EMPTY_STAGED_CONTEXT,
+  hasActiveStagedContext,
+  pruneStagedContextForGraph,
+  removeStagedNode,
+  resolveAttachButtonPresentation,
+  resolveComposeTargetNodes,
+  stageDevBriefContext,
+  toggleStagedNode,
+  toggleStagedWholeBoard,
+  truncateGraphemes,
+  type StagedContextState,
+} from './contextBridge';
 import {
   buildCandidateCardFromSearchHit,
   buildExcerptStudyCardFromChunk,
@@ -292,6 +312,81 @@ function matchesTriageFilter(node: ThinkingNode, filter: TriageFilter): boolean 
   }
 }
 
+type McpIconName =
+  | 'plus'
+  | 'outline'
+  | 'graph'
+  | 'search'
+  | 'bolt'
+  | 'compass'
+  | 'chevron'
+  | 'check'
+  | 'edit'
+  | 'target'
+  | 'sun'
+  | 'moon'
+  | 'filter'
+  | 'paperclip'
+  | 'chat';
+
+function McpIcon({ name, className }: { name: McpIconName; className?: string }) {
+  const paths: Record<McpIconName, string> = {
+    plus: 'M12 5v14 M5 12h14',
+    outline: 'M4 7h16 M7 12h13 M10 17h10',
+    graph: 'M6 12a2 2 0 1 0 0 .01 M18 6.5a2 2 0 1 0 0 .01 M18 17.5a2 2 0 1 0 0 .01 M7.8 11.2l8.4-3.9 M7.8 12.8l8.4 3.9',
+    search: 'M10.8 17.6a6.8 6.8 0 1 1 0-13.6 6.8 6.8 0 0 1 0 13.6z M16 16l4.2 4.2',
+    bolt: 'M13 3L5.5 13.5h5.5L10 21l8.5-11.5H13L13 3z',
+    compass: 'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M14.8 9.2l-1.7 4.5-4.5 1.7 1.7-4.5 4.5-1.7z',
+    chevron: 'M6 9l6 6 6-6',
+    check: 'M5 12.5l4.2 4.2L19 7',
+    edit: 'M4 20h4l10.2-10.2a1.6 1.6 0 0 0 0-2.3l-1.7-1.7a1.6 1.6 0 0 0-2.3 0L4 16v4z',
+    target: 'M12 18a6 6 0 1 0 0-12 6 6 0 0 0 0 12z M12 3v3 M12 18v3 M3 12h3 M18 12h3',
+    sun: 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M12 2v2.2 M12 19.8V22 M4.9 4.9l1.6 1.6 M17.5 17.5l1.6 1.6 M2 12h2.2 M19.8 12H22 M4.9 19.1l1.6-1.6 M17.5 6.5l1.6-1.6',
+    moon: 'M20.2 14.6A8 8 0 0 1 9.4 3.8a8.2 8.2 0 1 0 10.8 10.8z',
+    filter: 'M4 6h16 M7 12h10 M10 18h4',
+    paperclip:
+      'M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5',
+    chat: 'M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8A2.5 2.5 0 0 1 17.5 16H9l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5v-8z',
+  };
+  const cls = [
+    'mcp-svg-icon',
+    name === 'chevron' ? 'mcp-board-trigger-chevron' : '',
+    className ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return (
+    <svg
+      className={cls}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {paths[name].split(' M').map((segment, index) => (
+        <path key={index} d={index === 0 ? segment : `M${segment}`} />
+      ))}
+    </svg>
+  );
+}
+
+/** 仅透传宿主字体变量，锁死 Pensieve 暖石墨 / 亚麻白表面色板不被宿主冷蓝背景覆盖。 */
+function applySafeHostTypography(variables: Record<string, string | undefined>): void {
+  if (typeof document === 'undefined') return;
+  const rootStyle = document.documentElement.style;
+  const sans = variables['--font-sans'];
+  const mono = variables['--font-mono'];
+  if (typeof sans === 'string' && sans.trim()) {
+    rootStyle.setProperty('--pensieve-host-font-sans', sans.trim());
+  }
+  if (typeof mono === 'string' && mono.trim()) {
+    rootStyle.setProperty('--pensieve-host-font-mono', mono.trim());
+  }
+}
+
 function nextDevStatusCycle(current?: DevStatus): DevStatus | undefined {
   if (!current) return 'open';
   const idx = DEV_STATUS_ORDER.indexOf(current);
@@ -311,6 +406,10 @@ export function McpThinkingApp() {
   const saveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
+  const busyTokensRef = useRef<Set<number>>(new Set());
+  const busyTokenSeqRef = useRef<number>(0);
+  const hostToolBusyTokenRef = useRef<number | null>(null);
+  const hostToolBusyTimerRef = useRef<number | null>(null);
 
   const [connected, setConnected] = useState(isStandaloneDemo);
   const [darkTheme, setDarkTheme] = useState(
@@ -321,6 +420,8 @@ export function McpThinkingApp() {
   );
   const [runtimeMode, setRuntimeMode] = useState<'desktop' | 'lite'>('lite');
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [resolvedAnchors, setResolvedAnchors] = useState<Record<string, string>>({});
+  const [missingAnchors, setMissingAnchors] = useState<Set<string>>(() => new Set());
   const [viewMode, setViewMode] = useState<PluginViewMode>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 560 ? 'outline' : 'graph',
   );
@@ -363,6 +464,66 @@ export function McpThinkingApp() {
   const [toast, setToast] = useState<string | null>(null);
   const [canUpdateContext, setCanUpdateContext] = useState(isStandaloneDemo);
   const [canSendMessage, setCanSendMessage] = useState(isStandaloneDemo);
+  const [stagedContext, setStagedContext] = useState<StagedContextState>(EMPTY_STAGED_CONTEXT);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeNote, setComposeNote] = useState('');
+  const [composeSending, setComposeSending] = useState(false);
+  const [boardPickerOpen, setBoardPickerOpen] = useState(false);
+  const [graphFilterExpanded, setGraphFilterExpanded] = useState(false);
+  const boardPickerRef = useRef<HTMLDivElement | null>(null);
+  const composePopoverRef = useRef<HTMLDivElement | null>(null);
+  const composeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const composeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composeComposingRef = useRef(false);
+  const reducedMotion = Boolean(useReducedMotion());
+  const viewCapsule = useSlidingCapsule(viewMode);
+  const briefCapsule = useSlidingCapsule(logicBriefOpen ? briefMode : null);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = darkTheme ? 'dark' : 'light';
+    }
+  }, [darkTheme]);
+
+  useEffect(() => {
+    if (!boardPickerOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (boardPickerRef.current && !boardPickerRef.current.contains(ev.target as Node)) {
+        setBoardPickerOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setBoardPickerOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [boardPickerOpen]);
+
+  useEffect(() => {
+    composeComposingRef.current = false;
+    if (!composeOpen) return;
+    const focusHandle = window.requestAnimationFrame(() => {
+      composeInputRef.current?.focus();
+    });
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (composePopoverRef.current?.contains(target)) return;
+      if (composeTriggerRef.current?.contains(target)) return;
+      setComposeOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      composeComposingRef.current = false;
+      window.cancelAnimationFrame(focusHandle);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [composeOpen]);
 
   const graphRef = useRef<ThinkingGraphState>(graph);
   graphRef.current = graph;
@@ -391,9 +552,100 @@ export function McpThinkingApp() {
     }
   }, []);
 
+  const beginBusy = useCallback((): number => {
+    const token = ++busyTokenSeqRef.current;
+    busyTokensRef.current.add(token);
+    setBusy(true);
+    return token;
+  }, []);
+
+  const endBusy = useCallback((token: number | null): void => {
+    if (token === null) return;
+    if (busyTokensRef.current.delete(token) && busyTokensRef.current.size === 0) {
+      setBusy(false);
+    }
+  }, []);
+
+  const releaseHostToolBusy = useCallback((): void => {
+    if (hostToolBusyTimerRef.current !== null) {
+      window.clearTimeout(hostToolBusyTimerRef.current);
+      hostToolBusyTimerRef.current = null;
+    }
+    if (hostToolBusyTokenRef.current !== null) {
+      endBusy(hostToolBusyTokenRef.current);
+      hostToolBusyTokenRef.current = null;
+    }
+  }, [endBusy]);
+
   const callServerTool = useCallback(
     async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
       if (isStandaloneDemo && !appRef.current) {
+        if (name === 'pensieve_app_list_boards') {
+          const seed = buildDemoSeedSnapshot();
+          return {
+            ok: true,
+            mode: 'desktop',
+            boards: boardsRef.current.length > 0 ? boardsRef.current : (seed.boards ?? []),
+          };
+        }
+        if (name === 'pensieve_app_read_board') {
+          const reqId = String(args.board_id ?? '');
+          const seed = buildDemoSeedSnapshot();
+          if (reqId === 'board-radix-study-02') {
+            const radixNodes: ThinkingNode[] = [
+              {
+                id: 'rx_root',
+                kind: 'issue',
+                tag: '核心机理',
+                icon: '📚',
+                dev_status: 'verified',
+                label: 'RadixAttention 如何实现多轮分支推理零重算复用',
+                parent_id: null,
+                origin: 'node_input',
+                stage: 'committed',
+                note: 'docs/architecture/realtime-thinking-graph.md:42',
+              },
+              {
+                id: 'rx_formula',
+                kind: 'formula',
+                tag: '命中率模型',
+                icon: '∑',
+                label: '公共前缀共享率与首字延迟缩减关系',
+                parent_id: 'rx_root',
+                origin: 'node_input',
+                stage: 'committed',
+                latex: String.raw`\text{HitRate}_{\text{Radix}} = \frac{L_{\text{shared}}}{L_{\text{prompt}}}`,
+              },
+            ];
+            return {
+              ok: true,
+              mode: 'desktop',
+              board_id: 'board-radix-study-02',
+              board: {
+                board_id: 'board-radix-study-02',
+                title: '新知识精读：RadixAttention 前缀缓存机制',
+                body: '保持父子 Checkpoint 前缀字节不可变，隔离未确认旁路检索块。',
+              },
+              boards: boardsRef.current.length > 0 ? boardsRef.current : (seed.boards ?? []),
+              graph: {
+                nodes: radixNodes,
+                edges: [
+                  {
+                    id: 'e_rx_root_rx_formula',
+                    from: 'rx_root',
+                    to: 'rx_formula',
+                    relation: '量化推导',
+                    edge_kind: 'tree',
+                  },
+                ],
+              },
+            };
+          }
+          return {
+            ...seed,
+            boards: boardsRef.current.length > 0 ? boardsRef.current : (seed.boards ?? []),
+          };
+        }
         if (name === 'pensieve_app_save_to_inbox') {
           return { ok: true, added: 1, kb_mode: 'sidecar' };
         }
@@ -502,9 +754,19 @@ export function McpThinkingApp() {
   );
 
   const applyResolvedSnapshot = useCallback(
-    (snap: BoardSnapshotPayload) => {
+    (snap: BoardSnapshotPayload, options?: { preserveLoadSeq?: boolean }) => {
       if (snap.mode) setRuntimeMode(snap.mode);
       if (snap.workspace_root) setWorkspaceRoot(snap.workspace_root);
+      if (snap.resolved_anchors) {
+        setResolvedAnchors(snap.resolved_anchors);
+      } else if (snap.graph) {
+        setResolvedAnchors({});
+      }
+      if (snap.missing_anchors) {
+        setMissingAnchors(new Set(snap.missing_anchors));
+      } else if (snap.graph) {
+        setMissingAnchors(new Set());
+      }
       if (snap.boards) {
         boardsRef.current = snap.boards;
         setBoards(snap.boards);
@@ -514,7 +776,9 @@ export function McpThinkingApp() {
       const boardChanged = Boolean(incomingBoardId && incomingBoardId !== prevBoardId);
 
       if (snap.ephemeral) {
-        boardLoadSeqRef.current += 1;
+        if (!options?.preserveLoadSeq) {
+          boardLoadSeqRef.current += 1;
+        }
         cancelPendingSave();
         persistSuspendedRef.current = true;
         activeBoardIdRef.current = null;
@@ -529,6 +793,11 @@ export function McpThinkingApp() {
           setHoveredNodeId(null);
           setCollapsedNodeIds(new Set());
           setInspectorDraft(null);
+          setStagedContext(EMPTY_STAGED_CONTEXT);
+          setComposeOpen(false);
+          if (appRef.current?.getHostCapabilities()?.updateModelContext) {
+            void appRef.current.updateModelContext({ content: [] }).catch(() => {});
+          }
         }
         if (snap.graph) {
           graphRef.current = snap.graph;
@@ -545,6 +814,11 @@ export function McpThinkingApp() {
           setHoveredNodeId(null);
           setCollapsedNodeIds(new Set());
           setInspectorDraft(null);
+          setStagedContext(EMPTY_STAGED_CONTEXT);
+          setComposeOpen(false);
+          if (prevBoardId !== null && appRef.current?.getHostCapabilities()?.updateModelContext) {
+            void appRef.current.updateModelContext({ content: [] }).catch(() => {});
+          }
           activeBoardIdRef.current = incomingBoardId;
           setActiveBoardId(incomingBoardId);
           const nextTitle =
@@ -574,7 +848,9 @@ export function McpThinkingApp() {
       }
 
       if (snap.graph) {
-        boardLoadSeqRef.current += 1;
+        if (!options?.preserveLoadSeq) {
+          boardLoadSeqRef.current += 1;
+        }
         cancelPendingSave();
         persistSuspendedRef.current = false;
         graphRef.current = snap.graph;
@@ -595,20 +871,27 @@ export function McpThinkingApp() {
         graphRef.current = EMPTY_GRAPH;
         setGraph(EMPTY_GRAPH);
         setPinnedPositions({});
+        setResolvedAnchors({});
+        setMissingAnchors(new Set());
         setSelectedNodeId(null);
         setHoveredNodeId(null);
         setCollapsedNodeIds(new Set());
         setInspectorDraft(null);
+        setStagedContext(EMPTY_STAGED_CONTEXT);
+        setComposeOpen(false);
+        if (appRef.current?.getHostCapabilities()?.updateModelContext) {
+          void appRef.current.updateModelContext({ content: [] }).catch(() => {});
+        }
       }
-      setBusy(true);
+      const busyToken = beginBusy();
       try {
         const res = await callServerTool('pensieve_app_read_board', { board_id: boardId });
         if (boardLoadSeqRef.current !== loadSeq) return;
         const snap = extractSnapshot(res);
         if (snap && snap.graph) {
-          applyResolvedSnapshot(snap);
+          applyResolvedSnapshot(snap, { preserveLoadSeq: true });
         } else {
-          if (snap) applyResolvedSnapshot({ ...snap, graph: EMPTY_GRAPH });
+          if (snap) applyResolvedSnapshot({ ...snap, graph: EMPTY_GRAPH }, { preserveLoadSeq: true });
           persistSuspendedRef.current = true;
         }
       } catch (err) {
@@ -616,12 +899,10 @@ export function McpThinkingApp() {
           showToast(err instanceof Error ? err.message : '打开画板失败，已暂停自动保存');
         }
       } finally {
-        if (boardLoadSeqRef.current === loadSeq) {
-          setBusy(false);
-        }
+        endBusy(busyToken);
       }
     },
-    [applyResolvedSnapshot, callServerTool, cancelPendingSave, showToast],
+    [applyResolvedSnapshot, beginBusy, callServerTool, cancelPendingSave, endBusy, showToast],
   );
 
   const applySnapshot = useCallback(
@@ -662,6 +943,11 @@ export function McpThinkingApp() {
         setHoveredNodeId(null);
         setCollapsedNodeIds(new Set());
         setInspectorDraft(null);
+        setStagedContext(EMPTY_STAGED_CONTEXT);
+        setComposeOpen(false);
+        if (appRef.current?.getHostCapabilities()?.updateModelContext) {
+          void appRef.current.updateModelContext({ content: [] }).catch(() => {});
+        }
         void loadBoardById(incomingBoardId);
         return;
       }
@@ -671,34 +957,40 @@ export function McpThinkingApp() {
     [applyResolvedSnapshot, cancelPendingSave, loadBoardById],
   );
 
-  const refreshBoardList = useCallback(async () => {
-    try {
-      const res = await callServerTool('pensieve_app_list_boards', {});
-      const snap = extractSnapshot(res);
-      if (snap) {
-        if (snap.mode) setRuntimeMode(snap.mode);
-        if (snap.workspace_root) setWorkspaceRoot(snap.workspace_root);
-        if (snap.boards) {
-          boardsRef.current = snap.boards;
-          setBoards(snap.boards);
-          const currentId = activeBoardIdRef.current;
-          if (currentId && activeTitleRef.current === '思考画板') {
-            const matched = snap.boards.find((b) => b.board_id === currentId);
-            if (matched) {
-              activeTitleRef.current = matched.title;
-              setActiveTitle(matched.title);
+  const refreshBoardList = useCallback(
+    async (options?: { silent?: boolean; autoLoadIfEmpty?: boolean }) => {
+      const autoLoad = options?.autoLoadIfEmpty ?? true;
+      try {
+        const res = await callServerTool('pensieve_app_list_boards', {});
+        const snap = extractSnapshot(res);
+        if (snap) {
+          if (snap.mode) setRuntimeMode(snap.mode);
+          if (snap.workspace_root) setWorkspaceRoot(snap.workspace_root);
+          if (snap.boards) {
+            boardsRef.current = snap.boards;
+            setBoards(snap.boards);
+            const currentId = activeBoardIdRef.current;
+            if (currentId && activeTitleRef.current === '思考画板') {
+              const matched = snap.boards.find((b) => b.board_id === currentId);
+              if (matched) {
+                activeTitleRef.current = matched.title;
+                setActiveTitle(matched.title);
+              }
+            }
+            if (autoLoad && !currentId && snap.boards.length > 0) {
+              const preferred = snap.boards.find((b) => b.node_count > 0) ?? snap.boards[0]!;
+              await loadBoardById(preferred.board_id);
             }
           }
-          if (!currentId && snap.boards.length > 0) {
-            const preferred = snap.boards.find((b) => b.node_count > 0) ?? snap.boards[0]!;
-            await loadBoardById(preferred.board_id);
-          }
+        }
+      } catch (err) {
+        if (!options?.silent) {
+          showToast(err instanceof Error ? err.message : '读取画板列表失败');
         }
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '读取画板列表失败');
-    }
-  }, [callServerTool, loadBoardById, showToast]);
+    },
+    [callServerTool, loadBoardById, showToast],
+  );
 
   const schedulePersistGraph = useCallback(
     (nextGraph: ThinkingGraphState, options?: { layoutOnly?: boolean }) => {
@@ -740,11 +1032,18 @@ export function McpThinkingApp() {
     appRef.current = app;
 
     app.ontoolinput = () => {
-      setBusy(true);
+      releaseHostToolBusy();
+      hostToolBusyTokenRef.current = beginBusy();
+      // 若宿主在 >1MiB 历史步骤重放时仅下发 tool-input 不下发 tool-result，超时自动释放防锁死
+      hostToolBusyTimerRef.current = window.setTimeout(() => {
+        releaseHostToolBusy();
+      }, 12000);
+      setStagedContext(EMPTY_STAGED_CONTEXT);
+      setComposeOpen(false);
     };
 
     app.ontoolresult = (result) => {
-      setBusy(false);
+      releaseHostToolBusy();
       const envelope = result as ToolCallEnvelope;
       const parsed = parseEnvelopeJson(envelope);
       const snap = extractSnapshot(parsed);
@@ -756,13 +1055,17 @@ export function McpThinkingApp() {
       }
     };
 
+    app.ontoolcancelled = () => {
+      releaseHostToolBusy();
+    };
+
     app.onhostcontextchanged = (ctx) => {
       if (ctx.theme) {
         applyDocumentTheme(ctx.theme);
         setDarkTheme(ctx.theme === 'dark');
       }
       if (ctx.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables);
+        applySafeHostTypography(ctx.styles.variables);
       }
     };
 
@@ -776,7 +1079,7 @@ export function McpThinkingApp() {
           setDarkTheme(ctx.theme === 'dark');
         }
         if (ctx?.styles?.variables) {
-          applyHostStyleVariables(ctx.styles.variables);
+          applySafeHostTypography(ctx.styles.variables);
         }
         const caps = app.getHostCapabilities();
         setCanUpdateContext(Boolean(caps?.updateModelContext));
@@ -788,11 +1091,12 @@ export function McpThinkingApp() {
       });
 
     return () => {
+      releaseHostToolBusy();
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     };
-  }, [applyResolvedSnapshot, applySnapshot, isStandaloneDemo, refreshBoardList, showToast]);
+  }, [applyResolvedSnapshot, applySnapshot, beginBusy, isStandaloneDemo, refreshBoardList, releaseHostToolBusy, showToast]);
 
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
@@ -810,14 +1114,13 @@ export function McpThinkingApp() {
         setActiveBody('');
         boardBodyLoadedRef.current = false;
       }
-      if (isStandaloneDemo) return;
       await loadBoardById(boardId, { clearCurrent: switching });
     },
-    [isStandaloneDemo, loadBoardById],
+    [loadBoardById],
   );
 
   const handleCreateBoard = useCallback(async () => {
-    setBusy(true);
+    const busyToken = beginBusy();
     try {
       const res = await callServerTool('pensieve_app_save_graph', {
         title: `思考画板 ${new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })}`,
@@ -831,9 +1134,9 @@ export function McpThinkingApp() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : '新建画板失败');
     } finally {
-      setBusy(false);
+      endBusy(busyToken);
     }
-  }, [applySnapshot, callServerTool, refreshBoardList, showToast]);
+  }, [applySnapshot, beginBusy, callServerTool, endBusy, refreshBoardList, showToast]);
 
   const handlePinPosition = useCallback(
     (nodeId: string, pos: Point2D) => {
@@ -1085,9 +1388,21 @@ export function McpThinkingApp() {
       setGraph(nextGraph);
       setSelectedNodeId((prev) => (prev && impact.removedIds.has(prev) ? null : prev));
       setInspectorDraft((prev) => (prev && impact.removedIds.has(prev.nodeId) ? null : prev));
+      setStagedContext((prev) => {
+        const pruned = pruneStagedContextForGraph(prev, nextGraph);
+        if (pruned !== prev && appRef.current && canUpdateContext) {
+          const nextBlocks = buildStagedModelContextBlocks({
+            staged: pruned,
+            graph: nextGraph,
+            boardTitle: activeTitleRef.current,
+          });
+          void appRef.current.updateModelContext({ content: nextBlocks }).catch(() => {});
+        }
+        return pruned;
+      });
       schedulePersistGraph(nextGraph);
     },
-    [pinnedPositions, schedulePersistGraph],
+    [canUpdateContext, pinnedPositions, schedulePersistGraph],
   );
 
   const handleUndoDelete = useCallback(() => {
@@ -1105,7 +1420,7 @@ export function McpThinkingApp() {
 
   const handleImportFile = useCallback(
     async (filePayload: ReadImportFileResult) => {
-      setBusy(true);
+      const busyToken = beginBusy();
       try {
         const res = await callServerTool('pensieve_app_import_board', {
           filename: filePayload.filename,
@@ -1120,10 +1435,10 @@ export function McpThinkingApp() {
       } catch (err) {
         showToast(err instanceof Error ? err.message : '导入失败');
       } finally {
-        setBusy(false);
+        endBusy(busyToken);
       }
     },
-    [applySnapshot, callServerTool, refreshBoardList, showToast],
+    [applySnapshot, beginBusy, callServerTool, endBusy, refreshBoardList, showToast],
   );
 
   const handleExportFormat = useCallback(
@@ -1160,7 +1475,7 @@ export function McpThinkingApp() {
         showToast('请先保存或选择一个画板');
         return;
       }
-      setBusy(true);
+      const busyToken = beginBusy();
       try {
         const res = (await callServerTool('pensieve_app_export_board', {
           board_id: bid,
@@ -1175,10 +1490,10 @@ export function McpThinkingApp() {
       } catch (err) {
         showToast(err instanceof Error ? err.message : '导出失败');
       } finally {
-        setBusy(false);
+        endBusy(busyToken);
       }
     },
-    [callServerTool, darkTheme, pinnedPositions, showToast],
+    [beginBusy, callServerTool, darkTheme, endBusy, pinnedPositions, showToast],
   );
 
   const handlePreviewExportFormat = useCallback(
@@ -1317,26 +1632,52 @@ export function McpThinkingApp() {
     [schedulePersistGraph, showToast],
   );
 
+  const syncStagedContextToHost = useCallback(
+    async (
+      nextStaged: StagedContextState,
+      options?: { briefOverride?: string },
+    ): Promise<boolean> => {
+      const blocks = buildStagedModelContextBlocks({
+        staged: nextStaged,
+        graph,
+        boardTitle: activeTitle,
+        compiledDevBrief: options?.briefOverride ?? compiledDevBrief,
+      });
+      if (isStandaloneDemo && !appRef.current) {
+        setStagedContext(nextStaged);
+        if (blocks.length > 0) {
+          try {
+            await navigator.clipboard?.writeText(blocks.map((b) => b.text).join('\n\n'));
+          } catch {
+            // ignore clipboard permission in headless/demo context
+          }
+        }
+        return true;
+      }
+      const app = appRef.current;
+      if (!app || !canUpdateContext) return false;
+      await app.updateModelContext({ content: blocks });
+      setStagedContext(nextStaged);
+      return true;
+    },
+    [activeTitle, canUpdateContext, compiledDevBrief, graph, isStandaloneDemo],
+  );
+
   const handleCopyOrInjectDevBrief = useCallback(
     async (injectContext: boolean) => {
       if (!compiledDevBrief.trim()) return;
-      if (injectContext && appRef.current && canUpdateContext) {
+      if (injectContext && canUpdateContext) {
         try {
-          await appRef.current.updateModelContext({
-            content: [
-              {
-                type: 'text',
-                text: compiledDevBrief,
-                _meta: {
-                  'com.google.antigravity/ui': {
-                    label: `Pensieve · ${DEV_BRIEF_MODE_META[briefMode].label}简报`,
-                  },
-                },
-              },
-            ],
+          const nextStaged = stageDevBriefContext(briefMode);
+          const synced = await syncStagedContextToHost(nextStaged, {
+            briefOverride: compiledDevBrief,
           });
-          showToast(`已将「${DEV_BRIEF_MODE_META[briefMode].label}简报」注入 Agent 对话上下文`);
-          return;
+          if (synced) {
+            showToast(
+              `已将「${DEV_BRIEF_MODE_META[briefMode].label}简报」放入对话输入框（不会自动发送）`,
+            );
+            return;
+          }
         } catch (err) {
           showToast(err instanceof Error ? err.message : '注入上下文失败');
         }
@@ -1352,7 +1693,7 @@ export function McpThinkingApp() {
           : `已复制「${DEV_BRIEF_MODE_META[briefMode].label}简报」到剪贴板`,
       );
     },
-    [briefMode, canUpdateContext, compiledDevBrief, showToast],
+    [briefMode, canUpdateContext, compiledDevBrief, showToast, syncStagedContextToHost],
   );
 
   const outlineRows = useMemo(() => {
@@ -1419,34 +1760,68 @@ export function McpThinkingApp() {
   const handleOpenOrCopyAnchor = useCallback(
     async (anchor: SourceAnchor) => {
       const app = appRef.current;
-      const resolvedUri = resolveAnchorFileUri(anchor, workspaceRoot);
-      if (app && resolvedUri) {
+      const resolution = resolveVerifiedAnchorUris(anchor, {
+        workspaceRoot,
+        resolvedAnchors,
+        missingAnchors,
+      });
+
+      if (resolution.status === 'missing') {
         try {
-          await app.request(
-            {
-              method: 'com.google.antigravity/toggle-aux-pane',
-              params: { tabType: 'fileView', uri: resolvedUri },
-            },
-            AUX_PANE_RESPONSE_SCHEMA,
-          );
-          showToast(`已定位源码：${anchor.canonical}`);
-          return;
+          await navigator.clipboard.writeText(anchor.canonical);
         } catch {
-          // 宿主不支持直接打开文件时平滑回退剪贴板复制规范锚点
+          // ignore clipboard restriction
+        }
+        showToast(`当前工作区未找到 ${anchor.basename}，已复制锚点：${anchor.canonical}`);
+        return;
+      }
+
+      if (app && resolution.status === 'resolved') {
+        const tryOpenUri = async (uri: string): Promise<boolean> => {
+          try {
+            const res = await app.request(
+              {
+                method: 'com.google.antigravity/toggle-aux-pane',
+                params: { tabType: 'fileView', uri },
+              },
+              AUX_PANE_RESPONSE_SCHEMA,
+            );
+            return !(isRecord(res) && res.isError === true);
+          } catch {
+            return false;
+          }
+        };
+
+        if (await tryOpenUri(resolution.uriWithLine)) {
+          showToast(`已打开源码：${anchor.shortDisplay}`);
+          return;
+        }
+        if (
+          resolution.plainFileUri !== resolution.uriWithLine &&
+          (await tryOpenUri(resolution.plainFileUri))
+        ) {
+          try {
+            await navigator.clipboard.writeText(anchor.canonical);
+          } catch {
+            // ignore clipboard restriction
+          }
+          showToast(
+            anchor.line !== null
+              ? `已打开 ${anchor.basename}（第 ${anchor.line} 行锚点已复制）`
+              : `已打开源码：${anchor.basename}`,
+          );
+          return;
         }
       }
+
       try {
         await navigator.clipboard.writeText(anchor.canonical);
-        showToast(
-          resolvedUri
-            ? `已复制源码锚点：${anchor.canonical}（${resolvedUri}）`
-            : `已复制源码锚点：${anchor.canonical}`,
-        );
+        showToast(`已复制源码锚点：${anchor.canonical}`);
       } catch {
         showToast(anchor.canonical);
       }
     },
-    [showToast, workspaceRoot],
+    [missingAnchors, resolvedAnchors, showToast, workspaceRoot],
   );
 
   useEffect(() => {
@@ -1517,6 +1892,53 @@ export function McpThinkingApp() {
       }
     },
     [callServerTool, refReaderDetail?.doc_id, showToast],
+  );
+
+  const renderGraphCardAnchorSlot = useCallback(
+    (node: ThinkingNode) => {
+      const anchors = extractNodeSourceAnchors(node);
+      const docIds = node.ref_doc_ids ?? [];
+      if (anchors.length === 0 && docIds.length === 0) return null;
+      return (
+        <div
+          className="mcp-anchor-row mcp-graph-anchor-row nodrag nopan"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {docIds.slice(0, 1).map((docId) => (
+            <button
+              key={docId}
+              type="button"
+              className="mcp-anchor-chip mcp-ref-chip mcp-graph-anchor-chip nodrag nopan"
+              data-testid={`mcp-graph-ref-${node.id}`}
+              title={`打开文献原文精读与一键摘录生卡（${docId}）`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedNodeId(node.id);
+                void handleOpenReferenceReader(docId, node.id);
+              }}
+            >
+              📖 精读原文
+            </button>
+          ))}
+          {anchors.slice(0, 3).map((anc) => (
+            <button
+              key={anc.canonical}
+              type="button"
+              className="mcp-anchor-chip mcp-graph-anchor-chip nodrag nopan"
+              data-testid={`mcp-graph-anchor-${node.id}-${anc.shortDisplay}`}
+              title={`点击打开源码文件或复制定位锚点：${anc.canonical}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleOpenOrCopyAnchor(anc);
+              }}
+            >
+              📄 {anc.shortDisplay}
+            </button>
+          ))}
+        </div>
+      );
+    },
+    [handleOpenOrCopyAnchor, handleOpenReferenceReader],
   );
 
   const handleCiteWorkspaceHit = useCallback(
@@ -1675,69 +2097,143 @@ export function McpThinkingApp() {
     triageRecallPitfalls,
   ]);
 
-  const handleAttachToConversation = useCallback(async () => {
-    const targetNodes = selectedNode
-      ? [selectedNode]
-      : graph.nodes.filter((n) => n.stage !== 'candidate');
-    if (targetNodes.length === 0) {
-      showToast('画板暂无可附加的语义卡片');
-      return;
-    }
-    const text = buildSelectedNodesContextText(targetNodes, activeTitle, graph);
-    if (isStandaloneDemo && !appRef.current) {
+  const handleToggleStageNode = useCallback(
+    async (node: ThinkingNode) => {
+      const { next, action } = toggleStagedNode(stagedContext, node.id);
       try {
-        await navigator.clipboard?.writeText(text);
-      } catch {
-        // ignore clipboard permission in headless/demo context
+        const ok = await syncStagedContextToHost(next);
+        if (!ok) return;
+        if (action === 'added') {
+          showToast(
+            next.nodeIds.length > 1
+              ? `已追加进对话输入框（共 ${next.nodeIds.length} 张卡片胶囊，可继续输入补充说明）`
+              : `已放入对话输入框：「${truncateGraphemes(node.label, 16)}」（可继续补充文字或多选卡片）`,
+          );
+        } else {
+          showToast(`已从对话输入框移出「${truncateGraphemes(node.label, 16)}」`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新输入框附件失败');
       }
-      showToast('已携带上游因果链附加到 Agent 对话上下文');
+    },
+    [showToast, stagedContext, syncStagedContextToHost],
+  );
+
+  const handleAttachToConversation = useCallback(async () => {
+    if (selectedNode) {
+      await handleToggleStageNode(selectedNode);
       return;
     }
-    const app = appRef.current;
-    if (!app || !canUpdateContext) return;
-    const label = selectedNode
-      ? `Pensieve · ${selectedNode.label.slice(0, 18)}`
-      : `Pensieve · ${activeTitle.slice(0, 16)}`;
-    try {
-      await app.updateModelContext({
-        content: [
-          {
-            type: 'text',
-            text,
-            _meta: { 'com.google.antigravity/ui': { label } },
-          },
-        ],
-      });
-      showToast('已携带上游因果链附加到对话输入框');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '附加失败');
+    const committedNodes = graph.nodes.filter((n) => n.stage !== 'candidate');
+    if (committedNodes.length === 0) {
+      showToast('画板暂无可放入输入框的已确认卡片');
+      return;
     }
-  }, [activeTitle, canUpdateContext, graph, isStandaloneDemo, selectedNode, showToast]);
+    const { next, action } = toggleStagedWholeBoard(stagedContext);
+    try {
+      const ok = await syncStagedContextToHost(next);
+      if (!ok) return;
+      showToast(
+        action === 'added'
+          ? `已将全图 ${committedNodes.length} 张卡片放入对话输入框（不会自动发送）`
+          : '已从对话输入框移出全图附件',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '更新输入框附件失败');
+    }
+  }, [graph.nodes, handleToggleStageNode, selectedNode, showToast, stagedContext, syncStagedContextToHost]);
 
-  const handleSendToAgent = useCallback(async () => {
-    if (!selectedNode) return;
-    const contextBlock = buildSelectedNodesContextText([selectedNode], activeTitle, graph);
+  const handleRemoveStagedNodeById = useCallback(
+    async (nodeId: string) => {
+      const next = removeStagedNode(stagedContext, nodeId);
+      try {
+        await syncStagedContextToHost(next);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '移出附件失败');
+      }
+    },
+    [showToast, stagedContext, syncStagedContextToHost],
+  );
+
+  const handleClearStagedContext = useCallback(async () => {
+    try {
+      await syncStagedContextToHost(EMPTY_STAGED_CONTEXT);
+      showToast('已清空对话输入框中的 Pensieve 附件');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清空附件失败');
+    }
+  }, [showToast, syncStagedContextToHost]);
+
+  const handleResyncStagedContext = useCallback(async () => {
+    if (!hasActiveStagedContext(stagedContext)) return;
+    try {
+      await syncStagedContextToHost(stagedContext);
+      showToast('已重新同步附件胶囊至对话输入框');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重新同步附件失败');
+    }
+  }, [showToast, stagedContext, syncStagedContextToHost]);
+
+  const composeTargetNodes = useMemo(
+    () => resolveComposeTargetNodes(selectedNode, stagedContext, graph),
+    [graph, selectedNode, stagedContext],
+  );
+
+  const handleSubmitComposeToAgent = useCallback(async () => {
+    if (composeTargetNodes.length === 0 || composeSending) return;
+    const messageText = buildComposeAgentMessageText({
+      targetNodes: composeTargetNodes,
+      boardTitle: activeTitle,
+      graph,
+      userNote: composeNote,
+    });
     if (isStandaloneDemo && !appRef.current) {
-      showToast(`已将「${selectedNode.label.slice(0, 14)}」及因果链发给 Agent`);
+      setComposeOpen(false);
+      setComposeNote('');
+      setStagedContext(EMPTY_STAGED_CONTEXT);
+      showToast(
+        composeTargetNodes.length > 1
+          ? `已携带 ${composeTargetNodes.length} 张卡片因果链与附言发给 Agent`
+          : `已将「${truncateGraphemes(composeTargetNodes[0]!.label, 14)}」与附言发给 Agent`,
+      );
       return;
     }
     const app = appRef.current;
     if (!app || !canSendMessage) return;
+    setComposeSending(true);
     try {
-      await app.sendMessage({
+      if (hasActiveStagedContext(stagedContext) && canUpdateContext) {
+        await app.updateModelContext({ content: [] }).catch(() => {});
+        setStagedContext(EMPTY_STAGED_CONTEXT);
+      }
+      const res = await app.sendMessage({
         role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `${contextBlock}\n\n请围绕上述节点继续定位根因、核对源码行号或给出下一步可执行验证方案。`,
-          },
-        ],
+        content: [{ type: 'text', text: messageText }],
       });
-      showToast('已发送给当前对话 Agent');
+      if (res.isError) {
+        showToast('宿主拒绝了消息发送请求');
+        return;
+      }
+      setComposeOpen(false);
+      setComposeNote('');
+      showToast('已携带上游因果链与你的补充说明发送给 Agent');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '发送失败');
+    } finally {
+      setComposeSending(false);
     }
-  }, [activeTitle, canSendMessage, graph, isStandaloneDemo, selectedNode, showToast]);
+  }, [
+    activeTitle,
+    canSendMessage,
+    canUpdateContext,
+    composeNote,
+    composeSending,
+    composeTargetNodes,
+    graph,
+    isStandaloneDemo,
+    showToast,
+    stagedContext,
+  ]);
 
   const handleDistillToInbox = useCallback(async () => {
     const targetNodes = selectedNode
@@ -1778,38 +2274,258 @@ export function McpThinkingApp() {
     }
   }, [activeTitle, callServerTool, graph, selectedNode, showToast]);
 
+  const activeBoardMeta = useMemo(
+    () => boards.find((b) => b.board_id === activeBoardId) ?? null,
+    [activeBoardId, boards],
+  );
+  const activeBoardDisplayTitle = activeBoardMeta?.title ?? activeTitle;
+  const activeBoardDisplayCount = activeBoardMeta?.node_count ?? graph.nodes.length;
+  const stagedNodeSet = useMemo(() => new Set(stagedContext.nodeIds), [stagedContext.nodeIds]);
+  const stagedNodesList = useMemo(() => {
+    if (stagedContext.nodeIds.length === 0) return [];
+    const byId = new Map<string, ThinkingNode>(graph.nodes.map((n) => [n.id, n]));
+    return stagedContext.nodeIds
+      .map((id) => byId.get(id))
+      .filter((n): n is ThinkingNode => Boolean(n));
+  }, [graph.nodes, stagedContext.nodeIds]);
+  const attachBtnMeta = useMemo(
+    () => resolveAttachButtonPresentation(selectedNode, stagedContext),
+    [selectedNode, stagedContext],
+  );
+  const stagedTotalCount = countStagedContextItems(stagedContext);
+  const showExpandedSearchAndFilters =
+    viewMode === 'outline' ||
+    graphFilterExpanded ||
+    Boolean(searchQuery.trim()) ||
+    triageFilter !== 'all';
+
+  const sheetMotionProps = reducedMotion
+    ? {
+        initial: { opacity: 1 },
+        animate: { opacity: 1 },
+        exit: { opacity: 0 },
+        transition: { duration: 0 },
+      }
+    : {
+        initial: { opacity: 0, y: 12, scale: 0.985 },
+        animate: { opacity: 1, y: 0, scale: 1 },
+        exit: { opacity: 0, y: 10, scale: 0.985 },
+        transition: { duration: 0.18, ease: EASE_OUT_EXPO },
+      };
+
+  const renderWorkbenchActionButtons = () => (
+    <>
+      <button
+        type="button"
+        className={`mcp-btn mcp-btn--triage${triageSheetOpen ? ' is-primary' : ''}`}
+        data-testid="mcp-open-triage-btn"
+        disabled={!connected || busy}
+        title="零模型毫秒级拆解报错堆栈、编译器输出或 git diff，并自动召回历史踩坑记录"
+        onClick={() => {
+          setInspectorDraft(null);
+          setRefReaderOpen(false);
+          setLogicBriefOpen(false);
+          setTriageSheetOpen((prev) => !prev);
+        }}
+      >
+        <McpIcon name="bolt" />
+        <span>拆堆栈/Diff</span>
+      </button>
+      <button
+        type="button"
+        className={`mcp-btn${logicBriefOpen ? ' is-primary' : ''}`}
+        data-testid="mcp-open-logic-brief-btn"
+        disabled={graph.nodes.length === 0}
+        title="梳理当前开发因果脉络、关联踩坑护栏并一键生成防坑攻关简报"
+        onClick={() => {
+          setInspectorDraft(null);
+          setRefReaderOpen(false);
+          setTriageSheetOpen(false);
+          setLogicBriefOpen((prev) => !prev);
+        }}
+      >
+        <McpIcon name="compass" />
+        <span>脉络·简报</span>
+      </button>
+      <button
+        type="button"
+        className="mcp-btn"
+        data-testid="mcp-quick-add-btn"
+        title={selectedNode ? `在「${selectedNode.label.slice(0, 12)}」下新增子卡` : '新增顶层议题卡片'}
+        onClick={() => handleQuickAddSubCard(selectedNode)}
+      >
+        <McpIcon name="plus" />
+        <span>记卡</span>
+      </button>
+    </>
+  );
+
+  const renderDevProgressStrip = (inlineMode: boolean) =>
+    graph.nodes.length > 0 ? (
+      <div
+        className={`mcp-dev-progress-strip${inlineMode ? ' mcp-dev-progress-strip--inline' : ''}`}
+        data-testid="mcp-dev-progress-strip"
+      >
+        <div className="mcp-dev-progress-info">
+          <span className="mcp-dev-progress-pct">
+            攻关 {devLogic.progress.completionPercent}%
+          </span>
+          <span className="mcp-dev-progress-track" aria-hidden="true">
+            <span
+              className="mcp-dev-progress-fill"
+              style={{ width: `${devLogic.progress.completionPercent}%` }}
+            />
+          </span>
+          <span className="mcp-dev-progress-meta">
+            已验 {devLogic.progress.resolvedCount} · 待解 {devLogic.progress.blockerCount} · 护栏 {devLogic.progress.pitfallCount}
+          </span>
+        </div>
+        {devLogic.progress.blockerCount > 0 ? (
+          <button
+            type="button"
+            className="mcp-next-blocker-btn"
+            data-testid="mcp-next-blocker-btn"
+            title="按执行深度顺序循环跳至下一个未闭环开发卡点"
+            onClick={handleJumpNextBlocker}
+          >
+            ⏭ 下一卡点 ({devLogic.progress.blockerCount})
+          </button>
+        ) : (
+          <span className="mcp-all-clear-pill">✓ 卡点已闭环</span>
+        )}
+      </div>
+    ) : null;
+
   return (
     <div className="mcp-shell" data-theme={darkTheme ? 'dark' : 'light'}>
       <header className="mcp-topbar">
         <div className="mcp-topbar-left">
-          <select
-            className="mcp-board-select"
-            aria-label="切换思考画板"
-            value={activeBoardId ?? ''}
-            disabled={!connected || busy}
-            onChange={(e) => void handleSelectBoard(e.target.value)}
-          >
-            {boards.length === 0 ? <option value="">{activeTitle}</option> : null}
-            {boards.map((b) => (
-              <option key={b.board_id} value={b.board_id}>
-                {b.title} ({b.node_count})
-              </option>
-            ))}
-          </select>
+          <span className="mcp-brand-wrap" title="Pensieve 实时思考画板">
+            <BrandMark size={22} />
+          </span>
+
+          <div className="mcp-board-picker" ref={boardPickerRef}>
+            <button
+              type="button"
+              className="mcp-board-trigger"
+              data-testid="mcp-board-picker-btn"
+              aria-label="切换思考画板"
+              aria-haspopup="listbox"
+              aria-expanded={boardPickerOpen}
+              disabled={!connected}
+              title={activeBoardDisplayTitle}
+              onClick={() => {
+                setBoardPickerOpen((prev) => {
+                  const nextOpen = !prev;
+                  if (nextOpen) {
+                    void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
+                  }
+                  return nextOpen;
+                });
+              }}
+            >
+              <span className="mcp-board-trigger-title">{activeBoardDisplayTitle}</span>
+              <span className="mcp-board-trigger-count">{activeBoardDisplayCount}</span>
+              <McpIcon name="chevron" />
+            </button>
+
+            <AnimatePresence>
+              {boardPickerOpen ? (
+                <motion.div
+                  className="mcp-board-popover"
+                  role="listbox"
+                  aria-label="思考画板列表"
+                  initial={reducedMotion ? { opacity: 1 } : { opacity: 0, y: -6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+                  transition={reducedMotion ? { duration: 0 } : { duration: 0.15, ease: EASE_OUT_EXPO }}
+                >
+                  <div className="mcp-board-popover-list">
+                    {boards.length === 0 ? (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected="true"
+                        className="mcp-board-option is-active"
+                        onClick={() => setBoardPickerOpen(false)}
+                      >
+                        <span className="mcp-board-option-title">{activeTitle}</span>
+                        <span className="mcp-board-option-meta">
+                          <span>{graph.nodes.length}</span>
+                          <McpIcon name="check" />
+                        </span>
+                      </button>
+                    ) : (
+                      boards.map((b) => {
+                        const isCurrent = b.board_id === activeBoardId;
+                        return (
+                          <button
+                            key={b.board_id}
+                            type="button"
+                            role="option"
+                            aria-selected={isCurrent}
+                            className={`mcp-board-option${isCurrent ? ' is-active' : ''}`}
+                            onClick={() => {
+                              setBoardPickerOpen(false);
+                              void handleSelectBoard(b.board_id);
+                            }}
+                          >
+                            <span className="mcp-board-option-title">{b.title}</span>
+                            <span className="mcp-board-option-meta">
+                              <span>{b.node_count}</span>
+                              {isCurrent ? <McpIcon name="check" /> : null}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  <div className="mcp-board-popover-footer">
+                    <button
+                      type="button"
+                      className="mcp-board-create-row"
+                      onClick={() => {
+                        setBoardPickerOpen(false);
+                        void handleCreateBoard();
+                      }}
+                    >
+                      <McpIcon name="plus" />
+                      <span>新建独立思考画板</span>
+                    </button>
+                  </div>
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+          </div>
+
           <button
             type="button"
-            className="mcp-btn"
+            className="mcp-btn mcp-btn--icon-only"
             disabled={!connected || busy}
+            aria-label="新建独立思考画板"
             title="新建独立思考画板"
             onClick={() => void handleCreateBoard()}
           >
-            + 新建
+            <McpIcon name="plus" />
           </button>
         </div>
 
         <div className="mcp-topbar-right">
-          <div className="mcp-view-seg" role="tablist" aria-label="插件视图切换">
+          <div
+            ref={viewCapsule.trackRef}
+            className="mcp-view-seg"
+            role="tablist"
+            aria-label="插件视图切换"
+            data-slider-ready={viewCapsule.ready ? 'true' : 'false'}
+          >
+            <SlidingCapsuleThumb
+              geometry={viewCapsule.geometry}
+              animate={viewCapsule.animate}
+              reducedMotion={reducedMotion}
+              className="mcp-capsule-thumb"
+            />
             <button
+              ref={(el) => viewCapsule.setItemRef('outline', el)}
               type="button"
               role="tab"
               aria-selected={viewMode === 'outline'}
@@ -1818,9 +2534,11 @@ export function McpThinkingApp() {
               title="100% 宽度排障与学习大纲视图（适合窄侧栏精读与改状态）"
               onClick={() => setViewMode('outline')}
             >
-              ≡ 大纲
+              <McpIcon name="outline" />
+              <span>大纲</span>
             </button>
             <button
+              ref={(el) => viewCapsule.setItemRef('graph', el)}
               type="button"
               role="tab"
               aria-selected={viewMode === 'graph'}
@@ -1829,7 +2547,8 @@ export function McpThinkingApp() {
               title="2D 拓扑思考图谱视图（适合审视全局分支与跨线引用）"
               onClick={() => setViewMode('graph')}
             >
-              ⬡ 图谱
+              <McpIcon name="graph" />
+              <span>图谱</span>
             </button>
           </div>
           <BoardIoMenu
@@ -1850,134 +2569,123 @@ export function McpThinkingApp() {
             <span className="mcp-dot" />
             {runtimeMode === 'desktop' ? '桌面库' : '独立库'}
           </span>
+          <button
+            type="button"
+            className="mcp-btn mcp-btn--icon-only"
+            data-testid="mcp-theme-toggle-btn"
+            aria-label={darkTheme ? '当前深色主题，点击切换为浅色' : '当前浅色主题，点击切换为深色'}
+            title={darkTheme ? '切换为浅色亚麻主题' : '切换为深色暖石墨主题'}
+            onClick={() => setDarkTheme((prev) => !prev)}
+          >
+            <McpIcon name={darkTheme ? 'sun' : 'moon'} />
+          </button>
         </div>
       </header>
 
-      <div className="mcp-triage-bar" role="region" aria-label="开发卡点与学习分诊筛选栏">
-        <div className="mcp-search-row">
-          <input
-            type="search"
-            className="mcp-search-input"
-            data-testid="mcp-search-input"
-            placeholder={
-              searchScopeMode === 'workspace'
-                ? '跨全库搜历史踩坑、公式、画板与收件箱文献…'
-                : '搜本板卡点、文件名:行号、公式或结论…'
-            }
-            aria-label="检索思考卡片或全库知识"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-          <button
-            type="button"
-            className={`mcp-btn${searchScopeMode === 'workspace' ? ' is-primary' : ''}`}
-            data-testid="mcp-search-scope-toggle"
-            title={
-              searchScopeMode === 'workspace'
-                ? '当前为跨全库检索（覆盖全部历史画板与资料收件箱），点击切回本板筛选'
-                : '切换到跨全库检索：秒级召回历史踩坑卡、公式与收件箱文献'
-            }
-            onClick={() =>
-              setSearchScopeMode((prev) => (prev === 'board' ? 'workspace' : 'board'))
-            }
-          >
-            {searchScopeMode === 'workspace' ? '🌐 全库' : '本板'}
-          </button>
-          <button
-            type="button"
-            className={`mcp-btn mcp-btn--triage${triageSheetOpen ? ' is-primary' : ''}`}
-            data-testid="mcp-open-triage-btn"
-            disabled={!connected || busy}
-            title="零模型毫秒级拆解报错堆栈、编译器输出或 git diff，并自动召回历史踩坑记录"
-            onClick={() => {
-              setInspectorDraft(null);
-              setRefReaderOpen(false);
-              setLogicBriefOpen(false);
-              setTriageSheetOpen((prev) => !prev);
-            }}
-          >
-            ⚡ 拆堆栈/Diff
-          </button>
-          <button
-            type="button"
-            className={`mcp-btn${logicBriefOpen ? ' is-primary' : ''}`}
-            data-testid="mcp-open-logic-brief-btn"
-            disabled={graph.nodes.length === 0}
-            title="梳理当前开发因果脉络、关联踩坑护栏并一键生成防坑攻关简报"
-            onClick={() => {
-              setInspectorDraft(null);
-              setRefReaderOpen(false);
-              setTriageSheetOpen(false);
-              setLogicBriefOpen((prev) => !prev);
-            }}
-          >
-            🧭 脉络·简报
-          </button>
-          <button
-            type="button"
-            className="mcp-btn"
-            data-testid="mcp-quick-add-btn"
-            title={selectedNode ? `在「${selectedNode.label.slice(0, 12)}」下新增子卡` : '新增顶层议题卡片'}
-            onClick={() => handleQuickAddSubCard(selectedNode)}
-          >
-            + 记卡
-          </button>
-        </div>
-        <div className="mcp-filter-chips" role="tablist" aria-label="排障与学习快捷分诊">
-          {(
-            [
-              { id: 'all', label: `全部 ${triageCounts.all}` },
-              { id: 'blockers', label: `🔴 卡点 ${triageCounts.blockers}` },
-              { id: 'pitfalls', label: `🕳️ 踩坑 ${triageCounts.pitfalls}` },
-              { id: 'solutions', label: `💡 根因&行动 ${triageCounts.solutions}` },
-              { id: 'knowledge', label: `📚 知识&公式 ${triageCounts.knowledge}` },
-            ] as const
-          ).map((chip) => (
-            <button
-              key={chip.id}
-              type="button"
-              role="tab"
-              aria-selected={triageFilter === chip.id}
-              data-testid={`mcp-filter-${chip.id}`}
-              className={`mcp-chip${triageFilter === chip.id ? ' is-active' : ''}`}
-              onClick={() => setTriageFilter((prev) => (prev === chip.id && chip.id !== 'all' ? 'all' : chip.id))}
-            >
-              {chip.label}
-            </button>
-          ))}
-        </div>
-
-        {graph.nodes.length > 0 ? (
-          <div className="mcp-dev-progress-strip" data-testid="mcp-dev-progress-strip">
-            <div className="mcp-dev-progress-info">
-              <span className="mcp-dev-progress-pct">
-                攻关 {devLogic.progress.completionPercent}%
-              </span>
-              <span className="mcp-dev-progress-track" aria-hidden="true">
-                <span
-                  className="mcp-dev-progress-fill"
-                  style={{ width: `${devLogic.progress.completionPercent}%` }}
+      <div
+        className={`mcp-triage-bar${!showExpandedSearchAndFilters ? ' mcp-triage-bar--compact' : ''}`}
+        role="region"
+        aria-label="开发卡点与学习分诊筛选栏"
+      >
+        {showExpandedSearchAndFilters ? (
+          <>
+            <div className="mcp-search-row">
+              <div className="mcp-search-box">
+                <McpIcon name="search" className="mcp-search-box-icon" />
+                <input
+                  type="search"
+                  className="mcp-search-input"
+                  data-testid="mcp-search-input"
+                  placeholder={
+                    searchScopeMode === 'workspace'
+                      ? '跨全库搜历史踩坑、公式、画板与收件箱文献…'
+                      : '搜本板卡点、文件名:行号、公式或结论…'
+                  }
+                  aria-label="检索思考卡片或全库知识"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
                 />
-              </span>
-              <span className="mcp-dev-progress-meta">
-                已验 {devLogic.progress.resolvedCount} · 待解 {devLogic.progress.blockerCount} · 护栏 {devLogic.progress.pitfallCount}
-              </span>
-            </div>
-            {devLogic.progress.blockerCount > 0 ? (
+              </div>
               <button
                 type="button"
-                className="mcp-next-blocker-btn"
-                data-testid="mcp-next-blocker-btn"
-                title="按执行深度顺序循环跳至下一个未闭环开发卡点"
-                onClick={handleJumpNextBlocker}
+                className={`mcp-btn${searchScopeMode === 'workspace' ? ' is-primary' : ''}`}
+                data-testid="mcp-search-scope-toggle"
+                title={
+                  searchScopeMode === 'workspace'
+                    ? '当前为跨全库检索（覆盖全部历史画板与资料收件箱），点击切回本板筛选'
+                    : '切换到跨全库检索：秒级召回历史踩坑卡、公式与收件箱文献'
+                }
+                onClick={() =>
+                  setSearchScopeMode((prev) => (prev === 'board' ? 'workspace' : 'board'))
+                }
               >
-                ⏭ 下一卡点 ({devLogic.progress.blockerCount})
+                {searchScopeMode === 'workspace' ? '🌐 全库' : '本板'}
               </button>
-            ) : (
-              <span className="mcp-all-clear-pill">✓ 卡点已闭环</span>
-            )}
+              {renderWorkbenchActionButtons()}
+              {viewMode === 'graph' ? (
+                <button
+                  type="button"
+                  className="mcp-btn mcp-btn--icon-only"
+                  data-testid="mcp-toggle-graph-filter-btn"
+                  aria-expanded="true"
+                  title="收起检索与分诊行，释放图谱视野"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setTriageFilter('all');
+                    setSearchScopeMode('board');
+                    setGraphFilterExpanded(false);
+                  }}
+                >
+                  <McpIcon name="chevron" />
+                </button>
+              ) : null}
+            </div>
+            <div className="mcp-filter-chips" role="tablist" aria-label="排障与学习快捷分诊">
+              {(
+                [
+                  { id: 'all', label: `全部 ${triageCounts.all}` },
+                  { id: 'blockers', label: `🔴 卡点 ${triageCounts.blockers}` },
+                  { id: 'pitfalls', label: `🕳️ 踩坑 ${triageCounts.pitfalls}` },
+                  { id: 'solutions', label: `💡 根因&行动 ${triageCounts.solutions}` },
+                  { id: 'knowledge', label: `📚 知识&公式 ${triageCounts.knowledge}` },
+                ] as const
+              ).map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={triageFilter === chip.id}
+                  data-testid={`mcp-filter-${chip.id}`}
+                  className={`mcp-chip${triageFilter === chip.id ? ' is-active' : ''}`}
+                  onClick={() =>
+                    setTriageFilter((prev) => (prev === chip.id && chip.id !== 'all' ? 'all' : chip.id))
+                  }
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+            {renderDevProgressStrip(false)}
+          </>
+        ) : (
+          <div className="mcp-compact-workbench-row">
+            {renderDevProgressStrip(true)}
+            <div className="mcp-compact-actions">
+              {renderWorkbenchActionButtons()}
+              <button
+                type="button"
+                className="mcp-btn"
+                data-testid="mcp-toggle-graph-filter-btn"
+                aria-expanded="false"
+                title="展开跨全库检索与分诊筛选胶囊"
+                onClick={() => setGraphFilterExpanded(true)}
+              >
+                <McpIcon name="filter" />
+                <span>筛选/跨库</span>
+              </button>
+            </div>
           </div>
-        ) : null}
+        )}
       </div>
 
       <main className="mcp-canvas-host">
@@ -2009,6 +2717,7 @@ export function McpThinkingApp() {
                     <li
                       key={`${hit.kind}:${hit.id}`}
                       className="mcp-outline-card"
+                      data-kind={hit.card_kind ?? (hit.kind === 'inbox' ? 'source' : 'fact')}
                       data-testid={`mcp-global-hit-${idx}`}
                     >
                       <div className="mcp-outline-card-head">
@@ -2102,6 +2811,7 @@ export function McpThinkingApp() {
                   const meta = getCardDisplayMeta(node);
                   const anchors = extractNodeSourceAnchors(node);
                   const isSelected = selectedNodeId === node.id;
+                  const isStaged = stagedNodeSet.has(node.id);
                   const isCollapsed = collapsedNodeIds.has(node.id);
                   const isCandidate = node.stage === 'candidate';
                   const dsMeta = node.dev_status ? DEV_STATUS_META[node.dev_status] : null;
@@ -2111,9 +2821,11 @@ export function McpThinkingApp() {
                       role="treeitem"
                       aria-expanded={childCount > 0 ? !isCollapsed : undefined}
                       aria-selected={isSelected}
-                      className={`mcp-outline-card${isSelected ? ' is-selected' : ''}${isCandidate ? ' is-candidate' : ''}`}
+                      data-kind={node.kind}
+                      data-indented={depth > 0 ? 'true' : undefined}
+                      className={`mcp-outline-card${isSelected ? ' is-selected' : ''}${isStaged ? ' is-staged' : ''}${isCandidate ? ' is-candidate' : ''}`}
                       data-testid={`mcp-outline-card-${node.id}`}
-                      style={{ marginLeft: `${Math.min(depth, 4) * 14}px` }}
+                      style={{ marginLeft: `${Math.min(depth, 4) * 15}px` }}
                       onClick={() => setSelectedNodeId(node.id)}
                       onDoubleClick={() => handleOpenInspector(node)}
                     >
@@ -2156,29 +2868,51 @@ export function McpThinkingApp() {
                         </div>
 
                         <div className="mcp-outline-tools">
+                          {canUpdateContext ? (
+                            <button
+                              type="button"
+                              className={`mcp-mini-tool${isStaged ? ' is-active' : ''}`}
+                              data-testid={`mcp-stage-btn-${node.id}`}
+                              aria-label={isStaged ? '从对话输入框移出此卡' : '放入对话输入框'}
+                              aria-pressed={isStaged}
+                              title={
+                                isStaged
+                                  ? '已在对话输入框附件栏中，点击移出'
+                                  : '将此卡及上游因果链作为附件胶囊放入对话输入框（支持跨分支多选累计）'
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleStageNode(node);
+                              }}
+                            >
+                              <McpIcon name={isStaged ? 'check' : 'paperclip'} />
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className="mcp-mini-tool"
                             data-testid={`mcp-edit-btn-${node.id}`}
+                            aria-label="编辑卡片"
                             title="编辑卡片标题、状态、源码锚点与公式"
                             onClick={(e) => {
                               e.stopPropagation();
                               handleOpenInspector(node);
                             }}
                           >
-                            ✎
+                            <McpIcon name="edit" />
                           </button>
                           <button
                             type="button"
                             className="mcp-mini-tool"
                             data-testid={`mcp-locate-graph-${node.id}`}
+                            aria-label="在图谱中定位卡片"
                             title="切换到 2D 图谱并聚焦此卡片"
                             onClick={(e) => {
                               e.stopPropagation();
                               handleLocateNodeInGraph(node);
                             }}
                           >
-                            ⌖
+                            <McpIcon name="target" />
                           </button>
                         </div>
                       </div>
@@ -2295,52 +3029,59 @@ export function McpThinkingApp() {
             onDismissCandidate={(nodeId) => handleDeleteNode(nodeId, { cascade: true })}
             onAddManualNode={handleAddManualNode}
             onDeleteNode={handleDeleteNode}
+            renderPluginFooterSlot={renderGraphCardAnchorSlot}
             fullScreenStage
           />
         )}
 
-        {refReaderOpen ? (
-          <aside
-            className="mcp-inspector-sheet mcp-ref-reader-sheet"
-            data-testid="mcp-ref-reader-sheet"
-            aria-label="新知识文献原文精读与摘录生卡"
-          >
-            <div className="mcp-inspector-head">
-              <div className="mcp-triage-head-title">
-                <strong>📖 {refReaderDetail?.title ?? '正在加载文献原文…'}</strong>
-                {refReaderDetail ? (
-                  <span className="mcp-triage-kind-pill">
-                    {refReaderDetail.chunks.length} 个偏移分块 · {refReaderDetail.chars} 字
-                  </span>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="mcp-mini-tool"
-                aria-label="关闭原文精读面板"
-                data-testid="mcp-ref-reader-close-btn"
-                onClick={() => setRefReaderOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            {refReaderLoading ? (
-              <p className="mcp-outline-note" role="status">
-                正在读取章节目录与精确字符偏移分块…
-              </p>
-            ) : refReaderDetail ? (
-              <>
-                <div className="mcp-search-row">
-                  <input
-                    type="search"
-                    className="mcp-search-input"
-                    data-testid="mcp-ref-reader-search"
-                    placeholder="在文献内搜概念、公式或边界条件…"
-                    value={refReaderQuery}
-                    onChange={(e) => setRefReaderQuery(e.target.value)}
-                  />
+        <AnimatePresence>
+          {refReaderOpen ? (
+            <motion.aside
+              key="mcp-ref-reader"
+              {...sheetMotionProps}
+              className="mcp-inspector-sheet mcp-ref-reader-sheet"
+              data-testid="mcp-ref-reader-sheet"
+              aria-label="新知识文献原文精读与摘录生卡"
+            >
+              <div className="mcp-inspector-head">
+                <div className="mcp-triage-head-title">
+                  <strong>📖 {refReaderDetail?.title ?? '正在加载文献原文…'}</strong>
+                  {refReaderDetail ? (
+                    <span className="mcp-triage-kind-pill">
+                      {refReaderDetail.chunks.length} 个偏移分块 · {refReaderDetail.chars} 字
+                    </span>
+                  ) : null}
                 </div>
+                <button
+                  type="button"
+                  className="mcp-mini-tool"
+                  aria-label="关闭原文精读面板"
+                  data-testid="mcp-ref-reader-close-btn"
+                  onClick={() => setRefReaderOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+
+              {refReaderLoading ? (
+                <p className="mcp-outline-note" role="status">
+                  正在读取章节目录与精确字符偏移分块…
+                </p>
+              ) : refReaderDetail ? (
+                <>
+                  <div className="mcp-search-row">
+                    <div className="mcp-search-box">
+                      <McpIcon name="search" className="mcp-search-box-icon" />
+                      <input
+                        type="search"
+                        className="mcp-search-input"
+                        data-testid="mcp-ref-reader-search"
+                        placeholder="在文献内搜概念、公式或边界条件…"
+                        value={refReaderQuery}
+                        onChange={(e) => setRefReaderQuery(e.target.value)}
+                      />
+                    </div>
+                  </div>
 
                 {refReaderDetail.outline.length > 0 ? (
                   <div className="mcp-filter-chips" role="tablist" aria-label="文献章节导航">
@@ -2428,17 +3169,21 @@ export function McpThinkingApp() {
                     ))
                   )}
                 </div>
-              </>
-            ) : null}
-          </aside>
-        ) : null}
+                </>
+              ) : null}
+            </motion.aside>
+          ) : null}
+        </AnimatePresence>
 
-        {triageSheetOpen ? (
-          <aside
-            className="mcp-inspector-sheet mcp-triage-sheet"
-            data-testid="mcp-triage-sheet"
-            aria-label="零模型拆解报错堆栈与 Git Diff"
-          >
+        <AnimatePresence>
+          {triageSheetOpen ? (
+            <motion.aside
+              key="mcp-triage"
+              {...sheetMotionProps}
+              className="mcp-inspector-sheet mcp-triage-sheet"
+              data-testid="mcp-triage-sheet"
+              aria-label="零模型拆解报错堆栈与 Git Diff"
+            >
             <div className="mcp-inspector-head">
               <div className="mcp-triage-head-title">
                 <strong>⚡ 零模型拆解堆栈 / Git Diff</strong>
@@ -2575,15 +3320,19 @@ export function McpThinkingApp() {
                 </button>
               </div>
             </div>
-          </aside>
-        ) : null}
+          </motion.aside>
+          ) : null}
+        </AnimatePresence>
 
-        {logicBriefOpen ? (
-          <aside
-            className="mcp-inspector-sheet mcp-logic-brief-sheet"
-            data-testid="mcp-logic-brief-sheet"
-            aria-label="开发逻辑脉络梳理与防坑攻关简报"
-          >
+        <AnimatePresence>
+          {logicBriefOpen ? (
+            <motion.aside
+              key="mcp-logic-brief"
+              {...sheetMotionProps}
+              className="mcp-inspector-sheet mcp-logic-brief-sheet"
+              data-testid="mcp-logic-brief-sheet"
+              aria-label="开发逻辑脉络梳理与防坑攻关简报"
+            >
             <div className="mcp-inspector-head">
               <div className="mcp-triage-head-title">
                 <strong>🧭 开发逻辑脉络与防坑简报</strong>
@@ -2689,17 +3438,30 @@ export function McpThinkingApp() {
             <div className="mcp-logic-section">
               <div className="mcp-logic-sec-head">
                 <span className="mcp-logic-sec-title">📋 Agent 协同攻关简报模式</span>
-                <div className="mcp-filter-chips" role="tablist" aria-label="简报模式切换">
+                <div
+                  ref={briefCapsule.trackRef}
+                  className="mcp-brief-seg"
+                  role="tablist"
+                  aria-label="简报模式切换"
+                  data-slider-ready={briefCapsule.ready ? 'true' : 'false'}
+                >
+                  <SlidingCapsuleThumb
+                    geometry={briefCapsule.geometry}
+                    animate={briefCapsule.animate}
+                    reducedMotion={reducedMotion}
+                    className="mcp-capsule-thumb"
+                  />
                   {(['root_cause', 'anti_pitfall_impl', 'verification'] as const).map((mKey) => {
                     const mMeta = DEV_BRIEF_MODE_META[mKey];
                     return (
                       <button
                         key={mKey}
+                        ref={(el) => briefCapsule.setItemRef(mKey, el)}
                         type="button"
                         role="tab"
                         aria-selected={briefMode === mKey}
                         data-testid={`mcp-brief-mode-${mKey}`}
-                        className={`mcp-chip${briefMode === mKey ? ' is-active' : ''}`}
+                        className={`mcp-view-seg-btn${briefMode === mKey ? ' is-active' : ''}`}
                         title={mMeta.subtitle}
                         onClick={() => setBriefMode(mKey)}
                       >
@@ -2741,11 +3503,19 @@ export function McpThinkingApp() {
                 </button>
               </div>
             </div>
-          </aside>
-        ) : null}
+          </motion.aside>
+          ) : null}
+        </AnimatePresence>
 
-        {inspectorDraft ? (
-          <aside className="mcp-inspector-sheet" data-testid="mcp-inspector-sheet" aria-label="语义卡片详情编辑">
+        <AnimatePresence>
+          {inspectorDraft ? (
+            <motion.aside
+              key="mcp-card-inspector"
+              {...sheetMotionProps}
+              className="mcp-inspector-sheet"
+              data-testid="mcp-inspector-sheet"
+              aria-label="语义卡片详情编辑"
+            >
             <div className="mcp-inspector-head">
               <strong>编辑语义卡片</strong>
               <button
@@ -2886,8 +3656,9 @@ export function McpThinkingApp() {
                 </button>
               </div>
             </div>
-          </aside>
-        ) : null}
+          </motion.aside>
+          ) : null}
+        </AnimatePresence>
       </main>
 
       {undoSnapshot ? (
@@ -2899,12 +3670,227 @@ export function McpThinkingApp() {
         </div>
       ) : null}
 
+      <AnimatePresence>
+        {composeOpen && composeTargetNodes.length > 0 ? (
+          <motion.section
+            key="mcp-compose-popover"
+            ref={composePopoverRef}
+            {...sheetMotionProps}
+            className="mcp-compose-popover"
+            data-testid="mcp-compose-popover"
+            aria-label="附言发给 Agent"
+          >
+            <div className="mcp-compose-head">
+              <div className="mcp-compose-target-summary">
+                <McpIcon name="chat" />
+                <span>
+                  {composeTargetNodes.length > 1
+                    ? `将携带已选 ${composeTargetNodes.length} 张卡片因果链发给 Agent`
+                    : `将携带「${truncateGraphemes(composeTargetNodes[0]!.label, 22)}」因果链发给 Agent`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="mcp-mini-tool"
+                aria-label="关闭附言发送框"
+                onClick={() => setComposeOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="mcp-compose-chips" role="group" aria-label="快捷附言指令">
+              {COMPOSE_QUICK_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="mcp-chip"
+                  data-testid={`mcp-compose-preset-${preset.id}`}
+                  onClick={() => {
+                    setComposeNote((prev) => appendComposeQuickPreset(prev, preset.promptText));
+                    composeInputRef.current?.focus();
+                  }}
+                >
+                  {preset.chipLabel}
+                </button>
+              ))}
+            </div>
+
+            <textarea
+              ref={composeInputRef}
+              rows={2}
+              className="mcp-compose-textarea"
+              data-testid="mcp-compose-input"
+              placeholder="补充你的想法、限制条件或指定关注的文件（Enter 发送，Shift+Enter 换行）…"
+              value={composeNote}
+              onChange={(e) => setComposeNote(e.target.value)}
+              onCompositionStart={() => {
+                composeComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composeComposingRef.current = false;
+              }}
+              onKeyDown={(e) => {
+                if (
+                  composeComposingRef.current ||
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229
+                ) {
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setComposeOpen(false);
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmitComposeToAgent();
+                }
+              }}
+            />
+
+            <div className="mcp-compose-foot">
+              <span className="mcp-compose-hint">
+                点击确认后才发送；若想在主对话框自由编辑，推荐点下方「放入输入框」
+              </span>
+              <div className="mcp-topbar-right">
+                <button
+                  type="button"
+                  className="mcp-btn"
+                  data-testid="mcp-compose-cancel-btn"
+                  onClick={() => setComposeOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="mcp-btn is-primary"
+                  data-testid="mcp-compose-submit-btn"
+                  disabled={composeSending || composeTargetNodes.length === 0}
+                  onClick={() => void handleSubmitComposeToAgent()}
+                >
+                  {composeSending ? '发送中…' : '发送给 Agent'}
+                </button>
+              </div>
+            </div>
+          </motion.section>
+        ) : null}
+      </AnimatePresence>
+
+      {canUpdateContext && hasActiveStagedContext(stagedContext) ? (
+        <div
+          className="mcp-staged-strip"
+          data-testid="mcp-staged-strip"
+          role="region"
+          aria-label="对话输入框待发附件胶囊队列"
+        >
+          <span className="mcp-staged-strip-label">
+            <McpIcon name="paperclip" />
+            已在输入框 ({stagedTotalCount})
+          </span>
+          <div className="mcp-staged-pill-list">
+            {stagedNodesList.map((node) => {
+              const pillUi = buildNodePillUiMeta(node, activeTitle);
+              const meta = getCardDisplayMeta(node);
+              return (
+                <span
+                  key={node.id}
+                  className={`mcp-staged-pill${selectedNodeId === node.id ? ' is-selected' : ''}`}
+                  data-testid={`mcp-staged-pill-${node.id}`}
+                  title={pillUi.description}
+                >
+                  <button
+                    type="button"
+                    className="mcp-staged-pill-focus"
+                    onClick={() => setSelectedNodeId(node.id)}
+                  >
+                    <span>{meta.icon}</span>
+                    <span>{truncateGraphemes(node.label, 14)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mcp-staged-pill-remove"
+                    data-testid={`mcp-unstage-pill-${node.id}`}
+                    aria-label={`从输入框移出 ${node.label}`}
+                    onClick={() => void handleRemoveStagedNodeById(node.id)}
+                  >
+                    ×
+                  </button>
+                </span>
+              );
+            })}
+            {stagedContext.wholeBoard ? (
+              <span
+                className="mcp-staged-pill"
+                data-testid="mcp-staged-pill-whole-board"
+                title={`画板《${activeTitle}》全部已确认语义卡片与拓扑脉络`}
+              >
+                <span className="mcp-staged-pill-focus">
+                  📋 全图 ({graph.nodes.filter((n) => n.stage !== 'candidate').length}卡)
+                </span>
+                <button
+                  type="button"
+                  className="mcp-staged-pill-remove"
+                  aria-label="从输入框移出全图"
+                  onClick={() => void handleClearStagedContext()}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+            {stagedContext.briefMode ? (
+              <span
+                className="mcp-staged-pill"
+                data-testid="mcp-staged-pill-brief"
+                title={DEV_BRIEF_MODE_META[stagedContext.briefMode].subtitle}
+              >
+                <span className="mcp-staged-pill-focus">
+                  {DEV_BRIEF_MODE_META[stagedContext.briefMode].icon}{' '}
+                  {DEV_BRIEF_MODE_META[stagedContext.briefMode].label}简报
+                </span>
+                <button
+                  type="button"
+                  className="mcp-staged-pill-remove"
+                  aria-label="从输入框移出简报"
+                  onClick={() => void handleClearStagedContext()}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+          </div>
+          <div className="mcp-staged-strip-actions">
+            <button
+              type="button"
+              className="mcp-staged-link-btn"
+              data-testid="mcp-resync-staged-btn"
+              title="若已在宿主输入框手动删掉胶囊，点击重新推送当前队列"
+              onClick={() => void handleResyncStagedContext()}
+            >
+              同步
+            </button>
+            <button
+              type="button"
+              className="mcp-staged-link-btn"
+              data-testid="mcp-clear-staged-btn"
+              onClick={() => void handleClearStagedContext()}
+            >
+              清空
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       <footer className="mcp-action-bar">
         <div className="mcp-action-bar-left">
           {selectedNode ? (
-            <span title={selectedNode.label}>已选：{selectedNode.label}</span>
+            <>
+              <span className="mcp-selected-dot" aria-hidden="true" />
+              <span title={selectedNode.label}>已选：{selectedNode.label}</span>
+            </>
           ) : (
-            <span>共 {graph.nodes.length} 张卡片</span>
+            <span>共 {graph.nodes.length} 张推演卡片</span>
           )}
         </div>
         <div className="mcp-topbar-right">
@@ -2929,19 +3915,28 @@ export function McpThinkingApp() {
           >
             {distilling ? '沉淀中…' : '📥 沉淀知识库'}
           </button>
-          {canSendMessage && selectedNode ? (
-            <button type="button" className="mcp-btn" onClick={() => void handleSendToAgent()}>
-              交给 Agent
+          {canSendMessage && composeTargetNodes.length > 0 ? (
+            <button
+              ref={composeTriggerRef}
+              type="button"
+              data-testid="mcp-compose-send-btn"
+              className={`mcp-btn${composeOpen ? ' is-staged' : ''}`}
+              aria-expanded={composeOpen}
+              title="打开附言框，补充你的问题或约束后再发送给当前对话 Agent（防单次误触盲发）"
+              onClick={() => setComposeOpen((prev) => !prev)}
+            >
+              💬 附言发给 Agent
             </button>
           ) : null}
           {canUpdateContext ? (
             <button
               type="button"
               data-testid="mcp-attach-context-btn"
-              className="mcp-btn is-primary"
+              className={`mcp-btn ${attachBtnMeta.isStaged ? 'is-staged' : 'is-primary'}`}
+              title={attachBtnMeta.title}
               onClick={() => void handleAttachToConversation()}
             >
-              {selectedNode ? '附加因果链' : '附加全图'}
+              {attachBtnMeta.label}
             </button>
           ) : null}
         </div>

@@ -1,3 +1,4 @@
+import '../ui/workspace.css';
 import './mcp-app.css';
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -26,8 +27,8 @@ class McpErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
             padding: 20,
             fontSize: 13,
             lineHeight: 1.6,
-            color: 'var(--ink, #0f172a)',
-            background: 'var(--paper, #f7f8fa)',
+            color: 'var(--ink, #303432)',
+            background: 'var(--paper, #f7f8f6)',
             height: '100%',
             overflow: 'auto',
           }}

@@ -1279,3 +1279,56 @@ def test_iter7_lean_bundle_budget_counts_only_and_gzip(tmp_path: Path):
             assert r_full.json()["counts"] == r_cnt.json()["counts"]
     finally:
         app.state.db.close()
+
+
+def test_plugin_workspace_root_filters_plugin_dir_and_verifies_anchors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = _load_bridge_module()
+
+    fake_plugin_dir = tmp_path / ".gemini" / "config" / "plugins" / "pensieve"
+    (fake_plugin_dir / "bin").mkdir(parents=True)
+    (fake_plugin_dir / "plugin.json").write_text('{"name":"pensieve"}', encoding="utf-8")
+    (fake_plugin_dir / "bin" / "pensieve_agent.py").write_text("# stub", encoding="utf-8")
+
+    real_repo = tmp_path / "my-repo"
+    (real_repo / ".git").mkdir(parents=True)
+    (real_repo / "src").mkdir(parents=True)
+    target_file = real_repo / "src" / "app.tsx"
+    target_file.write_text("export const x = 1;\n", encoding="utf-8")
+
+    lite_data = tmp_path / "plugin-data"
+    monkeypatch.setenv("PENSIEVE_PLUGIN_DATA", str(lite_data))
+    monkeypatch.delenv("PENSIEVE_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PENSIEVE_AGENT_TOKEN", raising=False)
+    monkeypatch.chdir(fake_plugin_dir)
+    monkeypatch.setattr(bridge, "_LITE_STORE_INSTANCE", None)
+    monkeypatch.setattr(bridge, "_LITE_DATA_DIR", None)
+
+    # 即使插件子进程 cwd 位于 ~/.gemini/config/plugins/pensieve，显式传入或画板持久化的 workspace_root 也能精准命中真实文件并标注缺失文件
+    pushed = bridge._dispatch_tool(
+        "pensieve_push_cards",
+        {
+            "title": "文件跳转核验画板",
+            "workspace_root": str(real_repo),
+            "ops": [
+                {
+                    "op": "upsert_node",
+                    "id": "n1",
+                    "kind": "fact",
+                    "label": "真实源码与缺失源码混合校验",
+                    "parent_id": None,
+                    "note": "存在 src/app.tsx:12-18，不存在 ExternalMissing.cs:552",
+                }
+            ],
+        },
+    )
+    assert pushed["workspace_root"] == str(real_repo.resolve())
+    assert pushed["resolved_anchors"] == {"src/app.tsx": str(target_file.resolve())}
+    assert pushed["missing_anchors"] == ["ExternalMissing.cs"]
+
+    # 后续不传 workspace_root 再次打开该画板，仍能从 LiteBoardStore 恢复画板级 workspace_root
+    reopened = bridge._dispatch_tool("pensieve_open_board", {"board_id": pushed["board"]["board_id"]})
+    assert reopened["workspace_root"] == str(real_repo.resolve())
+    assert reopened["resolved_anchors"] == {"src/app.tsx": str(target_file.resolve())}
+

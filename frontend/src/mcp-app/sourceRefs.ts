@@ -77,9 +77,39 @@ export function extractNodeSourceAnchors(node: Pick<ThinkingNode, 'label' | 'not
   return extractSourceAnchorsFromText(`${node.note ?? ''}\n${node.label ?? ''}`);
 }
 
+export function isLikelyPluginInstallRoot(rawRoot: string | null | undefined): boolean {
+  if (!rawRoot) return false;
+  const norm = rawRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  return (
+    norm.includes('/.gemini/config/plugins/') ||
+    norm.endsWith('/plugins/antigravity') ||
+    norm.endsWith('/plugins/codex')
+  );
+}
+
+function buildFileUrisFromFullPath(
+  fullPath: string,
+  anchor: Pick<SourceAnchor, 'line' | 'endLine'>,
+): { uriWithLine: string; plainFileUri: string; absPath: string } {
+  const cleanFull = fullPath.replace(/\\/g, '/');
+  const normalized = cleanFull.startsWith('/') ? cleanFull : `/${cleanFull}`;
+  const plainFileUri = `file://${normalized}`;
+  const fragment =
+    anchor.line !== null
+      ? anchor.endLine !== null && anchor.endLine > anchor.line
+        ? `#L${anchor.line}-L${anchor.endLine}`
+        : `#L${anchor.line}`
+      : '';
+  return {
+    uriWithLine: `${plainFileUri}${fragment}`,
+    plainFileUri,
+    absPath: cleanFull,
+  };
+}
+
 /**
- * 将源码锚点解析为标准 file:// URI；仅当锚点本身为绝对路径或提供了 workspaceRoot 时才构造 URI，
- * 绝不把相对路径 `server/lite_sync.py` 错拼成指向文件系统根目录 `/server/lite_sync.py` 的坏链接。
+ * 将源码锚点解析为标准 file:// URI；仅当锚点本身为绝对路径或提供了真实代码仓 workspaceRoot 时才构造 URI，
+ * 绝不把相对路径 `server/lite_sync.py` 错拼到 `/` 或插件安装目录 `~/.gemini/config/plugins/...`。
  */
 export function resolveAnchorFileUri(
   anchor: SourceAnchor,
@@ -88,19 +118,60 @@ export function resolveAnchorFileUri(
   let fullPath: string | null = null;
   if (anchor.isAbsolute) {
     fullPath = anchor.path;
-  } else if (workspaceRoot && workspaceRoot.trim()) {
+  } else if (workspaceRoot && workspaceRoot.trim() && !isLikelyPluginInstallRoot(workspaceRoot)) {
     const cleanRoot = workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
     if (cleanRoot.startsWith('/') || /^[A-Za-z]:\//.test(cleanRoot)) {
       fullPath = `${cleanRoot}/${anchor.path.replace(/^\/+/, '')}`;
     }
   }
   if (!fullPath) return null;
-  const normalized = fullPath.startsWith('/') ? fullPath : `/${fullPath}`;
-  const fragment =
-    anchor.line !== null
-      ? anchor.endLine !== null && anchor.endLine > anchor.line
-        ? `#L${anchor.line}-L${anchor.endLine}`
-        : `#L${anchor.line}`
-      : '';
-  return `file://${normalized}${fragment}`;
+  return buildFileUrisFromFullPath(fullPath, anchor).uriWithLine;
+}
+
+export type VerifiedAnchorResolution =
+  | { status: 'missing' }
+  | { status: 'unresolved' }
+  | {
+      status: 'resolved';
+      uriWithLine: string;
+      plainFileUri: string;
+      absPath: string;
+    };
+
+export function resolveVerifiedAnchorUris(
+  anchor: SourceAnchor,
+  options?: {
+    workspaceRoot?: string | null;
+    resolvedAnchors?: Readonly<Record<string, string>>;
+    missingAnchors?: ReadonlySet<string>;
+  },
+): VerifiedAnchorResolution {
+  const preResolved = options?.resolvedAnchors?.[anchor.path];
+  if (typeof preResolved === 'string' && preResolved.trim()) {
+    return {
+      status: 'resolved',
+      ...buildFileUrisFromFullPath(preResolved.trim(), anchor),
+    };
+  }
+  if (options?.missingAnchors?.has(anchor.path)) {
+    return { status: 'missing' };
+  }
+  let fullPath: string | null = null;
+  if (anchor.isAbsolute) {
+    fullPath = anchor.path;
+  } else if (
+    options?.workspaceRoot &&
+    options.workspaceRoot.trim() &&
+    !isLikelyPluginInstallRoot(options.workspaceRoot)
+  ) {
+    const cleanRoot = options.workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (cleanRoot.startsWith('/') || /^[A-Za-z]:\//.test(cleanRoot)) {
+      fullPath = `${cleanRoot}/${anchor.path.replace(/^\/+/, '')}`;
+    }
+  }
+  if (!fullPath) return { status: 'unresolved' };
+  return {
+    status: 'resolved',
+    ...buildFileUrisFromFullPath(fullPath, anchor),
+  };
 }

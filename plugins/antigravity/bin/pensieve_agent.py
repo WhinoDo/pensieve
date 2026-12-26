@@ -15,11 +15,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Any
 import urllib.error
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 import urllib.request
 
 MCP_SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -69,6 +70,15 @@ _MANIFEST_STATE: dict[str, Any] = {
 
 _LITE_STORE_INSTANCE: Any = None
 _LITE_DATA_DIR: str | None = None
+_CLIENT_ROOTS_LOCK = threading.Lock()
+_CLIENT_WORKSPACE_ROOTS: list[str] = []
+
+_SOURCE_ANCHOR_PATH_RE = re.compile(
+    r"(?:^|[\s(`\"'【\[（,，;；：、。｜|>])"
+    r"((?:/|[A-Za-z]:[\\/])?[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\."
+    r"(?:tsx|ts|jsx|js|mjs|cjs|mts|cts|pyi|py|go|rs|java|kts|kt|swift|cxx|cpp|cc|c|hpp|h|cs|rb|php|vue|svelte|astro|sql|proto|graphql|gql|toml|yaml|yml|jsonc|json|scss|less|css|html|mdx|md|bash|zsh|sh|cmake)"
+    r"(?![A-Za-z0-9_]))"
+)
 
 
 def _configure_stdio_utf8() -> None:
@@ -365,6 +375,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "board_id": {"type": "string", "description": "可选；指定要打开的画板 ID"},
+                "workspace_root": {"type": "string", "description": "可选；当前代码工作区根目录绝对路径，用于卡片源码锚点一键跳转打开文件"},
             },
             "additionalProperties": False,
         },
@@ -380,6 +391,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选；传则增量更新已有画板，不传则新建"},
                 "title": {"type": "string", "description": "画板标题（最多 120 字）"},
                 "body": {"type": "string", "description": "可选正文说明"},
+                "workspace_root": {"type": "string", "description": "可选；当前代码工作区根目录绝对路径，用于卡片源码锚点一键跳转打开文件"},
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
@@ -404,6 +416,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "parent_node_id": {"type": "string", "description": "可选；将生成的排障子树挂载到指定父卡片下方"},
                 "recall_pitfalls": {"type": "boolean", "description": "是否自动从历史踩坑卡与旁路收件箱召回相似经验为待确认候选，默认 true"},
                 "persist": {"type": "boolean", "description": "是否持久化保存到画板，默认 true"},
+                "workspace_root": {"type": "string", "description": "可选；当前代码工作区根目录绝对路径，用于卡片源码锚点一键跳转打开文件"},
             },
             "required": ["raw_text"],
             "additionalProperties": False,
@@ -816,51 +829,272 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _resolve_workspace_root() -> str | None:
-    explicit = os.environ.get("PENSIEVE_WORKSPACE_ROOT", "").strip()
-    if explicit:
-        return explicit
+def _is_plugin_install_dir(raw_path: str) -> bool:
+    norm = raw_path.replace("\\", "/").rstrip("/")
+    if not norm:
+        return True
+    if "/.gemini/config/plugins/" in f"{norm}/" or norm.endswith("/plugins/antigravity") or norm.endswith("/plugins/codex"):
+        return True
+    p = Path(raw_path)
+    return (p / "plugin.json").is_file() and (p / "bin" / "pensieve_agent.py").is_file()
+
+
+def _normalize_valid_workspace_dir(raw: str | None) -> str | None:
+    if not raw or not str(raw).strip():
+        return None
+    p = Path(str(raw).strip()).expanduser()
     try:
-        cwd = os.getcwd().strip()
-        return cwd or None
+        if not p.is_dir():
+            return None
+        resolved = str(p.resolve())
     except OSError:
         return None
+    if _is_plugin_install_dir(resolved):
+        return None
+    return resolved
 
 
-def _attach_workspace_root(payload: dict[str, Any]) -> dict[str, Any]:
-    ws = _resolve_workspace_root()
-    if ws and "workspace_root" not in payload:
-        payload["workspace_root"] = ws
+def _normalize_pinned_workspace_root(raw: str | None) -> str | None:
+    """规范化调用方显式指定的工作区路径（工具参数、画板绑定值或 PENSIEVE_WORKSPACE_ROOT）。
+
+    若路径在本机磁盘存在则解析软链；若为容器/远程未挂载路径则原样保留（仍严格过滤插件安装目录）。
+    """
+    if not raw or not str(raw).strip():
+        return None
+    clean = str(raw).strip()
+    if _is_plugin_install_dir(clean):
+        return None
+    p = Path(clean).expanduser()
+    try:
+        if p.is_dir():
+            resolved = str(p.resolve())
+            return None if _is_plugin_install_dir(resolved) else resolved
+    except OSError:
+        pass
+    return clean
+
+
+def _infer_repo_root_from_env_hints() -> list[str]:
+    hints: list[str] = []
+    for env_key in ("PENSIEVE_ENDPOINT_FILE", "__PYVENV_LAUNCHER__"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        cur = Path(raw).expanduser()
+        try:
+            cur = cur.resolve()
+        except OSError:
+            continue
+        for parent in cur.parents:
+            if _is_plugin_install_dir(str(parent)):
+                continue
+            if (parent / ".git").exists() or (parent / "pyproject.toml").is_file():
+                s = str(parent)
+                if s not in hints:
+                    hints.append(s)
+                break
+    return hints
+
+
+def _candidate_workspace_roots(
+    explicit_ws: str | None = None,
+    board_ws: str | None = None,
+) -> list[str]:
+    candidates: list[str] = []
+
+    def _push(val: str | None) -> None:
+        clean = _normalize_valid_workspace_dir(val)
+        if clean and clean not in candidates:
+            candidates.append(clean)
+
+    _push(explicit_ws)
+    _push(board_ws)
+    _push(os.environ.get("PENSIEVE_WORKSPACE_ROOT"))
+    with _CLIENT_ROOTS_LOCK:
+        client_roots = list(_CLIENT_WORKSPACE_ROOTS)
+    for cr in client_roots:
+        _push(cr)
+    try:
+        if not _can_reach_desktop_api():
+            _push(_get_lite_store().get_last_workspace_root())
+    except Exception:
+        pass
+    try:
+        _push(os.getcwd())
+    except OSError:
+        pass
+    for hint in _infer_repo_root_from_env_hints():
+        _push(hint)
+    return candidates
+
+
+def _extract_graph_anchor_paths(payload: dict[str, Any]) -> list[str]:
+    graph = payload.get("graph")
+    if not isinstance(graph, dict):
+        return []
+    nodes = graph.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    seen: list[str] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        blob = f"{node.get('note') or ''}\n{node.get('label') or ''}"
+        for match in _SOURCE_ANCHOR_PATH_RE.finditer(blob):
+            raw_p = (match.group(1) or "").replace("\\", "/").strip()
+            if not raw_p or raw_p.startswith("..") or re.match(r"^\d+\.\d+$", raw_p):
+                continue
+            if "/" not in raw_p and re.search(r"\.(?:com|org|net|io|dev|ai|xyz)$", raw_p, re.I):
+                continue
+            if raw_p not in seen:
+                seen.append(raw_p)
+    return seen
+
+
+def _safe_resolve_file_under_root(root_dir: str, rel_path: str) -> str | None:
+    try:
+        root_p = Path(root_dir).resolve()
+        target_p = (root_p / rel_path.lstrip("/")).resolve()
+        target_p.relative_to(root_p)
+        if target_p.is_file():
+            return str(target_p)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _resolve_pinned_workspace_root(
+    explicit_ws: str | None = None,
+    board_ws: str | None = None,
+) -> str | None:
+    for raw in (explicit_ws, board_ws, os.environ.get("PENSIEVE_WORKSPACE_ROOT")):
+        pinned = _normalize_pinned_workspace_root(raw)
+        if pinned:
+            return pinned
+    return None
+
+
+def _resolve_workspace_root(
+    explicit_ws: str | None = None,
+    board_ws: str | None = None,
+) -> str | None:
+    pinned = _resolve_pinned_workspace_root(explicit_ws=explicit_ws, board_ws=board_ws)
+    if pinned:
+        return pinned
+    cands = _candidate_workspace_roots(explicit_ws=explicit_ws, board_ws=board_ws)
+    return cands[0] if cands else None
+
+
+def _attach_workspace_root(
+    payload: dict[str, Any],
+    *,
+    explicit_ws: str | None = None,
+) -> dict[str, Any]:
+    board_obj = payload.get("board") if isinstance(payload.get("board"), dict) else None
+    board_ws = str(board_obj.get("workspace_root") or "").strip() or None if board_obj else None
+    incoming_ws = str(payload.get("workspace_root") or "").strip() or None
+    if incoming_ws and _is_plugin_install_dir(incoming_ws):
+        incoming_ws = None
+        payload.pop("workspace_root", None)
+
+    pinned_ws = _resolve_pinned_workspace_root(
+        explicit_ws=explicit_ws or incoming_ws,
+        board_ws=board_ws,
+    )
+    cands = _candidate_workspace_roots(explicit_ws=explicit_ws or incoming_ws, board_ws=board_ws)
+    anchor_paths = _extract_graph_anchor_paths(payload)
+
+    chosen_ws: str | None = pinned_ws or (cands[0] if cands else None)
+    resolved_anchors: dict[str, str] = {}
+    missing_anchors: list[str] = []
+
+    if anchor_paths:
+        rel_paths = [p for p in anchor_paths if not (p.startswith("/") or re.match(r"^[A-Za-z]:/", p))]
+        abs_paths = [p for p in anchor_paths if p not in rel_paths]
+
+        if pinned_ws is None and rel_paths and cands:
+            best_hits = -1
+            for cand in cands:
+                hits = sum(1 for rp in rel_paths if _safe_resolve_file_under_root(cand, rp) is not None)
+                if hits > best_hits:
+                    best_hits = hits
+                    if hits > 0:
+                        chosen_ws = cand
+
+        for ap in abs_paths:
+            try:
+                p_obj = Path(ap)
+                if p_obj.is_file():
+                    resolved_anchors[ap] = str(p_obj.resolve())
+                else:
+                    missing_anchors.append(ap)
+            except OSError:
+                missing_anchors.append(ap)
+
+        if pinned_ws is not None:
+            local_pinned = _normalize_valid_workspace_dir(pinned_ws)
+            ordered_roots = [local_pinned] if local_pinned else []
+        else:
+            ordered_roots = ([chosen_ws] if chosen_ws else []) + [c for c in cands if c != chosen_ws]
+
+        for rp in rel_paths:
+            found_abs: str | None = None
+            for cand in ordered_roots:
+                found_abs = _safe_resolve_file_under_root(cand, rp)
+                if found_abs is not None:
+                    break
+            if found_abs is not None:
+                resolved_anchors[rp] = found_abs
+            elif ordered_roots:
+                missing_anchors.append(rp)
+
+    if chosen_ws:
+        payload["workspace_root"] = chosen_ws
+        if board_obj and payload.get("mode") == "lite":
+            bid = str(board_obj.get("board_id") or "").strip()
+            clean_explicit = _normalize_pinned_workspace_root(explicit_ws)
+            persistable_ws = clean_explicit or _normalize_valid_workspace_dir(chosen_ws)
+            if bid and persistable_ws and (clean_explicit or not _normalize_pinned_workspace_root(board_ws)):
+                try:
+                    _get_lite_store().set_board_workspace_root(bid, persistable_ws)
+                    board_obj["workspace_root"] = persistable_ws
+                except Exception:
+                    pass
+
+    if resolved_anchors:
+        payload["resolved_anchors"] = resolved_anchors
+    if missing_anchors:
+        payload["missing_anchors"] = missing_anchors
     return payload
 
 
-def _list_boards_unified() -> dict[str, Any]:
+def _list_boards_unified(explicit_ws: str | None = None) -> dict[str, Any]:
     if _can_reach_desktop_api():
         ctx = call_agent_api("GET", "/api/agent/v1/context")
         boards = ctx.get("recent_boards") or ctx.get("boards") or []
-        return _attach_workspace_root({"mode": "desktop", "boards": boards})
-    return _attach_workspace_root({"mode": "lite", "boards": _get_lite_store().list_boards()})
+        return _attach_workspace_root({"mode": "desktop", "boards": boards}, explicit_ws=explicit_ws)
+    return _attach_workspace_root({"mode": "lite", "boards": _get_lite_store().list_boards()}, explicit_ws=explicit_ws)
 
 
-def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
+def _open_or_read_board_unified(board_id: str | None, *, explicit_ws: str | None = None) -> dict[str, Any]:
     if _can_reach_desktop_api():
         if board_id:
             data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
             data["mode"] = "desktop"
-            return _attach_workspace_root(data)
-        listed = _list_boards_unified()
+            return _attach_workspace_root(data, explicit_ws=explicit_ws)
+        listed = _list_boards_unified(explicit_ws=explicit_ws)
         boards = listed["boards"]
         if boards:
             first_id = str(boards[0]["board_id"])
             data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(first_id, safe='')}")
             data["mode"] = "desktop"
             data["boards"] = boards
-            return _attach_workspace_root(data)
+            return _attach_workspace_root(data, explicit_ws=explicit_ws)
         created = call_agent_api("POST", "/api/agent/v1/boards/upsert", {"title": "思考画板", "body": ""})
         created["mode"] = "desktop"
         created["graph"] = {"nodes": [], "edges": []}
         created["boards"] = [created["board"]]
-        return _attach_workspace_root(created)
+        return _attach_workspace_root(created, explicit_ws=explicit_ws)
 
     store = _get_lite_store()
     boards = store.list_boards()
@@ -868,13 +1102,18 @@ def _open_or_read_board_unified(board_id: str | None) -> dict[str, Any]:
         found = store.get_board(board_id)
         if found is None:
             raise BridgeError(f"思考画板不存在：{board_id}")
-        return _attach_workspace_root({"mode": "lite", "boards": boards, **found})
+        return _attach_workspace_root({"mode": "lite", "boards": boards, **found}, explicit_ws=explicit_ws)
     if boards:
         found = store.get_board(str(boards[0]["board_id"]))
         if found is not None:
-            return _attach_workspace_root({"mode": "lite", "boards": boards, **found})
-    created = store.save_board(title="思考画板", body="", graph={"nodes": [], "edges": []})
-    return _attach_workspace_root({"mode": "lite", "boards": store.list_boards(), **created})
+            return _attach_workspace_root({"mode": "lite", "boards": boards, **found}, explicit_ws=explicit_ws)
+    created = store.save_board(
+        title="思考画板",
+        body="",
+        workspace_root=_normalize_pinned_workspace_root(explicit_ws),
+        graph={"nodes": [], "edges": []},
+    )
+    return _attach_workspace_root({"mode": "lite", "boards": store.list_boards(), **created}, explicit_ws=explicit_ws)
 
 
 _MAX_LOCAL_REFERENCE_BYTES = 20 * 1024 * 1024
@@ -938,7 +1177,8 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
     if name == "pensieve_open_board":
         bid = str(arguments.get("board_id") or "").strip() or None
-        return _open_or_read_board_unified(bid)
+        explicit_ws = str(arguments.get("workspace_root") or "").strip() or None
+        return _open_or_read_board_unified(bid, explicit_ws=explicit_ws)
     if name == "pensieve_attach_reference":
         hydrated = _hydrate_attach_reference_args(arguments)
         if _can_reach_desktop_api():
@@ -969,6 +1209,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         raw_text = str(arguments.get("raw_text") or "").strip()
         if not raw_text:
             raise BridgeError("缺少必填参数 raw_text")
+        explicit_ws = _normalize_pinned_workspace_root(str(arguments.get("workspace_root") or "").strip() or None)
         payload_args = {
             "raw_text": raw_text,
             "board_id": str(arguments.get("board_id") or "").strip() or None,
@@ -980,33 +1221,36 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if _can_reach_desktop_api():
             res = call_agent_api("POST", "/api/agent/v1/thinking/triage-diagnostic", payload_args)
             res["mode"] = "desktop"
-            return _attach_workspace_root(res)
+            return _attach_workspace_root(res, explicit_ws=explicit_ws)
         store = _get_lite_store()
         try:
-            res = store.triage_diagnostic(**payload_args)
+            res = store.triage_diagnostic(**payload_args, workspace_root=explicit_ws)
         except ValueError as exc:
             raise BridgeError(str(exc)) from exc
-        return _attach_workspace_root(res)
+        return _attach_workspace_root(res, explicit_ws=explicit_ws)
     if name == "pensieve_push_cards":
         ops = arguments.get("ops") or []
         if not isinstance(ops, list):
             raise BridgeError("ops 必须是数组")
+        explicit_ws = _normalize_pinned_workspace_root(str(arguments.get("workspace_root") or "").strip() or None)
         if _can_reach_desktop_api():
-            res = call_agent_api("POST", "/api/agent/v1/boards/push-cards", arguments)
+            remote_args = {k: v for k, v in arguments.items() if k != "workspace_root"}
+            res = call_agent_api("POST", "/api/agent/v1/boards/push-cards", remote_args)
             res["mode"] = "desktop"
-            return _attach_workspace_root(res)
+            return _attach_workspace_root(res, explicit_ws=explicit_ws)
         store = _get_lite_store()
         saved = store.push_cards(
             board_id=str(arguments.get("board_id") or "").strip() or None,
             title=str(arguments.get("title") or "").strip() or None,
             body=str(arguments["body"]) if arguments.get("body") is not None else None,
+            workspace_root=explicit_ws,
             ops=ops,
             replace_graph=bool(arguments.get("replace_graph")),
         )
         saved["mode"] = "lite"
         saved["ok"] = True
         saved["boards"] = store.list_boards()
-        return _attach_workspace_root(saved)
+        return _attach_workspace_root(saved, explicit_ws=explicit_ws)
     if name == "pensieve_app_list_boards":
         return _list_boards_unified()
     if name == "pensieve_app_read_board":
@@ -1052,7 +1296,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         saved["mode"] = "lite"
         saved["ok"] = True
         saved["boards"] = store.list_boards()
-        return saved
+        return _attach_workspace_root(saved)
     if name == "pensieve_app_save_to_inbox":
         title_str = str(arguments.get("title") or "").strip()
         content_str = str(arguments.get("content") or "").strip()
@@ -1494,10 +1738,18 @@ def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[st
     if not isinstance(arguments, dict):
         raise BridgeError("工具参数必须是 JSON 对象")
 
-    effective_args = (
-        _hydrate_attach_reference_args(arguments)
-        if tool_name == "pensieve_attach_reference"
+    explicit_ws = _normalize_pinned_workspace_root(
+        str(arguments.get("workspace_root") or "").strip() or None
+    )
+    remote_forwarded_args = (
+        {k: v for k, v in arguments.items() if k != "workspace_root"}
+        if "workspace_root" in arguments
         else arguments
+    )
+    effective_args = (
+        _hydrate_attach_reference_args(remote_forwarded_args)
+        if tool_name == "pensieve_attach_reference"
+        else remote_forwarded_args
     )
 
     if _can_reach_desktop_api():
@@ -1513,7 +1765,7 @@ def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[st
                 if isinstance(structured, dict) and (
                     "board" in structured or "boards" in structured or "graph" in structured
                 ):
-                    _attach_workspace_root(structured)
+                    _attach_workspace_root(structured, explicit_ws=explicit_ws)
                 is_error = (
                     bool(remote.get("is_error"))
                     or (remote.get("ok") is False)
@@ -1568,10 +1820,49 @@ def _build_mcp_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, 
     }
 
 
+def _request_client_workspace_roots() -> None:
+    _write_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": "pensieve-roots-sync",
+            "method": "roots/list",
+            "params": {},
+        }
+    )
+
+
+def _handle_client_rpc_response(msg: dict[str, Any]) -> None:
+    if msg.get("id") != "pensieve-roots-sync":
+        return
+    result = msg.get("result")
+    if not isinstance(result, dict):
+        return
+    raw_roots = result.get("roots")
+    if not isinstance(raw_roots, list):
+        return
+    parsed_dirs: list[str] = []
+    for item in raw_roots:
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get("uri") or "").strip()
+        if not uri.startswith("file://"):
+            continue
+        parsed = urlparse(uri)
+        local_path = unquote(parsed.path or "")
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", local_path):
+            local_path = local_path[1:]
+        clean = _normalize_valid_workspace_dir(local_path)
+        if clean and clean not in parsed_dirs:
+            parsed_dirs.append(clean)
+    with _CLIENT_ROOTS_LOCK:
+        _CLIENT_WORKSPACE_ROOTS[:] = parsed_dirs
+
+
 def run_mcp_stdio() -> int:
     _configure_stdio_utf8()
     stop_event = threading.Event()
     watcher: threading.Thread | None = None
+    client_supports_roots = False
     try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
@@ -1591,11 +1882,22 @@ def run_mcp_stdio() -> int:
             msg_id = msg.get("id")
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
+            if method is None and has_id and ("result" in msg or "error" in msg):
+                _handle_client_rpc_response(msg)
+                continue
+
             # Notification（无 id）：按 JSON-RPC 2.0 约定不回包
             if not has_id:
+                if client_supports_roots and method in (
+                    "notifications/initialized",
+                    "notifications/roots/list_changed",
+                ):
+                    _request_client_workspace_roots()
                 continue
 
             if method == "initialize":
+                caps = params.get("capabilities")
+                client_supports_roots = isinstance(caps, dict) and isinstance(caps.get("roots"), dict)
                 requested = str(params.get("protocolVersion") or "")
                 version = requested if requested in MCP_SUPPORTED_VERSIONS else "2025-03-26"
                 _write_rpc(
