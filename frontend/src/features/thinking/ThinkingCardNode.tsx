@@ -553,9 +553,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         <span className="tg-card-rail" aria-hidden="true" />
 
         <div className="tg-card-header">
-          <span className={`tg-card-kind tg-card-kind--${node.kind}`}>
+          <span className={`tg-card-kind tg-card-kind--${node.kind}`} title={meta.badge}>
             <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
-            <span>{meta.badge}</span>
+            <span className="tg-card-kind-text">{meta.badge}</span>
           </span>
 
           <div className="tg-card-tools">
@@ -724,10 +724,15 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           <div
             ref={formulaRef}
             className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}`}
-            onPointerDown={(event) => {
-              // 仅在出现横向滚动条时阻断节点拖拽，允许拖动滚动条查看长公式
+            onMouseDownCapture={(event) => {
               const el = event.currentTarget;
-              if (el.scrollWidth > el.clientWidth + 2) {
+              el.classList.toggle('nodrag', el.scrollWidth > el.clientWidth + 2);
+            }}
+            onPointerDownCapture={(event) => {
+              const el = event.currentTarget;
+              const overflows = el.scrollWidth > el.clientWidth + 2;
+              el.classList.toggle('nodrag', overflows);
+              if (overflows) {
                 event.stopPropagation();
               }
             }}

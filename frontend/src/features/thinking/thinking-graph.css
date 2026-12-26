@@ -987,9 +987,11 @@
 
 .tg-card-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  column-gap: 6px;
+  row-gap: 4px;
   margin-bottom: 5px;
 }
 
@@ -997,12 +999,22 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
   padding: 1px 7px 1px 5px;
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 600;
+  white-space: nowrap;
   color: var(--tg-ink-secondary);
   background: var(--tg-surface-muted);
+}
+
+.tg-card-kind-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tg-card-kind--issue {
@@ -1065,7 +1077,11 @@
 
 .tg-card-tools {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+  max-width: 100%;
   gap: 4px;
 }
 
