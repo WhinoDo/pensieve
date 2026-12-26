@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.8] - 2026-12-26
+## [0.2.9] - 2026-12-26
 
 ### Added
 
@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP App Zero-LLM Diagnostic Triage, Context Pill Bridge & Lite Conflict Resolver**:
   - Upgraded the side-panel MCP App (`frontend/src/mcp-app/`, `plugins/{antigravity,codex}`) with a zero-LLM Python traceback and Git diff diagnostic triage workbench (auto-surfacing historical pitfall hints), staged context pill bridge, workspace anchor jump, and visual Lite dual-device sync conflict resolution (`LiteConflictResolverModal.tsx`).
 - **Desktop Encrypted Decision Gateway Key & Server Performance Hardening**:
-  - Added optional OS `safeStorage`-encrypted decision gateway API key (`PENSIEVE_DECISION_API_KEY`) support in Electron desktop model settings (`clients/desktop/main.js`, `model-settings.js`, `local-service.js`) and bumped `hotUpdate.minShellVersion` to `0.2.8`.
+  - Added optional OS `safeStorage`-encrypted decision gateway API key (`PENSIEVE_DECISION_API_KEY`) support in Electron desktop model settings (`clients/desktop/main.js`, `model-settings.js`, `local-service.js`) and bumped `hotUpdate.minShellVersion` to `0.2.9`.
   - Landed 4-round backend architecture review hardening (`server/thinking_service.py`, `server/memory/index/` cascading recall), composite SQLite indexes, bounded LRU graph caches, and SSE-safe GZip compression (`_SSESafeGZipMiddleware`).
 
 ### Fixed
@@ -29,9 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Layout Isolation & XMind Round-Trip Fidelity**:
   - Prevented full-header vertical squeeze on narrow stages, isolated long-formula horizontal scroll from card drag gestures, and preserved bracketed card titles across `.xmind` import/export round-trips.
 
-## [0.2.7] - 2026-12-26 (Skipped Tag — Superseded by v0.2.8)
+## [0.2.8] - 2026-12-26 (Skipped Tag — Superseded by v0.2.9)
 
-- Internal release tag superseded by `v0.2.8` after resolving Python 3.14 OpenAPI status-phrase drift and Windows CI file-lock portability checks.
+- Internal release tag superseded by `v0.2.9` after closing the module-level FastAPI SQLite handle in `tools/evaluate_personal.py` on Windows.
+
+## [0.2.7] - 2026-12-26 (Skipped Tag — Superseded by v0.2.9)
+
+- Internal release tag superseded by `v0.2.9` after resolving Python 3.14 OpenAPI status-phrase drift and Windows CI file-lock portability checks.
 
 ## [0.2.6] - 2026-12-23
 
