@@ -1,18 +1,20 @@
 # Build on SGLang 2027 黑客松开源基线与离线评测指南
 
-本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**赛期 5 天新增功能与 Commit 对照记录表**（赛前演练与分级测试排期详见 [开发与分级测试推进计划](DEVELOPMENT_PLAN.md)）。
+本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**正式赛期 7 天（`2027-01-11` – `2027-01-17`）新增功能与 Commit 对照记录表**（赛前演练排期详见 [开发与分级测试推进计划](DEVELOPMENT_PLAN.md)，赛场单变量消融执行卡详见 [赛期实验假设清单](EXPERIMENT_HYPOTHESES.md)）。
 
 ---
 
-## 1. 赛前已有开源基线声明（Anchored to `v0.1.0`）
+## 1. 赛前已有开源基线声明（Anchored to `v0.1.0` & Pre-Hackathon Freeze Tag）
+
+### 1.1 首个公开发行历史基线锚点（`v0.1.0`）
 
 为严格区分赛前已有的开源底座与赛期内的新增开发成果，Pensieve 首个正式开源版本已于赛前公开发布并锚定至 Git Tag **`v0.1.0`**：
 
 - **开源仓库**：`https://github.com/WhinoDo/pensieve`
-- **基线版本标签**：`v0.1.0`（Release Tag：`https://github.com/WhinoDo/pensieve/releases/tag/v0.1.0`）
+- **首个开源基线标签**：`v0.1.0`（Release Tag：`https://github.com/WhinoDo/pensieve/releases/tag/v0.1.0`）
 - **开源协议**：Apache-2.0（详见根目录 [LICENSE](../../LICENSE)）
 
-### `v0.1.0` 赛前基线已包含能力清单
+#### `v0.1.0` 赛前基线已包含能力清单
 
 | 模块 | 路径 | `v0.1.0` 已具备的基线能力 |
 | --- | --- | --- |
@@ -22,7 +24,16 @@
 | **旁路离线 RAG 与文献深挖** | `server/memory/sidecar_rag.py`、`server/memory/reference_store.py`、`tools/download_embedding_model.py` | 零显存 SQLite 词法 + 可选 CPU INT8 ONNX `bge-small-zh-v1.5` 检索、节点挂载 PDF/DOCX/XLSX/CSV/MD/TXT 文献与划词派生源节点 |
 | **可溯源个人判断数据集与桌面端** | `server/`、`agent-runtime/`、`frontend/`、`clients/desktop/`、`tools/` | Unicode code point 证据强校验、Pi Agent 候选提取、本人核对与独立训练授权、AgentJev 路由数据导出、Electron 跨平台桌面客户端 |
 
-> 凡是在 `v0.1.0` Tag 之后、赛期 `2027-01-11` 至 `2027-01-15` 之间提交的新特性与优化，均通过独立 Commit 增量记录于下方第 3 节对照表，便于评委通过 `git diff v0.1.0..HEAD` 透明审阅。
+### 1.2 赛前公开封版基线 Tag 声明（`2027-01-09` 锁定）
+
+在 `v0.1.0` 首个公开发行版之后、正式开赛（`2027-01-11`）之前，仓库在公开 `main` 主干上持续完成了桌面应用架构加固、个人路由软标签伴随采样底座、二期 **56 条零隐私思考图谱压测回放集**（`seed/thinking_benchmark_replay.jsonl`）、**四层观测与自动化消融门禁工具**（`tools/benchmark_thinking_sglang.py compare`）、**ROCm RDNA 3 环境变量开关预留**以及 **[赛期实验假设清单](EXPERIMENT_HYPOTHESES.md)**。
+
+为确保赛前准备与赛期 7 天真机冲刺成果边界 100% 透明可审计：
+
+- **赛前公开封版基线 Tag（`<pre-hackathon-tag>`）**：将于 **`2027-01-09`** 在 `main` 分支完成全量 L1–L4 门禁与脱敏审计后正式打标锁定并发布公开 GitHub Release（基于当前已发布 `v0.2.9` 顺延封版，如 **`v0.2.10`**；锁死后绝不移动或覆盖）。
+- **双维度透明代码审阅**：
+  - 审阅自首个公开版本以来的完整项目演进：`git diff v0.1.0..HEAD`（或 `git log v0.1.0..HEAD --oneline`）；
+  - 精确核验 **`2027-01-11` – `2027-01-17` 正式赛期 7 天**内的全部 SGLang 专项优化与 W7900D 真机消融增量提交：`git diff <pre-hackathon-tag>..HEAD`（例如 `git diff v0.2.10..HEAD`）。
 
 ---
 
@@ -65,6 +76,8 @@ export PENSIEVE_BIND_HOST="0.0.0.0"                                     # 如需
 | **旁路向量检索** | CPU 进程内 | 自动探测 `data/models/bge-small-zh-v1.5-onnx` 或 `PENSIEVE_EMBEDDING_MODEL_PATH`（0 显存）；缺权重时自动退化词法检索，零报错 |
 | **Pensieve 服务** | `:8095` | 自动注入上述双端口地址并等待 `/api/health` 就绪，浏览器打开 `http://127.0.0.1:8095/write`（默认演示密码 `pensieve-demo`，可用 `PENSIEVE_AUTH_PASSWORD` 覆盖） |
 
+此外，`scripts/start_local_sglang.sh` 在 `rocm` 分支预留了 4 个默认零退化的 RDNA 3（`gfx1100`）单变量消融开关（`PENSIEVE_ROCM_DISABLE_AITER`、`PENSIEVE_ROCM_DISABLE_FUSED_MLA`、`PENSIEVE_ATTENTION_BACKEND`、`PENSIEVE_DISABLE_CUDA_GRAPH`），配合 `scripts/benchmark_sglang_profile.sh --compare` 可一键复现 [EXPERIMENT_HYPOTHESES.md](EXPERIMENT_HYPOTHESES.md) 中的 `H0–H4` 实验。
+
 ### 2.3 其他算力档位与无卡复核
 
 ```bash
@@ -85,14 +98,16 @@ export PENSIEVE_BIND_HOST="0.0.0.0"                                     # 如需
 
 ---
 
-## 3. 赛期 5 天（2027.01.11 – 01.15）新增特性与 Commit 对照表
+## 3. 正式赛期 7 天（2027.01.11 – 01.17）新增特性与 Commit 对照表
 
-> 以下表格预留给黑客松正式赛期逐日填写；评审阶段可直接运行 `git log v0.1.0..HEAD --oneline` 核对全部增量提交。
+> 以下表格预留给黑客松正式赛期（`2027-01-11` Day 1 至 `2027-01-17` Day 7）逐日填写；评审阶段可直接运行 `git log <pre-hackathon-tag>..HEAD --oneline`（或 `git log v0.1.0..HEAD --oneline`）核对全部增量提交与消融指标。
 
 | 日期 | Commit SHA | 涉及模块 | 新增特性 / SGLang 深度优化摘要 | 验证方式与实测指标 |
 | --- | --- | --- | --- | --- |
-| 2027-01-11 (Day 1) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
-| 2027-01-12 (Day 2) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
-| 2027-01-13 (Day 3) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
-| 2027-01-14 (Day 4) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
-| 2027-01-15 (Day 5) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-11 (Day 1) | _TBD_ | _TBD_ | _赛期填写（W7900D 首航、H0 RDNA 3 边界核验与 Baseline 锁定）_ | _TBD_ |
+| 2027-01-12 (Day 2) | _TBD_ | _TBD_ | _赛期填写（H1 XGrammar Schema 瘦身与 H2 RadixAttention 前缀消融）_ | _TBD_ |
+| 2027-01-13 (Day 3) | _TBD_ | _TBD_ | _赛期填写（H3 EAGLE 投机步数、1/4/8 并发吞吐与 RDNA 3 调度去空泡）_ | _TBD_ |
+| 2027-01-14 (Day 4) | _TBD_ | _TBD_ | _赛期填写（H4 48GB 余量 0.6B 后台微调与 <2s 零停机热重载闭环）_ | _TBD_ |
+| 2027-01-15 (Day 5) | _TBD_ | _TBD_ | _赛期填写（全链路消融总表收口与进化舱端到端联调）_ | _TBD_ |
+| 2027-01-16 (Day 6) | _TBD_ | _TBD_ | _赛期填写（纯净断网环境一键冷启动终验与 90s 实测演示录制）_ | _TBD_ |
+| 2027-01-17 (Day 7) | _TBD_ | _TBD_ | _赛期填写（最终文档 SHA 对账、作品打包提交与评审复核缓冲）_ | _TBD_ |
