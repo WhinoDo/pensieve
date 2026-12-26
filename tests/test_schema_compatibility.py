@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -73,7 +74,7 @@ def test_case_dependency_index_upgrade_preserves_rows_and_rolls_back_failure(tmp
         assert version == 12
         patch.setattr(migrations, 'MIGRATIONS', [*migrations.MIGRATIONS[:11],
                       (version, name, [*statements, 'INSERT INTO missing_index_probe VALUES (1)'])])
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn:
             with pytest.raises(sqlite3.OperationalError, match='missing_index_probe'):
                 migrations.run_migrations(conn)
             assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 11

@@ -1532,8 +1532,10 @@ def test_a3_lite_sync_same_second_clock_rollback_title_only_and_desktop_conflict
         assert s6["conflicts"] == []
 
         # 6. 旧版副库（不含 content_version 列）同秒两次保存仍能通过摘要与新检查点更新正文
+        from contextlib import closing
+
         legacy_store_path = tmp_path / "legacy-lite.db"
-        with sqlite3.connect(legacy_store_path) as lconn:
+        with closing(sqlite3.connect(legacy_store_path)) as lconn:
             lconn.executescript(
                 """
                 CREATE TABLE boards (
@@ -1558,10 +1560,11 @@ def test_a3_lite_sync_same_second_clock_rollback_title_only_and_desktop_conflict
                 INSERT INTO checkpoints VALUES ('ckpt-old-1', 'board-old-lite', 'v1', '{"nodes":[],"edges":[]}', '{}', '2026-12-24T11:00:00Z');
                 """
             )
+            lconn.commit()
         ls1 = sync_lite_stores_to_db(db, store_paths=[legacy_store_path], state_path=state_file)
         assert ls1["boards_created"] == 1
         assert get_thinking_board(db, "board-old-lite")["body"] == "v1"
-        with sqlite3.connect(legacy_store_path) as lconn:
+        with closing(sqlite3.connect(legacy_store_path)) as lconn:
             lconn.execute("UPDATE boards SET body = 'v2' WHERE board_id = 'board-old-lite'")
             lconn.execute(
                 "INSERT INTO checkpoints VALUES ('ckpt-old-2', 'board-old-lite', 'v2', '{\"nodes\":[],\"edges\":[]}', '{}', '2026-12-24T11:00:00Z')"
@@ -1584,12 +1587,15 @@ def test_a4_lite_sync_backfills_legacy_json_on_unchanged_sync_handles_conflicts_
 
     store_path = tmp_path / "lite-a" / "plugin-boards.db"
     store = LiteBoardStore(store_path)
-    saved = store.save_board(
-        board_id="board-legacy-01",
-        title="升级前画板",
-        body="升级前正文",
-        graph={"nodes": [{"id": "n1", "kind": "issue", "label": "主题", "parent_id": None}], "edges": []},
-    )
+    try:
+        saved = store.save_board(
+            board_id="board-legacy-01",
+            title="升级前画板",
+            body="升级前正文",
+            graph={"nodes": [{"id": "n1", "kind": "issue", "label": "主题", "parent_id": None}], "edges": []},
+        )
+    finally:
+        store.close()
     orig_ckpt_id = saved["checkpoint_id"]
     orig_ts = saved["board"]["updated_at"]
 
@@ -1702,8 +1708,12 @@ def test_a4_lite_sync_backfills_legacy_json_on_unchanged_sync_handles_conflicts_
         try:
             c_store_1 = LiteBoardStore(tmp_path / "c1" / "plugin-boards.db")
             c_store_2 = LiteBoardStore(tmp_path / "c2" / "plugin-boards.db")
-            c1_saved = c_store_1.save_board(board_id="board-ambiguous", title="甲", body="甲")
-            c_store_2.save_board(board_id="board-ambiguous", title="乙", body="乙")
+            try:
+                c1_saved = c_store_1.save_board(board_id="board-ambiguous", title="甲", body="甲")
+                c_store_2.save_board(board_id="board-ambiguous", title="乙", body="乙")
+            finally:
+                c_store_1.close()
+                c_store_2.close()
             c_state = tmp_path / "c-state.json"
             c_state.write_text(
                 json.dumps(

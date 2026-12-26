@@ -73,12 +73,14 @@ def _create_legacy_lite_db(
     with_ref: bool = False,
 ) -> None:
     """构造无 store_meta、无 content_version、无 save_seq 的真实旧版离线副库。"""
+    from contextlib import closing
+
     path.parent.mkdir(parents=True, exist_ok=True)
     g = graph or {
         "nodes": [{"id": "n1", "kind": "issue", "label": "旧议题", "parent_id": None}],
         "edges": [],
     }
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         conn.executescript(
             """
             CREATE TABLE boards (
@@ -218,7 +220,10 @@ def test_c1_legacy_store_upgrade_preserves_ledger_and_deletion_across_all_four_b
             assert len(list_thinking_boards(db)) == (0 if delete_first else 1)
 
         # 2. 不改路径、不改正文、不写新检查点，仅用新版 LiteBoardStore.get_board 打开一次
-        opened = LiteBoardStore(store_path).get_board("board-legacy-c1")
+        from contextlib import closing
+
+        with closing(LiteBoardStore(store_path)) as tmp_store:
+            opened = tmp_store.get_board("board-legacy-c1")
         assert opened is not None
 
         # 3. 再次同步两次：原子迁移账本与文献映射，保留画板始终为 1，已删除始终为 0
@@ -260,9 +265,12 @@ def test_c1_plugin_opens_first_then_desktop_syncs_and_adversarial_isolation(tmp_
     # 1. 插件先打开旧副库再由桌面首次同步
     db1 = Database(tmp_path / "c1-order2.db")
     try:
+        from contextlib import closing
+
         p1 = tmp_path / "order2" / "plugin-boards.db"
         _create_legacy_lite_db(p1, board_id="board-order2", ckpt_id="ckpt-o2-1")
-        assert LiteBoardStore(p1).get_board("board-order2") is not None
+        with closing(LiteBoardStore(p1)) as s_p1:
+            assert s_p1.get_board("board-order2") is not None
         r1 = sync_lite_stores_to_db(db1, store_paths=[p1], state_path=state_file)
         assert r1["boards_created"] == 1
         r2 = sync_lite_stores_to_db(db1, store_paths=[p1], state_path=state_file)
@@ -281,10 +289,13 @@ def test_c1_plugin_opens_first_then_desktop_syncs_and_adversarial_isolation(tmp_
         first = sync_lite_stores_to_db(db2, store_paths=[shared_path], state_path=tmp_path / "s2.json")
         assert first["boards_created"] == 1
 
+        from contextlib import closing
+
         # 用另一份完全不同的旧副库覆盖同一路径并由新版打开
         shared_path.unlink()
         _create_legacy_lite_db(shared_path, board_id="board-same", ckpt_id="ckpt-store-b", body="来源B正文")
-        assert LiteBoardStore(shared_path).get_board("board-same") is not None
+        with closing(LiteBoardStore(shared_path)) as s_shared:
+            assert s_shared.get_board("board-same") is not None
 
         replaced = sync_lite_stores_to_db(db2, store_paths=[shared_path], state_path=tmp_path / "s2.json")
         assert replaced["identities_migrated"] == 0
@@ -306,9 +317,11 @@ def test_c1_plugin_opens_first_then_desktop_syncs_and_adversarial_isolation(tmp_
         clone_path = tmp_path / "clone-dst" / "plugin-boards.db"
         clone_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_path, clone_path)
-        clone_store = LiteBoardStore(clone_path)
-        clone_store.reset_store_id()
-        clone_store.save_board(board_id="board-shared-name", body="克隆独立分支")
+        from contextlib import closing
+
+        with closing(LiteBoardStore(clone_path)) as clone_store:
+            clone_store.reset_store_id()
+            clone_store.save_board(board_id="board-shared-name", body="克隆独立分支")
 
         clone_sync = sync_lite_stores_to_db(db3, store_paths=[clone_path], state_path=tmp_path / "s3.json")
         assert clone_sync["identities_migrated"] == 0

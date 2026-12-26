@@ -118,13 +118,13 @@ def seed_item(db, diary_id: str, item_id: str = "item-1", *, version: int = 1,
 
 def make_case(db, diary_id: str) -> dict:
     """构造一个合法的未确认判断案例（与 test_judgment_cases 同 fixture）。"""
-    raw = json.loads((ROOT / "tests/fixtures/judgment/source.json").read_text())["raw_text"]
+    raw = json.loads((ROOT / "tests/fixtures/judgment/source.json").read_text(encoding="utf-8"))["raw_text"]
     revision = db.create_revision(diary_id, raw, template_version="test")
     repo = JudgmentRepository(db)
     segment = repo.map_segment(owner_id="pensieve", revision_id=revision["id"], start=0, end=len(raw))
     run = repo.create_run(owner_id="pensieve", revision_id=revision["id"],
                           capture_mode="freeform", recipe_version="test/1")
-    case = json.loads((ROOT / "tests/fixtures/judgment/native-choice.json").read_text())
+    case = json.loads((ROOT / "tests/fixtures/judgment/native-choice.json").read_text(encoding="utf-8"))
     case.update(owner_id="pensieve", label=None, status="needs_review")
     for refs in case["field_evidence"].values():
         for ref in refs:
@@ -908,12 +908,19 @@ def test_records_legacy_fence(client):
 # —— 5. 生成契约漂移（T12 独审 N1） ————————————————————
 
 
-def test_live_openapi_matches_committed_spec(tmp_path):
-    """运行中的 FastAPI 与提交的 frontend/openapi.json 必须逐字节一致。"""
-    app = create_app(db_path=tmp_path / "openapi-drift.db", auth_password="pw")
-    live = json.dumps(app.openapi(), ensure_ascii=False, separators=(",", ":"))
+def test_live_openapi_matches_committed_spec(tmp_path, monkeypatch):
+    """运行中的 FastAPI 与提交的 frontend/openapi.json 必须逐字节一致（含跨 Python 3.12/3.14 标准库状态码措辞）。"""
+    import http.client
+
     committed = (ROOT / "frontend/openapi.json").read_text(encoding="utf-8").strip()
-    assert live == committed, "前端生成契约与运行中路由漂移，请用仓库脚本重新生成"
+    for idx, phrase in enumerate(("Unprocessable Entity", "Unprocessable Content")):
+        monkeypatch.setitem(http.client.responses, 422, phrase)
+        app = create_app(db_path=tmp_path / f"openapi-drift-{idx}.db", auth_password="pw")
+        try:
+            live = json.dumps(app.openapi(), ensure_ascii=False, separators=(",", ":"))
+        finally:
+            app.state.db.close()
+        assert live == committed, "前端生成契约与运行中路由漂移，请用仓库脚本重新生成"
     # 新围栏字段必须出现在生产契约里，而不是只改代码。
     for needle in ("expected_item_version", "expected_version"):
         assert needle in committed
@@ -2553,7 +2560,10 @@ def test_skip_fence_is_in_live_and_committed_contract():
 
     with tempfile.TemporaryDirectory() as directory:
         app = _create_app(db_path=Path(directory) / "skip-contract.db", auth_password="pw")
-        spec = app.openapi()
+        try:
+            spec = app.openapi()
+        finally:
+            app.state.db.close()
     live = _live_body_schema(spec, "/api/questions/{question_id}/skip")
     assert "expected_entity_version" in live, live
     # SkipBody 是「有请求体或 None」的联合：字段落在 anyOf → $ref → components，

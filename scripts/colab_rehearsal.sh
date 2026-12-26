@@ -59,7 +59,7 @@ model_slug() {
 audit_archive_privacy() {
   local archive_path="$1"
   local entries
-  entries="$(tar -ztf "$archive_path")"
+  entries="$(tar -zt < "$archive_path")"
   if [[ -z "$entries" ]]; then
     echo "✗ 归档为空：$archive_path" >&2
     return 1
@@ -444,7 +444,7 @@ cmd_pull() {
   local local_tar="$dest/artifacts.tar.gz"
   echo "正在拉回评测产物至 ${dest} ..."
   "${prefix[@]}" download -s "$session" "$remote_tar" "$local_tar"
-  tar -xzf "$local_tar" -C "$dest"
+  tar -xz -C "$dest" < "$local_tar"
   echo "✓ 产物已完整解压至：${dest}"
 
   if (( stop_after == 1 )); then

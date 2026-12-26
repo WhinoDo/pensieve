@@ -63,60 +63,63 @@ def main() -> None:
         report = {'model': os.environ.get('PENSIEVE_LLM_MODEL'), 'runtime': os.environ.get('PENSIEVE_AGENT_RUNTIME', 'pi'), 'reasoning_effort': 'low',
                   'synthetic_inputs_only': True, 'cases': []}
         app = create_app(db_path=Path(directory)/'evaluation.db', auth_password='evaluation-only')
-        with TestClient(app) as client:
-            app.state.job_worker.stop()
-            client.post('/api/login', json={'password': 'evaluation-only'}).raise_for_status()
-            for index, (name, content) in enumerate(CASES.items()):
-                date = f'2026-09-{20+index}'
-                text = f'【开头】\n日期：{date}\n一句话：验收示例\n【状态】\n精力：未记录\n心情：未记录\n【内容】\n{content}'
-                started = time.monotonic()
-                if index == 0:
-                    diary = client.post('/api/diaries/ensure', json={'diary_date': date}).json()
-                    # 写入口全部带 CAS 围栏（android-sync-v1 §3）：先用
-                    # ensure/GET 响应里的实际版本，再传给 submit/answer/export。
-                    draft_version = int((diary.get('draft') or {}).get('draft_version', 0))
-                    submitted = client.post(f"/api/diaries/{diary['id']}/submit",
-                                            json={'body': text, 'expected_version': draft_version})
-                    submitted.raise_for_status()
-                    app.state.job_worker.run_once()
-                    job = app.state.db.get_job(submitted.json()['job_id'])
-                    require(job['status'] == 'succeeded', f"任务失败：{job.get('error_detail')}")
-                    candidates = app.state.db.list_candidates()
-                    rejected = 0
-                    require(bool(candidates), '明确自述不应丢失全部候选')
-                    q = client.get('/api/questions/next').json()['question']
-                    require(bool(q), '未生成确认问题')
-                    client.post(f"/api/questions/{q['id']}/answers",
-                                json={'response': '全部准确',
-                                      'expected_entity_version': int(q['entity_version'])}).raise_for_status()
-                    while app.state.job_worker.run_once():
-                        pass
-                    # 导出绑定数据集资格版本：取 GET /api/items 的 dataset_version。
-                    dataset_version = client.get('/api/items').json()['dataset_version']
-                    export = client.post('/api/datasets/exports',
-                                         json={'expected_version': dataset_version}).json()
-                    require(export['manifest']['item_count'] > 0, '导出为空')
-                    require(bool(app.state.memory_adapter.recall('安静的工作环境')), '记忆未召回')
-                    download = client.get(f"/api/datasets/exports/{export['id']}?file=train.jsonl")
-                    download.raise_for_status()
-                    report['journey'] = {'job': job['status'], 'confirmed_items': export['manifest']['item_count'],
-                        'memory_recall': True, 'export_rows': len(download.text.splitlines())}
-                else:
-                    candidates, rejected = extract_personal_candidates(text, date, f'eval-{name}')
-                evidence = [ev for c in candidates for ev in c.get('evidence', [])]
-                matched = sum(bool(ev.get('quote')) and ev['quote'] in text for ev in evidence)
-                require(matched == len(evidence), f'{name}: 存在无法回溯原文的引用')
-                require(not any(c['kind'] == 'state' and c['payload'].get('value') in (None, '', '未记录') for c in candidates),
-                        f'{name}: 存在未记录占位候选')
-                if name == 'unknown_reason':
-                    require(any(c['kind'] == 'decision' for c in candidates), f'{name}: 未识别决策')
-                    require(all(c['payload'].get('reported_reason') is None for c in candidates if c['kind'] == 'decision'),
-                            f'{name}: 不应伪造原因')
-                if name == 'quoted_third_party':
-                    require(not any(c['kind'] == 'preference' for c in candidates), '他人偏好不能记为用户偏好')
-                report['cases'].append({'name': name, 'input': text, 'seconds': round(time.monotonic()-started, 2),
-                    'candidates': candidates, 'schema_rejected': rejected, 'evidence_total': len(evidence), 'exact_quotes': matched})
-                print(f'{name}: {len(candidates)} candidates, quotes {matched}/{len(evidence)}', flush=True)
+        try:
+            with TestClient(app) as client:
+                app.state.job_worker.stop()
+                client.post('/api/login', json={'password': 'evaluation-only'}).raise_for_status()
+                for index, (name, content) in enumerate(CASES.items()):
+                    date = f'2026-09-{20+index}'
+                    text = f'【开头】\n日期：{date}\n一句话：验收示例\n【状态】\n精力：未记录\n心情：未记录\n【内容】\n{content}'
+                    started = time.monotonic()
+                    if index == 0:
+                        diary = client.post('/api/diaries/ensure', json={'diary_date': date}).json()
+                        # 写入口全部带 CAS 围栏（android-sync-v1 §3）：先用
+                        # ensure/GET 响应里的实际版本，再传给 submit/answer/export。
+                        draft_version = int((diary.get('draft') or {}).get('draft_version', 0))
+                        submitted = client.post(f"/api/diaries/{diary['id']}/submit",
+                                                json={'body': text, 'expected_version': draft_version})
+                        submitted.raise_for_status()
+                        app.state.job_worker.run_once()
+                        job = app.state.db.get_job(submitted.json()['job_id'])
+                        require(job['status'] == 'succeeded', f"任务失败：{job.get('error_detail')}")
+                        candidates = app.state.db.list_candidates()
+                        rejected = 0
+                        require(bool(candidates), '明确自述不应丢失全部候选')
+                        q = client.get('/api/questions/next').json()['question']
+                        require(bool(q), '未生成确认问题')
+                        client.post(f"/api/questions/{q['id']}/answers",
+                                    json={'response': '全部准确',
+                                          'expected_entity_version': int(q['entity_version'])}).raise_for_status()
+                        while app.state.job_worker.run_once():
+                            pass
+                        # 导出绑定数据集资格版本：取 GET /api/items 的 dataset_version。
+                        dataset_version = client.get('/api/items').json()['dataset_version']
+                        export = client.post('/api/datasets/exports',
+                                             json={'expected_version': dataset_version}).json()
+                        require(export['manifest']['item_count'] > 0, '导出为空')
+                        require(bool(app.state.memory_adapter.recall('安静的工作环境')), '记忆未召回')
+                        download = client.get(f"/api/datasets/exports/{export['id']}?file=train.jsonl")
+                        download.raise_for_status()
+                        report['journey'] = {'job': job['status'], 'confirmed_items': export['manifest']['item_count'],
+                            'memory_recall': True, 'export_rows': len(download.text.splitlines())}
+                    else:
+                        candidates, rejected = extract_personal_candidates(text, date, f'eval-{name}')
+                    evidence = [ev for c in candidates for ev in c.get('evidence', [])]
+                    matched = sum(bool(ev.get('quote')) and ev['quote'] in text for ev in evidence)
+                    require(matched == len(evidence), f'{name}: 存在无法回溯原文的引用')
+                    require(not any(c['kind'] == 'state' and c['payload'].get('value') in (None, '', '未记录') for c in candidates),
+                            f'{name}: 存在未记录占位候选')
+                    if name == 'unknown_reason':
+                        require(any(c['kind'] == 'decision' for c in candidates), f'{name}: 未识别决策')
+                        require(all(c['payload'].get('reported_reason') is None for c in candidates if c['kind'] == 'decision'),
+                                f'{name}: 不应伪造原因')
+                    if name == 'quoted_third_party':
+                        require(not any(c['kind'] == 'preference' for c in candidates), '他人偏好不能记为用户偏好')
+                    report['cases'].append({'name': name, 'input': text, 'seconds': round(time.monotonic()-started, 2),
+                        'candidates': candidates, 'schema_rejected': rejected, 'evidence_total': len(evidence), 'exact_quotes': matched})
+                    print(f'{name}: {len(candidates)} candidates, quotes {matched}/{len(evidence)}', flush=True)
+        finally:
+            app.state.db.close()
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
         print(f'Report: {args.output}')

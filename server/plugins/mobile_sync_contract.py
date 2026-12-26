@@ -55,9 +55,31 @@ def operation(method: str, path: str) -> dict[str, Any]:
     return _localize(copy.deepcopy(item))
 
 
+_DEFAULT_STATUS_DESCRIPTIONS: dict[str, str] = {
+    "400": "Bad Request",
+    "401": "Unauthorized",
+    "404": "Not Found",
+    "409": "Conflict",
+    "410": "Gone",
+    "422": "Unprocessable Entity",
+    "429": "Too Many Requests",
+    "500": "Internal Server Error",
+}
+
+
 def responses(method: str, path: str) -> dict[str, Any]:
-    """直接交给 FastAPI 路由的 ``responses=``（含 MobileSyncError 错误外壳）。"""
-    return operation(method, path).get("responses", {})
+    """直接交给 FastAPI 路由的 ``responses=``（含 MobileSyncError 错误外壳）。
+
+    显式固定非 2xx 状态码的默认 description（如 422 固定为 ``Unprocessable Entity``），
+    避免 Python 3.12 与 Python 3.13+ 标准库 ``http.client.responses[422]`` 措辞变化导致
+    运行期 OpenAPI 与已提交 ``frontend/openapi.json`` 出现跨解释器字节漂移。
+    """
+    resolved = operation(method, path).get("responses", {})
+    for code, spec in resolved.items():
+        default_desc = _DEFAULT_STATUS_DESCRIPTIONS.get(str(code))
+        if isinstance(spec, dict) and default_desc and "description" not in spec:
+            spec["description"] = default_desc
+    return resolved
 
 
 def request_body(method: str, path: str) -> dict[str, Any]:

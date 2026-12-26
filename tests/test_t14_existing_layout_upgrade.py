@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -84,7 +85,8 @@ def test_upgrade_preserves_business_tombstones_frozen_snapshot_and_statistics(so
     result = compact.upgrade_layout(source, apply=True)
     assert result['status'] == 'upgraded' and result['backup_verified'] and result['applied']
     backup = Path(result['backup'])
-    assert backup.stat().st_mode & 0o777 == 0o600
+    if os.name != 'nt':
+        assert backup.stat().st_mode & 0o777 == 0o600
     assert _mode(source) == 2 and _mode(backup) == 0
     assert _image(source) == before == _image(backup)
     restored = source.parent / 'restored-backup.db'
@@ -251,7 +253,14 @@ def test_sqlite_temp_directory_uses_sqlite_env_before_python_default(tmp_path, m
     sqlite_tmp.mkdir(); python_tmp.mkdir()
     monkeypatch.setenv('SQLITE_TMPDIR', str(sqlite_tmp))
     monkeypatch.setenv('TMPDIR', str(python_tmp))
-    assert compact._temporary_directory() == sqlite_tmp
+    if os.name == 'nt':
+        # Windows VFS 走 GetTempPathW（TMP/TEMP）而非 Unix SQLITE_TMPDIR
+        monkeypatch.setattr(compact.tempfile, 'tempdir', None)
+        monkeypatch.setenv('TMP', str(python_tmp))
+        monkeypatch.setenv('TEMP', str(python_tmp))
+        assert compact._temporary_directory() == python_tmp.resolve()
+    else:
+        assert compact._temporary_directory() == sqlite_tmp.resolve()
 
 
 @pytest.mark.parametrize('apply', [False, True])
