@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "hackathon/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hygiene-and-shell:
+    name: Privacy, License & Shell Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run privacy, secret, and canonical Apache-2.0 LICENSE guard
+        run: python tools/check_privacy_guard.py --check-git-log
+      - name: Validate shell script syntax
+        run: bash -n scripts/start_local_sglang.sh scripts/hackathon_start.sh scripts/setup_wsl_4070s.sh scripts/benchmark_sglang_profile.sh scripts/colab_rehearsal.sh
+      - name: Verify SGLang multi-profile dry-run contracts (GPU-free)
+        run: |
+          ./scripts/hackathon_start.sh --dry-run
+          ./scripts/start_local_sglang.sh --profile local-12g --dry-run
+          ./scripts/start_local_sglang.sh --profile rocm-w7900d --dry-run
+          ./scripts/start_local_sglang.sh --profile colab-w7900d-sim --dry-run
+
+  python-tests:
+    name: Python Backend & Contract Tests (GPU-Free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run full pytest suite
+        run: python -m pytest -q
+
+  node-and-frontend:
+    name: Node Core, Pi Runtime, Frontend & Desktop Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Node dependencies
+        run: |
+          npm ci --prefix agent-runtime --ignore-scripts
+          npm ci --prefix frontend
+          npm ci --prefix clients/desktop
+      - name: Run shared core & signal framework tests
+        run: |
+          node tests/test-core.mjs
+          node tests/test-framework.mjs
+      - name: Run Pi agent-runtime unit tests
+        run: npm test --prefix agent-runtime
+      - name: Run frontend strict typecheck, zero-any check, unit tests & production builds
+        run: |
+          npm run check --prefix frontend
+          npm test --prefix frontend
+          npm run build --prefix frontend
+          npm run build:mcp-app --prefix frontend -- --outDir "${RUNNER_TEMP:-/tmp}/pensieve-mcp-app-ci"
+      - name: Run desktop main-process & IPC unit tests
+        run: npm test --prefix clients/desktop
