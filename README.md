@@ -1,19 +1,32 @@
 # Pensieve
 
-**本地优先的实时思考图谱与可溯源个人判断数据集工作台。**
+**边写边生长的本地优先思考图谱工作台。**
 
-Pensieve 将日常自由写作、实时语义推演图谱、可回退的思考检查点（Checkpoint）与本人确认的个人判断数据集融为一体。全部记录默认保存在本地 SQLite，结合本地 SGLang 双模型推理与零显存 CPU 检索，既能在写作停笔瞬间丝滑长出思考结构，也能把经本人核对的思考结论沉淀为可审计、可用于小模型路由微调的高质量个人数据集。
+在桌面端自由落笔，或在 Claude Code / Codex / Antigravity 右侧栏推演方案，停笔瞬间自动长出带原文 Unicode 切片证据强校验的 IBIS **语义卡片**、符号代数恒等验算的**公式卡片**与可无损分叉回退的**检查点**。全部记录默认保存在本地 SQLite，结合本地 SGLang 双模型协同（`:30001` 毫秒级零输出门控 + `:30000` `RadixAttention` 前缀复用）或单云端 API Key 开箱即用，还能将经本人确认的日常权衡伴随沉淀为训练专属 `0.6B` 认知网关的可溯源个人判断数据集。
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/badge/Release-v0.2.6-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
+<p align="center">
+  <img src="docs/assets/pensieve-hero-demo.gif" alt="Pensieve 实时思考图谱、公式符号恒等验算与检查点分叉回退实录" width="100%" />
+</p>
+
+### 30 秒选择你的起步方式
+
+| 入口 | 适用场景 | 极速体验路径 |
+| :--- | :--- | :--- |
+| **1. 本地优先桌面客户端** | 日常深度写作、文献划词溯源与离线思考 | 启动即直入本机数据；空画布支持**一键载入交互式示例推演画板**（免配模型即可体验双检查点标尺回退与公式恒等），或 30 秒选定 15 家本地/云端模型预设（见[模式 C](#模式-celectron-本地优先桌面客户端内置三模式一键预设)） |
+| **2. AI 编程 IDE 右侧栏画板（MCP App）** | 在 Claude Code / Codex / Antigravity 中梳理复杂排障与架构权衡 | **无需本地显卡与额外 API Key**，宿主自带大模型直接将推演结构实时推送为右侧栏 IBIS **思考画板**，后续打开桌面端自动静默回流主库（见[模式 D](#模式-d接入-claude-code--codex--antigravity-右侧栏思考画板)与 [Agent 接入指南](docs/agent-integration.md)） |
+| **3. 本地 SGLang 双模型 / 无卡 `--mock`** | 48GB W7900D / 12GB 独显离线极速流，或零配置浏览器尝鲜 | `./scripts/start_local_sglang.sh` 一键拉起双模型，或 `./scripts/start_local_sglang.sh --mock` 零显卡体验完整动效（见[模式 A / B](#模式-a无-gpu-快速体验--mock-演示-或-纯云端-openai-兼容-api)） |
+
 ---
 
 ## 核心特性
 
-- **自由写作与节点发散实时思考图谱**：采用统一 IBIS 语义卡片流（`issue` / `fact` / `option` / `pro` / `con` / `ghost_question` / `source`），基于 `@xyflow/react` + `d3-hierarchy` 阻尼插值 + `Motion v12` 渲染；支持拖拽锚定坐标、子树折叠、跨分支引用边，以及选中任意节点触发「深挖细化 / 找反例边界 / 拆行动步骤 / 广域探索」局部发散。
+- **自由写作与节点发散实时思考图谱**：采用统一 IBIS 语义卡片流（`issue` / `conclusion` / `formula` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source`），基于 `@xyflow/react` + `d3-hierarchy` 阻尼插值 + `Motion v12` 渲染；支持拖拽锚定坐标、子树折叠、跨分支引用边、LaTeX 公式符号恒等验算，以及选中任意节点触发「深挖细化 / 找反例边界 / 拆行动步骤 / 广域探索」局部发散。
+- **IDE 右侧栏 MCP App 插件与桌面端无感回流**：原生支持 MCP Apps 标准（SEP-1865），可在 Antigravity、Codex 与 Claude Code 中直接把长对话推理沉淀为结构化**思考画板**，支持导出 `.svg` / `.png` / `.xmind` / Obsidian `.canvas` / `.mmd`，并在桌面端启动时幂等合入本地主库。
 - **单主干三态自动分流（离线 SGLang / 混合 / 纯云端开箱即用）**：旗舰模式运行本地 SGLang 双模型（`:30001` 20ms 零输出门控 + `:30000` 主生成流 + `RadixAttention` 前缀复用）；日常可用「本地实时 + 按需云端深推」混合态；无独显设备填入单个 OpenAI / DeepSeek / Gemini / 智谱兼容 API Key 即可开箱体验（自动剥离 SGLang 专属字段、记忆 `json_schema` 能力、0ms 短路 `:30001` 并切换 `1.2s` 省流防抖）。
 - **原文 Unicode 切片证据强校验**：从正文提取的图谱节点、事实偏好候选与判断案例均严格校验 Unicode code point 半开区间切片（`raw.slice(start, end) === quote`），正文为唯一事实源，不暗中篡改用户输入。
 - **Checkpoint 分支回退与前缀缓存加速**：每次思考里程碑落库至 `thought_checkpoints`，支持时间轴悬停差异预览与一键无损回退分叉（旧分支平滑折叠归档）；Prompt 严格按父子 Checkpoint 路径顺序追加，精准命中 SGLang `RadixAttention` 前缀树缓存。
@@ -142,6 +155,21 @@ npm run dist:mac --prefix clients/desktop   # macOS DMG + ZIP
 npm run dist:win --prefix clients/desktop   # Windows NSIS EXE
 ```
 
+### 模式 D：接入 Claude Code / Codex / Antigravity 右侧栏思考画板
+
+无需本地显卡，直接复用宿主 AI 编程工具的大模型在右侧栏实时渲染与编辑 IBIS **思考画板**（未启动桌面端时自动落盘独立副库，下次启动桌面端自动静默回流合入主库）：
+
+```bash
+# 构建单文件离线 MCP App 并一键安装到本机 Antigravity 插件目录
+npm run build:mcp-app --prefix frontend
+python3 tools/build_plugins.py --install-antigravity
+
+# 或在桌面端「数据 → Agent 接入」签发受控本机令牌接入 Claude Code：
+claude mcp add pensieve -s user -e PENSIEVE_AGENT_TOKEN=psv_xxx -- python3 "$(pwd)/tools/pensieve_agent.py" mcp
+```
+
+完整权限隔离机制与工具清单详见 [外部 AI Agent 与 MCP App 接入指南](docs/agent-integration.md)。
+
 ---
 
 ## 目录结构
@@ -192,6 +220,7 @@ npm run e2e --prefix frontend
 - [前端架构与类型生成指南](docs/frontend.md)
 - [服务端插件微框架指南](docs/server-framework.md)
 - [桌面客户端运行与打包指南](docs/clients.md)
+- [外部 AI Agent 与右侧栏 MCP App 接入指南](docs/agent-integration.md)
 - [实时辅助思考图谱设计 Spec](docs/architecture/realtime-thinking-graph.md)
 - [自由节点发散与文献源深挖 Spec](docs/architecture/node-divergent-thinking-graph.md)
 - [个人路由数据集与 0.6B 认知网关微调闭环 Spec](docs/architecture/personal-routing-dataset-loop.md)
