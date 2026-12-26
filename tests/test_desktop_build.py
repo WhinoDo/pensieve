@@ -592,6 +592,44 @@ def test_hackathon_start_script_syntax_and_gpu_profiles():
     assert "--speculative-algorithm" not in colab_daisy_out.stdout
     assert "--ple-offload-backend" not in colab_daisy_out.stdout
 
+    # 8) Track A-2：ROCm RDNA3 (gfx1100) 4 个可选环境变量开关（默认零退化，显式开启准确生效且无重复 --attention-backend）
+    rocm_default_out = subprocess.run(
+        [bash_bin, str(primary_script), "--profile", "rocm-w7900d", "--dry-run"],
+        env={**rocm_env},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert rocm_default_out.returncode == 0, rocm_default_out.stderr
+    assert "ROCM_ENV:" not in rocm_default_out.stdout
+    assert "--attention-backend" not in rocm_default_out.stdout
+    assert "--disable-cuda-graph" not in rocm_default_out.stdout
+
+    rocm_knobs_env = {
+        **rocm_env,
+        "PENSIEVE_ROCM_DISABLE_AITER": "1",
+        "PENSIEVE_ROCM_DISABLE_FUSED_MLA": "1",
+        "PENSIEVE_ATTENTION_BACKEND": "triton",
+        "PENSIEVE_DISABLE_CUDA_GRAPH": "1",
+    }
+    rocm_knobs_out = subprocess.run(
+        [bash_bin, str(primary_script), "--profile", "rocm-w7900d", "--dry-run"],
+        env=rocm_knobs_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert rocm_knobs_out.returncode == 0, rocm_knobs_out.stderr
+    assert "SGLANG_USE_AITER=0" in rocm_knobs_out.stdout
+    assert "AITER_ENABLE=0" in rocm_knobs_out.stdout
+    assert "SGLANG_ROCM_FUSED_DECODE_MLA=0" in rocm_knobs_out.stdout
+    assert "SGLANG_DISABLE_FUSED_MLA=1" in rocm_knobs_out.stdout
+    assert rocm_knobs_out.stdout.count("--attention-backend") == 1
+    assert "--attention-backend triton" in rocm_knobs_out.stdout
+    assert "--disable-cuda-graph" in rocm_knobs_out.stdout
+
 
 def test_colab_rehearsal_script_syntax_bundle_privacy_and_dry_runs(tmp_path):
     """回归验证：scripts/colab_rehearsal.sh 语法正确、git archive 打包通过零隐私审计、各阶段 dry-run 参数脱敏且对齐。"""

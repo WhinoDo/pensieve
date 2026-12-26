@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Pensieve × SGLang 一键压测与 PyTorch Profiler 火焰图抓包脚本（科目 1B）
+# Pensieve × SGLang 一键压测、并发阶梯、消融对比与 PyTorch Profiler 火焰图抓包脚本（Track A-2）
 # 用法：
-#   ./scripts/benchmark_sglang_profile.sh --replay [--profile] [--limit 10]      # 双端口回放压测（:30001 + :30000）
-#   ./scripts/benchmark_sglang_profile.sh --serving [--profile] [--dry-run]      # 驱动 sglang.benchmark.serving + Profiler
-#   ./scripts/benchmark_sglang_profile.sh --analyze-trace <path-or-dir>          # 判读 .trace.json(.gz) CPU 空泡与 XGrammar 热点
+#   ./scripts/benchmark_sglang_profile.sh --replay [--mock] [--profile] [--limit 10] [--concurrency-sweep 1,4,8]
+#   ./scripts/benchmark_sglang_profile.sh --serving [--profile] [--dry-run]
+#   ./scripts/benchmark_sglang_profile.sh --analyze-trace <path-or-dir>
+#   ./scripts/benchmark_sglang_profile.sh --compare --baseline <dir_or_json> --candidate <dir_or_json> [--output <md_path>]
 # 常用环境变量：
 #   PENSIEVE_LLM_BASE_URL=http://127.0.0.1:30000/v1
 #   PENSIEVE_LLM_MODEL=Qwen/Qwen3-4B-FP8
@@ -11,6 +12,7 @@
 #   PENSIEVE_DECISION_MODEL=Qwen/Qwen3-0.6B
 #   PENSIEVE_SGLANG_PYTHON=~/.venvs/sglang/bin/python
 #   PENSIEVE_BENCH_TOKENIZER=~/models/pensieve-sglang/Qwen/Qwen3-4B-FP8
+#   PENSIEVE_SGLANG_MAIN_LOG=./data/sglang-logs/sglang-main.log
 #   SGLANG_TORCH_PROFILER_DIR=./data/profiler-traces
 set -euo pipefail
 
@@ -25,6 +27,7 @@ OUT_DIR="${PENSIEVE_BENCH_OUT_DIR:-$ROOT_DIR/data/bench-traces}"
 
 MODE="replay"
 TRACE_TARGET=""
+HAS_OUTPUT_ARG=0
 EXTRA_ARGS=()
 
 while (( $# > 0 )); do
@@ -37,6 +40,10 @@ while (( $# > 0 )); do
       MODE="serving"
       shift
       ;;
+    --compare)
+      MODE="compare"
+      shift
+      ;;
     --analyze-trace)
       MODE="analyze-trace"
       if (( $# < 2 )) || [[ -z "$2" ]]; then
@@ -46,8 +53,18 @@ while (( $# > 0 )); do
       TRACE_TARGET="$2"
       shift 2
       ;;
+    --output|--output=*)
+      HAS_OUTPUT_ARG=1
+      EXTRA_ARGS+=("$1")
+      if [[ "$1" == "--output" ]] && (( $# >= 2 )); then
+        EXTRA_ARGS+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -62,9 +79,13 @@ export SGLANG_TORCH_PROFILER_DIR="$TRACE_DIR"
 
 case "$MODE" in
   replay)
+    DEFAULT_OUT=()
+    if (( HAS_OUTPUT_ARG == 0 )); then
+      DEFAULT_OUT=(--output "$OUT_DIR/replay_report.json")
+    fi
     exec "$PYTHON_BIN" "$ROOT_DIR/tools/benchmark_thinking_sglang.py" replay \
       --profile-output-dir "$TRACE_DIR" \
-      --output "$OUT_DIR/replay_report.json" \
+      ${DEFAULT_OUT[@]+"${DEFAULT_OUT[@]}"} \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     ;;
   serving)
@@ -75,9 +96,22 @@ case "$MODE" in
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     ;;
   analyze-trace)
+    DEFAULT_OUT=()
+    if (( HAS_OUTPUT_ARG == 0 )); then
+      DEFAULT_OUT=(--output "$OUT_DIR/trace_analysis.json")
+    fi
     exec "$PYTHON_BIN" "$ROOT_DIR/tools/benchmark_thinking_sglang.py" analyze-trace \
       --trace "$TRACE_TARGET" \
-      --output "$OUT_DIR/trace_analysis.json" \
+      ${DEFAULT_OUT[@]+"${DEFAULT_OUT[@]}"} \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    ;;
+  compare)
+    DEFAULT_OUT=()
+    if (( HAS_OUTPUT_ARG == 0 )); then
+      DEFAULT_OUT=(--output "$OUT_DIR/ablation_compare.md")
+    fi
+    exec "$PYTHON_BIN" "$ROOT_DIR/tools/benchmark_thinking_sglang.py" compare \
+      ${DEFAULT_OUT[@]+"${DEFAULT_OUT[@]}"} \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     ;;
 esac

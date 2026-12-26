@@ -18,6 +18,10 @@
 #   PENSIEVE_PLE_OFFLOAD_BACKEND=file|pinned|none    # 可选：显式覆盖 Qwen4 PLE 嵌入表卸载后端
 #   SGLANG_TORCH_PROFILER_DIR=...                    # 可选：PyTorch Profiler 火焰图 Trace 输出目录（支持 /start_profile 抓包）
 #   PENSIEVE_SGLANG_ADMIN_API_KEY=...                # 可选：SGLang 1.0+ 管理接口密钥（启用 /start_profile 与 /update_weights_from_disk 必需）
+#   PENSIEVE_ROCM_DISABLE_AITER=1                    # 可选（ROCm RDNA3）：禁用 AITER 算子（导出 SGLANG_USE_AITER=0 AITER_ENABLE=0）
+#   PENSIEVE_ROCM_DISABLE_FUSED_MLA=1                # 可选（ROCm RDNA3）：禁用融合 MLA 路径（导出 SGLANG_ROCM_FUSED_DECODE_MLA=0 SGLANG_DISABLE_FUSED_MLA=1）
+#   PENSIEVE_ATTENTION_BACKEND=triton                # 可选：显式指定/覆盖 Attention 后端（如 triton，自动防重复传参）
+#   PENSIEVE_DISABLE_CUDA_GRAPH=1                    # 可选（ROCm / Colab）：为 :30000 主模型附加 --disable-cuda-graph
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,7 +53,7 @@ while (( $# > 0 )); do
       shift
       ;;
     -h|--help)
-      sed -n '2,20p' "$0"
+      sed -n '2,24p' "$0"
       exit 0
       ;;
     *)
@@ -186,6 +190,7 @@ if (( LOCAL_12G_PROFILE == 1 || IS_QWEN3_MAIN == 1 )); then
   USE_QWEN3_COMPAT=1
 fi
 
+ROCM_ENV_OVERRIDES=()
 if (( COLAB_W7900D_SIM == 1 )); then
   EFFECTIVE_PROFILE="colab-w7900d-sim"
 elif (( LOCAL_12G_PROFILE == 1 )); then
@@ -238,6 +243,35 @@ append_w7900d_speculative_flags() {
   if [[ -n "${PENSIEVE_SPEC_DRAFT_MODEL:-}" ]]; then
     MAIN_CMD+=(--speculative-draft-model-path "$PENSIEVE_SPEC_DRAFT_MODEL")
   fi
+}
+
+# 安全写入或覆盖 MAIN_CMD 中的键值参数 / 布尔开关，杜绝重复传参冲突
+set_main_cmd_kv_flag() {
+  local flag="$1"
+  local val="$2"
+  local idx
+  for (( idx = 0; idx < ${#MAIN_CMD[@]}; idx++ )); do
+    if [[ "${MAIN_CMD[$idx]}" == "$flag" ]]; then
+      if (( idx + 1 < ${#MAIN_CMD[@]} )); then
+        MAIN_CMD[$((idx + 1))]="$val"
+      else
+        MAIN_CMD+=("$val")
+      fi
+      return
+    fi
+  done
+  MAIN_CMD+=("$flag" "$val")
+}
+
+add_main_cmd_bool_flag() {
+  local flag="$1"
+  local arg
+  for arg in "${MAIN_CMD[@]}"; do
+    if [[ "$arg" == "$flag" ]]; then
+      return
+    fi
+  done
+  MAIN_CMD+=("$flag")
 }
 
 # 若系统无 /usr/local/cuda/bin/nvcc，自动探测 SGLang 虚拟环境内置的 nvidia/cu* (如 nvidia-cuda-nvcc)，供 SGLang JIT 算子使用
@@ -342,6 +376,27 @@ if [[ -n "${PENSIEVE_MAIN_SERVED_NAME:-}" ]]; then
   MAIN_CMD+=(--served-model-name "$PENSIEVE_MAIN_SERVED_NAME")
 fi
 
+apply_rocm_rdna3_overrides() {
+  # 预留 RDNA 3 (gfx1100) 4 个默认零退化的可选环境变量开关
+  if [[ "${PENSIEVE_ROCM_DISABLE_AITER:-0}" == "1" ]]; then
+    export SGLANG_USE_AITER=0
+    export AITER_ENABLE=0
+    ROCM_ENV_OVERRIDES+=("SGLANG_USE_AITER=0" "AITER_ENABLE=0")
+  fi
+  if [[ "${PENSIEVE_ROCM_DISABLE_FUSED_MLA:-0}" == "1" ]]; then
+    export SGLANG_ROCM_FUSED_DECODE_MLA=0
+    export SGLANG_DISABLE_FUSED_MLA=1
+    ROCM_ENV_OVERRIDES+=("SGLANG_ROCM_FUSED_DECODE_MLA=0" "SGLANG_DISABLE_FUSED_MLA=1")
+  fi
+  if [[ -n "${PENSIEVE_ATTENTION_BACKEND:-}" ]]; then
+    set_main_cmd_kv_flag --attention-backend "$PENSIEVE_ATTENTION_BACKEND"
+  fi
+  if [[ "${PENSIEVE_DISABLE_CUDA_GRAPH:-0}" == "1" ]]; then
+    add_main_cmd_bool_flag --disable-cuda-graph
+  fi
+}
+
+ROCM_ENV_OVERRIDES=()
 if (( COLAB_W7900D_SIM == 1 )); then
   # Colab 大显存实例模拟 W7900D (48GB + Triton)：按 48GB 上限自动折算静态显存比例，禁用 flashinfer / fp8_e4m3 / CUDA Graph
   SIM_MAIN_MEM="$(scale_sim_mem_fraction "0.74" "$SIM_TARGET_VRAM_GB" "$CUDA_VRAM_GB")"
@@ -379,8 +434,12 @@ elif (( USE_QWEN3_COMPAT == 1 )); then
   if [[ -n "$QWEN3_SAMPLING_BACKEND" ]]; then
     MAIN_CMD+=(--sampling-backend "$QWEN3_SAMPLING_BACKEND")
   fi
+  if [[ "$GPU_BACKEND" == "rocm" ]]; then
+    apply_rocm_rdna3_overrides
+  fi
 elif [[ "$GPU_BACKEND" == "rocm" ]]; then
   # AMD Radeon PRO W7900D (48GB)：去掉 --qsa-indexer-dtype 与 flashinfer，采用可调优投机解码（默认 EAGLE 3/1/4）
+  apply_rocm_rdna3_overrides
   append_w7900d_speculative_flags
   MAIN_CMD+=(--mem-fraction-static "${PENSIEVE_MAIN_MEM_FRACTION:-0.74}")
   if [[ -n "${PENSIEVE_MAIN_CONTEXT_LENGTH:-}" ]]; then
@@ -448,6 +507,9 @@ fi
 echo "  主机可用内存  : ${AVAIL_RAM_GB} GB"
 echo "  绑定地址      : $BIND_HOST"
 echo "  离线模式      : $PENSIEVE_OFFLINE (Mock=$MOCK_MODE)"
+if (( ${#ROCM_ENV_OVERRIDES[@]} > 0 )); then
+  echo "  ROCm 算子覆盖 : ${ROCM_ENV_OVERRIDES[*]}"
+fi
 if [[ -n "${SGLANG_TORCH_PROFILER_DIR:-}" ]]; then
   export SGLANG_TORCH_PROFILER_DIR
   echo "  Profiler 目录 : $SGLANG_TORCH_PROFILER_DIR"
@@ -504,6 +566,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
   if [[ "$MOCK_MODE" == "1" ]]; then
     echo "[DRY-RUN] Mock 模式：跳过 SGLang GPU 服务，仅启动 Pensieve（PENSIEVE_THINKING_MOCK=1）"
   else
+    if (( ${#ROCM_ENV_OVERRIDES[@]} > 0 )); then
+      echo "[DRY-RUN] ROCM_ENV:     export ${ROCM_ENV_OVERRIDES[*]}"
+    fi
     printf "[DRY-RUN] DECISION_CMD: "
     print_redacted_cmd "${DECISION_CMD[@]}"
     echo ""
