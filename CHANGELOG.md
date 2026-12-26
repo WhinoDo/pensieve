@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-26
+
+### Added
+
+- **Zero-Config Cold-Start Sample Showcase Board & Direct Model Setup Shortcuts**:
+  - Added a one-click empty-canvas **「✨ 载入示例推演画板」** action (`sampleBoard.ts`, `ThinkingGraphPane.tsx`, `WritePage.tsx`) that creates an isolated standalone thinking board with two prefix-aligned checkpoints, Unicode code-point verified evidence spans, and an algebraically equivalent LaTeX formula pair (`≡ 恒等`) without requiring any configured model or writing to daily diaries.
+  - Added inline **「🔑 配置推理模型」** entry points on the desktop empty canvas and connection error banner, target-keyed cross-route flash notifications across `<Editor>` remounts, and refreshed `README.md` with an above-the-fold hero demo preview and three-way quick start (Desktop / IDE Side-Panel MCP App / Local SGLang).
+- **Thinking Graph Cognitive Navigation, Judgment Spine, Edge Portals & Publication Exports**:
+  - Added judgment spine focus (`⚖️ 判断主干`), `0.6B` mirror reflection strip, adaptive semantic card tags/icons, branch diff HUD (`BranchDiffHud.tsx`), cognitive search & depth folding navigator (`CanvasCognitiveNavigator.tsx`), long-edge ancestor portals with press-and-hold peek (`EdgePortalOverlay.tsx`), zoom control bar, progressive `视图与实验` menu, and publication-grade research dossier (`.dossier.md`) & adaptive dark/light vector `.svg` exports.
+- **MCP App Zero-LLM Diagnostic Triage, Context Pill Bridge & Lite Conflict Resolver**:
+  - Upgraded the side-panel MCP App (`frontend/src/mcp-app/`, `plugins/{antigravity,codex}`) with a zero-LLM Python traceback and Git diff diagnostic triage workbench (auto-surfacing historical pitfall hints), staged context pill bridge, workspace anchor jump, and visual Lite dual-device sync conflict resolution (`LiteConflictResolverModal.tsx`).
+- **Desktop Encrypted Decision Gateway Key & Server Performance Hardening**:
+  - Added optional OS `safeStorage`-encrypted decision gateway API key (`PENSIEVE_DECISION_API_KEY`) support in Electron desktop model settings (`clients/desktop/main.js`, `model-settings.js`, `local-service.js`) and bumped `hotUpdate.minShellVersion` to `0.2.7`.
+  - Landed 4-round backend architecture review hardening (`server/thinking_service.py`, `server/memory/index/` cascading recall), composite SQLite indexes, bounded LRU graph caches, and SSE-safe GZip compression (`_SSESafeGZipMiddleware`).
+
+### Fixed
+
+- **Layout Isolation & XMind Round-Trip Fidelity**:
+  - Prevented full-header vertical squeeze on narrow stages, isolated long-formula horizontal scroll from card drag gestures, and preserved bracketed card titles across `.xmind` import/export round-trips.
+
 ## [0.2.6] - 2026-12-23
 
 ### Added
