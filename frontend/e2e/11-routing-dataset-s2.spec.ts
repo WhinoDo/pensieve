@@ -269,14 +269,28 @@ test.describe('Spec S2：思考图谱伴随采样、软倾向拍板与认知校�
     await expect(issueCard).toBeVisible({ timeout: 8000 });
     await page.unroute('**/api/thinking/stream');
 
-    // 1) 单击议题卡片 -> 底部出现轻量 IBIS 4 档拍板条（降动效下无异常），切换「果断拍板」并暂存待审
-    await issueCard.locator('.tg-card').click();
+    // 1) 拍板前：议题卡原位提示「⚖️ 待拍板 (2)」，且盲选期绝不提前剧透 0.6B 镜像预判（防带偏）
+    await expect(issueCard.locator('.tg-fork-weigh-chip')).toContainText('待拍板');
+    await issueCard.locator('.tg-fork-weigh-chip').click();
     const weighStrip = page.locator('.tg-weigh-strip');
     await expect(weighStrip).toBeVisible();
+    await expect(weighStrip.getByTestId('tg-weigh-mirror')).toHaveCount(0);
+
+    // 填写一句话取舍理由，切换「果断拍板」并暂存待审 -> 原地展开 0.6B 个人镜像对照，且未选分支保留为「未选分支」留痕态
+    await weighStrip.getByRole('button', { name: /记一句取舍理由/ }).click();
+    await weighStrip.getByLabel('本次拍板取舍理由').fill('通用锚定混训防遗忘且 90 秒可零停机热重载');
     await weighStrip.getByRole('button', { name: '果断拍板' }).click();
     await weighStrip.getByRole('button', { name: '暂存待审' }).click();
     await expect(weighStrip).toContainText('已暂存待审');
+    await expect(weighStrip.getByTestId('tg-weigh-mirror')).toContainText('0.6B 个人镜像');
+    await expect(issueCard.locator('.tg-fork-weigh-chip')).toContainText('已拍板');
     await expect(page.locator('.tg-card-shell[data-node-id="opt_anchor"] .tg-weighed-chip')).toBeVisible();
+    await expect(page.locator('.tg-card-shell[data-node-id="opt_anchor"] .tg-card-note')).toContainText(
+      '拍板理由：通用锚定混训防遗忘且 90 秒可零停机热重载',
+    );
+    await expect(
+      page.locator('.tg-card-shell[data-node-id="opt_big"] .tg-unselected-branch-chip'),
+    ).toContainText('未选分支');
 
     // 2) 对议题节点触发轮盘「反例边界」发散 -> 因原判 complexity = 2 <= 3，捕获 wheel_diverge_escalation
     await issueCard.locator('.tg-wheel-trigger').click();
@@ -347,5 +361,65 @@ test.describe('Spec S2：思考图谱伴随采样、软倾向拍板与认知校�
     await expect(datasetPanel).toBeVisible();
     await datasetPanel.getByRole('button', { name: '预览双通道合流导出' }).click();
     await expect(datasetPanel).toContainText('可合流导出');
+  });
+
+  test('拍板反转时展示 0.6B 思维突破镜像，并支持在拍板条原位显式点击训练授权', async ({ page }) => {
+    const date = '2026-11-25';
+    const diaryId = `diary-${date}`;
+    await page.goto(`/write?date=${date}`);
+
+    let seeded = false;
+    await page.route('**/api/thinking/stream', async (route) => {
+      const payload = route.request().postDataJSON() as { seq: number };
+      if (!seeded) {
+        seeded = true;
+        const sse = [
+          `event: gate\ndata: ${JSON.stringify({ seq: payload.seq, should_update: true, thinking_move: 'weighing', complexity: 3, label_mass: 0.9, need_rag: false, effort: 'low', gate_ms: 11, fallback: false })}\n\n`,
+          `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'iss_m', kind: 'issue', label: '本地思考模型参数选型', parent_id: null, origin: 'body', stage: 'committed' }, tok_per_sec: 130 })}\n\n`,
+          `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'opt_1', kind: 'option', label: '沿用过往习惯选默认大模型', parent_id: 'iss_m', origin: 'body', stage: 'committed' }, tok_per_sec: 130 })}\n\n`,
+          `event: graph_op\ndata: ${JSON.stringify({ seq: payload.seq, op: { op: 'upsert_node', id: 'opt_2', kind: 'option', label: '改用克制双小模型防思维带偏', parent_id: 'iss_m', origin: 'body', stage: 'committed' }, tok_per_sec: 130 })}\n\n`,
+          `event: done\ndata: ${JSON.stringify({ seq: payload.seq, skipped: false, ops_count: 3, tok_per_sec: 130 })}\n\n`,
+        ].join('');
+        await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByRole('textbox', { name: '日记正文' }).fill('本地思考模型参数选型：默认大模型还是克制双小模型？');
+    const issueCard = page.locator('.tg-card-shell[data-node-id="iss_m"]');
+    await expect(issueCard).toBeVisible({ timeout: 8000 });
+    await page.unroute('**/api/thinking/stream');
+
+    await issueCard.locator('.tg-fork-weigh-chip').click();
+    const weighStrip = page.locator('.tg-weigh-strip');
+    await expect(weighStrip).toBeVisible();
+    // 盲选期无镜像提示
+    await expect(weighStrip.getByTestId('tg-weigh-mirror')).toHaveCount(0);
+
+    // 选择第二个分支（与 Mock 0.6B 默认先验相反）并暂存 -> 出现「⚡ 思维突破」镜像提示
+    await weighStrip.getByRole('radio', { name: /改用克制双小模型防思维带偏/ }).click();
+    await weighStrip.getByRole('button', { name: '暂存待审' }).click();
+    const mirrorBox = weighStrip.getByTestId('tg-weigh-mirror');
+    await expect(mirrorBox).toBeVisible();
+    await expect(mirrorBox).toContainText('思维突破');
+
+    // 原位点击显式训练授权前，导出数为 0；点击「批准并授权训练 0.6B」后立即可进入训练导出
+    const beforeExp = await (
+      await page.request.post('/api/thinking/routing-cases/export', {
+        data: { diary_ids: [diaryId], include_judgments: false, include_routing: true, response_format: 'json' },
+      })
+    ).json();
+    expect(beforeExp.case_count).toBe(0);
+
+    await weighStrip.getByTestId('tg-weigh-authorize-btn').click();
+    await expect(weighStrip.getByTestId('tg-weigh-authorized-pill')).toBeVisible();
+
+    const afterExp = await (
+      await page.request.post('/api/thinking/routing-cases/export', {
+        data: { diary_ids: [diaryId], include_judgments: false, include_routing: true, response_format: 'json' },
+      })
+    ).json();
+    expect(afterExp.case_count).toBe(1);
   });
 });

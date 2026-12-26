@@ -68,6 +68,13 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isDeleteBranchPreview?: boolean;
   isPromotePreview?: boolean;
   isWeighedSelected?: boolean;
+  isWeighedUnselected?: boolean;
+  isUnselectedOptionRoot?: boolean;
+  weighableOptionCount?: number;
+  isIssueDecided?: boolean;
+  isSpineCard?: boolean;
+  isSpineSupportMuted?: boolean;
+  isExternalReference?: boolean;
   isGhostSeeded?: boolean;
   isTourFocus?: boolean;
   isPeekTarget?: boolean;
@@ -95,6 +102,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onStartWheelHold?: (node: ThinkingNode, clientPt: Point2D) => void;
   onAdoptCandidate?: (node: ThinkingNode, continueDiverge: boolean) => void;
   onCandidateAction?: (node: ThinkingNode, intent: CandidateActionIntent) => void;
+  onWeighIssue?: (node: ThinkingNode) => void;
   canPreferOption?: boolean;
   canInsertToBody?: boolean;
   onDismissCandidate?: (nodeId: string) => void;
@@ -102,6 +110,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onToggleExpand?: (nodeId: string) => void;
   onRegisterCardDom?: (nodeId: string, el: HTMLDivElement | null) => void;
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
+  renderPluginFooterSlot?: (node: ThinkingNode) => ReactNode;
 }
 
 export type ThinkingFlowNode = Node<ThinkingCardNodeData, 'thinkingCard'>;
@@ -155,6 +164,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isDeleteBranchPreview = false,
     isPromotePreview = false,
     isWeighedSelected = false,
+    isWeighedUnselected = false,
+    isUnselectedOptionRoot = false,
+    weighableOptionCount = 0,
+    isIssueDecided = false,
+    isSpineCard = false,
+    isSpineSupportMuted = false,
+    isExternalReference = false,
     isGhostSeeded = false,
     isTourFocus = false,
     isPeekTarget = false,
@@ -182,6 +198,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onStartWheelHold,
     onAdoptCandidate,
     onCandidateAction,
+    onWeighIssue,
     canPreferOption = true,
     canInsertToBody = true,
     onDismissCandidate,
@@ -189,6 +206,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onToggleExpand,
     onRegisterCardDom,
     renderSidecarBadge,
+    renderPluginFooterSlot,
   } = data;
 
   const meta = getCardDisplayMeta(node);
@@ -208,6 +226,11 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     () => typeof node.bornAt === 'number' && Date.now() - node.bornAt < 1800,
   );
   const [domTruncated, setDomTruncated] = useState(false);
+  const [aiReviewOpen, setAiReviewOpen] = useState(false);
+
+  useEffect(() => {
+    setAiReviewOpen(false);
+  }, [node.id]);
 
   const isDiffHighlighted = Boolean(branchDiff && branchDiff.status !== 'unchanged');
   const isDiffMuted = Boolean(
@@ -269,6 +292,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     node.latex,
     node.note,
     node.ai_review,
+    aiReviewOpen,
     node.evidence?.quote,
     hasVerifiedEvidence,
     isRefEvidence,
@@ -300,7 +324,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     node.label.includes('\n') ||
     Boolean(node.latex && (Array.from(node.latex).length > 44 || node.latex.includes('\n'))) ||
     Boolean(node.note && (Array.from(node.note).length > 32 || node.note.includes('\n'))) ||
-    Boolean(node.ai_review && (Array.from(node.ai_review).length > 52 || node.ai_review.includes('\n'))) ||
+    Boolean(aiReviewOpen && node.ai_review && (Array.from(node.ai_review).length > 52 || node.ai_review.includes('\n'))) ||
     Boolean(shownQuote && (Array.from(shownQuote).length > 16 || shownQuote.includes('\n')));
   const canToggleExpand =
     Boolean(onToggleExpand) && (isExpanded || domTruncated || heuristicLong || hasExtraRefs);
@@ -428,6 +452,19 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const sourceHandlePos = isHorizontal ? Position.Right : Position.Bottom;
   const effectivePortSide: OutgoingPortSide =
     portSide ?? (isHorizontal ? 'right' : 'bottom');
+  const isInteractiveActive =
+    isSelected || isFocused || isHovered || isWheelTarget || isTourFocus || isPeekTarget;
+  const restingOpacity = isFoldingOut
+    ? 0
+    : isPreviewDimmed
+      ? 0.3
+      : isDiffMuted
+        ? 0.46
+        : isSpineSupportMuted && !isInteractiveActive
+          ? 0.34
+          : isWeighedUnselected && !isInteractiveActive
+            ? 0.58
+            : 1;
 
   return (
     /* 严禁在外框开启 Motion layout：坐标位移由 rAF 阻尼插值器统一驱动，杜绝缩放矩阵冲突 */
@@ -438,6 +475,10 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       data-node-kind={node.kind}
       data-node-stage={node.stage ?? 'committed'}
       data-node-origin={node.origin ?? 'body'}
+      data-spine={isSpineCard ? 'true' : 'false'}
+      data-weighed-selected={isWeighedSelected ? 'true' : undefined}
+      data-weighed-unselected={isWeighedUnselected ? 'true' : undefined}
+      data-external-ref={isExternalReference ? 'true' : undefined}
       data-root={isRootNode ? 'true' : 'false'}
       data-selected={isSelected ? 'true' : 'false'}
       data-ghost-seeded={isGhost ? (isGhostSeeded ? 'true' : 'false') : undefined}
@@ -467,7 +508,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ref={cardRef}
         role={isGhost ? 'button' : undefined}
         tabIndex={isFoldingOut ? -1 : 0}
-        className={`tg-card tg-card--${node.kind}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isSpineCard ? ' tg-card--spine' : !isGhost ? ' tg-card--support' : ''}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExternalReference ? ' tg-card--external-ref' : ''}${isWeighedSelected ? ' tg-card--weighed-selected' : ''}${isWeighedUnselected ? ' tg-card--weighed-unselected' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-lod={effectiveLod}
         data-branch-diff={branchDiff?.status}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
@@ -486,7 +527,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 : { opacity: 0, scale: 0.92, y: -8 }
         }
         animate={{
-          opacity: isFoldingOut ? 0 : isPreviewDimmed ? 0.3 : isDiffMuted ? 0.46 : 1,
+          opacity: restingOpacity,
           scale: isFoldingOut ? 0.78 : 1,
           x: 0,
           y: 0,
@@ -555,9 +596,42 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 ≡ 恒等
               </span>
             ) : null}
+            {isExternalReference && !isSource ? (
+              <span
+                className="tg-external-fence-chip"
+                title="外部资料参考节点，未经本人转化不计入个人判断模型"
+              >
+                外部参考
+              </span>
+            ) : null}
+            {weighableOptionCount >= 2 ? (
+              <button
+                type="button"
+                className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : ''}`}
+                title={
+                  isIssueDecided
+                    ? '该分叉议题已记录拍板倾向（点击可查看或调整）'
+                    : `该议题下有 ${weighableOptionCount} 个分支待拍板（点击记录你的取舍判断）`
+                }
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (onWeighIssue) onWeighIssue(node);
+                  else onSelectNode(node);
+                }}
+              >
+                {isIssueDecided ? '✓ 已拍板' : `⚖️ 待拍板 (${weighableOptionCount})`}
+              </button>
+            ) : null}
             {isWeighedSelected ? (
               <span className="tg-weighed-chip" title="已暂存为当前议题的主选倾向">
                 ★ 已倾向
+              </span>
+            ) : isUnselectedOptionRoot ? (
+              <span
+                className="tg-unselected-branch-chip"
+                title="当时未选的备选分支，留痕保留供事后反思对照"
+              >
+                未选分支
               </span>
             ) : null}
             {isPreviewDimmed ? (
@@ -698,6 +772,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </p>
         ) : null}
 
+        {renderPluginFooterSlot ? renderPluginFooterSlot(node) : null}
+
         {hasVerifiedEvidence && node.evidence && !isDuplicateCompactQuote ? (
           <div ref={quoteRef} className="tg-card-quote" title={isExpanded ? undefined : node.evidence.quote}>
             “{node.evidence.quote}”
@@ -705,15 +781,38 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         ) : null}
 
         {node.ai_review ? (
-          <div className="tg-card-ai-review" aria-label="AI 评价">
-            <span className="tg-card-ai-review-tag">✦ AI 评价</span>
-            <p
-              ref={aiReviewRef}
-              className={`tg-card-ai-review-text${isExpanded ? ' is-expanded' : ''}`}
-              title={isExpanded ? undefined : node.ai_review}
+          <div
+            className={`tg-card-ai-review${aiReviewOpen ? ' is-open' : ' is-collapsed'}`}
+            aria-label="AI 评价"
+          >
+            <button
+              type="button"
+              className="tg-card-ai-review-toggle nodrag"
+              aria-expanded={aiReviewOpen}
+              title={
+                aiReviewOpen
+                  ? '收起前提自检与 AI 评价'
+                  : '按需展开：查看该判断的隐含前提与边界自检（AI 评价）'
+              }
+              onClick={(event) => {
+                event.stopPropagation();
+                setAiReviewOpen((prev) => !prev);
+              }}
             >
-              {node.ai_review}
-            </p>
+              <span className="tg-card-ai-review-tag">💭 前提自检 · AI 评价</span>
+              <span className="tg-card-ai-review-chevron" aria-hidden="true">
+                {aiReviewOpen ? '▴' : '▾'}
+              </span>
+            </button>
+            {aiReviewOpen ? (
+              <p
+                ref={aiReviewRef}
+                className={`tg-card-ai-review-text${isExpanded ? ' is-expanded' : ''}`}
+                title={isExpanded ? undefined : node.ai_review}
+              >
+                {node.ai_review}
+              </p>
+            ) : null}
           </div>
         ) : null}
 

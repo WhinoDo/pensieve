@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
+import { patchRoutingCase } from './api';
 import {
   previewIbisSoftProbabilities,
   type WeighableIssueContext,
@@ -20,22 +21,24 @@ export interface IbisWeighingStripProps {
     selectedOptionId: string;
     confidenceTier: PreferenceTier;
     primaryProb?: number | null;
+    rationaleNote?: string | null;
   }) => Promise<RoutingCaseItem | null>;
+  onAuthorize?: (issueNodeId: string) => Promise<RoutingCaseItem | null>;
   reducedMotion?: boolean;
   compact?: boolean;
   onClose?: () => void;
 }
 
 /**
- * IBIS 多方案 4 档软倾向拍板条（Spec §4.1 & §7.2）：
- * - 仅在已确认个人 issue 下存在 >= 2 个已确认个人 option 时渲染（外部 source / candidate 严格隔离）；
- * - 4 档胶囊滑块（难分高下 / 略微倾向 / 明确倾向 / 果断拍板）使用 Motion layoutId 并尊重 reducedMotion；
- * - 一键暂存进本篇待审池，不弹窗遮挡画布，绝不静默授权训练。
+ * IBIS 多方案两段式「先独立拍板 → 后 0.6B 镜像反思与显式训练授权」条（Phase R3）：
+ * - 盲选期绝不提前剧透 0.6B 预判分布，杜绝锚定效应带偏本人独立思考；
+ * - 本人拍板锁定后，原地展示本地 :30001 (0.6B) 的个人镜像预判对照（一致 vs 思维突破），并支持一句话理由回写与显式点击训练授权。
  */
 export function IbisWeighingStrip({
   context,
   savedSelection,
   onCapture,
+  onAuthorize,
   reducedMotion = false,
   compact = false,
   onClose,
@@ -46,8 +49,17 @@ export function IbisWeighingStrip({
   const [tier, setTier] = useState<PreferenceTier>(
     () => savedSelection?.confidenceTier ?? 'clear',
   );
+  const [rationaleOpen, setRationaleOpen] = useState<boolean>(
+    () => Boolean(savedSelection?.rationaleNote),
+  );
+  const [rationale, setRationale] = useState<string>(
+    () => savedSelection?.rationaleNote ?? '',
+  );
+  const [rationaleComposing, setRationaleComposing] = useState(false);
   const tierCapsule = useSlidingCapsule(tier);
   const [saving, setSaving] = useState(false);
+  const [authorizing, setAuthorizing] = useState(false);
+  const [localAuthorized, setLocalAuthorized] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -56,10 +68,15 @@ export function IbisWeighingStrip({
     if (savedSelection && validIds.has(savedSelection.selectedOptionId)) {
       setSelectedOptionId(savedSelection.selectedOptionId);
       setTier(savedSelection.confidenceTier);
+      setRationale(savedSelection.rationaleNote ?? '');
+      setRationaleOpen(Boolean(savedSelection.rationaleNote));
     } else {
       setSelectedOptionId(context.defaultSelectedOptionId);
       setTier('clear');
+      setRationale('');
+      setRationaleOpen(false);
     }
+    setLocalAuthorized(false);
     setSavedFeedback(null);
     setError(null);
     // 仅切换议题节点时重置反馈提示，避免点击「暂存待审」后父状态更新把成功反馈清掉
@@ -83,19 +100,39 @@ export function IbisWeighingStrip({
     [context.options, selectedOptionId, tier],
   );
 
+  const optionLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const opt of context.options) {
+      map.set(opt.optionId, opt.text);
+      map.set(opt.nodeId, opt.text);
+    }
+    return map;
+  }, [context.options]);
+
+  // 仅当当前选择与已拍板保存记录一致时展示 0.6B 镜像对照；用户改选但尚未确认前隐藏旧镜像，严守“先盲选、后对表”
+  const isDirtySinceSave =
+    Boolean(savedSelection) &&
+    (savedSelection?.selectedOptionId !== selectedOptionId ||
+      savedSelection?.confidenceTier !== tier);
+  const showCommittedMirror = Boolean(savedSelection && !isDirtySinceSave);
+  const mirror = showCommittedMirror ? (savedSelection?.mirrorPrediction ?? null) : null;
+  const isTrainingAuthorized = Boolean(savedSelection?.trainingAuthorized || localAuthorized);
+
   const handleSave = async () => {
     if (saving) return;
     setSaving(true);
     setError(null);
     setSavedFeedback(null);
+    setLocalAuthorized(false);
     try {
       const saved = await onCapture({
         issueNodeId: context.issueNode.id,
         selectedOptionId,
         confidenceTier: tier,
+        rationaleNote: rationale.trim() || null,
       });
       if (saved) {
-        setSavedFeedback('已暂存待审 · 可在右下角校准抽屉确认与授权');
+        setSavedFeedback('已暂存待审');
       } else {
         setError('当前处于离线模式或节点未就绪，暂未保存');
       }
@@ -103,6 +140,33 @@ export function IbisWeighingStrip({
       setError(cause instanceof Error && cause.message ? cause.message : '暂存方案倾向失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleAuthorize = async () => {
+    if (authorizing || isTrainingAuthorized || !savedSelection) return;
+    setAuthorizing(true);
+    setError(null);
+    try {
+      if (onAuthorize) {
+        const updated = await onAuthorize(context.issueNode.id);
+        if (updated?.training_authorized) {
+          setLocalAuthorized(true);
+        }
+      } else if (savedSelection.caseId && typeof savedSelection.caseVersion === 'number') {
+        const updated = await patchRoutingCase(savedSelection.caseId, {
+          expected_case_version: savedSelection.caseVersion,
+          action: 'approve',
+          training_authorized: true,
+        });
+        if (updated.training_authorized) {
+          setLocalAuthorized(true);
+        }
+      }
+    } catch (cause: unknown) {
+      setError(cause instanceof Error && cause.message ? cause.message : '授权训练失败');
+    } finally {
+      setAuthorizing(false);
     }
   };
 
@@ -166,6 +230,37 @@ export function IbisWeighingStrip({
         })}
       </div>
 
+      <div className="tg-weigh-rationale-wrap">
+        {rationaleOpen ? (
+          <input
+            type="text"
+            className="tg-weigh-rationale-input"
+            aria-label="本次拍板取舍理由"
+            maxLength={140}
+            value={rationale}
+            placeholder="一句话记下为什么选它、放弃了什么（同步写入所选方案备注）…"
+            onChange={(e) => setRationale(e.target.value)}
+            onCompositionStart={() => setRationaleComposing(true)}
+            onCompositionEnd={() => setRationaleComposing(false)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || rationaleComposing) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleSave();
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="tg-weigh-rationale-toggle"
+            onClick={() => setRationaleOpen(true)}
+          >
+            + 记一句取舍理由（留作反思）
+          </button>
+        )}
+      </div>
+
       <div className="tg-weigh-tier-row">
         <div
           ref={tierCapsule.trackRef}
@@ -208,14 +303,66 @@ export function IbisWeighingStrip({
           disabled={saving}
           onClick={() => void handleSave()}
         >
-          {saving ? '暂存中…' : savedSelection ? '更新倾向' : '暂存待审'}
+          {saving ? '暂存中…' : savedSelection && !isDirtySinceSave ? '更新倾向' : '暂存待审'}
         </button>
       </div>
 
-      {savedFeedback ? (
-        <p className="tg-weigh-feedback tg-weigh-feedback--ok" role="status">
-          ✓ {savedFeedback}
-        </p>
+      {showCommittedMirror || savedFeedback ? (
+        <div
+          className={`tg-weigh-mirror${mirror?.available ? (mirror.aligned ? ' is-aligned' : ' is-diverged') : ''}`}
+          data-testid="tg-weigh-mirror"
+          role="status"
+        >
+          <div className="tg-weigh-mirror-copy">
+            <span className="tg-weigh-mirror-status">
+              ✓ {savedFeedback ?? '已暂存待审'}
+            </span>
+            {mirror?.available && mirror.predicted_option_id ? (
+              <p className="tg-weigh-mirror-detail">
+                {mirror.aligned ? (
+                  <>
+                    🪞 <strong>0.6B 个人镜像</strong>：同样预判「
+                    {optionLabelById.get(mirror.predicted_option_id) ?? mirror.predicted_option_id}
+                    」（{Math.round((mirror.predicted_prob ?? 0) * 100)}%），与你既有判断习惯一致
+                  </>
+                ) : (
+                  <>
+                    ⚡ <strong>思维突破</strong>：0.6B 按过往习惯预判「
+                    {optionLabelById.get(mirror.predicted_option_id) ?? mirror.predicted_option_id}
+                    」（{Math.round((mirror.predicted_prob ?? 0) * 100)}%），本次你选了「
+                    {optionLabelById.get(selectedOptionId) ?? selectedOptionId}」
+                  </>
+                )}
+              </p>
+            ) : (
+              <p className="tg-weigh-mirror-detail tg-weigh-mirror-detail--muted">
+                连接本地 0.6B 决策网关后，拍板后可在此对照个人预判镜像
+              </p>
+            )}
+          </div>
+
+          {savedSelection?.caseId ? (
+            isTrainingAuthorized ? (
+              <span
+                className="tg-weigh-authorized-pill"
+                data-testid="tg-weigh-authorized-pill"
+              >
+                ✓ 已授权训练 0.6B
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="tg-weigh-authorize-btn"
+                data-testid="tg-weigh-authorize-btn"
+                disabled={authorizing}
+                title="批准本条判断并单独开启训练授权，纳入下次 0.6B 个人小模型微调"
+                onClick={() => void handleAuthorize()}
+              >
+                {authorizing ? '授权中…' : '批准并授权训练 0.6B'}
+              </button>
+            )
+          ) : null}
+        </div>
       ) : null}
       {error ? (
         <p className="tg-weigh-feedback tg-weigh-feedback--err" role="alert">

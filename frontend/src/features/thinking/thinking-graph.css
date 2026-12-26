@@ -1110,19 +1110,49 @@
 }
 
 .tg-card-ai-review {
-  margin-top: 7px;
-  padding: 6px 8px 6px 9px;
+  margin-top: 6px;
+  padding: 4px 7px 4px 8px;
   border-radius: 7px;
-  border-left: 2.5px solid var(--tg-issue);
-  background: rgba(124, 110, 201, 0.08);
+  border-left: 2px solid rgba(124, 110, 201, 0.45);
+  background: rgba(124, 110, 201, 0.05);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+}
+
+.tg-card-ai-review.is-open {
+  padding: 6px 8px 6px 9px;
+  border-left-color: var(--tg-issue);
+  background: rgba(124, 110, 201, 0.08);
 }
 
 [data-theme='dark'] .tg-card-ai-review {
+  background: rgba(168, 158, 245, 0.07);
+  border-left-color: rgba(168, 158, 245, 0.45);
+}
+
+[data-theme='dark'] .tg-card-ai-review.is-open {
   background: rgba(168, 158, 245, 0.11);
   border-left-color: var(--tg-issue);
+}
+
+.tg-card-ai-review-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tg-card-ai-review-chevron {
+  font-size: 10px;
+  color: var(--tg-ink-tertiary);
+  line-height: 1;
 }
 
 .tg-card-ai-review-tag {
@@ -1130,10 +1160,15 @@
   align-items: center;
   gap: 3px;
   font-size: 10px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.2;
-  color: var(--tg-issue);
+  color: var(--tg-ink-secondary);
   letter-spacing: 0.01em;
+}
+
+.tg-card-ai-review.is-open .tg-card-ai-review-tag,
+.tg-card-ai-review-toggle:hover .tg-card-ai-review-tag {
+  color: var(--tg-issue);
 }
 
 .tg-card-ai-review-text {
@@ -12132,4 +12167,383 @@ button.tg-ref-outline-chip.is-active {
 .tg-split-primary-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Phase R1 & R2：思维判断链三级视觉层级、外部参考围栏与顶栏视图/实验菜单
+   （严守零嵌套 backdrop-filter 与合成层动画纪律）
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 1) 三级卡片主次层级：一级判断脊椎 (spine) vs 二级支撑论据 (support) */
+.tg-card.tg-card--spine .tg-card-rail {
+  width: 4px;
+}
+
+.tg-card.tg-card--spine .tg-card-label {
+  font-weight: 600;
+}
+
+.tg-card.tg-card--support .tg-card-rail {
+  width: 2.5px;
+  opacity: 0.78;
+}
+
+.tg-card.tg-card--support:not(.tg-card--selected):not(.tg-card--hovered):not(.tg-card--focused) {
+  border-color: rgba(140, 145, 138, 0.24);
+}
+
+[data-theme='dark'] .tg-card.tg-card--support:not(.tg-card--selected):not(.tg-card--hovered):not(.tg-card--focused) {
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* 已拍板主选分支强化 & 未选落选分支留痕对照 */
+.tg-card.tg-card--weighed-selected {
+  border-color: rgba(13, 148, 136, 0.52);
+  box-shadow: 0 6px 18px -10px rgba(13, 148, 136, 0.32);
+}
+
+[data-theme='dark'] .tg-card.tg-card--weighed-selected {
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+.tg-card.tg-card--weighed-unselected:not(.tg-card--selected):not(.tg-card--hovered) {
+  border-style: dashed;
+}
+
+/* 外部资料参考节点显式围栏 */
+.tg-card.tg-card--external-ref:not(.tg-card--selected) {
+  border-style: dashed;
+}
+
+.tg-external-fence-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px dashed rgba(120, 126, 120, 0.42);
+  background: rgba(120, 126, 120, 0.08);
+  color: var(--tg-ink-secondary);
+  font-size: 9.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+[data-theme='dark'] .tg-external-fence-chip {
+  border-color: rgba(190, 196, 206, 0.32);
+  background: rgba(190, 196, 206, 0.09);
+}
+
+/* 议题分叉口原位拍板状态胶囊 & 未选分支留痕标签 */
+.tg-pane .tg-fork-weigh-chip {
+  padding: 1px 7px;
+  min-height: 19px;
+  border-radius: 999px;
+  border: 1px solid rgba(13, 148, 136, 0.36);
+  background: rgba(13, 148, 136, 0.1);
+  color: var(--tg-option);
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.tg-pane .tg-fork-weigh-chip:hover {
+  background: rgba(13, 148, 136, 0.18);
+  border-color: var(--tg-option);
+}
+
+.tg-pane .tg-fork-weigh-chip.is-decided {
+  border-color: rgba(22, 163, 74, 0.34);
+  background: rgba(22, 163, 74, 0.1);
+  color: var(--tg-pro);
+}
+
+.tg-unselected-branch-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(120, 126, 120, 0.12);
+  color: var(--tg-ink-tertiary);
+  font-size: 9.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+/* 2) 连线层级：判断脊椎主干 vs 支撑细节 vs 主选/落选路径 */
+.tg-edge-path--spine {
+  stroke-width: 2.05px;
+}
+
+.tg-edge-path--support {
+  stroke-width: 1.4px;
+  opacity: 0.78;
+}
+
+.tg-edge-path--chosen {
+  stroke: var(--tg-option);
+  stroke-width: 2.5px;
+  opacity: 0.96;
+}
+
+.tg-edge-path--unselected {
+  stroke-dasharray: 4 3;
+  opacity: 0.42;
+}
+
+.tg-edge-path--support-muted {
+  opacity: 0.22;
+}
+
+/* 3) 聚焦编辑栏中的按需折叠前提自检开关 */
+.tg-focus-ai-review-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tg-focus-ai-review.is-collapsed {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* 4) 顶栏「判断主干」开关与「视图与实验」下拉菜单 */
+.tg-pane .tg-spine-focus-btn.is-active {
+  border-color: var(--tg-issue);
+  background: rgba(124, 110, 201, 0.13);
+  color: var(--tg-issue);
+  font-weight: 600;
+}
+
+[data-theme='dark'] .tg-pane .tg-spine-focus-btn.is-active {
+  background: rgba(168, 158, 245, 0.18);
+  color: #c8c0ff;
+}
+
+.tg-lab-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tg-lab-active-dot {
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--tg-option);
+}
+
+.tg-lab-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 48;
+  min-width: 232px;
+  padding: 6px;
+  border-radius: 11px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  box-shadow: 0 14px 32px -12px rgba(20, 24, 34, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+[data-theme='dark'] .tg-lab-menu {
+  background: #232730;
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 16px 36px -12px rgba(0, 0, 0, 0.65);
+}
+
+.tg-pane .tg-lab-menu-item {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tg-ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.tg-pane .tg-lab-menu-item:hover:not(:disabled) {
+  background: rgba(124, 110, 201, 0.08);
+}
+
+[data-theme='dark'] .tg-pane .tg-lab-menu-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.tg-pane .tg-lab-menu-item.is-active {
+  border-color: rgba(124, 110, 201, 0.28);
+  background: rgba(124, 110, 201, 0.1);
+}
+
+.tg-lab-menu-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.tg-lab-menu-item-main small {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--tg-ink-tertiary);
+}
+
+.tg-lab-menu-state {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tg-issue);
+  white-space: nowrap;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Phase R3：原位一句话理由记录 + 拍板后 0.6B 个人镜像对照与显式训练授权条
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.tg-weigh-rationale-wrap {
+  display: flex;
+  align-items: center;
+}
+
+.tg-weigh-rationale-toggle {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tg-ink-tertiary, #7a817b);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.tg-weigh-rationale-toggle:hover {
+  color: var(--tg-option, #0d9488);
+}
+
+.tg-weigh-rationale-input {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--glass-border, #d9dcd6);
+  background: rgba(248, 249, 250, 0.72);
+  color: var(--ink, #303432);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+[data-theme='dark'] .tg-weigh-rationale-input {
+  background: rgba(20, 24, 30, 0.6);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #e6e9ef;
+}
+
+.tg-weigh-mirror {
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(120, 126, 120, 0.24);
+  background: rgba(120, 126, 120, 0.06);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tg-weigh-mirror.is-aligned {
+  border-color: rgba(13, 148, 136, 0.32);
+  background: rgba(13, 148, 136, 0.08);
+}
+
+.tg-weigh-mirror.is-diverged {
+  border-color: rgba(217, 119, 6, 0.36);
+  background: rgba(217, 119, 6, 0.08);
+}
+
+[data-theme='dark'] .tg-weigh-mirror {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+[data-theme='dark'] .tg-weigh-mirror.is-aligned {
+  background: rgba(13, 148, 136, 0.14);
+  border-color: rgba(45, 212, 191, 0.32);
+}
+
+[data-theme='dark'] .tg-weigh-mirror.is-diverged {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(251, 191, 36, 0.34);
+}
+
+.tg-weigh-mirror-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 210px;
+  min-width: 0;
+}
+
+.tg-weigh-mirror-status {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tg-pro, #16a34a);
+}
+
+.tg-weigh-mirror-detail {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--ink, #303432);
+}
+
+[data-theme='dark'] .tg-weigh-mirror-detail {
+  color: #e2e6ee;
+}
+
+.tg-weigh-mirror-detail--muted {
+  color: var(--tg-ink-tertiary, #7a817b);
+}
+
+.tg-weigh-authorize-btn {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(13, 148, 136, 0.45);
+  background: #0d9488;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.tg-weigh-authorize-btn:hover:not(:disabled) {
+  background: #0f766e;
+}
+
+.tg-weigh-authorize-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.tg-weigh-authorized-pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.12);
+  color: var(--tg-pro, #16a34a);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
 }

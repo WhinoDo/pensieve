@@ -18,6 +18,10 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   isStreamingTarget?: boolean;
   isPreviewDimmed: boolean;
   isFoldingOut?: boolean;
+  isSpineEdge?: boolean;
+  isChosenPath?: boolean;
+  isUnselectedBranch?: boolean;
+  isSupportMuted?: boolean;
   targetKind?: CardKind;
   layoutMode?: LayoutMode;
   sourceOffsetX?: number;
@@ -77,6 +81,10 @@ function ThinkingEdgeComponent({
   const isStreamingTarget = Boolean(data?.isStreamingTarget);
   const isPreviewDimmed = Boolean(data?.isPreviewDimmed);
   const isFoldingOut = Boolean(data?.isFoldingOut);
+  const isSpineEdge = Boolean(data?.isSpineEdge);
+  const isChosenPath = Boolean(data?.isChosenPath);
+  const isUnselectedBranch = Boolean(data?.isUnselectedBranch);
+  const isSupportMuted = Boolean(data?.isSupportMuted);
   const reducedMotion = Boolean(data?.reducedMotion);
   const active = data?.active !== false;
   const bornAt = data?.bornAt;
@@ -222,7 +230,7 @@ function ThinkingEdgeComponent({
         ref={pathRef}
         d={edgePath}
         fill="none"
-        className={`tg-edge-path${isFoldingOut ? ' tg-edge-path--folding' : ''}${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
+        className={`tg-edge-path${isFoldingOut ? ' tg-edge-path--folding' : ''}${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isSpineEdge ? ' tg-edge-path--spine' : ' tg-edge-path--support'}${isChosenPath ? ' tg-edge-path--chosen' : ''}${isUnselectedBranch ? ' tg-edge-path--unselected' : ''}${isSupportMuted && !isHighlighted ? ' tg-edge-path--support-muted' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
       />
       {canAnimatePulse ? (
         <g

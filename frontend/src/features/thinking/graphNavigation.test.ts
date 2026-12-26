@@ -3,9 +3,13 @@ import test from 'node:test';
 import {
   collectCollapsedAncestorsToUnfold,
   computeCollapsedIdsForMaxDepth,
+  computeJudgmentBranchProjection,
   computeLineageSpotlight,
   computeSoloBranchCollapsedIds,
+  computeSpineFocusProjection,
   filterAndSearchGraphNodes,
+  isExternalReferenceNode,
+  isJudgmentSpineKind,
 } from './graphNavigation.ts';
 import type { ThinkingGraphState } from './types.ts';
 
@@ -83,4 +87,70 @@ test('computeCollapsedIdsForMaxDepth, solo branch, and collectCollapsedAncestors
     new Set(['optA', 'concA']),
   );
   assert.deepEqual(toUnfold.sort(), ['concA', 'optA']);
+});
+
+test('computeJudgmentBranchProjection lights up chosen spine path (including intermediate bridge) and retains unchosen branch as muted contrast', () => {
+  const unweighed = computeJudgmentBranchProjection(SAMPLE_GRAPH, new Set());
+  assert.equal(unweighed.weighableIssueOptionCounts.get('root'), 2);
+  assert.equal(unweighed.decidedIssueIds.has('root'), false);
+  assert.equal(unweighed.unselectedBranchNodeIds.size, 0);
+
+  const decided = computeJudgmentBranchProjection(SAMPLE_GRAPH, new Set(['opt_optA']));
+  assert.equal(decided.decidedIssueIds.has('root'), true);
+  // 主选路径包含 root -> optA -> factA1(桥梁) -> concA
+  assert.deepEqual(
+    Array.from(decided.selectedPathNodeIds).sort(),
+    ['concA', 'factA1', 'optA', 'root'],
+  );
+  assert.deepEqual(
+    Array.from(decided.selectedPathEdgeIds).sort(),
+    ['e1', 'e3', 'e4'],
+  );
+  // 落选分支 optB 及其子卡 conB1 进入低饱和留痕对照集合，不被删除
+  assert.deepEqual(Array.from(decided.unselectedOptionRootIds), ['optB']);
+  assert.deepEqual(
+    Array.from(decided.unselectedBranchNodeIds).sort(),
+    ['conB1', 'optB'],
+  );
+  assert.deepEqual(
+    Array.from(decided.unselectedBranchEdgeIds).sort(),
+    ['e2', 'e5'],
+  );
+});
+
+test('computeSpineFocusProjection and external reference helpers preserve connected spine while muting background leaves', () => {
+  const spineHits = filterAndSearchGraphNodes(SAMPLE_GRAPH, '', 'spine');
+  assert.deepEqual(
+    spineHits.map((n) => n.id),
+    ['root', 'optA', 'optB', 'concA'],
+  );
+
+  const proj = computeSpineFocusProjection(SAMPLE_GRAPH);
+  // factA1 作为 concA 的祖先保持高亮不产生孤岛；conB1 / src1 / cand1 退居背景
+  assert.deepEqual(
+    Array.from(proj.spineNodeIds).sort(),
+    ['concA', 'factA1', 'optA', 'optB', 'root'],
+  );
+  assert.deepEqual(
+    Array.from(proj.supportMutedNodeIds).sort(),
+    ['cand1', 'conB1', 'src1'],
+  );
+
+  assert.equal(isJudgmentSpineKind('issue'), true);
+  assert.equal(isJudgmentSpineKind('option'), true);
+  assert.equal(isJudgmentSpineKind('conclusion'), true);
+  assert.equal(isJudgmentSpineKind('fact'), false);
+
+  assert.equal(
+    isExternalReferenceNode({ id: 's', kind: 'source', label: '文献', parent_id: null }),
+    true,
+  );
+  assert.equal(
+    isExternalReferenceNode({ id: 'r', kind: 'fact', origin: 'reference', label: '摘录', parent_id: null }),
+    true,
+  );
+  assert.equal(
+    isExternalReferenceNode({ id: 'p', kind: 'option', origin: 'body', label: '我的方案', parent_id: null }),
+    false,
+  );
 });

@@ -10,6 +10,7 @@ import {
 } from './formulaCompute';
 import { FormulaFieldEditor } from './FormulaFieldEditor';
 import { IbisWeighingStrip } from './IbisWeighingStrip';
+import { isExternalReferenceNode } from './graphNavigation';
 import { findWeighableIssueContext, isPersonalEligibleNode } from './routingSampling';
 import {
   extractBoardPortalLinks,
@@ -114,7 +115,9 @@ export interface NodeFocusBarProps {
     selectedOptionId: string;
     confidenceTier: PreferenceTier;
     primaryProb?: number | null;
+    rationaleNote?: string | null;
   }) => Promise<RoutingCaseItem | null>;
+  onAuthorizeIbisWeighing?: (issueNodeId: string) => Promise<RoutingCaseItem | null>;
   reducedMotion?: boolean;
 }
 
@@ -145,6 +148,7 @@ export function NodeFocusBar({
   onPreferOption,
   onInsertNodeToBody,
   onCaptureIbisWeighing,
+  onAuthorizeIbisWeighing,
   reducedMotion = false,
 }: NodeFocusBarProps) {
   const focusConfig = useMemo(
@@ -194,6 +198,7 @@ export function NodeFocusBar({
   const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saved' | 'empty'>('idle');
   const [parentFormulaEquiv, setParentFormulaEquiv] = useState<FormulaEquivalenceStatus | undefined>(undefined);
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
+  const [aiReviewOpen, setAiReviewOpen] = useState(false);
   const [splitTitleDraft, setSplitTitleDraft] = useState(() => focusedNode.label.slice(0, 80));
   const [splitReplacePortal, setSplitReplacePortal] = useState(true);
   const [splittingSubtree, setSplittingSubtree] = useState(false);
@@ -365,6 +370,7 @@ export function NodeFocusBar({
       setMoreMenuOpen(false);
       setPromptOpen(false);
       setSplitPanelOpen(false);
+      setAiReviewOpen(false);
       setSplitTitleDraft(focusedNode.label.slice(0, 80));
       setSplitReplacePortal(true);
       setSplitError('');
@@ -740,14 +746,24 @@ export function NodeFocusBar({
             </div>
           ) : null}
         </div>
-        {useDeepApi && capabilities.deep_api_configured ? (
+        {isExternalReferenceNode(focusedNode) || (useDeepApi && capabilities.deep_api_configured) ? (
           <div className="tg-focus-header-right">
-            <span
-              className="ps-badge ps-badge--issue"
-              title={`已启用广域深推模型：${capabilities.deep_model ?? '外部 API'}`}
-            >
-              广域深推
-            </span>
+            {isExternalReferenceNode(focusedNode) ? (
+              <span
+                className="tg-external-fence-chip"
+                title="外部资料参考节点，未经本人转化不计入个人判断模型"
+              >
+                外部参考
+              </span>
+            ) : null}
+            {useDeepApi && capabilities.deep_api_configured ? (
+              <span
+                className="ps-badge ps-badge--issue"
+                title={`已启用广域深推模型（结果仅作外部参考）：${capabilities.deep_model ?? '外部 API'}`}
+              >
+                广域深推 · 外部参考
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -777,6 +793,7 @@ export function NodeFocusBar({
           context={weighableContext}
           savedSelection={weighedIssueSelections?.[weighableContext.issueNode.id]}
           onCapture={onCaptureIbisWeighing}
+          onAuthorize={onAuthorizeIbisWeighing}
           reducedMotion={reducedMotion}
           compact
         />
@@ -1240,30 +1257,50 @@ export function NodeFocusBar({
         ) : null}
 
         {focusedNode.ai_review ? (
-          <div className="tg-focus-ai-review" aria-label="AI 评价参考">
+          <div
+            className={`tg-focus-ai-review${aiReviewOpen ? ' is-open' : ' is-collapsed'}`}
+            aria-label="AI 评价参考"
+          >
             <div className="tg-focus-ai-review-head">
-              <span className="tg-focus-ai-review-badge">✦ AI 评价</span>
               <button
                 type="button"
-                className="tg-focus-ai-review-btn"
-                disabled={diverging}
-                title="顺着 AI 评价指出的盲区继续反向深挖子卡片"
-                onClick={() => {
-                  void onDiverge({
-                    targetNodeId: focusedNode.id,
-                    mode: 'challenge',
-                    userPrompt: focusedNode.ai_review
-                      ? `请顺着这条审视评价深入拆解潜在风险与边界：${focusedNode.ai_review}`
-                      : '',
-                    engineTier: useDeepApi ? 'deep_api' : 'local',
-                    autoCommit: false,
-                  });
-                }}
+                className="tg-focus-ai-review-toggle"
+                aria-expanded={aiReviewOpen}
+                title={
+                  aiReviewOpen
+                    ? '收起前提自检与 AI 评价'
+                    : '按需展开：查看该判断的隐含前提与边界自检（AI 评价）'
+                }
+                onClick={() => setAiReviewOpen((prev) => !prev)}
               >
-                ⚡ 深挖盲区
+                <span className="tg-focus-ai-review-badge">💭 前提自检 · AI 评价</span>
+                <span aria-hidden="true">{aiReviewOpen ? '▴' : '▾'}</span>
               </button>
+              {aiReviewOpen ? (
+                <button
+                  type="button"
+                  className="tg-focus-ai-review-btn"
+                  disabled={diverging}
+                  title="顺着前提自检指出的盲区继续反向深挖子卡片"
+                  onClick={() => {
+                    void onDiverge({
+                      targetNodeId: focusedNode.id,
+                      mode: 'challenge',
+                      userPrompt: focusedNode.ai_review
+                        ? `请顺着这条审视评价深入拆解潜在风险与边界：${focusedNode.ai_review}`
+                        : '',
+                      engineTier: useDeepApi ? 'deep_api' : 'local',
+                      autoCommit: false,
+                    });
+                  }}
+                >
+                  ⚡ 深挖盲区
+                </button>
+              ) : null}
             </div>
-            <p className="tg-focus-ai-review-text">{focusedNode.ai_review}</p>
+            {aiReviewOpen ? (
+              <p className="tg-focus-ai-review-text">{focusedNode.ai_review}</p>
+            ) : null}
           </div>
         ) : null}
 

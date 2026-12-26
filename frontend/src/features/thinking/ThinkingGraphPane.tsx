@@ -28,7 +28,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { hasActiveEscapeLayer } from '../../ui/escapeLayer';
+import { hasActiveEscapeLayer, useEscapeLayer } from '../../ui/escapeLayer';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
@@ -70,9 +70,13 @@ import { CanvasRadarMinimap } from './CanvasRadarMinimap';
 import {
   collectCollapsedAncestorsToUnfold,
   computeCollapsedIdsForMaxDepth,
+  computeJudgmentBranchProjection,
   computeLineageSpotlight,
   computeSoloBranchCollapsedIds,
+  computeSpineFocusProjection,
   filterAndSearchGraphNodes,
+  isExternalReferenceNode,
+  isJudgmentSpineKind,
   type CanvasFilterPreset,
 } from './graphNavigation';
 import { ZoomControlBar } from './ZoomControlBar';
@@ -207,6 +211,26 @@ function writeStoredLayoutMode(mode: LayoutMode): void {
   }
 }
 
+const TELEMETRY_VISIBLE_STORAGE_KEY = 'pensieve-tg-show-telemetry-v1';
+
+function readStoredTelemetryVisible(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(TELEMETRY_VISIBLE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredTelemetryVisible(visible: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TELEMETRY_VISIBLE_STORAGE_KEY, visible ? 'true' : 'false');
+  } catch {
+    // 忽略存储配额异常
+  }
+}
+
 const PAN_ON_DRAG_BUTTONS = [0, 1];
 const ZERO_POINT: Point2D = { x: 0, y: 0 };
 const DEFAULT_MEASURED_SIZE: NodeSize = { width: CARD_WIDTH, height: CARD_HEIGHT };
@@ -314,6 +338,7 @@ export interface ThinkingGraphPaneProps {
   collapsingNodes?: CollapsingNodePhantom[];
   sidecarHints?: RagHintItem[];
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
+  renderPluginFooterSlot?: (node: ThinkingNode) => ReactNode;
   timelineSlot?: ReactNode;
   hasTimeline?: boolean;
   footerExtraSlot?: ReactNode;
@@ -948,6 +973,7 @@ export function ThinkingGraphPane({
   collapsingNodes = [],
   sidecarHints = [],
   renderSidecarBadge,
+  renderPluginFooterSlot,
   timelineSlot,
   hasTimeline = false,
   footerExtraSlot,
@@ -1038,6 +1064,29 @@ export function ThinkingGraphPane({
   }, [graph.nodes.length, onResetAllPins]);
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
   const [dotRoamActive, setDotRoamActive] = useState(false);
+  const [spineFocusOn, setSpineFocusOn] = useState(false);
+  const [showLabTelemetry, setShowLabTelemetryState] = useState<boolean>(readStoredTelemetryVisible);
+  const toggleLabTelemetry = useCallback(() => {
+    setShowLabTelemetryState((prev) => {
+      const next = !prev;
+      writeStoredTelemetryVisible(next);
+      return next;
+    });
+  }, []);
+  const [labMenuOpen, setLabMenuOpen] = useState(false);
+  const labMenuWrapRef = useRef<HTMLDivElement>(null);
+  useEscapeLayer(labMenuOpen, () => setLabMenuOpen(false));
+  useEffect(() => {
+    if (!labMenuOpen) return;
+    const handlePointerDownOutside = (event: PointerEvent) => {
+      const wrap = labMenuWrapRef.current;
+      if (wrap && event.target instanceof Node && !wrap.contains(event.target)) {
+        setLabMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDownOutside, true);
+    return () => window.removeEventListener('pointerdown', handlePointerDownOutside, true);
+  }, [labMenuOpen]);
   const [peekNodeId, setPeekNodeId] = useState<string | null>(null);
   const [wheelRequest, setWheelRequest] = useState<WheelOpenRequest | null>(null);
   const [wheelTargetId, setWheelTargetId] = useState<string | null>(null);
@@ -2307,6 +2356,16 @@ export function ThinkingGraphPane({
     handleToggleDotRoam,
   ]);
 
+  const judgmentBranchProj = useMemo(
+    () => computeJudgmentBranchProjection(visibleGraph, weighedOptionNodeIds),
+    [visibleGraph, weighedOptionNodeIds],
+  );
+
+  const spineFocusProj = useMemo(
+    () => (spineFocusOn ? computeSpineFocusProjection(visibleGraph) : null),
+    [spineFocusOn, visibleGraph],
+  );
+
   // Stage 1：构建节点业务载荷字典（与 springPositions / targetPositions / measuredSizes 完全隔离，逐节点浅比较复用引用）
   const nodeDataMap = useMemo<ReadonlyMap<string, ThinkingCardNodeData>>(() => {
     const prevMap = prevNodeDataRef.current;
@@ -2340,6 +2399,13 @@ export function ThinkingGraphPane({
         isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
         isPromotePreview: promotePreviewIds.has(node.id),
         isWeighedSelected: Boolean(weighedOptionNodeIds?.has(node.id)),
+        isWeighedUnselected: judgmentBranchProj.unselectedBranchNodeIds.has(node.id),
+        isUnselectedOptionRoot: judgmentBranchProj.unselectedOptionRootIds.has(node.id),
+        weighableOptionCount: judgmentBranchProj.weighableIssueOptionCounts.get(node.id) ?? 0,
+        isIssueDecided: judgmentBranchProj.decidedIssueIds.has(node.id),
+        isSpineCard: isJudgmentSpineKind(node.kind),
+        isSpineSupportMuted: Boolean(spineFocusProj?.supportMutedNodeIds.has(node.id)),
+        isExternalReference: isExternalReferenceNode(node),
         isGhostSeeded: seededGhostNodeIds.has(node.id),
         isTourFocus: Boolean(tourHighlightedNodeIds?.has(node.id)),
         isPeekTarget: peekNodeId === node.id,
@@ -2367,6 +2433,7 @@ export function ThinkingGraphPane({
         onStartWheelHold: handleStartWheelHold,
         onAdoptCandidate,
         onCandidateAction,
+        onWeighIssue,
         canPreferOption: Boolean(onPreferOption),
         canInsertToBody: Boolean(onInsertNodeToBody),
         onDismissCandidate,
@@ -2374,6 +2441,7 @@ export function ThinkingGraphPane({
         onToggleExpand: handleToggleExpandNode,
         onRegisterCardDom: handleRegisterCardDom,
         renderSidecarBadge,
+        renderPluginFooterSlot,
       };
       const prev = prevMap.get(node.id);
       if (prev && shallowEqualRecord(prev, candidateData)) {
@@ -2433,7 +2501,10 @@ export function ThinkingGraphPane({
     handleStartWheelHold,
     onAdoptCandidate,
     onCandidateAction,
+    onWeighIssue,
     onPreferOption,
+    judgmentBranchProj,
+    spineFocusProj,
     onInsertNodeToBody,
     onDismissCandidate,
     onDeleteNode,
@@ -2442,6 +2513,7 @@ export function ThinkingGraphPane({
     handleRegisterCardDom,
     radialOrientationByNode,
     renderSidecarBadge,
+    renderPluginFooterSlot,
   ]);
 
   // Stage 2：轻量组合坐标与节点对象，对静止且 data 未变的卡片直接复用上一帧 ThinkingFlowNode 引用（命中 React.memo 100%）
@@ -2528,8 +2600,13 @@ export function ThinkingGraphPane({
         return true;
       })
       .map((edge) => {
+        const sourceNode = nodeById.get(edge.from);
         const targetNode = nodeById.get(edge.to);
         const targetKind = targetNode?.kind ?? 'issue';
+        const isSpineEdge =
+          edge.edge_kind !== 'reference_link' &&
+          Boolean(sourceNode && isJudgmentSpineKind(sourceNode.kind)) &&
+          isJudgmentSpineKind(targetKind);
         const isFoldingOut =
           foldingAncestorByNode.has(edge.from) || foldingAncestorByNode.has(edge.to);
         const distributed = isFoldingOut ? undefined : edgeAnchorMap.get(edge.id);
@@ -2538,6 +2615,10 @@ export function ThinkingGraphPane({
           isGhost: targetKind === 'ghost_question',
           isCandidate: targetNode?.stage === 'candidate',
           edgeKind: edge.edge_kind,
+          isSpineEdge,
+          isChosenPath: judgmentBranchProj.selectedPathEdgeIds.has(edge.id),
+          isUnselectedBranch: judgmentBranchProj.unselectedBranchEdgeIds.has(edge.id),
+          isSupportMuted: Boolean(spineFocusProj?.supportMutedEdgeIds.has(edge.id)),
           targetKind,
           layoutMode,
           sourceOffsetX: distributed?.source.offsetX,
@@ -2605,6 +2686,8 @@ export function ThinkingGraphPane({
     cursorMatchedNodeId,
     highlightedNodeIds,
     previewDimmedNodeIds,
+    judgmentBranchProj,
+    spineFocusProj,
     reducedMotion,
     windowActive,
   ]);
@@ -3315,6 +3398,7 @@ export function ThinkingGraphPane({
 
   const isCanvasInteracting = viewportMoving || draggingId !== null || springsMoving;
   const showTelemetryRow =
+    showLabTelemetry &&
     !hideTelemetryRow &&
     (hasNodes ||
       telemetry.phase !== 'idle' ||
@@ -3323,6 +3407,12 @@ export function ThinkingGraphPane({
       telemetry.cacheHit ||
       telemetry.profileActive ||
       telemetry.activeKb.length > 0);
+  const labHasActiveFeature =
+    showLabTelemetry ||
+    dotRoamActive ||
+    tourActive ||
+    profileEnabled ||
+    contextKbCount > 0;
 
   return (
     <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
@@ -3354,6 +3444,26 @@ export function ThinkingGraphPane({
             </div>
 
             <div className="tg-header-actions">
+              {hasNodes ? (
+                <button
+                  type="button"
+                  className={`tg-icon-btn tg-spine-focus-btn${spineFocusOn ? ' is-active' : ''}`}
+                  data-testid="tg-spine-focus-btn"
+                  aria-pressed={spineFocusOn}
+                  title={
+                    spineFocusOn
+                      ? '已聚焦判断主干（议题 → 分支 → 结论）：点击恢复显示全部支撑卡片'
+                      : '只看判断主干：突出议题 → 分支 → 结论思维链，弱化周边背景事实卡'
+                  }
+                  onClick={() => {
+                    playUiSound('pill');
+                    setSpineFocusOn((prev) => !prev);
+                  }}
+                >
+                  <span>⚖️ 判断主干</span>
+                </button>
+              ) : null}
+
               <div
                 ref={layoutCapsule.trackRef}
                 className="tg-layout-switch"
@@ -3390,100 +3500,6 @@ export function ThinkingGraphPane({
                   );
                 })}
               </div>
-
-              {onOpenProfileDrawer ? (
-                <button
-                  type="button"
-                  className={`tg-icon-btn tg-profile-btn${profileEnabled || contextKbCount > 0 ? ' is-configured' : ''}`}
-                  title="配置个人画像、私人术语与知识库背景"
-                  aria-label="打开个人画像与知识库配置"
-                  onClick={onOpenProfileDrawer}
-                >
-                  <span>画像·知识库</span>
-                  {contextKbCount > 0 ? (
-                    <span className="tg-profile-count">{contextKbCount}</span>
-                  ) : null}
-                </button>
-              ) : null}
-
-              {onSaveCheckpoint && !hasTimeline && hasNodes ? (
-                <button
-                  type="button"
-                  className="tg-icon-btn"
-                  disabled={savingCheckpoint}
-                  title="保存思考检查点（⌘/Ctrl+Shift+S）"
-                  aria-label="保存思考检查点"
-                  onClick={onSaveCheckpoint}
-                >
-                  + 打点
-                </button>
-              ) : null}
-
-              {onSynthesizeToDiary && solidCount > 0 ? (
-                <button
-                  type="button"
-                  className="tg-icon-btn"
-                  disabled={synthesizing}
-                  title="按拓扑将已确认的个人思考节点汇编到正文草稿（不混入纯外部文献摘录）"
-                  aria-label="汇编已确认节点为正文"
-                  onClick={onSynthesizeToDiary}
-                >
-                  {synthesizing ? '汇编中…' : '汇编正文'}
-                </button>
-              ) : null}
-
-              {hasNodes && onStartTour ? (
-                <button
-                  type="button"
-                  className={`tg-icon-btn tg-tour-launch-btn${tourActive ? ' is-active' : ''}`}
-                  aria-pressed={tourActive}
-                  title="AI 分析整棵思考树并逐站推进镜头，在右上角实时讲解全局脉络"
-                  aria-label="启动 AI 全局导读"
-                  onClick={() => {
-                    if (dotRoamActive) setDotRoamActive(false);
-                    onStartTour();
-                  }}
-                >
-                  AI 导读
-                </button>
-              ) : null}
-
-              {hasNodes ? (
-                <button
-                  type="button"
-                  className={`tg-icon-btn tg-dot-roam-btn${dotRoamActive ? ' is-active' : ''}`}
-                  aria-pressed={dotRoamActive}
-                  title="光点漫游：用键盘方向键在卡片内精细移动，触碰边框连线端口自动穿梭并拉动视角到目标卡片（G 或 ⌘/Ctrl+Shift+G，Esc 退出）"
-                  aria-label="切换光点漫游模式"
-                  onClick={handleToggleDotRoam}
-                >
-                  <span className="tg-dot-roam-btn-orb" aria-hidden="true" />
-                  <span>光点漫游</span>
-                </button>
-              ) : null}
-
-              {hasNodes ? (
-                <button
-                  type="button"
-                  className={`tg-icon-btn${autoFocusGeneration ? ' is-active' : ''}`}
-                  aria-pressed={autoFocusGeneration}
-                  title={
-                    autoFocusGeneration
-                      ? '已开启生成跟随：自动聚焦到正在生成或发散的节点（点击可暂停跟随）'
-                      : '生成跟随已暂停：点击重新聚焦并跟随正在生成的节点'
-                  }
-                  aria-label="聚焦正在生成的节点"
-                  onClick={() => {
-                    setAutoFocusGeneration((prev) => {
-                      const next = !prev;
-                      if (next) setManualRefocusNonce((n) => n + 1);
-                      return next;
-                    });
-                  }}
-                >
-                  聚焦生成
-                </button>
-              ) : null}
 
               {headerExtraSlot}
 
@@ -3541,6 +3557,193 @@ export function ThinkingGraphPane({
                   适配
                 </button>
               ) : null}
+
+              {dotRoamActive && !labMenuOpen ? (
+                <button
+                  type="button"
+                  className="tg-icon-btn tg-dot-roam-btn is-active"
+                  title="退出光点漫游模式（Esc）"
+                  aria-label="退出光点漫游模式"
+                  onClick={handleToggleDotRoam}
+                >
+                  <span className="tg-dot-roam-btn-orb" aria-hidden="true" />
+                  <span>漫游中</span>
+                </button>
+              ) : null}
+
+              <div ref={labMenuWrapRef} className="tg-lab-menu-wrap">
+                <button
+                  type="button"
+                  className={`tg-icon-btn tg-lab-menu-btn${labMenuOpen ? ' is-active' : labHasActiveFeature ? ' is-configured' : ''}`}
+                  data-testid="tg-lab-menu-btn"
+                  aria-label="打开视图与实验菜单"
+                  aria-haspopup="menu"
+                  aria-expanded={labMenuOpen}
+                  title="视图与实验选项（实时遥测、画像知识库、汇编正文、光点漫游、AI 导读）"
+                  onClick={() => setLabMenuOpen((prev) => !prev)}
+                >
+                  <span>视图与实验</span>
+                  {contextKbCount > 0 ? (
+                    <span className="tg-profile-count">{contextKbCount}</span>
+                  ) : showLabTelemetry || dotRoamActive || tourActive ? (
+                    <span className="tg-lab-active-dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+
+                {labMenuOpen ? (
+                  <div
+                    className="tg-lab-menu"
+                    role="menu"
+                    aria-label="视图与实验选项"
+                  >
+                    {!hideTelemetryRow ? (
+                      <button
+                        type="button"
+                        className={`tg-lab-menu-item${showLabTelemetry ? ' is-active' : ''}`}
+                        aria-label="切换实时遥测条"
+                        aria-pressed={showLabTelemetry}
+                        onClick={() => {
+                          playUiSound('pill');
+                          toggleLabTelemetry();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>⚡ SGLang 实时遥测</span>
+                          <small>显示 0.6B 门控耗时与 tok/s</small>
+                        </span>
+                        <span className="tg-lab-menu-state">
+                          {showLabTelemetry ? '开启' : '收起'}
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {hasNodes ? (
+                      <button
+                        type="button"
+                        className={`tg-lab-menu-item${autoFocusGeneration ? ' is-active' : ''}`}
+                        aria-pressed={autoFocusGeneration}
+                        aria-label="聚焦正在生成的节点"
+                        onClick={() => {
+                          setAutoFocusGeneration((prev) => {
+                            const next = !prev;
+                            if (next) setManualRefocusNonce((n) => n + 1);
+                            return next;
+                          });
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>◎ 聚焦生成跟随</span>
+                          <small>自动跟随新长出的推演节点</small>
+                        </span>
+                        <span className="tg-lab-menu-state">
+                          {autoFocusGeneration ? '开启' : '暂停'}
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {onOpenProfileDrawer ? (
+                      <button
+                        type="button"
+                        className={`tg-lab-menu-item${profileEnabled || contextKbCount > 0 ? ' is-active' : ''}`}
+                        aria-label="打开个人画像与知识库配置"
+                        onClick={() => {
+                          setLabMenuOpen(false);
+                          onOpenProfileDrawer();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>🗂 画像·知识库</span>
+                          <small>配置私人术语与背景知识</small>
+                        </span>
+                        {contextKbCount > 0 ? (
+                          <span className="tg-profile-count">{contextKbCount}</span>
+                        ) : null}
+                      </button>
+                    ) : null}
+
+                    {onSynthesizeToDiary && solidCount > 0 ? (
+                      <button
+                        type="button"
+                        className="tg-lab-menu-item"
+                        disabled={synthesizing}
+                        aria-label="汇编已确认节点为正文"
+                        onClick={() => {
+                          setLabMenuOpen(false);
+                          onSynthesizeToDiary();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>📝 {synthesizing ? '汇编中…' : '汇编正文'}</span>
+                          <small>将个人判断节点按拓扑汇入草稿</small>
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {onSaveCheckpoint && !hasTimeline && hasNodes ? (
+                      <button
+                        type="button"
+                        className="tg-lab-menu-item"
+                        disabled={savingCheckpoint}
+                        aria-label="保存思考检查点"
+                        onClick={() => {
+                          setLabMenuOpen(false);
+                          onSaveCheckpoint();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>+ 保存检查点</span>
+                          <small>⌘/Ctrl+Shift+S 打里程碑点</small>
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {hasNodes ? (
+                      <button
+                        type="button"
+                        className={`tg-lab-menu-item tg-dot-roam-btn${dotRoamActive ? ' is-active' : ''}`}
+                        aria-pressed={dotRoamActive}
+                        aria-label="切换光点漫游模式"
+                        onClick={() => {
+                          setLabMenuOpen(false);
+                          handleToggleDotRoam();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>
+                            <span className="tg-dot-roam-btn-orb" aria-hidden="true" /> 光点漫游
+                          </span>
+                          <small>方向键滑索穿梭（G / ⌘⇧G）</small>
+                        </span>
+                        <span className="tg-lab-menu-state">
+                          {dotRoamActive ? '运行中' : ''}
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {hasNodes && onStartTour ? (
+                      <button
+                        type="button"
+                        className={`tg-lab-menu-item tg-tour-launch-btn${tourActive ? ' is-active' : ''}`}
+                        aria-pressed={tourActive}
+                        aria-label="启动 AI 全局导读"
+                        onClick={() => {
+                          setLabMenuOpen(false);
+                          if (dotRoamActive) setDotRoamActive(false);
+                          onStartTour();
+                        }}
+                      >
+                        <span className="tg-lab-menu-item-main">
+                          <span>🧭 AI 导读</span>
+                          <small>逐站推进镜头讲解全局脉络</small>
+                        </span>
+                        <span className="tg-lab-menu-state">
+                          {tourActive ? '讲解中' : ''}
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
 
               {onClose && !fullScreenStage ? (
                 <button

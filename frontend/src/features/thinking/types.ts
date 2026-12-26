@@ -653,12 +653,27 @@ export type CaptureRoutingCasePayload =
       initial_status?: 'draft' | 'needs_review';
     };
 
+export interface MirrorPrediction {
+  available: boolean;
+  source?: 'sglang_decisions' | 'mock' | 'client_provided' | 'unavailable';
+  question_id?: string;
+  predicted_option_id?: string | null;
+  predicted_prob?: number | null;
+  selected_option_id?: string | null;
+  selected_prob?: number | null;
+  probabilities?: Record<string, number>;
+  aligned?: boolean | null;
+  disagreement_score?: number | null;
+  gate_ms?: number | null;
+}
+
 export interface CaptureRoutingCaseResponse {
   captured: boolean;
   captured_count: number;
   skipped_reason: string | null;
   retracted_prune_ids: string[];
   cases: RoutingCaseItem[];
+  mirror_prediction?: MirrorPrediction | null;
 }
 
 export interface RetractNoisePrunePayload {

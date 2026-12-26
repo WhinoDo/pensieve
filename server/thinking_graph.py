@@ -8072,11 +8072,147 @@ class DecisionGateClient:
                 checked_count=len(eligible),
                 source="decision_gate",
             )
-        except httpx.ConnectError:
+        except (httpx.ConnectError, OSError):
             self._record_connect_failure()
             return None
         except Exception:
             return None
+
+    async def predict_graph_choice(
+        self,
+        *,
+        state_obj: dict[str, Any],
+        questions: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """在用户完成本人分支拍板后，调用 :30001 /v1/decisions (0 输出 Token) 探测 0.6B 个人方案预判分布。
+
+        严格与 tools/finetune_decision_gateway.py::query_replay_predictions 共享逐字节同构的
+        canonical JSON state[:800] 与 choice options 结构，杜绝训推漂移；不可达时平滑返回 None。
+        """
+        if self._should_short_circuit():
+            return None
+        built = build_sglang_graph_choice_payload(self.model, state_obj, questions)
+        if built is None:
+            return None
+        qid, option_keys, request_payload = built
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(
+                timeout=min(self.timeout, 1.5),
+                transport=self._transport,
+                trust_env=_should_trust_env(self.base_url),
+            ) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/decisions",
+                    headers=self._headers(),
+                    json=request_payload,
+                )
+            gate_ms = (time.perf_counter() - started) * 1000.0
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                return None
+            self._record_reachable()
+            entry = _extract_decision_entry_strict(data, qid)
+            if entry is None:
+                entry = _extract_decision_entry(data, qid, 0)
+            if not entry:
+                return None
+            norm_probs = _parse_choice_probabilities(entry, option_keys)
+            if norm_probs is None:
+                return None
+            top_oid = max(option_keys, key=lambda k: norm_probs[k])
+            return {
+                "question_id": qid,
+                "predicted_option_id": top_oid,
+                "predicted_prob": round(norm_probs[top_oid], 4),
+                "probabilities": {k: round(norm_probs[k], 6) for k in option_keys},
+                "gate_ms": round(gate_ms, 2),
+                "source": "sglang_decisions",
+            }
+        except (httpx.ConnectError, OSError):
+            self._record_connect_failure()
+            return None
+        except Exception:
+            return None
+
+
+def build_sglang_graph_choice_payload(
+    model: str,
+    state_obj: dict[str, Any],
+    questions: dict[str, Any],
+) -> tuple[str, list[str], dict[str, Any]] | None:
+    """将 graph_choice 样本的 state 与 questions 编译为与 0.6B 微调回放逐字同构的 /v1/decisions 请求体。"""
+    if not isinstance(state_obj, dict) or not isinstance(questions, dict):
+        return None
+    for qid, q in questions.items():
+        if not isinstance(q, dict) or q.get("type") != "choice":
+            continue
+        criteria = q.get("criteria")
+        if not isinstance(criteria, dict) or len(criteria) < 2:
+            continue
+        option_keys = [str(k) for k in criteria.keys()]
+        state_text = json.dumps(
+            state_obj,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )[:800]
+        payload = {
+            "model": model,
+            "input": state_text,
+            "questions": [
+                {
+                    "id": str(qid),
+                    "type": "choice",
+                    "question": str(q.get("instructions") or ""),
+                    "options": [
+                        {"name": str(k), "description": str(desc)}
+                        for k, desc in criteria.items()
+                    ],
+                }
+            ],
+        }
+        return str(qid), option_keys, payload
+    return None
+
+
+def _parse_choice_probabilities(
+    entry: dict[str, Any],
+    option_keys: list[str],
+) -> dict[str, float] | None:
+    """从 SGLang /v1/decisions choice 条目提取并归一化合法概率分布。"""
+    if len(option_keys) < 2:
+        return None
+    raw_probs = entry.get("probabilities")
+    if isinstance(raw_probs, dict):
+        mapped: dict[str, float] = {}
+        for k in option_keys:
+            val = raw_probs.get(k)
+            if (
+                val is not None
+                and not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and math.isfinite(float(val))
+                and float(val) >= 0.0
+            ):
+                mapped[k] = float(val)
+        total = sum(mapped.values())
+        if len(mapped) == len(option_keys) and total > 0.0:
+            return {k: mapped[k] / total for k in option_keys}
+    raw_choice = entry.get("choice", entry.get("value", entry.get("answer")))
+    if isinstance(raw_choice, str) and raw_choice.strip() in option_keys:
+        chosen = raw_choice.strip()
+        conf_raw = entry.get("confidence", entry.get("label_mass", 0.78))
+        try:
+            conf = float(conf_raw)
+        except (TypeError, ValueError):
+            conf = 0.78
+        conf = max(1.0 / len(option_keys) + 0.02, min(0.98, conf))
+        other = (1.0 - conf) / max(1, len(option_keys) - 1)
+        return {k: (conf if k == chosen else other) for k in option_keys}
+    return None
 
 
 _CLOUD_GATEWAY_MODEL_PREFIXES: tuple[str, ...] = (
@@ -10299,6 +10435,44 @@ class MockThinkingEngine:
             checked_count=len(eligible),
             source="mock_lexical",
         )
+
+    async def predict_graph_choice(
+        self,
+        *,
+        state_obj: dict[str, Any],
+        questions: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        built = build_sglang_graph_choice_payload("mock-decision-0.6b", state_obj, questions)
+        if built is None:
+            return None
+        qid, option_keys, _ = built
+        if self.step_delay_ms > 0:
+            await asyncio.sleep(min(0.015, self.step_delay_ms / 1000.0))
+        opts_meta: dict[str, dict[str, Any]] = {}
+        raw_opts = state_obj.get("options")
+        if isinstance(raw_opts, list):
+            for item in raw_opts:
+                if isinstance(item, dict) and item.get("option_id"):
+                    opts_meta[str(item["option_id"])] = item
+        logits: dict[str, float] = {}
+        for idx, oid in enumerate(option_keys):
+            meta = opts_meta.get(oid) or {}
+            pros = meta.get("pros_summary") if isinstance(meta.get("pros_summary"), list) else []
+            cons = meta.get("cons_summary") if isinstance(meta.get("cons_summary"), list) else []
+            logits[oid] = 0.42 * (len(pros) - len(cons)) + (0.34 if idx == 0 else -0.06 * idx)
+        max_l = max(logits.values())
+        exps = {k: math.exp(logits[k] - max_l) for k in option_keys}
+        tot = sum(exps.values()) or 1.0
+        probs = {k: round(exps[k] / tot, 6) for k in option_keys}
+        top_oid = max(option_keys, key=lambda k: probs[k])
+        return {
+            "question_id": qid,
+            "predicted_option_id": top_oid,
+            "predicted_prob": round(probs[top_oid], 4),
+            "probabilities": probs,
+            "gate_ms": 4.2,
+            "source": "mock",
+        }
 
     async def stream_graph_ops(
         self,

@@ -18,6 +18,7 @@ from ..pensieve import PensieveModule
 from ..routing_dataset import (
     DEFAULT_OWNER_ID,
     DEFAULT_PRUNE_RETRACT_WINDOW_SECONDS,
+    GRAPH_CHOICE_QUESTION_ID,
     RoutingCaseConflict,
     RoutingCaseError,
     RoutingCaseNotFound,
@@ -28,6 +29,7 @@ from ..routing_dataset import (
     build_sidecar_pin_records,
     build_wheel_diverge_escalation_record,
     build_wheel_noise_prune_record,
+    compute_disagreement_score,
     export_merged_agentjev_cases,
     list_routing_cases,
     retract_recent_noise_prune_cases,
@@ -226,12 +228,27 @@ class RoutingCaseSummary(BaseModel):
     authorized_question_types: dict[str, int]
 
 
+class MirrorPredictionModel(BaseModel):
+    available: bool = False
+    source: Literal["sglang_decisions", "mock", "client_provided", "unavailable"] = "unavailable"
+    question_id: str = GRAPH_CHOICE_QUESTION_ID
+    predicted_option_id: str | None = None
+    predicted_prob: float | None = None
+    selected_option_id: str | None = None
+    selected_prob: float | None = None
+    probabilities: dict[str, float] = Field(default_factory=dict)
+    aligned: bool | None = None
+    disagreement_score: float | None = None
+    gate_ms: float | None = None
+
+
 class CaptureRoutingCaseResponse(BaseModel):
     captured: bool
     captured_count: int
     skipped_reason: str | None = None
     retracted_prune_ids: list[str] = Field(default_factory=list)
     cases: list[RoutingCaseItem]
+    mirror_prediction: MirrorPredictionModel | None = None
 
 
 class RetractNoisePruneRequest(BaseModel):
@@ -344,8 +361,122 @@ def _resolve_generator_model(
     return None
 
 
+async def _resolve_ibis_mirror_prediction(
+    request: Request,
+    rec: dict[str, Any],
+    client_gate_prediction: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """在本人拍板锁定后解析或向 :30001 探测 0.6B 方案预判分布，并同步刷新纠偏分。"""
+    gold_entry = rec["gold"].get(GRAPH_CHOICE_QUESTION_ID) or {}
+    selected_ans = str(gold_entry.get("answer") or "")
+    gold_probs = gold_entry.get("probabilities") if isinstance(gold_entry.get("probabilities"), dict) else {}
+    selected_prob = round(float(gold_probs.get(selected_ans, 0.0)), 4) if selected_ans in gold_probs else None
+
+    question_spec = rec["questions"].get(GRAPH_CHOICE_QUESTION_ID) or {}
+    criteria = question_spec.get("criteria") if isinstance(question_spec.get("criteria"), dict) else {}
+    option_keys = [str(k) for k in criteria.keys()]
+
+    # 1) 若调用方显式传入了非 fallback 的 endorsed_action 概率分布，直接复用
+    if (
+        isinstance(client_gate_prediction, dict)
+        and client_gate_prediction.get("fallback") is not True
+        and GRAPH_CHOICE_QUESTION_ID in client_gate_prediction
+    ):
+        raw_entry = client_gate_prediction.get(GRAPH_CHOICE_QUESTION_ID)
+        raw_probs = (
+            raw_entry.get("probabilities")
+            if isinstance(raw_entry, dict) and isinstance(raw_entry.get("probabilities"), dict)
+            else raw_entry if isinstance(raw_entry, dict) else None
+        )
+        if isinstance(raw_probs, dict) and option_keys:
+            valid = {
+                k: float(raw_probs[k])
+                for k in option_keys
+                if k in raw_probs
+                and not isinstance(raw_probs[k], bool)
+                and isinstance(raw_probs[k], (int, float))
+                and float(raw_probs[k]) >= 0.0
+            }
+            tot = sum(valid.values())
+            if len(valid) == len(option_keys) and tot > 0.0:
+                norm = {k: valid[k] / tot for k in option_keys}
+                pred_oid = max(option_keys, key=lambda k: norm[k])
+                return {
+                    "available": True,
+                    "source": "client_provided",
+                    "question_id": GRAPH_CHOICE_QUESTION_ID,
+                    "predicted_option_id": pred_oid,
+                    "predicted_prob": round(norm[pred_oid], 4),
+                    "selected_option_id": selected_ans or None,
+                    "selected_prob": selected_prob,
+                    "probabilities": {k: round(norm[k], 4) for k in option_keys},
+                    "aligned": pred_oid == selected_ans,
+                    "disagreement_score": rec["disagreement_score"],
+                    "gate_ms": None,
+                }
+
+    # 2) 在线探测本地 :30001 /v1/decisions（或 Mock 引擎）
+    probed: dict[str, Any] | None = None
+    try:
+        engine = _resolve_engine(request)
+        gate_client = getattr(engine, "gate_client", None)
+        predict_fn = getattr(gate_client, "predict_graph_choice", None)
+        if callable(predict_fn):
+            probed = await predict_fn(state_obj=rec["state"], questions=rec["questions"])
+    except Exception as exc:
+        logging.getLogger(__name__).debug("predict_graph_choice_probe_error=%s", type(exc).__name__)
+
+    if isinstance(probed, dict) and isinstance(probed.get("probabilities"), dict) and option_keys:
+        probs_map: dict[str, float] = probed["probabilities"]
+        merged_gp = dict(client_gate_prediction or {})
+        merged_gp[GRAPH_CHOICE_QUESTION_ID] = {"probabilities": probs_map}
+        merged_gp["choice_source"] = str(probed.get("source") or "sglang_decisions")
+        if probed.get("gate_ms") is not None:
+            merged_gp["choice_gate_ms"] = probed["gate_ms"]
+        merged_gp["fallback"] = False
+        rec["gate_prediction"] = merged_gp
+        rec["disagreement_score"] = compute_disagreement_score(
+            rec["questions"],
+            rec["gold"],
+            merged_gp,
+        )
+        pred_oid = str(probed.get("predicted_option_id") or max(option_keys, key=lambda k: float(probs_map.get(k, 0.0))))
+        pred_prob = round(float(probs_map.get(pred_oid, probed.get("predicted_prob") or 0.0)), 4)
+        src_raw = str(probed.get("source") or "sglang_decisions")
+        src: Literal["sglang_decisions", "mock", "client_provided", "unavailable"] = (
+            "mock" if src_raw == "mock" else "sglang_decisions"
+        )
+        return {
+            "available": True,
+            "source": src,
+            "question_id": GRAPH_CHOICE_QUESTION_ID,
+            "predicted_option_id": pred_oid,
+            "predicted_prob": pred_prob,
+            "selected_option_id": selected_ans or None,
+            "selected_prob": selected_prob,
+            "probabilities": {k: round(float(probs_map.get(k, 0.0)), 4) for k in option_keys},
+            "aligned": pred_oid == selected_ans,
+            "disagreement_score": rec["disagreement_score"],
+            "gate_ms": float(probed["gate_ms"]) if probed.get("gate_ms") is not None else None,
+        }
+
+    return {
+        "available": False,
+        "source": "unavailable",
+        "question_id": GRAPH_CHOICE_QUESTION_ID,
+        "predicted_option_id": None,
+        "predicted_prob": None,
+        "selected_option_id": selected_ans or None,
+        "selected_prob": selected_prob,
+        "probabilities": {},
+        "aligned": None,
+        "disagreement_score": rec["disagreement_score"],
+        "gate_ms": None,
+    }
+
+
 @router.post("/api/thinking/routing-cases/capture", response_model=CaptureRoutingCaseResponse)
-def capture_thinking_routing_case(
+async def capture_thinking_routing_case(
     body: CaptureRoutingCaseRequest,
     request: Request,
     _: str = Depends(require_session),
@@ -356,6 +487,7 @@ def capture_thinking_routing_case(
         records: list[dict[str, Any]] = []
         skipped_reason: str | None = None
         retracted_prune_ids: list[str] = []
+        mirror_prediction: dict[str, Any] | None = None
 
         if isinstance(body, IbisOptionWeighingCapture):
             opts_dicts: list[dict[str, Any]] | None = None
@@ -379,6 +511,11 @@ def capture_thinking_routing_case(
                 gate_prediction=body.gate_prediction,
                 evidence=body.evidence,
                 generator_model=_resolve_generator_model(request, body.generator_model, body.ckpt_id),
+            )
+            mirror_prediction = await _resolve_ibis_mirror_prediction(
+                request,
+                rec,
+                body.gate_prediction,
             )
             records = [rec]
             retracted = retract_recent_noise_prune_cases(
@@ -490,6 +627,7 @@ def capture_thinking_routing_case(
             "skipped_reason": skipped_reason,
             "retracted_prune_ids": retracted_prune_ids,
             "cases": saved,
+            "mirror_prediction": mirror_prediction,
         }
     except (RoutingCaseNotFound, RoutingCaseConflict, RoutingCaseError, SchemaError) as exc:
         raise _translate_routing_error(exc) from exc

@@ -8,6 +8,7 @@ import {
   fetchCheckpoints,
   fetchNodeReferences,
   fetchThinkingCapabilities,
+  patchRoutingCase,
   pinSidecarReference,
   retractNoisePrune,
   rollbackCheckpoint,
@@ -60,6 +61,7 @@ import {
   type DivergeMode,
   type EngineTier,
   type GenerationFocusState,
+  type MirrorPrediction,
   type NodeReferenceItem,
   type PinnedPositionMap,
   type Point2D,
@@ -68,6 +70,7 @@ import {
   type RagHintItem,
   type RagRelation,
   type RoutingCaseItem,
+  type RoutingCaseStatus,
   type SynthesizeResponse,
   type ThinkingCapabilities,
   type ThinkingGraphState,
@@ -142,6 +145,12 @@ export interface WeighedIssueSelection {
   selectedOptionId: string;
   confidenceTier: PreferenceTier;
   primaryProb: number | null;
+  caseId?: string;
+  caseVersion?: number;
+  status?: RoutingCaseStatus;
+  trainingAuthorized?: boolean;
+  mirrorPrediction?: MirrorPrediction | null;
+  rationaleNote?: string;
 }
 
 const INITIAL_TELEMETRY: ThinkingTelemetry = {
@@ -2963,6 +2972,7 @@ export function useThinkingSession({
       selectedOptionId: string;
       confidenceTier: PreferenceTier;
       primaryProb?: number | null;
+      rationaleNote?: string | null;
     }): Promise<RoutingCaseItem | null> => {
       if (!isApiAvailable() || !diaryId) return null;
       const issueNode = graphRef.current.nodes.find((n) => n.id === params.issueNodeId);
@@ -2974,7 +2984,40 @@ export function useThinkingSession({
         notifyServer: false,
       });
 
-      const wireGraph = serializeGraphForWire(graphRef.current, pinnedRef.current);
+      const cleanRationale = (params.rationaleNote ?? '').trim();
+      let workingGraph = graphRef.current;
+      if (cleanRationale) {
+        const rawTargetId = params.selectedOptionId.startsWith('opt_')
+          ? params.selectedOptionId.slice(4)
+          : params.selectedOptionId;
+        const chosenOptNode = workingGraph.nodes.find(
+          (n) =>
+            n.id === params.selectedOptionId ||
+            n.id === rawTargetId ||
+            `opt_${n.id}` === params.selectedOptionId,
+        );
+        if (chosenOptNode) {
+          const prevNote = (chosenOptNode.note ?? '').trim();
+          const rationaleLine = `拍板理由：${cleanRationale}`;
+          const strippedPrev = prevNote
+            .split('\n')
+            .filter((line) => !line.trim().startsWith('拍板理由：'))
+            .join('\n')
+            .trim();
+          const mergedNote = strippedPrev ? `${strippedPrev}\n${rationaleLine}` : rationaleLine;
+          const patched = updateNodeFieldsClient(workingGraph, chosenOptNode.id, {
+            label: chosenOptNode.label,
+            note: mergedNote,
+          });
+          if (patched.changed) {
+            workingGraph = patched.graph;
+            graphRef.current = workingGraph;
+            setGraph(workingGraph);
+          }
+        }
+      }
+
+      const wireGraph = serializeGraphForWire(workingGraph, pinnedRef.current);
       const res = await captureRoutingCase({
         signal_kind: 'ibis_option_weighing',
         diary_id: diaryId,
@@ -2999,6 +3042,12 @@ export function useThinkingSession({
             selectedOptionId: params.selectedOptionId,
             confidenceTier: params.confidenceTier,
             primaryProb: params.primaryProb ?? null,
+            caseId: saved.case_id,
+            caseVersion: saved.case_version,
+            status: saved.status,
+            trainingAuthorized: saved.training_authorized,
+            mirrorPrediction: res.mirror_prediction ?? null,
+            rationaleNote: cleanRationale || prev[ctx.issueNode.id]?.rationaleNote,
           },
         }));
         bumpRoutingCasesVersion();
@@ -3006,6 +3055,37 @@ export function useThinkingSession({
       return saved;
     },
     [diaryId, retractMatchingNoisePrunes, bumpRoutingCasesVersion],
+  );
+
+  const authorizeIbisWeighing = useCallback(
+    async (issueNodeId: string): Promise<RoutingCaseItem | null> => {
+      if (!isApiAvailable() || !diaryId) return null;
+      const sel = weighedIssueSelections[issueNodeId];
+      if (!sel?.caseId || typeof sel.caseVersion !== 'number') return null;
+      const updated = await patchRoutingCase(sel.caseId, {
+        expected_case_version: sel.caseVersion,
+        action: 'approve',
+        training_authorized: true,
+      });
+      playUiSound('pill');
+      setWeighedIssueSelections((prev) => {
+        const cur = prev[issueNodeId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [issueNodeId]: {
+            ...cur,
+            caseId: updated.case_id,
+            caseVersion: updated.case_version,
+            status: updated.status,
+            trainingAuthorized: updated.training_authorized,
+          },
+        };
+      });
+      bumpRoutingCasesVersion();
+      return updated;
+    },
+    [diaryId, weighedIssueSelections, bumpRoutingCasesVersion],
   );
 
   const preferOptionNode = useCallback(
@@ -3191,6 +3271,7 @@ export function useThinkingSession({
     bumpRoutingCasesVersion,
     weighedIssueSelections,
     captureIbisWeighing,
+    authorizeIbisWeighing,
     preferOptionNode,
     acknowledgeBodyFromGraph,
     telemetry,

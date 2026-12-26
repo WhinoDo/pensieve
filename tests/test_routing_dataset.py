@@ -1421,3 +1421,129 @@ def test_fallback_gate_prediction_uses_default_disagreement_score():
     assert fallback_score == DEFAULT_DISAGREEMENT_SCORE
 
 
+def test_ibis_capture_probes_30001_mirror_prediction_with_isomorphic_payload_and_offline_fallback(
+    auth_client: TestClient,
+):
+    """拍板锁定后向 :30001/v1/decisions 发送与微调回放逐字同构的 choice 请求，返回镜像对照并重算真实纠偏分；断网时平滑降级。"""
+    from server.routing_dataset import DEFAULT_DISAGREEMENT_SCORE, GRAPH_CHOICE_INSTRUCTIONS
+    from server.thinking_graph import ThinkingEngineBundle
+
+    db: Database = auth_client.app.state.db
+    diary = db.insert_diary("2026-12-25", "评估本地判断模型迭代方案：混训 0.6B 还是直接改 35B 主模型。")
+
+    # 1) 默认本地 :30001 未启动时平滑降级：available=False，disagreement_score 保持 0.50，绝不抛错
+    offline_res = auth_client.post(
+        "/api/thinking/routing-cases/capture",
+        json={
+            "signal_kind": "ibis_option_weighing",
+            "diary_id": diary["id"],
+            "issue_node_id": "iss_offline",
+            "selected_option_id": "opt_b",
+            "options": [
+                {"option_id": "opt_a", "text": "方案 A：仅靠提示词约束", "pros_summary": ["零训练"]},
+                {"option_id": "opt_b", "text": "方案 B：微调 0.6B 决策小模型", "pros_summary": ["内化个人习惯"]},
+            ],
+            "goal": "个人思维判断模型路线",
+            "confidence_tier": "decisive",
+            "gate_prediction": {"should_update": True, "complexity": 2, "fallback": True},
+        },
+    )
+    assert offline_res.status_code == 200, offline_res.text
+    offline_body = offline_res.json()
+    assert offline_body["mirror_prediction"]["available"] is False
+    assert offline_body["mirror_prediction"]["source"] == "unavailable"
+    assert offline_body["cases"][0]["disagreement_score"] == DEFAULT_DISAGREEMENT_SCORE
+    assert offline_body["cases"][0]["training_authorized"] is False
+
+    # 2) 注入模拟 :30001 /v1/decisions 传输层：验证请求体与 finetune_decision_gateway 回放逐字同构，且反转选择算出高纠偏分
+    captured_requests: list[dict[str, Any]] = []
+
+    async def _mock_decisions_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/decisions"
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    GRAPH_CHOICE_QUESTION_ID: {
+                        "choice": "opt_a",
+                        "probabilities": {"opt_a": 0.76, "opt_b": 0.24},
+                        "label_mass": 0.94,
+                    }
+                }
+            },
+        )
+
+    gate_client = DecisionGateClient(
+        base_url="http://127.0.0.1:30001",
+        model="Qwen/Qwen3-0.6B",
+        transport=httpx.MockTransport(_mock_decisions_handler),
+        enabled=True,
+    )
+    prev_engine = getattr(auth_client.app.state, "thinking_engine", None)
+    auth_client.app.state.thinking_engine = ThinkingEngineBundle(
+        gate_client=gate_client,
+        stream_client=getattr(prev_engine, "stream_client", gate_client),
+        deep_stream_client=None,
+    )
+    try:
+        online_res = auth_client.post(
+            "/api/thinking/routing-cases/capture",
+            json={
+                "signal_kind": "ibis_option_weighing",
+                "diary_id": diary["id"],
+                "issue_node_id": "iss_online",
+                "selected_option_id": "opt_b",
+                "options": [
+                    {"option_id": "opt_a", "text": "方案 A：仅靠提示词约束", "pros_summary": ["零训练"]},
+                    {"option_id": "opt_b", "text": "方案 B：微调 0.6B 决策小模型", "pros_summary": ["内化个人习惯"]},
+                ],
+                "goal": "个人思维判断模型路线",
+                "constraints": ["离线可运行"],
+                "confidence_tier": "decisive",
+                "gate_prediction": {"should_update": True, "complexity": 2, "fallback": True},
+            },
+        )
+        assert online_res.status_code == 200, online_res.text
+        online_body = online_res.json()
+        assert len(captured_requests) == 1
+        sent = captured_requests[0]
+        saved_case = online_body["cases"][0]
+        expected_canonical_state = json.dumps(
+            saved_case["state"],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )[:800]
+        assert sent["input"] == expected_canonical_state
+        assert sent["questions"] == [
+            {
+                "id": GRAPH_CHOICE_QUESTION_ID,
+                "type": "choice",
+                "question": GRAPH_CHOICE_INSTRUCTIONS,
+                "options": [
+                    {"name": "opt_a", "description": "方案 A：仅靠提示词约束"},
+                    {"name": "opt_b", "description": "方案 B：微调 0.6B 决策小模型"},
+                ],
+            }
+        ]
+
+        mirror = online_body["mirror_prediction"]
+        assert mirror["available"] is True
+        assert mirror["source"] == "sglang_decisions"
+        assert mirror["predicted_option_id"] == "opt_a"
+        assert mirror["predicted_prob"] == pytest.approx(0.76)
+        assert mirror["selected_option_id"] == "opt_b"
+        assert mirror["aligned"] is False
+        # 用户果断选 opt_b (0.95) 而 0.6B 预判 opt_a (0.76) -> L1/2 = |0.05 - 0.76| = 0.71
+        assert saved_case["disagreement_score"] == pytest.approx(0.71, abs=1e-3)
+        assert mirror["disagreement_score"] == pytest.approx(0.71, abs=1e-3)
+        assert saved_case["training_authorized"] is False
+    finally:
+        if prev_engine is not None:
+            auth_client.app.state.thinking_engine = prev_engine
+        else:
+            delattr(auth_client.app.state, "thinking_engine")
+
+

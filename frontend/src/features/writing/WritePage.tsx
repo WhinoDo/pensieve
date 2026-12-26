@@ -3839,6 +3839,7 @@ function Editor({
                 onPreferOption={(node) => void handlePreferOptionNode(node)}
                 onInsertNodeToBody={handleInsertNodeToBody}
                 onCaptureIbisWeighing={thinking.captureIbisWeighing}
+                onAuthorizeIbisWeighing={thinking.authorizeIbisWeighing}
                 reducedMotion={reducedMotion}
               />
             </Suspense>
@@ -4253,6 +4254,7 @@ function Editor({
               context={canvasWeighableContext}
               savedSelection={thinking.weighedIssueSelections[canvasWeighableContext.issueNode.id]}
               onCapture={thinking.captureIbisWeighing}
+              onAuthorize={thinking.authorizeIbisWeighing}
               reducedMotion={reducedMotion}
               compact
               onClose={() => setSelectedNodeId(null)}

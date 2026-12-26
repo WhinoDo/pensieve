@@ -3643,6 +3643,7 @@ export interface components {
             retracted_prune_ids?: string[];
             /** Cases */
             cases: components["schemas"]["RoutingCaseItem"][];
+            mirror_prediction?: components["schemas"]["MirrorPredictionModel"] | null;
         };
         /** CardChatRequest */
         CardChatRequest: {
@@ -5382,6 +5383,43 @@ export interface components {
             item_kind?: string | null;
             /** Heading */
             heading?: string | null;
+        };
+        /** MirrorPredictionModel */
+        MirrorPredictionModel: {
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /**
+             * Source
+             * @default unavailable
+             * @enum {string}
+             */
+            source: "sglang_decisions" | "mock" | "client_provided" | "unavailable";
+            /**
+             * Question Id
+             * @default endorsed_option
+             */
+            question_id: string;
+            /** Predicted Option Id */
+            predicted_option_id?: string | null;
+            /** Predicted Prob */
+            predicted_prob?: number | null;
+            /** Selected Option Id */
+            selected_option_id?: string | null;
+            /** Selected Prob */
+            selected_prob?: number | null;
+            /** Probabilities */
+            probabilities?: {
+                [key: string]: number;
+            };
+            /** Aligned */
+            aligned?: boolean | null;
+            /** Disagreement Score */
+            disagreement_score?: number | null;
+            /** Gate Ms */
+            gate_ms?: number | null;
         };
         /** ModelInput */
         ModelInput: {

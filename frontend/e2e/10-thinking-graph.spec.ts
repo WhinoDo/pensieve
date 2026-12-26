@@ -24,12 +24,16 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(solidCards).toHaveCount(4, { timeout: 8000 });
     await expect(page.locator('.tg-card-shell[data-node-kind="ghost_question"]')).toHaveCount(1);
 
-    // 顶栏遥测显示 0.6B 延迟与 tok/s 读数
+    // 默认极简工作区收起实时遥测条；从「视图与实验」菜单按需开启后显示 0.6B 延迟与 tok/s 读数
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await expect(pane.locator('.tg-telemetry-row')).toHaveCount(0);
+    await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
+    await pane.getByRole('button', { name: '切换实时遥测条' }).click();
     await expect(page.locator('.tg-metrics')).toContainText('ms');
     await expect(page.locator('.tg-metrics')).toContainText('tok/s');
+    await page.keyboard.press('Escape');
 
     // 验证可插拔布局切换（纵向 ↔ 放射），切换后卡片依然完整渲染无报错
-    const pane = page.getByRole('region', { name: '实时思考图谱' });
     await expect(pane).toHaveAttribute('data-layout-mode', 'vertical');
     await pane.getByRole('button', { name: '放射' }).click();
     await expect(pane).toHaveAttribute('data-layout-mode', 'radial');
@@ -117,7 +121,11 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     });
     await expect(conclusionCard).toBeVisible({ timeout: 8000 });
     await expect(conclusionCard.locator('.tg-card-kind')).toContainText(/核心主张|判断结论/);
+    // AI 评价默认收起为轻量「前提自检」胶囊，避免干扰用户独立判断；点击后可按需展开
     await expect(conclusionCard.locator('.tg-card-ai-review')).toContainText('AI 评价');
+    await expect(conclusionCard.locator('.tg-card-ai-review-text')).toHaveCount(0);
+    await conclusionCard.locator('.tg-card-ai-review-toggle').click();
+    await expect(conclusionCard.locator('.tg-card-ai-review-text')).toBeVisible();
   });
 
   test('中文输入法组合零触发与续写抢占保留已上屏卡片不闪烁', async ({ page }) => {
@@ -290,6 +298,10 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     await expect(editor).toHaveValue(bodyV1);
     await expect(ckptDots).toHaveCount(1);
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
+    await pane.getByRole('button', { name: '切换实时遥测条' }).click();
+    await page.keyboard.press('Escape');
     await expect(page.locator('.tg-cache-chip')).toBeVisible();
     const archivedCapsule = page.locator('.tg-archived-capsule');
     await expect(archivedCapsule).toHaveCount(1);
@@ -1727,7 +1739,9 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const cardCountBefore = await solidCards.count();
     const bodyBefore = await editor.inputValue();
 
-    // 启动 AI 导读
+    // 从顶栏「视图与实验」菜单启动 AI 导读
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
     const tourBtn = page.getByRole('button', { name: '启动 AI 全局导读' });
     await expect(tourBtn).toBeVisible();
     await tourBtn.click();
@@ -1857,10 +1871,11 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(childCard).toBeVisible({ timeout: 8000 });
     await page.waitForTimeout(450);
 
-    // 选中起点根卡片并开启顶栏「光点漫游」
+    // 选中起点根卡片并从顶栏「视图与实验」菜单开启「光点漫游」
     await rootCard.locator('.tg-card').click();
     await expect(rootCard).toHaveAttribute('data-selected', 'true');
 
+    await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
     const roamBtn = pane.getByRole('button', { name: '切换光点漫游模式' });
     await roamBtn.click();
     await expect(pane).toHaveAttribute('data-dot-roam', 'true');
