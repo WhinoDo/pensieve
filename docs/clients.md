@@ -45,6 +45,50 @@ flowchart LR
 - **完整备份与空库恢复**：当前数据库迁移支持 `1–25`（迁移 25 新增非备份 `agent_tokens` 表），完整备份支持 `v16`（向前兼容恢复 `v2–v15`）。请始终使用应用内备份功能，切勿在应用运行时直接拷贝 SQLite 文件。
 - **外部 AI Agent 接入（MCP / CLI）**：在「数据 → Agent 接入」签发本机受控 Bearer 令牌后，Claude Code 等 Agent 可经 `agent-endpoint.json` 自动发现端口并调用 `/api/agent/v1/*`（详见 [agent-integration.md](agent-integration.md)）。
 
+### 未签名安装包首次打开放行与 SHA-256 校验（macOS / Windows）
+
+Pensieve 开源发行安装包采用 GitHub Actions 透明构建并附带 `SHA256SUMS.txt` 校验清单，暂未附加商业 Apple Developer ID 公证或付费 Windows EV 代码签名证书。**首次安装启动**时若遇到系统安全拦截，可按以下步骤校验并放行（后续通过应用内 Ed25519 签名热更新升级时不会再次触发系统拦截）。
+
+#### 1. 安装前核验 SHA-256 校验值
+
+将下载的安装包与对应 GitHub Release 中的 `SHA256SUMS.txt` 比对哈希值，确认传输完整无篡改：
+
+```bash
+# macOS / Linux 终端：计算单个安装包 SHA-256
+shasum -a 256 ~/Downloads/Pensieve-*-arm64.dmg
+
+# 或将安装包与 SHA256SUMS.txt 放在同一目录直接批量校验
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+```powershell
+# Windows PowerShell：计算 NSIS 安装向导 SHA-256
+Get-FileHash "$HOME\Downloads\Pensieve-Setup-*-x64.exe" -Algorithm SHA256
+```
+
+#### 2. macOS Gatekeeper 首次启动排雷
+
+将 `Pensieve.app` 拖入 `/Applications`（应用程序）目录后，可能出现以下两种 Gatekeeper 提示：
+
+| 常见系统弹窗提示 | 触发原因 | 放行操作步骤 |
+| --- | --- | --- |
+| **「无法打开“Pensieve”，因为无法验证开发者」** | 浏览器下载附加了 `com.apple.quarantine` 隔离属性且应用未经 Apple 商业公证 | **方式一（访达 / 系统设置）**：在「访达 → 应用程序」中**按住 `Control` 或右键点击 `Pensieve.app` → 打开**；在 macOS 15 Sequoia 及更新系统上，打开 **系统设置 → 隐私与安全性**，滑至底部点击 **仍要打开（Open Anyway）** 并验证系统密码或 Touch ID。<br>**方式二（终端一键放行）**：运行下方 `xattr -cr` 命令。 |
+| **「“Pensieve”已损坏，无法打开。你应该将它移到废纸篓」** | 并非镜像损坏（可先用 `shasum -a 256` 验证哈希一致），而是 Apple Silicon 对带浏览器隔离标记的未公证应用的默认拦截提示 | 打开「终端（Terminal）」执行：<br>`xattr -cr /Applications/Pensieve.app`<br>清除隔离扩展属性后，直接双击图标即可正常启动。 |
+
+```bash
+# macOS 终端一键清除隔离标记（仅首次安装 DMG / ZIP 时需执行一次）
+xattr -cr /Applications/Pensieve.app
+```
+
+#### 3. Windows Defender SmartScreen 首次安装放行
+
+首次双击运行 `Pensieve-Setup-*-x64.exe` 时，若弹出蓝色 **「Windows 已保护你的电脑（Windows protected your PC）」** 提示窗：
+
+1. 点击弹窗正文下方的 **「更多信息（More info）」** 文字链接；
+2. 核对展开的应用文件名为 `Pensieve-Setup-<版本号>-x64.exe`（可配合上方 `Get-FileHash` 核验 SHA-256）；
+3. 点击右下角出现的 **「仍要运行（Run anyway）」** 按钮进入安装向导（支持自定义安装目录）。
+4. **覆盖升级数据安全**：后续版本覆盖运行安装向导或卸载重装程序本体，均不会清空 `%APPDATA%\Pensieve\local\pensieve.db` 中的本地日记、思考画板与系统加密凭据。
+
 ### 本机数据存储位置
 
 | 系统 | 默认目录 |

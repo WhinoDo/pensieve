@@ -1,5 +1,7 @@
 # Pensieve
 
+**简体中文** | [English](README_EN.md)
+
 **边写边生长的本地优先思考图谱工作台。**
 
 在桌面端自由落笔，或在 Claude Code / Codex / Antigravity 右侧栏推演方案，停笔瞬间自动长出带原文 Unicode 切片证据强校验的 IBIS **语义卡片**、符号代数恒等验算的**公式卡片**与可无损分叉回退的**检查点**。全部记录默认保存在本地 SQLite，结合本地 SGLang 双模型协同（`:30001` 毫秒级零输出门控 + `:30000` `RadixAttention` 前缀复用）或单云端 API Key 开箱即用，还能将经本人确认的日常权衡伴随沉淀为训练专属 `0.6B` 认知网关的可溯源个人判断数据集。
@@ -46,7 +48,7 @@ flowchart LR
 
   subgraph Core["本地服务底座 (FastAPI + SQLite :8095)"]
     API["server/main.py + PensieveModule 插件<br/>thinking / routing_dataset / writing / diary / review / inbox / export / sync"]
-    DB[("本地 SQLite<br/>schema v24 · backup v16")]
+    DB[("本地 SQLite<br/>schema v30 · backup v19")]
     RAG["旁路离线检索 (0 显存)<br/>SQLite FTS/词法 + CPU ONNX bge-small-zh"]
     PI["Pi Agent 运行时<br/>agent-runtime (无外部工具执行权限)"]
     API --> DB
@@ -154,6 +156,19 @@ npm start --prefix clients/desktop
 npm run dist:mac --prefix clients/desktop   # macOS DMG + ZIP
 npm run dist:win --prefix clients/desktop   # Windows NSIS EXE
 ```
+
+#### macOS / Windows 未签名安装包首次打开与 SHA-256 校验指引
+
+开源免费分发的桌面安装包暂未附加商业 Apple Developer ID 公证或 Windows EV 代码签名证书，**仅首次安装打开**时需按以下方式系统放行（后续应用内 Ed25519 签名热更新不会再次拦截）：
+
+- **安装包 SHA-256 校验**（对照 GitHub Release 附带的 `SHA256SUMS.txt`）：
+  - macOS / Linux：`shasum -a 256 Pensieve-*-arm64.dmg`（或同目录执行 `shasum -a 256 -c SHA256SUMS.txt --ignore-missing`）
+  - Windows PowerShell：`Get-FileHash .\Pensieve-Setup-*-x64.exe -Algorithm SHA256`
+- **macOS（提示“无法验证开发者”或“已损坏，无法打开”）**：
+  1. **终端一键解除隔离属性（最快，同时解决 Apple Silicon 误报“已损坏”）**：拖入「应用程序」后执行 `xattr -cr /Applications/Pensieve.app`，随后正常双击打开；
+  2. **访达与系统设置放行**：在「访达 → 应用程序」中**右键点击 `Pensieve.app` → 打开**，或在 **系统设置 → 隐私与安全性** 底部点击 **仍要打开**。
+- **Windows（SmartScreen 蓝色弹窗“Windows 已保护你的电脑”）**：
+  点击弹窗中的 **更多信息（More info）** → 点击右下角 **仍要运行（Run anyway）** 即可完成安装（覆盖安装自动保留 `%APPDATA%\Pensieve\` 本地数据；完整排雷说明见 [docs/clients.md](docs/clients.md)）。
 
 ### 模式 D：接入 Claude Code / Codex / Antigravity 右侧栏思考画板
 
