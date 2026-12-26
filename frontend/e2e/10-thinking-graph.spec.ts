@@ -2195,4 +2195,27 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(page.getByTestId('mcp-outline-view')).toContainText('SQL LIKE 未显式声明 ESCAPE');
     await expect(page.getByTestId('mcp-outline-view')).toContainText('TypeScript 显式 any 类型逃逸');
   });
+
+  test('空画布一键载入交互式示例推演画板：免模型生成双检查点、公式恒等徽章与独立画板路由', async ({ page }) => {
+    await page.goto('/write?date=2025-07-19');
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await expect(pane).toBeVisible();
+
+    const seedBtn = pane.getByTestId('tg-empty-seed-demo-btn');
+    await expect(seedBtn).toBeVisible();
+    await seedBtn.click();
+
+    await expect(page).toHaveURL(/\/write\?board=/, { timeout: 6000 });
+    await expect(pane.locator('.tg-card-shell[data-node-id="n_demo_issue"]')).toBeVisible({ timeout: 6000 });
+    await expect(pane.locator('.tg-card-shell[data-node-id="n_demo_formula_2"]')).toContainText('恒等', {
+      timeout: 8000,
+    });
+    await expect(pane.locator('.tg-ckpt-dot')).toHaveCount(2);
+
+    // 验证跨路由提示保留，且不污染目标日期的日常日记记录
+    await expect(page.getByText(/已载入交互式示例画板/)).toBeVisible();
+    const diariesResp = await page.request.get('/api/diaries');
+    const diariesJson = (await diariesResp.json()) as { diaries: Array<{ diary_date: string }> };
+    expect(diariesJson.diaries.some((d) => d.diary_date === '2025-07-19')).toBe(false);
+  });
 });

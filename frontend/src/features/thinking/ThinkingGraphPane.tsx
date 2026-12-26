@@ -345,6 +345,9 @@ export interface ThinkingGraphPaneProps {
   onSaveCheckpoint?: () => void;
   savingCheckpoint?: boolean;
   onOpenProfileDrawer?: () => void;
+  onLoadSampleBoard?: () => Promise<void> | void;
+  loadingSampleBoard?: boolean;
+  onOpenModelSettings?: () => void;
   profileEnabled?: boolean;
   contextKbCount?: number;
   onClose?: () => void;
@@ -980,6 +983,9 @@ export function ThinkingGraphPane({
   onSaveCheckpoint,
   savingCheckpoint = false,
   onOpenProfileDrawer,
+  onLoadSampleBoard,
+  loadingSampleBoard = false,
+  onOpenModelSettings,
   profileEnabled = false,
   contextKbCount = 0,
   onClose,
@@ -3848,7 +3854,17 @@ export function ThinkingGraphPane({
 
           {telemetry.errorMessage ? (
             <p className="tg-error-strip" role="alert">
-              {telemetry.errorMessage}
+              <span>{telemetry.errorMessage}</span>
+              {onOpenModelSettings ? (
+                <button
+                  type="button"
+                  className="tg-error-action-btn"
+                  data-testid="tg-error-model-settings-btn"
+                  onClick={onOpenModelSettings}
+                >
+                  配置推理模型…
+                </button>
+              ) : null}
             </p>
           ) : null}
 
@@ -3954,8 +3970,20 @@ export function ThinkingGraphPane({
                   ? `当前场景：${sceneLabel} · ${EFFORT_LABELS[telemetry.effort]}，首批卡片就绪后将自动淡入画布。`
                   : '在悬浮写作舱自由输入停笔即长出卡片，也可直接双击空白画布创建核心议题节点。'}
               </p>
-              {onAddManualNode || onAttachReference ? (
+              {onAddManualNode || onAttachReference || onLoadSampleBoard || onOpenModelSettings ? (
                 <div className="tg-empty-actions">
+                  {onLoadSampleBoard ? (
+                    <button
+                      type="button"
+                      className="tg-empty-sample-cta"
+                      data-testid="tg-empty-seed-demo-btn"
+                      disabled={loadingSampleBoard}
+                      title="免配置模型直接体验双检查点 IBIS 思考画板、公式符号恒等与原文切片双向溯源"
+                      onClick={() => void onLoadSampleBoard()}
+                    >
+                      {loadingSampleBoard ? '正在载入示例…' : '✨ 载入示例推演画板'}
+                    </button>
+                  ) : null}
                   {onAddManualNode ? (
                     <button
                       type="button"
@@ -3974,6 +4002,17 @@ export function ThinkingGraphPane({
                       onClick={() => onAttachReference(null)}
                     >
                       📚 挂载参考文献起步
+                    </button>
+                  ) : null}
+                  {onOpenModelSettings ? (
+                    <button
+                      type="button"
+                      className="tg-empty-model-cta"
+                      data-testid="tg-empty-model-settings-btn"
+                      title="选择本地 SGLang 双模型或 15 家本地/云端模型预设（密钥经系统安全加密保存）"
+                      onClick={onOpenModelSettings}
+                    >
+                      🔑 配置推理模型
                     </button>
                   ) : null}
                 </div>

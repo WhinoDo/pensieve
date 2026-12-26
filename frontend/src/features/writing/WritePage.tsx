@@ -88,16 +88,20 @@ import {
   type ViewportSafeInsets,
 } from '../thinking/ThinkingGraphPane';
 import {
+  createThinkingBoard,
+  deleteThinkingBoard,
   exportLiveThinkingGraphFile,
   exportThinkingBoardFile,
   fetchKnowledgeDocuments,
   fetchPersonalProfile,
   fetchThinkingBoard,
   importThinkingBoard,
+  saveManualCheckpoint,
   splitSubtreeToBoard,
   streamCardChat,
   updateThinkingBoard,
 } from '../thinking/api';
+import { buildSampleShowcaseBoard } from '../thinking/sampleBoard';
 import { useThinkingSession } from '../thinking/useThinkingSession';
 import {
   buildEditorBackdropSegments,
@@ -276,6 +280,16 @@ export const WritePage = memo(function WritePage({
     }, { replace: true });
   }, [setParams]);
   const [resetEpoch, setResetEpoch] = useState(0);
+  const [flashNotice, setFlashNotice] = useState<{ targetKey: string; text: string } | null>(null);
+  const activeTargetKey = boardId ?? date;
+  const matchedFlashMessage =
+    flashNotice && flashNotice.targetKey === activeTargetKey ? flashNotice.text : '';
+  const queueFlashForTarget = useCallback((targetKey: string, text: string) => {
+    setFlashNotice({ targetKey, text });
+  }, []);
+  const consumeMatchedFlash = useCallback(() => {
+    setFlashNotice((prev) => (prev && prev.targetKey === activeTargetKey ? null : prev));
+  }, [activeTargetKey]);
 
   useEffect(() => {
     const onDiaryPurged = (event: Event) => {
@@ -297,6 +311,9 @@ export const WritePage = memo(function WritePage({
       onConsumeAttachDoc={clearAttachDocParam}
       focusNodeId={focusNodeId}
       onConsumeFocusNode={clearFocusNodeParam}
+      initialMessage={matchedFlashMessage}
+      onQueueFlashMessage={queueFlashForTarget}
+      onConsumeFlashMessage={consumeMatchedFlash}
       focusMode={focusMode}
       editorExpanded={editorExpanded}
       onToggleEditor={onToggleEditor}
@@ -313,6 +330,9 @@ function Editor({
   onConsumeAttachDoc,
   focusNodeId = null,
   onConsumeFocusNode,
+  initialMessage = '',
+  onQueueFlashMessage,
+  onConsumeFlashMessage,
   editorExpanded = true,
   onToggleEditor,
   onSetEditorExpanded,
@@ -324,6 +344,9 @@ function Editor({
   onConsumeAttachDoc?: () => void;
   focusNodeId?: string | null;
   onConsumeFocusNode?: () => void;
+  initialMessage?: string;
+  onQueueFlashMessage?: (targetKey: string, msg: string) => void;
+  onConsumeFlashMessage?: () => void;
 } & WritePageProps) {
   const navigate = useNavigate();
   const isBoardMode = Boolean(boardId);
@@ -394,7 +417,12 @@ function Editor({
   const [conflict, setConflict] = useState<Draft | null>(null);
   const [merging, setMerging] = useState(false);
   const [online, setOnline] = useState(navigator.onLine);
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState(initialMessage);
+  useEffect(() => {
+    if (initialMessage) {
+      onConsumeFlashMessage?.();
+    }
+  }, [initialMessage, onConsumeFlashMessage]);
   const [validationShown, setValidationShown] = useState(false);
   const [jobSucceeded, setJobSucceeded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -653,6 +681,7 @@ function Editor({
   const qaDiaryRef = useRef(thinkingDiaryId);
   const [synthesizing, setSynthesizing] = useState(false);
   const [boardIoBusy, setBoardIoBusy] = useState(false);
+  const [seedingSampleBoard, setSeedingSampleBoard] = useState(false);
   const [mergingToDiary, setMergingToDiary] = useState(false);
   const [revisions, setRevisions] = useState<DiaryRevision[]>([]);
   const [revisionsOpen, setRevisionsOpen] = useState(false);
@@ -2447,6 +2476,58 @@ function Editor({
     ],
   );
 
+  const handleLoadSampleBoard = useCallback(async () => {
+    if (seedingSampleBoard || !isApiAvailable()) return;
+    setSeedingSampleBoard(true);
+    let createdBoardId: string | null = null;
+    try {
+      const sample = buildSampleShowcaseBoard();
+      const created = await createThinkingBoard({
+        title: sample.title,
+        body: sample.finalBody,
+      });
+      createdBoardId = created.board_id;
+      const ckpt1 = await saveManualCheckpoint({
+        diary_id: created.board_id,
+        parent_ckpt_id: null,
+        diary_body_snapshot: sample.stage1Body,
+        graph: sample.stage1Graph,
+      });
+      await saveManualCheckpoint({
+        diary_id: created.board_id,
+        parent_ckpt_id: ckpt1.ckpt_id,
+        diary_body_snapshot: sample.finalBody,
+        graph: sample.finalGraph,
+      });
+      if (!alive.current) return;
+      const route = `/write?board=${encodeURIComponent(created.board_id)}`;
+      recordLastEditedThinkingRoute(route);
+      notifyDiaryChangedSoon();
+      const notice = `已载入交互式示例画板「${created.title}」：悬停卡片可双向反查原文，顶部标尺可拖动回退两步检查点。`;
+      if (onQueueFlashMessage) onQueueFlashMessage(created.board_id, notice);
+      else setMessage(notice);
+      navigate(route);
+    } catch (err: unknown) {
+      if (createdBoardId) {
+        void deleteThinkingBoard(createdBoardId).catch(() => {});
+      }
+      if (alive.current) {
+        setMessage(err instanceof Error ? err.message : '载入示例推演画板失败');
+      }
+    } finally {
+      if (alive.current) {
+        setSeedingSampleBoard(false);
+      }
+    }
+  }, [seedingSampleBoard, navigate, notifyDiaryChangedSoon, onQueueFlashMessage]);
+
+  const handleOpenDesktopModelSettings = useMemo(() => {
+    if (!isLocalDesktop || typeof window === 'undefined') return undefined;
+    const openFn = window.pensieveWorkspace?.openModelSettings;
+    if (typeof openFn !== 'function') return undefined;
+    return () => openFn();
+  }, []);
+
   const handleImportBoardFile = useCallback(
     async (filePayload: ReadImportFileResult) => {
       if (boardIoBusy || !isApiAvailable()) return;
@@ -2459,18 +2540,23 @@ function Editor({
           content_base64: filePayload.contentBase64,
         });
         notifyDiaryChangedSoon();
-        setMessage(
+        const notice =
           `已导入为新思考画板「${res.board.title}」（${res.node_count} 张语义卡片）` +
-            (res.suggest_ai_extract ? '；检测到为报告型 Markdown，可在画板内触发 AI 提炼。' : ''),
-        );
+          (res.suggest_ai_extract ? '；检测到为报告型 Markdown，可在画板内触发 AI 提炼。' : '');
+        if (onQueueFlashMessage) onQueueFlashMessage(res.board.board_id, notice);
+        else setMessage(notice);
         navigate(`/write?board=${encodeURIComponent(res.board.board_id)}`);
       } catch (err: unknown) {
-        setMessage(err instanceof Error ? err.message : '导入思考画板失败');
+        if (alive.current) {
+          setMessage(err instanceof Error ? err.message : '导入思考画板失败');
+        }
       } finally {
-        setBoardIoBusy(false);
+        if (alive.current) {
+          setBoardIoBusy(false);
+        }
       }
     },
-    [boardIoBusy, navigate, notifyDiaryChangedSoon],
+    [boardIoBusy, navigate, notifyDiaryChangedSoon, onQueueFlashMessage],
   );
 
   const materializeGraphWithPinnedPositions = useCallback(() => {
@@ -3514,6 +3600,11 @@ function Editor({
         }}
         savingCheckpoint={thinking.savingCheckpoint}
         onOpenProfileDrawer={() => setProfileDrawerOpen(true)}
+        onLoadSampleBoard={
+          comparePair || !isApiAvailable() ? undefined : handleLoadSampleBoard
+        }
+        loadingSampleBoard={seedingSampleBoard}
+        onOpenModelSettings={handleOpenDesktopModelSettings}
         profileEnabled={profileSummary.profileEnabled}
         contextKbCount={profileSummary.contextKbCount}
         onEvaluateFormulaEquivalences={evaluateFormulaEquivalencesLazy}

@@ -393,6 +393,28 @@
   background: rgba(217, 119, 6, 0.12);
   color: var(--tg-con);
   font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tg-pane .tg-error-action-btn {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-con) 42%, var(--tg-border));
+  background: var(--tg-surface);
+  color: var(--tg-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.tg-pane .tg-error-action-btn:hover {
+  border-color: var(--tg-con);
 }
 
 /* 画布区域 */
@@ -6637,6 +6659,53 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 .tg-empty-ref-cta:hover {
   border-style: solid;
   border-color: var(--tg-source);
+}
+
+.tg-pane .tg-empty-sample-cta {
+  min-height: 32px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-option) 52%, var(--tg-border));
+  background: color-mix(in srgb, var(--tg-option) 11%, var(--tg-surface));
+  color: color-mix(in srgb, var(--tg-option) 68%, var(--tg-ink));
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+[data-theme='dark'] .tg-pane .tg-empty-sample-cta {
+  color: var(--tg-option);
+}
+
+.tg-pane .tg-empty-sample-cta:hover:not(:disabled) {
+  border-color: var(--tg-option);
+  background: color-mix(in srgb, var(--tg-option) 18%, var(--tg-surface));
+}
+
+.tg-pane .tg-empty-sample-cta:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.tg-pane .tg-empty-model-cta {
+  min-height: 32px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  color: var(--tg-ink);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.tg-pane .tg-empty-model-cta:hover {
+  border-color: var(--tg-issue);
+  color: var(--tg-issue);
 }
 
 /* 节点局部聚焦发散面板（4 层渐进式披露：父路径导航 / 语义卡片直编 / 连贯发散舱 / 按需动作） */
