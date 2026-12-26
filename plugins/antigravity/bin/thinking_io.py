@@ -990,8 +990,21 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
         str_labels = [str(x) for x in labels]
         default_kind: CardKind = "issue" if depth == 0 else "fact"
         kind = _kind_from_labels(str_labels, default=default_kind)
-        kind, clean_label, text_tag, text_icon = _parse_card_prefix_from_text(raw_title, default=kind)
-        custom_tag = text_tag or _custom_tag_from_labels(str_labels, kind=kind)
+        has_structured_labels = any(x.strip().lower() in _TAG_TO_KIND for x in str_labels)
+        if has_structured_labels:
+            clean_label = raw_title
+            text_icon: str | None = None
+            lead_icon = _clean_io_icon(raw_title)
+            if lead_icon and raw_title.startswith(lead_icon):
+                after_icon = raw_title[len(lead_icon) :]
+                if after_icon and after_icon[0].isspace():
+                    clean_label = after_icon.strip() or raw_title
+                    if lead_icon != KIND_EMOJI_BY_KIND.get(kind):
+                        text_icon = lead_icon
+            custom_tag = _custom_tag_from_labels(str_labels, kind=kind)
+        else:
+            kind, clean_label, text_tag, text_icon = _parse_card_prefix_from_text(raw_title, default=kind)
+            custom_tag = text_tag or _custom_tag_from_labels(str_labels, kind=kind)
 
         note: str | None = None
         notes_obj = topic.get("notes")

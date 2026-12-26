@@ -354,3 +354,93 @@ def test_adaptive_card_tag_and_icon_roundtrip_across_all_formats():
     assert "M_{kv}" in svg_text
 
 
+def test_bracketed_card_titles_roundtrip_across_all_formats_without_swallowing() -> None:
+    """B6.1 回归：以 [0, 1]、[P0]、[2027-01-11]、[x]、[SVG/PNG] 开头的卡片标题在 5 种可导回格式中零吞字且不篡改 tag。"""
+    import base64
+
+    title = "[TEST-2] [0, 1] 方括号标题防吞字压测"
+    graph = {
+        "nodes": [
+            {
+                "id": "t2_root",
+                "kind": "issue",
+                "tag": "括号往返总控",
+                "icon": "📐",
+                "label": "[0, 1] 概率区间与方括号开头标题在多格式导入导出往返中的防吞字压测",
+                "parent_id": None,
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "t2_p0",
+                "kind": "fact",
+                "tag": "严重级别前缀",
+                "icon": "🛡️",
+                "label": "[P0] 阻断缺陷回归：显式 PENSIEVE_WORKSPACE_ROOT 不得被本地 cwd 抢占",
+                "parent_id": "t2_root",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "t2_date",
+                "kind": "option",
+                "tag": "日期括号前缀",
+                "icon": "📅",
+                "label": "[2027-01-11] 赛期首日切出 hackathon/sglang-2027 分支锁死 W7900D 基线",
+                "parent_id": "t2_root",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "t2_chk",
+                "kind": "action",
+                "tag": "复选框防误吞",
+                "icon": "☑️",
+                "label": "[x] 伪任务框前缀与 [SEP-1865] 嵌套协议号在往返中需原样保留",
+                "parent_id": "t2_date",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "t2_svg",
+                "kind": "conclusion",
+                "tag": "矢量胶囊宽度压测",
+                "icon": "🖼️",
+                "label": "[SVG/PNG] 检验超长角色胶囊与数学区间 [a, b] 在矢量图中的排版边界",
+                "parent_id": "t2_root",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "t2_root", "to": "t2_p0", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e2", "from": "t2_root", "to": "t2_date", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e3", "from": "t2_date", "to": "t2_chk", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e4", "from": "t2_root", "to": "t2_svg", "relation": "展开", "edge_kind": "tree"},
+        ],
+    }
+
+    expected_by_label = {n["label"]: (n["kind"], n["tag"], n["icon"]) for n in graph["nodes"]}
+    for fmt in ("json", "md", "opml", "canvas", "xmind"):
+        raw_bytes, _, fname = export_board_payload(
+            fmt=fmt,
+            board_id="b-bracket",
+            title=title,
+            body="",
+            graph=graph,
+        )
+        imp = import_board_payload(
+            filename=fname,
+            fmt=fmt,
+            content_base64=base64.b64encode(raw_bytes).decode("ascii"),
+        )
+        by_label = {n["label"]: n for n in imp.graph["nodes"]}
+        for orig_label, (exp_kind, exp_tag, exp_icon) in expected_by_label.items():
+            assert orig_label in by_label, f"{fmt} 往返吞掉了标题方括号：{orig_label!r} -> {list(by_label.keys())}"
+            assert by_label[orig_label].get("tag") == exp_tag, f"{fmt} 往返篡改了 tag：{by_label[orig_label]}"
+            assert by_label[orig_label].get("icon") == exp_icon, f"{fmt} 往返丢失了 icon：{by_label[orig_label]}"
+            if fmt in ("json", "xmind"):
+                assert by_label[orig_label].get("kind") == exp_kind
+
+
+
