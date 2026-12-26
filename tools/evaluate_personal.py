@@ -57,8 +57,22 @@ def main() -> None:
         # 与下方 create_app 的 db_path 保持一致，避免 PENSIEVE_DB 变成误导性的死配置
         os.environ['PENSIEVE_DB'] = str(Path(directory) / 'evaluation.db')
         from server.extract_personal import extract_personal_candidates
+        import server.main as server_main
         from server.main import create_app
         from fastapi.testclient import TestClient
+
+        def _close_app_handles(instance) -> None:
+            if instance is None:
+                return
+            worker = getattr(instance.state, 'job_worker', None)
+            if worker is not None:
+                worker.stop()
+            db_inst = getattr(instance.state, 'db', None)
+            if db_inst is not None:
+                db_inst.close()
+
+        # server.main 导入时会以当前 PENSIEVE_DB 创建模块级默认 app，先行停用并关闭句柄以防 Windows 文件锁冲突
+        _close_app_handles(getattr(server_main, 'app', None))
 
         report = {'model': os.environ.get('PENSIEVE_LLM_MODEL'), 'runtime': os.environ.get('PENSIEVE_AGENT_RUNTIME', 'pi'), 'reasoning_effort': 'low',
                   'synthetic_inputs_only': True, 'cases': []}
@@ -119,7 +133,8 @@ def main() -> None:
                         'candidates': candidates, 'schema_rejected': rejected, 'evidence_total': len(evidence), 'exact_quotes': matched})
                     print(f'{name}: {len(candidates)} candidates, quotes {matched}/{len(evidence)}', flush=True)
         finally:
-            app.state.db.close()
+            _close_app_handles(app)
+            _close_app_handles(getattr(server_main, 'app', None))
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
         print(f'Report: {args.output}')
