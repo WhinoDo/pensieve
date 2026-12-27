@@ -1,8 +1,10 @@
-import type {
-  CardKind,
-  ConfirmedMemoryItem,
-  GlossaryEntry,
-  KbMode,
+import {
+  KB_MODE_LABELS,
+  formatKbModeLabel,
+  type CardKind,
+  type ConfirmedMemoryItem,
+  type GlossaryEntry,
+  type KbMode,
 } from './types.ts';
 
 export const PROFILE_PREFIX_MAX_CHARS = 650;
@@ -204,14 +206,7 @@ export function inspectSidecarProvenance(input: {
     typeof meta.heading === 'string' && meta.heading.trim() ? meta.heading.trim() : null;
 
   const rawMode = typeof meta.kb_mode === 'string' ? meta.kb_mode : null;
-  const kbModeLabel =
-    rawMode === 'context'
-      ? '背景注入'
-      : rawMode === 'sidecar'
-        ? '仅旁路'
-        : rawMode === 'off'
-          ? '已停用'
-          : null;
+  const kbModeLabel = formatKbModeLabel(rawMode);
 
   let action: SidecarProvenanceAction | null = null;
   if (input.source_type === 'inbox_document' && input.source_id.trim()) {
@@ -282,6 +277,6 @@ export function buildCandidateCardFromSidecarPreview(
     tag: item.heading ? item.heading.slice(0, 18) : '知识库参考',
     icon: '📚',
     label: (cleanSnippet || item.title).slice(0, 88),
-    note: `召回自知识库《${item.title}》（${item.kb_mode === 'sidecar' ? '仅旁路' : '背景注入'}）：\n${item.full_excerpt.slice(0, 260)}`,
+    note: `召回自知识库《${item.title}》（${formatKbModeLabel(item.kb_mode) ?? KB_MODE_LABELS.context}）：\n${item.full_excerpt.slice(0, 260)}`,
   };
 }

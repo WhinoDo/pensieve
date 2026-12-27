@@ -1,13 +1,18 @@
 import { AnimatePresence, animate, motion, useMotionValue } from 'motion/react';
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  TIMELINE_DOT_SIZE_PX,
+  TIMELINE_STEP_PITCH_PX,
   buildArchivedBranchesModel,
+  computeTimelineScrollLeft,
   formatCheckpointTime,
   resolveActiveChain,
   type CheckpointStepDelta,
@@ -23,6 +28,7 @@ import {
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { playCheckpointTickSound } from '../../ui/sound';
+import { computeScrollEdgeState, type ScrollEdgeState } from '../writing/editorScroll';
 
 type ArchiveDrawerView = 'list' | 'graph';
 
@@ -84,11 +90,11 @@ interface PostScrubArchiveState {
   archivedSteps: number;
 }
 
-const DOT_SIZE_PX = 22;
-const DOT_RADIUS_PX = DOT_SIZE_PX / 2; // 11px
-const CONNECTOR_WIDTH_PX = 14;
-const STEP_PITCH_PX = DOT_SIZE_PX + CONNECTOR_WIDTH_PX; // 36px
-const SUB_TICKS_PER_STEP = 4; // 每步 4 等分（间距 9px）
+const DOT_SIZE_PX = TIMELINE_DOT_SIZE_PX;
+const DOT_RADIUS_PX = DOT_SIZE_PX / 2; // 12px
+const STEP_PITCH_PX = TIMELINE_STEP_PITCH_PX; // 38px
+const SUB_TICKS_PER_STEP = 4; // 每步 4 等分（间距 9.5px）
+const TRACK_PAD_LEFT_PX = 8;
 const DOT_DRAG_THRESHOLD_PX = 4;
 
 function renderDeltaBodyLine(
@@ -129,7 +135,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `add-${node.id}`,
       prefix: '+',
-      text: `${getCardDisplayMeta(node).icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardDisplayMeta(node).icon} ${node.label}`,
       tone: 'added',
     });
   }
@@ -137,7 +143,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `upd-${node.id}`,
       prefix: '改',
-      text: `${getCardDisplayMeta(node).icon} ${node.label.slice(0, 24)}`,
+      text: `${getCardDisplayMeta(node).icon} ${node.label}`,
       tone: 'updated',
     });
   }
@@ -145,7 +151,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `ref-${ref.ref_id}`,
       prefix: '+📎',
-      text: (ref.title || ref.ref_id).slice(0, 22),
+      text: ref.title || ref.ref_id,
       tone: 'ref',
     });
   }
@@ -169,7 +175,11 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
   return (
     <div className="tg-archived-tags">
       {tags.map((tag) => (
-        <span key={tag.key} className={`tg-archived-tag tg-archived-tag--${tag.tone}`}>
+        <span
+          key={tag.key}
+          className={`tg-archived-tag tg-archived-tag--${tag.tone}`}
+          title={`${tag.prefix} ${tag.text}`}
+        >
           <strong>{tag.prefix}</strong> {tag.text}
         </span>
       ))}
@@ -217,10 +227,18 @@ export function CheckpointTimeline({
   const [optimisticTargetId, setOptimisticTargetId] = useState<string | null>(null);
   const [postScrubArchive, setPostScrubArchive] = useState<PostScrubArchiveState | null>(null);
   const [postScrubNote, setPostScrubNote] = useState('');
+  const [archivedScrollEdges, setArchivedScrollEdges] = useState<ScrollEdgeState>({
+    hasTopOverflow: false,
+    hasBottomOverflow: false,
+  });
+  const archivedGroupsRef = useRef<HTMLDivElement>(null);
 
   const arrowX = useMotionValue(DOT_RADIUS_PX);
   const fillWidth = useMotionValue(0);
   const hasInitializedMotionRef = useRef(false);
+  const hasAutoScrolledRef = useRef(false);
+  const settledIndexRef = useRef(0);
+  const isScrubbingRef = useRef(false);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
@@ -266,6 +284,42 @@ export function CheckpointTimeline({
     () => buildArchivedBranchesModel(checkpoints, activeChain, byId),
     [checkpoints, activeChain, byId],
   );
+
+  const syncArchivedScrollEdges = useCallback(() => {
+    const el = archivedGroupsRef.current;
+    if (!el) {
+      setArchivedScrollEdges((prev) =>
+        !prev.hasTopOverflow && !prev.hasBottomOverflow
+          ? prev
+          : { hasTopOverflow: false, hasBottomOverflow: false },
+      );
+      return;
+    }
+    const next = computeScrollEdgeState(el.scrollTop, el.clientHeight, el.scrollHeight);
+    setArchivedScrollEdges((prev) =>
+      prev.hasTopOverflow === next.hasTopOverflow &&
+      prev.hasBottomOverflow === next.hasBottomOverflow
+        ? prev
+        : next,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!archiveDrawerOpen || archiveDrawerView !== 'list') {
+      setArchivedScrollEdges((prev) =>
+        !prev.hasTopOverflow && !prev.hasBottomOverflow
+          ? prev
+          : { hasTopOverflow: false, hasBottomOverflow: false },
+      );
+      return;
+    }
+    syncArchivedScrollEdges();
+    const el = archivedGroupsRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncArchivedScrollEdges);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [archiveDrawerOpen, archiveDrawerView, archivedGroups, syncArchivedScrollEdges]);
 
   // 未动笔分叉前，最新一条挂在当前末端的后续归档链保留在时间轨道右侧为虚线节点，支持随时向右拉回展开
   const inlineTailGroup = useMemo(
@@ -441,6 +495,55 @@ export function CheckpointTimeline({
     : -1;
   const settledIndex = optimisticIndex >= 0 ? optimisticIndex : activeHeadIndex;
   const maxTrackIndex = Math.max(0, scrubberItems.length - 1);
+  settledIndexRef.current = settledIndex;
+  isScrubbingRef.current = isScrubbing;
+
+  // 自动滚动时间轴轨道，确保当前活动圆点及外环在新增、回退、刷新或容器缩窄时始终完整可见
+  useLayoutEffect(() => {
+    const trackEl = trackRef.current;
+    if (!trackEl || isScrubbing || scrubberItems.length === 0) return;
+    const nextLeft = computeTimelineScrollLeft({
+      scrollLeft: trackEl.scrollLeft,
+      clientWidth: trackEl.clientWidth,
+      scrollWidth: trackEl.scrollWidth,
+      targetIndex: settledIndex,
+      dotSizePx: DOT_SIZE_PX,
+      stepPitchPx: STEP_PITCH_PX,
+      trackPadLeftPx: TRACK_PAD_LEFT_PX,
+      safeMarginPx: TRACK_PAD_LEFT_PX,
+    });
+    if (Math.abs(trackEl.scrollLeft - nextLeft) > 0.5) {
+      if (!hasAutoScrolledRef.current || reducedMotion || typeof trackEl.scrollTo !== 'function') {
+        trackEl.scrollLeft = nextLeft;
+      } else {
+        trackEl.scrollTo({ left: nextLeft, behavior: 'smooth' });
+      }
+    }
+    hasAutoScrolledRef.current = true;
+  }, [isScrubbing, settledIndex, scrubberItems.length, archivedGroups.length, reducedMotion]);
+
+  useEffect(() => {
+    const trackEl = trackRef.current;
+    if (!trackEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (isScrubbingRef.current) return;
+      const nextLeft = computeTimelineScrollLeft({
+        scrollLeft: trackEl.scrollLeft,
+        clientWidth: trackEl.clientWidth,
+        scrollWidth: trackEl.scrollWidth,
+        targetIndex: settledIndexRef.current,
+        dotSizePx: DOT_SIZE_PX,
+        stepPitchPx: STEP_PITCH_PX,
+        trackPadLeftPx: TRACK_PAD_LEFT_PX,
+        safeMarginPx: TRACK_PAD_LEFT_PX,
+      });
+      if (Math.abs(trackEl.scrollLeft - nextLeft) > 0.5) {
+        trackEl.scrollLeft = nextLeft;
+      }
+    });
+    ro.observe(trackEl);
+    return () => ro.disconnect();
+  }, [checkpoints.length]);
 
   // 非拖动状态下（包括停在两节点中间松手、按 Esc 取消、或新增/回退检查点）：以弹簧曲线弹性吸附至目标节点正中心
   useEffect(() => {
@@ -1184,7 +1287,8 @@ export function CheckpointTimeline({
                   <input
                     type="text"
                     className="tg-rollback-note"
-                    placeholder="可选：记录放弃这条思路的原因…"
+                    aria-label="放弃这条思路的原因（可选）"
+                    placeholder="放弃原因（可选）…"
                     maxLength={120}
                     value={archiveNote}
                     onChange={(e) => setArchiveNote(e.target.value)}
@@ -1281,7 +1385,8 @@ export function CheckpointTimeline({
               <input
                 type="text"
                 className="tg-rollback-note"
-                placeholder="可选：补填放弃刚才思路的原因…"
+                aria-label="补填放弃刚才思路的原因（可选）"
+                placeholder="补填原因（可选）…"
                 maxLength={120}
                 value={postScrubNote}
                 onChange={(e) => setPostScrubNote(e.target.value)}
@@ -1382,7 +1487,14 @@ export function CheckpointTimeline({
                 }
               />
             ) : (
-            <div className="tg-archived-groups">
+            <div className="tg-archived-groups-wrap">
+            <div
+              ref={archivedGroupsRef}
+              className="tg-archived-groups"
+              data-overflow-top={archivedScrollEdges.hasTopOverflow ? 'true' : 'false'}
+              data-overflow-bottom={archivedScrollEdges.hasBottomOverflow ? 'true' : 'false'}
+              onScroll={syncArchivedScrollEdges}
+            >
               {archivedGroups.map((group, groupIdx) => {
                 const singleStep = group.steps.length === 1 ? group.steps[0] : null;
                 const tipCkpt = group.items[group.items.length - 1];
@@ -1533,6 +1645,12 @@ export function CheckpointTimeline({
                   </article>
                 );
               })}
+            </div>
+            {archivedScrollEdges.hasBottomOverflow ? (
+              <span className="tg-archived-scroll-hint" aria-hidden="true">
+                ↓ 滚动查看更多
+              </span>
+            ) : null}
             </div>
             )}
           </motion.div>

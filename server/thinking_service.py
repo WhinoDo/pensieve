@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from typing import Any, Literal, TypedDict
@@ -35,6 +36,7 @@ from .memory.reference_store import (
 from .memory.service import MemoryService
 from .thinking_graph import (
     ClauseContinuationCoalescer,
+    DisjointNodeCollisionGuard,
     GateDecision,
     MAX_AI_REVIEW_CHARS,
     MAX_EDGE_ID_CHARS,
@@ -52,41 +54,80 @@ from .thinking_graph import (
     ThinkingCheckpointNotFound,
     ThinkingEngineBundle,
     ThinkingTopology,
+    _GENERIC_CON_RISK_TAG_RE,
+    _is_trivial_symbol_latex,
+    _normalize_topic_key,
+    _resolve_topology_heuristic,
     analyze_body_deletion,
+    _REVERSAL_CELL_RE,
+    _find_cell_span_covering,
+    _split_cell_spans,
     apply_graph_op,
     auto_title_thinking_board_if_untitled,
     build_answered_ghost_fallback_child_ops,
     build_answered_ghost_pre_ops,
+    build_conclusion_reversal_ops,
     build_default_thinking_engine,
+    build_dropped_alternative_option_ops,
+    build_heterogeneous_forest_split_ops,
+    build_missing_conclusion_fallback_ops,
     build_missing_conclusion_review_ops,
+    build_missing_daily_note_fallback_ops,
+    build_missing_formula_fallback_ops,
     build_node_divergence_messages,
+    build_overturned_option_con_reparent_ops,
     build_prefix_aligned_messages,
+    build_sibling_option_evidence_trim_ops,
     collect_answered_ghost_spans,
     collect_inherited_ref_doc_ids,
     collect_reconcile_candidate_nodes,
+    compute_edit_focus_range,
     compute_text_delta,
     create_checkpoint,
     derive_first_board_title,
     extract_active_sentence,
+    extract_distinctive_option_tokens,
+    extract_explicit_formula_candidates,
     extract_node_ancestor_path,
+    find_verbatim_duplicate_source_cell,
     get_ancestor_chain,
+    has_tradeoff_decision_signal,
+    heal_incomplete_node_evidence_ops,
     is_action_breakdown_under_split,
+    is_body_label_grounded_in_text,
+    is_hallucinated_prompt_example_node,
+    is_incomplete_clause_text,
+    is_incomplete_stream_node_evidence,
     is_incomplete_trailing_clause,
     is_non_body_origin_node,
     is_unanswered_skeleton_only_text,
+    is_ungrounded_candidate_conclusion,
+    locate_paragraph_index,
+    node_has_distinctive_option_mention,
     normalize_graph_state,
+    realign_graph_evidence_offsets,
     reconcile_deletion_lexical,
+    recover_formula_fields_from_body,
     resolve_divergence_client,
+    resolve_overturned_option_con_reparent,
     route_stream_op_for_answered_ghosts,
+    sanitize_hallucinated_prompt_example_label,
     sanitize_thinking_input,
     select_reasoning_profile,
+    should_attempt_fact_formula_promotion,
     should_auto_checkpoint,
+    strip_emoji_and_whitespace,
     topology_to_entry_mode,
+    trim_sibling_option_evidence_against_existing,
 )
 
 logger = logging.getLogger(__name__)
 
 SIDECAR_DRAIN_BUDGET_SECONDS = 0.35
+
+_ARG_FILLER_RE = re.compile(
+    r"(?:可能|或许|也许|引入|带来|造成|导致|产生|存在|出现|容易|易于|风险|隐患|问题|缺陷|短板|偏高|过高|较高|明显|一定|较为|比较|被)"
+)
 
 CompletionReason = Literal["completed", "skipped", "failed", "cancelled"]
 _VALID_COMPLETION_REASONS = frozenset({"completed", "skipped", "failed", "cancelled"})
@@ -504,10 +545,25 @@ def safe_stream_error_message(prefix: str, exc: Exception) -> str:
     return message
 
 
+def _evidence_signature(raw_ev: Any) -> tuple[str, str, str, str, str, str]:
+    if not isinstance(raw_ev, dict):
+        return ("", "", "", "", "", "")
+    start = raw_ev.get("start")
+    end = raw_ev.get("end")
+    return (
+        str(start) if type(start) is int else "",
+        str(end) if type(end) is int else "",
+        str(raw_ev.get("quote") or ""),
+        str(raw_ev.get("source_type") or ""),
+        str(raw_ev.get("source_id") or ""),
+        str(raw_ev.get("chunk_id") or ""),
+    )
+
+
 def graph_structure_signature(
     graph: dict[str, Any],
 ) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, str], ...]]:
-    """提取图谱节点属性与边集合签名，用于检测前端本地剪枝、盲点卡原地转正或字段编辑产生的实质变更。"""
+    """提取图谱节点属性、证据偏移与边集合签名，用于检测本地剪枝、偏移平移、盲点转正或字段编辑产生的实质变更。"""
     state = normalize_graph_state(graph)
     node_sigs = tuple(
         sorted(
@@ -521,6 +577,7 @@ def graph_structure_signature(
                 str(n.get("label") or ""),
                 str(n.get("ai_review") or ""),
                 str(n.get("latex") or ""),
+                *_evidence_signature(n.get("evidence")),
             )
             for n in state["nodes"]
             if n.get("id")
@@ -586,7 +643,10 @@ class _TurnSnapshot:
 
 
 def _prepare_turn_snapshot(db: Any, body: ThinkingStreamRequest) -> _TurnSnapshot:
-    initial_graph = normalize_graph_state(body.current_graph.to_wire_dict())
+    initial_graph = realign_graph_evidence_offsets(
+        normalize_graph_state(body.current_graph.to_wire_dict()),
+        body.body,
+    )
     ancestor_chain = get_ancestor_chain(db, body.parent_ckpt_id, diary_id=body.diary_id)
     effective_parent_ckpt_id = ancestor_chain[-1]["ckpt_id"] if ancestor_chain else None
     graph_summary = json.dumps(initial_graph, ensure_ascii=False, separators=(",", ":"))
@@ -613,7 +673,11 @@ def _prepare_turn_snapshot(db: Any, body: ThinkingStreamRequest) -> _TurnSnapsho
     force_deletion_reconcile = has_initial_nodes and deletion.is_significant
     pure_deletion = force_deletion_reconcile and not deletion.added_text.strip()
     reconcile_candidates = (
-        collect_reconcile_candidate_nodes(initial_graph, body.body)
+        collect_reconcile_candidate_nodes(
+            initial_graph,
+            body.body,
+            deleted_text=deletion.deleted_text,
+        )
         if (has_initial_nodes and (deletion.is_significant or body.pruned_locally))
         else []
     )
@@ -656,6 +720,7 @@ async def _save_pruned_checkpoint(
     sibling_order: str = "semantic_kind",
     effort: str = "off",
     tok_per_sec: float = 0.0,
+    is_disconnected: Callable[[], Awaitable[bool]] = _never_disconnected,
 ) -> dict[str, Any] | None:
     if not body.auto_checkpoint or len(graph_to_save["nodes"]) == 0:
         return None
@@ -663,6 +728,8 @@ async def _save_pruned_checkpoint(
         profile_snap = str(snap.ancestor_chain[0].get("profile_snapshot") or "").strip()
     else:
         profile_snap = await asyncio.to_thread(compile_personal_profile_block, db)
+    if await is_disconnected():
+        return None
     try:
         return create_checkpoint(
             db,
@@ -798,6 +865,33 @@ async def _evaluate_gate_and_pre_reconcile(
             topology=body.topology_override,
             topology_source="manual_override",
         )
+    elif (
+        gate.resolved_topology == "tradeoff_decision"
+        and gate.topology_source == "sglang_gate"
+        and not any(n.get("kind") == "option" for n in snap.initial_graph["nodes"])
+        and not has_tradeoff_decision_signal(snap.sanitized_body)
+    ):
+        delta_for_topo = compute_text_delta(snap.sanitized_prev_body, snap.sanitized_body)
+        fallback_topo = _resolve_topology_heuristic(
+            snap.sanitized_body,
+            delta_for_topo,
+            prev_body=snap.sanitized_prev_body,
+        )
+        if fallback_topo == "tradeoff_decision":
+            fallback_topo = "free_reflection"
+        gate = GateDecision(
+            should_update=gate.should_update,
+            thinking_move=gate.thinking_move,
+            complexity=gate.complexity,
+            label_mass=gate.label_mass,
+            need_rag=gate.need_rag,
+            profile=gate.profile,
+            gate_ms=gate.gate_ms,
+            fallback=gate.fallback,
+            entry_mode=topology_to_entry_mode(fallback_topo),
+            topology=fallback_topo,
+            topology_source="structural_heuristic",
+        )
     return gate, pre_reconcile_result, trailing_incomplete
 
 
@@ -830,6 +924,35 @@ def _initial_fallback_node_id(initial_graph: dict[str, Any]) -> str | None:
     )
 
 
+def _has_verbatim_body_evidence(node: dict[str, Any], raw_body: str) -> bool:
+    """判断正文节点是否仍持有与当前正文逐字精确匹配的 evidence 切片（防删改他格时误删未改动格卡片）。"""
+    if not raw_body or node.get("kind") == "ghost_question":
+        return False
+    ev = node.get("evidence")
+    if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+        return False
+    quote = ev.get("quote")
+    start = ev.get("start")
+    end = ev.get("end")
+    return (
+        isinstance(quote, str)
+        and bool(quote.strip())
+        and type(start) is int
+        and type(end) is int
+        and 0 <= start < end <= len(raw_body)
+        and raw_body[start:end] == quote
+    )
+
+
+def _can_reconcile_remove_node(target_node: dict[str, Any] | None, raw_body: str) -> bool:
+    """删减对账唯一删卡守卫：严禁移除非正文来源节点或仍持有逐字匹配正文证据的节点。"""
+    return (
+        target_node is not None
+        and not is_non_body_origin_node(target_node)
+        and not _has_verbatim_body_evidence(target_node, raw_body)
+    )
+
+
 @dataclass
 class _StreamTurnState:
     working_graph: dict[str, Any]
@@ -837,8 +960,21 @@ class _StreamTurnState:
     answered_ghost_map: dict[str, Any]
     raw_body: str
     fallback_node_id: str | None
+    collision_guard: DisjointNodeCollisionGuard | None = None
     dropped_ghost_ids: set[str] = field(default_factory=set)
     redirected_child_to_ghost: dict[str, str] = field(default_factory=dict)
+    dropped_incomplete_ids: set[str] = field(default_factory=set)
+    dropped_incomplete_parents: dict[str, str | None] = field(default_factory=dict)
+    dropped_hallucinated_ids: set[str] = field(default_factory=set)
+    dropped_hallucinated_parents: dict[str, str | None] = field(default_factory=dict)
+    reparented_option_children: dict[str, tuple[str, str]] = field(default_factory=dict)
+    merged_conclusion_aliases: dict[str, str] = field(default_factory=dict)
+    pending_ungrounded_ops: list[tuple[dict[str, Any], float]] = field(default_factory=list)
+    pending_ungrounded_ids: set[str] = field(default_factory=set)
+    flushed_pending_ops: list[tuple[dict[str, Any], float]] = field(default_factory=list)
+    has_grounded_body_op: bool = False
+    dropped_ungrounded_count: int = 0
+    claimed_formula_spans: set[tuple[int, int]] = field(default_factory=set)
     ops_count: int = 0
     latest_tps: float = 0.0
     upserted_quotes: list[str] = field(default_factory=list)
@@ -872,6 +1008,16 @@ class _StreamTurnState:
             ev_obj = op.get("evidence")
             if isinstance(ev_obj, dict) and isinstance(ev_obj.get("quote"), str) and ev_obj["quote"].strip():
                 self.upserted_quotes.append(ev_obj["quote"].strip())
+                if (
+                    op.get("kind") == "formula"
+                    and type(ev_obj.get("start")) is int
+                    and type(ev_obj.get("end")) is int
+                ):
+                    ev_s, ev_e = ev_obj["start"], ev_obj["end"]
+                    for cand in extract_explicit_formula_candidates(self.raw_body):
+                        cs, ce = cand["span"]
+                        if max(ev_s, cs) < min(ev_e, ce):
+                            self.claimed_formula_spans.add(cand["span"])
             if op.get("kind") == "issue":
                 self.turn_issue_node_id = op_id
                 self.upserted_parent_ids.add(op_id)
@@ -879,6 +1025,495 @@ class _StreamTurnState:
                 self.turn_solid_node_id = op_id
             if self.fallback_node_id is None:
                 self.fallback_node_id = op_id
+
+    def _completes_existing_incomplete_fragment(self, ev: Any) -> bool:
+        if not isinstance(ev, dict):
+            return False
+        start = ev.get("start")
+        end = ev.get("end")
+        if type(start) is not int or type(end) is not int or start >= end:
+            return False
+        for node in self.working_graph.get("nodes") or []:
+            if node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+                continue
+            p_ev = node.get("evidence")
+            if not isinstance(p_ev, dict):
+                continue
+            p_start = p_ev.get("start")
+            p_end = p_ev.get("end")
+            p_quote = p_ev.get("quote")
+            if (
+                type(p_start) is int
+                and type(p_end) is int
+                and isinstance(p_quote, str)
+                and p_end <= start <= p_end + 2
+                and is_incomplete_stream_node_evidence(self.raw_body, p_ev)
+            ):
+                merged_ev = {
+                    "start": p_start,
+                    "end": max(p_end, end),
+                    "quote": self.raw_body[p_start : max(p_end, end)],
+                }
+                if not is_incomplete_stream_node_evidence(self.raw_body, merged_ev):
+                    return True
+        return False
+
+    def _should_drop_incomplete_node_op(self, op: dict[str, Any], target_node: dict[str, Any] | None) -> bool:
+        if op.get("kind") == "ghost_question" or is_non_body_origin_node(op):
+            return False
+        if target_node is not None and is_non_body_origin_node(target_node):
+            return False
+        ev = op.get("evidence")
+        if not is_incomplete_stream_node_evidence(self.raw_body, ev):
+            return False
+        if target_node is None and self._completes_existing_incomplete_fragment(ev):
+            return False
+        return True
+
+    def _filter_incomplete_stream_op(self, op: dict[str, Any]) -> dict[str, Any] | None:
+        op_kind = op.get("op")
+        if op_kind == "upsert_edge":
+            src_id = str(op.get("from") or "")
+            dst_id = str(op.get("to") or "")
+            if (
+                src_id in self.dropped_incomplete_ids
+                or dst_id in self.dropped_incomplete_ids
+                or src_id in self.dropped_hallucinated_ids
+                or dst_id in self.dropped_hallucinated_ids
+            ):
+                return None
+            return op
+        if op_kind != "upsert_node":
+            return op
+        node_id = str(op.get("id") or "")
+        raw_parent = op.get("parent_id")
+        if isinstance(raw_parent, str) and raw_parent in self.dropped_incomplete_ids:
+            op = {**op, "parent_id": self.dropped_incomplete_parents.get(raw_parent)}
+        elif isinstance(raw_parent, str) and raw_parent in self.dropped_hallucinated_ids:
+            op = {**op, "parent_id": self.dropped_hallucinated_parents.get(raw_parent)}
+        target_node = next(
+            (n for n in self.working_graph["nodes"] if str(n.get("id") or "") == node_id),
+            None,
+        )
+        if self._should_drop_incomplete_node_op(op, target_node):
+            if target_node is None and node_id:
+                self.dropped_incomplete_ids.add(node_id)
+                raw_pid = op.get("parent_id")
+                self.dropped_incomplete_parents[node_id] = (
+                    str(raw_pid) if isinstance(raw_pid, str) and raw_pid.strip() else None
+                )
+            return None
+        return op
+
+    def _record_dropped_node(self, op: dict[str, Any]) -> None:
+        node_id = str(op.get("id") or "")
+        if not node_id:
+            return
+        self.dropped_hallucinated_ids.add(node_id)
+        raw_pid = op.get("parent_id")
+        self.dropped_hallucinated_parents[node_id] = (
+            str(raw_pid) if isinstance(raw_pid, str) and raw_pid.strip() else None
+        )
+
+    def _valid_body_evidence_span(self, node: dict[str, Any]) -> tuple[int, int, str] | None:
+        ev = node.get("evidence")
+        if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+            return None
+        start = ev.get("start")
+        end = ev.get("end")
+        quote = ev.get("quote")
+        if (
+            type(start) is int
+            and type(end) is int
+            and isinstance(quote, str)
+            and bool(quote.strip())
+            and 0 <= start < end <= len(self.raw_body)
+            and self.raw_body[start:end] == quote
+        ):
+            return (start, end, quote)
+        return None
+
+    def _guard_cross_paragraph_option_parent(self, op: dict[str, Any]) -> dict[str, Any]:
+        """防止模型把前段落的风险/验证卡错挂到后段落才引入的另一竞争 option 上。"""
+        op_kind = op.get("op")
+        if op_kind == "upsert_edge":
+            src_id = str(op.get("from") or "")
+            dst_id = str(op.get("to") or "")
+            remap = self.reparented_option_children.get(dst_id)
+            if remap and src_id == remap[0]:
+                target_parent = remap[1]
+                edge_id = str(op.get("id") or "")
+                next_edge_id = (
+                    f"e_{target_parent}_{dst_id}"[:MAX_EDGE_ID_CHARS]
+                    if not edge_id or edge_id == f"e_{src_id}_{dst_id}"
+                    else edge_id
+                )
+                return {**op, "id": next_edge_id, "from": target_parent}
+            return op
+        if op_kind != "upsert_node":
+            return op
+        if op.get("kind") not in ("pro", "con", "fact") or is_non_body_origin_node(op):
+            return op
+        raw_parent = op.get("parent_id")
+        if not isinstance(raw_parent, str) or not raw_parent.strip():
+            return op
+        parent_id = raw_parent.strip()
+        node_id = str(op.get("id") or "")
+        nodes = self.working_graph.get("nodes") or []
+        parent_node = next((n for n in nodes if str(n.get("id") or "") == parent_id), None)
+        if (
+            parent_node is None
+            or parent_node.get("kind") != "option"
+            or is_non_body_origin_node(parent_node)
+        ):
+            return op
+        child_span = self._valid_body_evidence_span(op)
+        parent_span = self._valid_body_evidence_span(parent_node)
+        if child_span is None or parent_span is None:
+            return op
+        child_para = locate_paragraph_index(self.raw_body, child_span[0], child_span[1])
+        parent_para = locate_paragraph_index(self.raw_body, parent_span[0], parent_span[1])
+        if child_para is None or parent_para is None or parent_para <= child_para:
+            return op
+
+        grandparent_id = parent_node.get("parent_id")
+        same_para_options: list[dict[str, Any]] = []
+        for cand in nodes:
+            cid = str(cand.get("id") or "")
+            if (
+                not cid
+                or cid == parent_id
+                or cand.get("kind") != "option"
+                or is_non_body_origin_node(cand)
+                or cand.get("parent_id") != grandparent_id
+            ):
+                continue
+            cand_span = self._valid_body_evidence_span(cand)
+            if cand_span is None:
+                continue
+            if locate_paragraph_index(self.raw_body, cand_span[0], cand_span[1]) == child_para:
+                same_para_options.append(cand)
+        if len(same_para_options) != 1:
+            return op
+
+        target_opt = same_para_options[0]
+        target_id = str(target_opt.get("id") or "")
+        unique_ascii, unique_cjk = extract_distinctive_option_tokens(
+            str(parent_node.get("label") or ""),
+            str(target_opt.get("label") or ""),
+        )
+        if node_has_distinctive_option_mention(op, child_span[2], unique_ascii, unique_cjk):
+            return op
+
+        if node_id:
+            self.reparented_option_children[node_id] = (parent_id, target_id)
+        return {**op, "parent_id": target_id}
+
+    def _guard_overturned_option_con_parent(self, op: dict[str, Any]) -> dict[str, Any]:
+        """防止同段推翻改写时模型把已否决旧方案的缺陷 con 错挂在保留/采纳的新方案 option 下。"""
+        if op.get("op") != "upsert_node":
+            return op
+        resolved = resolve_overturned_option_con_reparent(op, self.working_graph, self.raw_body)
+        if resolved is None:
+            return op
+        target_id, moved_to_issue = resolved
+        old_parent = str(op.get("parent_id") or "")
+        node_id = str(op.get("id") or "")
+        if node_id and old_parent:
+            self.reparented_option_children[node_id] = (old_parent, target_id)
+        next_op = {**op, "parent_id": target_id}
+        if moved_to_issue:
+            cur_tag = str(op.get("tag") or "").strip()
+            if not cur_tag or _GENERIC_CON_RISK_TAG_RE.search(cur_tag):
+                next_op["tag"] = "推翻原因"
+                next_op["icon"] = "↩️"
+        return next_op
+
+    @staticmethod
+    def _strip_arg_filler(text: str) -> str:
+        """剥离 pro/con 标题中的通用情态词与风险后缀，用于检测同父同极性近义重复。"""
+        norm = _normalize_topic_key(text)
+        if not norm:
+            return ""
+        return _ARG_FILLER_RE.sub("", norm)
+
+    @classmethod
+    def _is_synonymous_arg_label(cls, label_a: str, label_b: str) -> bool:
+        norm_a = _normalize_topic_key(label_a)
+        norm_b = _normalize_topic_key(label_b)
+        if not norm_a or not norm_b:
+            return False
+        if norm_a == norm_b:
+            return True
+        stem_a = cls._strip_arg_filler(label_a)
+        stem_b = cls._strip_arg_filler(label_b)
+        if len(stem_a) >= 2 and len(stem_b) >= 2:
+            if stem_a == stem_b:
+                return True
+            bigrams_a = {stem_a[i : i + 2] for i in range(len(stem_a) - 1)}
+            bigrams_b = {stem_b[i : i + 2] for i in range(len(stem_b) - 1)}
+            shared = bigrams_a & bigrams_b
+            min_size = min(len(bigrams_a), len(bigrams_b))
+            if len(shared) >= 2 and min_size > 0 and (len(shared) / min_size) >= 0.75:
+                return True
+        return False
+
+    def _guard_duplicate_or_ungrounded_decision_op(
+        self,
+        op: dict[str, Any],
+        *,
+        is_deletion_reconcile: bool,
+    ) -> dict[str, Any] | None:
+        """拦截无严格正文 evidence 或与已有节点重复的新增正文 option/conclusion/pro/con 卡，并对跨格同名 conclusion 复用原 ID。"""
+        op_type = op.get("op")
+        if op_type == "upsert_edge" and self.merged_conclusion_aliases:
+            src_id = str(op.get("from") or "")
+            dst_id = str(op.get("to") or "")
+            mapped_src = self.merged_conclusion_aliases.get(src_id, src_id)
+            mapped_dst = self.merged_conclusion_aliases.get(dst_id, dst_id)
+            if mapped_src != src_id or mapped_dst != dst_id:
+                if mapped_src == mapped_dst:
+                    return None
+                edge_id = str(op.get("id") or "")
+                next_edge_id = (
+                    f"e_{mapped_src}_{mapped_dst}"[:MAX_EDGE_ID_CHARS]
+                    if not edge_id or edge_id == f"e_{src_id}_{dst_id}"
+                    else edge_id
+                )
+                return {**op, "id": next_edge_id, "from": mapped_src, "to": mapped_dst}
+            return op
+        if op_type != "upsert_node" or is_deletion_reconcile:
+            return op
+        raw_parent = op.get("parent_id")
+        if isinstance(raw_parent, str) and raw_parent in self.merged_conclusion_aliases:
+            op = {**op, "parent_id": self.merged_conclusion_aliases[raw_parent]}
+        op_kind = op.get("kind")
+        if op_kind not in ("option", "conclusion", "pro", "con") or is_non_body_origin_node(op):
+            return op
+        node_id = str(op.get("id") or "")
+        if any(str(n.get("id") or "") == node_id for n in self.working_graph["nodes"]):
+            return op
+
+        ev = op.get("evidence")
+        start = ev.get("start") if isinstance(ev, dict) else None
+        end = ev.get("end") if isinstance(ev, dict) else None
+        quote = ev.get("quote") if isinstance(ev, dict) else None
+        has_valid_body_ev = (
+            type(start) is int
+            and type(end) is int
+            and isinstance(quote, str)
+            and bool(quote.strip())
+            and 0 <= start < end <= len(self.raw_body)
+            and self.raw_body[start:end] == quote
+        )
+        if not has_valid_body_ev:
+            self._record_dropped_node(op)
+            return None
+
+        op_parent = op.get("parent_id")
+        op_label = str(op.get("label") or "")
+        norm_op_label = _normalize_topic_key(op_label)
+        if op_kind in ("pro", "con"):
+            for prev in self.working_graph["nodes"]:
+                if prev.get("kind") != op_kind or is_non_body_origin_node(prev):
+                    continue
+                if prev.get("parent_id") != op_parent:
+                    continue
+                if self._is_synonymous_arg_label(str(prev.get("label") or ""), op_label):
+                    self._record_dropped_node(op)
+                    return None
+            return op
+
+        if op_kind == "conclusion" and is_ungrounded_candidate_conclusion(
+            op,
+            self.raw_body,
+            self.working_graph["nodes"],
+        ):
+            self._record_dropped_node(op)
+            return None
+
+        cell_spans = _split_cell_spans(self.raw_body)
+        covering_cell = _find_cell_span_covering(cell_spans, start, end)
+        cell_text = (
+            self.raw_body[covering_cell[0] : covering_cell[1]]
+            if covering_cell is not None
+            else self.raw_body
+        )
+        is_reversal_cell = bool(_REVERSAL_CELL_RE.search(cell_text))
+
+        new_len = end - start
+        for prev in self.working_graph["nodes"]:
+            prev_kind = prev.get("kind")
+            if prev_kind not in ("option", "conclusion") or is_non_body_origin_node(prev):
+                continue
+            if prev.get("parent_id") != op_parent:
+                continue
+            same_label = (
+                bool(norm_op_label)
+                and _normalize_topic_key(str(prev.get("label") or "")) == norm_op_label
+            )
+            p_ev = prev.get("evidence")
+            ps = p_ev.get("start") if isinstance(p_ev, dict) else None
+            pe = p_ev.get("end") if isinstance(p_ev, dict) else None
+            p_quote = p_ev.get("quote") if isinstance(p_ev, dict) else None
+            valid_prev_span = (
+                type(ps) is int
+                and type(pe) is int
+                and isinstance(p_quote, str)
+                and (0 <= ps < pe <= len(self.raw_body))
+            )
+            overlap = max(0, min(end, pe) - max(start, ps)) if valid_prev_span else 0
+            if overlap > 0 and valid_prev_span:
+                min_len = min(new_len, pe - ps)
+                if same_label and (overlap / new_len) >= 0.8:
+                    self._record_dropped_node(op)
+                    return None
+                if (
+                    op_kind == "conclusion"
+                    and prev_kind == "conclusion"
+                    and not is_incomplete_clause_text(p_quote)
+                    and min_len > 0
+                    and (overlap / min_len) >= 0.5
+                    and (overlap / new_len) >= 0.8
+                ):
+                    self._record_dropped_node(op)
+                    return None
+            # 跨格同父逐字同名 conclusion 推进：复用既有结论卡 ID 原位更新，避免并排生成双结论卡
+            if (
+                op_kind == "conclusion"
+                and prev_kind == "conclusion"
+                and same_label
+                and len(norm_op_label) >= 3
+                and str(prev.get("tag") or "") != "已被推翻"
+                and not is_reversal_cell
+            ):
+                prev_id = str(prev.get("id") or "")
+                if prev_id:
+                    if node_id and node_id != prev_id:
+                        self.merged_conclusion_aliases[node_id] = prev_id
+                    prev_review = str(prev.get("ai_review") or "").strip()
+                    merged_op = {**op, "id": prev_id}
+                    if not str(op.get("ai_review") or "").strip() and prev_review:
+                        merged_op["ai_review"] = prev_review
+                    return merged_op
+        return op
+
+    def _flush_pending_nodes_to_buffer(self) -> None:
+        if not self.pending_ungrounded_ops:
+            return
+        remaining_edges: list[tuple[dict[str, Any], float]] = []
+        for p_op, p_tps in self.pending_ungrounded_ops:
+            if p_op.get("op") == "upsert_node":
+                self.record_direct_op(p_op, tok_per_sec=p_tps)
+                self.flushed_pending_ops.append((p_op, p_tps))
+            else:
+                remaining_edges.append((p_op, p_tps))
+        self.pending_ungrounded_ops = remaining_edges
+        self.pending_ungrounded_ids = set()
+
+    def drain_flushed_pending_ops(self) -> list[tuple[dict[str, Any], float]]:
+        if not self.flushed_pending_ops:
+            return []
+        flushed = self.flushed_pending_ops
+        self.flushed_pending_ops = []
+        return flushed
+
+    def _guard_hallucinated_op(
+        self,
+        op: dict[str, Any],
+        *,
+        tok_per_sec: float,
+        is_deletion_reconcile: bool,
+        example_rewritten: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """拦截示例复读卡并暂存无依据新正文卡或范例改写卡；返回 (可立即发送的 op 或 None, 是否已暂存待收尾判定)。"""
+        op_kind = op.get("op")
+        if op_kind == "upsert_edge":
+            src_id = str(op.get("from") or "")
+            dst_id = str(op.get("to") or "")
+            if src_id in self.dropped_hallucinated_ids or dst_id in self.dropped_hallucinated_ids:
+                return None, False
+            if (
+                not self.has_grounded_body_op
+                and (src_id in self.pending_ungrounded_ids or dst_id in self.pending_ungrounded_ids)
+            ):
+                self.pending_ungrounded_ops.append((op, tok_per_sec))
+                return None, True
+            alive_ids = {str(n.get("id") or "") for n in self.working_graph["nodes"] if n.get("id")}
+            if src_id not in alive_ids or dst_id not in alive_ids:
+                self.dropped_ungrounded_count += 1
+                return None, False
+            return op, False
+        if op_kind != "upsert_node":
+            return op, False
+
+        node_id = str(op.get("id") or "")
+        target_node = next(
+            (n for n in self.working_graph["nodes"] if str(n.get("id") or "") == node_id),
+            None,
+        )
+        raw_parent = op.get("parent_id")
+        if isinstance(raw_parent, str) and raw_parent in self.dropped_hallucinated_ids:
+            op = {**op, "parent_id": self.dropped_hallucinated_parents.get(raw_parent)}
+
+        ev = op.get("evidence")
+        has_valid_ev = isinstance(ev, dict) and bool(str(ev.get("quote") or "").strip())
+        is_rewritten_example = example_rewritten
+        if is_hallucinated_prompt_example_node(op, self.raw_body):
+            if not has_valid_ev:
+                if node_id:
+                    self.dropped_hallucinated_ids.add(node_id)
+                    raw_pid = op.get("parent_id")
+                    self.dropped_hallucinated_parents[node_id] = (
+                        str(raw_pid) if isinstance(raw_pid, str) and raw_pid.strip() else None
+                    )
+                return None, False
+            op = {
+                **op,
+                "label": sanitize_hallucinated_prompt_example_label(
+                    str(op.get("label") or ""),
+                    self.raw_body,
+                    str(ev.get("quote") or ""),  # type: ignore[union-attr]
+                ),
+            }
+            is_rewritten_example = True
+
+        is_body_solid = op.get("kind") != "ghost_question" and not is_non_body_origin_node(op)
+        if is_body_solid:
+            if not is_rewritten_example and (
+                has_valid_ev or is_body_label_grounded_in_text(str(op.get("label") or ""), self.raw_body)
+            ):
+                if not self.has_grounded_body_op:
+                    self.has_grounded_body_op = True
+                    self._flush_pending_nodes_to_buffer()
+            elif not is_deletion_reconcile and target_node is None and not self.has_grounded_body_op:
+                self.pending_ungrounded_ops.append((op, tok_per_sec))
+                if node_id:
+                    self.pending_ungrounded_ids.add(node_id)
+                return None, True
+        return op, False
+
+    def finalize_pending_ungrounded(self) -> list[tuple[dict[str, Any], float]]:
+        """流结束后裁决暂存的无依据/范例改写新正文卡：整轮零依据且成批（>=2 张）时整组拦截，否则按顺序放行。"""
+        if not self.pending_ungrounded_ops:
+            return []
+        pending = self.pending_ungrounded_ops
+        self.pending_ungrounded_ops = []
+        self.pending_ungrounded_ids = set()
+        pending_node_count = sum(1 for op, _tps in pending if op.get("op") == "upsert_node")
+        if not self.has_grounded_body_op and pending_node_count >= 2:
+            self.dropped_ungrounded_count += pending_node_count
+            return []
+        flushed: list[tuple[dict[str, Any], float]] = []
+        for op, tps in pending:
+            if op.get("op") == "upsert_edge":
+                alive_ids = {str(n.get("id") or "") for n in self.working_graph["nodes"] if n.get("id")}
+                if str(op.get("from") or "") not in alive_ids or str(op.get("to") or "") not in alive_ids:
+                    self.dropped_ungrounded_count += 1
+                    continue
+            self.record_direct_op(op, tok_per_sec=tps)
+            flushed.append((op, tps))
+        return flushed
 
     def process_model_op(
         self,
@@ -888,9 +1523,32 @@ class _StreamTurnState:
         allow_remove: bool,
         allow_node_input_review: bool,
         stream_client: Any,
+        is_deletion_reconcile: bool = False,
+        example_rewritten: bool = False,
     ) -> dict[str, Any] | None:
         """首轮生成与修补重试流共用的操作校验、归并、保护与应用逻辑。"""
-        op = self.coalescer.process(raw_op, self.working_graph)
+        if self.collision_guard is not None:
+            guarded = self.collision_guard.process(raw_op, self.working_graph)
+            if guarded is None:
+                return None
+            raw_op = guarded
+        pre_filtered = self._filter_incomplete_stream_op(raw_op)
+        if pre_filtered is None:
+            return None
+        reparent_guarded = self._guard_cross_paragraph_option_parent(pre_filtered)
+        reparent_guarded = self._guard_overturned_option_con_parent(reparent_guarded)
+        reparent_guarded = trim_sibling_option_evidence_against_existing(
+            reparent_guarded,
+            self.working_graph,
+            self.raw_body,
+        )
+        decision_guarded = self._guard_duplicate_or_ungrounded_decision_op(
+            reparent_guarded,
+            is_deletion_reconcile=is_deletion_reconcile,
+        )
+        if decision_guarded is None:
+            return None
+        op = self.coalescer.process(decision_guarded, self.working_graph)
         if op is None:
             return None
         op = route_stream_op_for_answered_ghosts(
@@ -903,6 +1561,48 @@ class _StreamTurnState:
         )
         if op is None:
             return None
+        if op.get("op") == "upsert_node":
+            op_kind = op.get("kind")
+            op_tag = str(op.get("tag") or "")
+            op_icon = str(op.get("icon") or "")
+            op_ev = op.get("evidence") if isinstance(op.get("evidence"), dict) else None
+            op_latex_str = str(op.get("latex") or "").strip()
+            needs_symbol_upgrade = op_kind == "formula" and bool(op_latex_str) and _is_trivial_symbol_latex(op_latex_str)
+            needs_formula_recovery = (
+                (op_kind == "formula" and not op_latex_str)
+                or needs_symbol_upgrade
+                or should_attempt_fact_formula_promotion(
+                    kind=op_kind,
+                    origin=op.get("origin"),
+                    tag=op_tag,
+                    icon=op_icon,
+                    label=op.get("label"),
+                    latex=op.get("latex"),
+                    evidence=op_ev,
+                )
+            )
+            if needs_formula_recovery:
+                allow_single = op_icon == "∑" or any(
+                    tok in op_tag for tok in ("公式", "推导", "不等式", "方程", "表达式")
+                )
+                recovered_latex, recovered_ev, _span = recover_formula_fields_from_body(
+                    str(op.get("label") or ""),
+                    self.raw_body,
+                    evidence=op_ev,
+                    claimed_spans=self.claimed_formula_spans,
+                    allow_single_fallback=(False if needs_symbol_upgrade else allow_single),
+                    symbol_hint=(op_latex_str if needs_symbol_upgrade else ""),
+                )
+                if recovered_latex:
+                    op = {
+                        **op,
+                        "kind": "formula",
+                        "latex": recovered_latex,
+                        **({"evidence": recovered_ev} if op_ev is None and recovered_ev is not None else {}),
+                    }
+        op = self._filter_incomplete_stream_op(op)
+        if op is None:
+            return None
         if op.get("op") == "remove_node":
             if not allow_remove:
                 return None
@@ -911,7 +1611,7 @@ class _StreamTurnState:
                 (n for n in self.working_graph["nodes"] if str(n.get("id") or "") == target_id),
                 None,
             )
-            if target_node is None or is_non_body_origin_node(target_node):
+            if not _can_reconcile_remove_node(target_node, self.raw_body):
                 return None
             self.model_removed_any = True
         elif op.get("op") == "upsert_node":
@@ -939,6 +1639,16 @@ class _StreamTurnState:
                         }
                     else:
                         return None
+
+        guarded_op, deferred = self._guard_hallucinated_op(
+            op,
+            tok_per_sec=tok_per_sec,
+            is_deletion_reconcile=is_deletion_reconcile,
+            example_rewritten=example_rewritten,
+        )
+        if deferred or guarded_op is None:
+            return None
+        op = guarded_op
 
         self.latest_tps = tok_per_sec
         if self.stream_active_topic is None:
@@ -997,7 +1707,14 @@ async def iter_thinking_stream_events(
             yield make_graph_op_event(seq=body.seq, op=op, tok_per_sec=0.0)
         saved_empty_ckpt: dict[str, Any] | None = None
         if (clear_ops or snap.local_graph_changed) and len(working_empty["nodes"]) > 0:
-            saved_empty_ckpt = await _save_pruned_checkpoint(db, body, snap, working_empty, gate_ms=0.0)
+            saved_empty_ckpt = await _save_pruned_checkpoint(
+                db,
+                body,
+                snap,
+                working_empty,
+                gate_ms=0.0,
+                is_disconnected=is_disconnected,
+            )
             if saved_empty_ckpt is not None:
                 yield make_checkpoint_event(seq=body.seq, checkpoint=saved_empty_ckpt)
         yield make_done_event(
@@ -1006,6 +1723,102 @@ async def iter_thinking_stream_events(
             ops_count=len(clear_ops),
             completion_reason="completed",
             ckpt_id=saved_empty_ckpt["ckpt_id"] if saved_empty_ckpt else None,
+            include_ckpt_id=True,
+            tok_per_sec=0.0,
+        )
+        return
+
+    # 快路径 A0：仅发生空白/换行或纯 Emoji（含 ZWJ 复合序列、旗帜、肤色修饰、键帽 1️⃣）新增且无删减与无待答盲点回答
+    # → 零网关与零模型推理，偏移重锚后仍落盘轻量检查点
+    if (
+        snap.has_initial_nodes
+        and snap.effective_prev_body
+        and snap.effective_prev_body != body.body
+        and not snap.deletion.is_significant
+        and not snap.deletion.deleted_text.strip()
+        and not snap.answered_ghost_map
+        and strip_emoji_and_whitespace(snap.sanitized_body)
+        == strip_emoji_and_whitespace(snap.sanitized_prev_body)
+    ):
+        ws_gate = GateDecision(
+            should_update=False,
+            thinking_move="weighing",
+            complexity=1,
+            label_mass=1.0,
+            need_rag=False,
+            profile=select_reasoning_profile(1, 1.0),
+            gate_ms=0.0,
+            fallback=False,
+            entry_mode="reflection",
+        )
+        yield make_gate_event(ws_gate.to_event_dict(seq=body.seq))
+        saved_ws_ckpt: dict[str, Any] | None = None
+        if snap.local_graph_changed and len(snap.initial_graph["nodes"]) > 0:
+            saved_ws_ckpt = await _save_pruned_checkpoint(
+                db,
+                body,
+                snap,
+                snap.initial_graph,
+                gate_ms=0.0,
+                is_disconnected=is_disconnected,
+            )
+            if saved_ws_ckpt is not None:
+                yield make_checkpoint_event(seq=body.seq, checkpoint=saved_ws_ckpt)
+        yield make_done_event(
+            seq=body.seq,
+            skipped=not snap.local_graph_changed,
+            ops_count=0,
+            completion_reason="skipped" if not snap.local_graph_changed else "completed",
+            ckpt_id=saved_ws_ckpt["ckpt_id"] if saved_ws_ckpt else body.parent_ckpt_id,
+            include_ckpt_id=True,
+            tok_per_sec=0.0,
+        )
+        return
+
+    # 快路径 A1：仅新增与既有已建卡思考格逐字完全相同的重复思考格 → 零模型推理与零增量，避免捏造重复 conclusion
+    if (
+        snap.has_initial_nodes
+        and snap.effective_prev_body
+        and not snap.deletion.is_significant
+        and not snap.answered_ghost_map
+        and not body.pruned_locally
+        and find_verbatim_duplicate_source_cell(
+            snap.sanitized_prev_body,
+            snap.sanitized_body,
+            snap.initial_graph,
+        )
+        is not None
+    ):
+        dup_gate = GateDecision(
+            should_update=False,
+            thinking_move="weighing",
+            complexity=1,
+            label_mass=1.0,
+            need_rag=False,
+            profile=select_reasoning_profile(1, 1.0),
+            gate_ms=0.0,
+            fallback=False,
+            entry_mode="reflection",
+        )
+        yield make_gate_event(dup_gate.to_event_dict(seq=body.seq))
+        saved_dup_ckpt: dict[str, Any] | None = None
+        if snap.local_graph_changed and len(snap.initial_graph["nodes"]) > 0:
+            saved_dup_ckpt = await _save_pruned_checkpoint(
+                db,
+                body,
+                snap,
+                snap.initial_graph,
+                gate_ms=0.0,
+                is_disconnected=is_disconnected,
+            )
+            if saved_dup_ckpt is not None:
+                yield make_checkpoint_event(seq=body.seq, checkpoint=saved_dup_ckpt)
+        yield make_done_event(
+            seq=body.seq,
+            skipped=not snap.local_graph_changed,
+            ops_count=0,
+            completion_reason="skipped" if not snap.local_graph_changed else "completed",
+            ckpt_id=saved_dup_ckpt["ckpt_id"] if saved_dup_ckpt else body.parent_ckpt_id,
             include_ckpt_id=True,
             tok_per_sec=0.0,
         )
@@ -1031,7 +1844,14 @@ async def iter_thinking_stream_events(
         yield make_gate_event(fast_gate.to_event_dict(seq=body.seq))
         saved_fast_ckpt: dict[str, Any] | None = None
         if snap.local_graph_changed and len(snap.initial_graph["nodes"]) > 0:
-            saved_fast_ckpt = await _save_pruned_checkpoint(db, body, snap, snap.initial_graph, gate_ms=0.0)
+            saved_fast_ckpt = await _save_pruned_checkpoint(
+                db,
+                body,
+                snap,
+                snap.initial_graph,
+                gate_ms=0.0,
+                is_disconnected=is_disconnected,
+            )
             if saved_fast_ckpt is not None:
                 yield make_checkpoint_event(seq=body.seq, checkpoint=saved_fast_ckpt)
         yield make_done_event(
@@ -1077,7 +1897,7 @@ async def iter_thinking_stream_events(
                     (n for n in working_fast["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if target_node is None or is_non_body_origin_node(target_node):
+                if not _can_reconcile_remove_node(target_node, body.body):
                     continue
                 op = {"op": "remove_node", "id": rid}
                 working_fast = apply_graph_op(working_fast, op)
@@ -1104,6 +1924,7 @@ async def iter_thinking_stream_events(
                     snap,
                     working_fast,
                     gate_ms=reconcile_res.reconcile_ms,
+                    is_disconnected=is_disconnected,
                 )
                 if saved_reconcile_ckpt is not None:
                     yield make_checkpoint_event(seq=body.seq, checkpoint=saved_reconcile_ckpt)
@@ -1155,6 +1976,7 @@ async def iter_thinking_stream_events(
                 topology_source=gate.topology_source,
                 sibling_order=gate.sibling_order,
                 effort=gate.profile.effort,
+                is_disconnected=is_disconnected,
             )
             if saved_skip_ckpt is not None:
                 yield make_checkpoint_event(seq=body.seq, checkpoint=saved_skip_ckpt)
@@ -1261,6 +2083,8 @@ async def iter_thinking_stream_events(
                 ],
             )
 
+        edit_focus_range = compute_edit_focus_range(snap.effective_prev_body, body.body)
+        initial_node_ids = {str(n["id"]) for n in snap.initial_graph["nodes"] if n.get("id")}
         turn = _StreamTurnState(
             working_graph=normalize_graph_state(snap.initial_graph),
             coalescer=ClauseContinuationCoalescer(
@@ -1270,6 +2094,10 @@ async def iter_thinking_stream_events(
             answered_ghost_map=snap.answered_ghost_map,
             raw_body=body.body,
             fallback_node_id=_initial_fallback_node_id(snap.initial_graph),
+            collision_guard=DisjointNodeCollisionGuard(
+                body.body,
+                edit_focus_range=edit_focus_range,
+            ),
         )
         sidecar_finished = sidecar_task is None
         client_disconnected = False
@@ -1285,7 +2113,7 @@ async def iter_thinking_stream_events(
                     (n for n in turn.working_graph["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if target_node is None or is_non_body_origin_node(target_node):
+                if not _can_reconcile_remove_node(target_node, body.body):
                     continue
                 pre_op = {"op": "remove_node", "id": rid}
                 turn.record_direct_op(pre_op)
@@ -1298,6 +2126,7 @@ async def iter_thinking_stream_events(
             effective_chain,
             current_body=snap.sanitized_body,
             current_graph=turn.working_graph,
+            prev_body=snap.sanitized_prev_body,
             thinking_move=gate.thinking_move,
             entry_mode=gate.entry_mode,
             topology=gate.resolved_topology,
@@ -1332,12 +2161,20 @@ async def iter_thinking_stream_events(
                 op = turn.process_model_op(
                     raw_op,
                     tok_per_sec=tok_per_sec,
-                    allow_remove=True,
+                    allow_remove=snap.force_deletion_reconcile,
                     allow_node_input_review=True,
                     stream_client=engine.stream_client,
+                    is_deletion_reconcile=snap.force_deletion_reconcile,
+                    example_rewritten=bool(getattr(engine.stream_client, "last_op_example_rewritten", False)),
                 )
                 if op is None:
                     continue
+                for flushed_op, flushed_tps in turn.drain_flushed_pending_ops():
+                    yield make_graph_op_event(
+                        seq=body.seq,
+                        op=flushed_op,
+                        tok_per_sec=round(flushed_tps, 1),
+                    )
                 yield make_graph_op_event(
                     seq=body.seq,
                     op=op,
@@ -1351,9 +2188,24 @@ async def iter_thinking_stream_events(
                         if not hint_item.get("target_node_id"):
                             hint_item["target_node_id"] = turn.resolve_rag_target_node_id()
                         yield make_rag_hint_event(seq=body.seq, hint=hint_item)
+            if not client_disconnected and await is_disconnected():
+                client_disconnected = True
+            if not client_disconnected:
+                for flushed_op, flushed_tps in turn.finalize_pending_ungrounded():
+                    yield make_graph_op_event(
+                        seq=body.seq,
+                        op=flushed_op,
+                        tok_per_sec=round(flushed_tps, 1),
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            for flushed_op, flushed_tps in turn.finalize_pending_ungrounded():
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=flushed_op,
+                    tok_per_sec=round(flushed_tps, 1),
+                )
             err_msg, err_ref, err_code = safe_stream_error_details("思考图谱生成暂不可用", exc)
             yield make_error_event(seq=body.seq, message=err_msg, error_ref=err_ref, error_code=err_code)
             yield make_done_event(
@@ -1422,14 +2274,30 @@ async def iter_thinking_stream_events(
                         allow_remove=False,
                         allow_node_input_review=False,
                         stream_client=engine.stream_client,
+                        example_rewritten=bool(getattr(engine.stream_client, "last_op_example_rewritten", False)),
                     )
                     if op is None:
                         continue
+                    for flushed_op, flushed_tps in turn.drain_flushed_pending_ops():
+                        yield make_graph_op_event(
+                            seq=body.seq,
+                            op=flushed_op,
+                            tok_per_sec=round(flushed_tps, 1),
+                        )
                     yield make_graph_op_event(
                         seq=body.seq,
                         op=op,
                         tok_per_sec=round(tok_per_sec, 1),
                     )
+                if not client_disconnected and await is_disconnected():
+                    client_disconnected = True
+                if not client_disconnected:
+                    for flushed_op, flushed_tps in turn.finalize_pending_ungrounded():
+                        yield make_graph_op_event(
+                            seq=body.seq,
+                            op=flushed_op,
+                            tok_per_sec=round(flushed_tps, 1),
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1466,7 +2334,7 @@ async def iter_thinking_stream_events(
                     (n for n in turn.working_graph["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if target_node is None or is_non_body_origin_node(target_node):
+                if not _can_reconcile_remove_node(target_node, body.body):
                     continue
                 fb_rm_op = {"op": "remove_node", "id": rid}
                 turn.record_direct_op(fb_rm_op, tok_per_sec=turn.latest_tps)
@@ -1493,6 +2361,121 @@ async def iter_thinking_stream_events(
                 tok_per_sec=round(turn.latest_tps, 1),
             )
 
+        if (
+            not snap.force_deletion_reconcile
+            and not isinstance(engine.stream_client, MockThinkingEngine)
+            and turn.ops_count > 0
+        ):
+            focus_delta_text = (
+                compute_text_delta(snap.sanitized_prev_body, snap.sanitized_body)
+                if snap.sanitized_prev_body
+                else body.body
+            )
+            for conc_op in build_missing_conclusion_fallback_ops(
+                body.body,
+                turn.working_graph,
+                focus_delta=focus_delta_text,
+                answered_ghost_spans=snap.answered_ghost_map,
+            ):
+                turn.record_direct_op(conc_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=conc_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+
+        if not snap.force_deletion_reconcile:
+            for alt_op in build_dropped_alternative_option_ops(turn.working_graph):
+                turn.record_direct_op(alt_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=alt_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for ov_op in build_conclusion_reversal_ops(
+                body.body,
+                turn.working_graph,
+                prev_node_ids=initial_node_ids,
+            ):
+                turn.record_direct_op(ov_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=ov_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+
+        if (
+            not snap.force_deletion_reconcile
+            and turn.ops_count > 0
+        ):
+            for heal_op in heal_incomplete_node_evidence_ops(body.body, turn.working_graph):
+                turn.record_direct_op(heal_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=heal_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+
+        if (
+            not snap.force_deletion_reconcile
+            and not isinstance(engine.stream_client, MockThinkingEngine)
+            and turn.ops_count > 0
+        ):
+            focus_delta_text = (
+                compute_text_delta(snap.sanitized_prev_body, snap.sanitized_body)
+                if snap.sanitized_prev_body
+                else body.body
+            )
+            for daily_op in build_missing_daily_note_fallback_ops(
+                body.body,
+                turn.working_graph,
+                focus_delta=focus_delta_text,
+            ):
+                turn.record_direct_op(daily_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=daily_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for formula_op in build_missing_formula_fallback_ops(
+                body.body,
+                turn.working_graph,
+                focus_delta=focus_delta_text,
+            ):
+                turn.record_direct_op(formula_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=formula_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for forest_op in build_heterogeneous_forest_split_ops(
+                body.body,
+                turn.working_graph,
+                split_non_daily_domains=(not snap.has_initial_nodes),
+            ):
+                turn.record_direct_op(forest_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=forest_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+
+        if not snap.pure_deletion and len(turn.working_graph["nodes"]) > 0:
+            for rep_op in build_overturned_option_con_reparent_ops(body.body, turn.working_graph):
+                turn.record_direct_op(rep_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=rep_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for trim_op in build_sibling_option_evidence_trim_ops(body.body, turn.working_graph):
+                turn.record_direct_op(trim_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=trim_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+
         saved_ckpt: dict[str, Any] | None = None
         last_ckpt_snapshot = str(snap.ancestor_chain[-1].get("diary_body_snapshot") or "") if snap.ancestor_chain else ""
         checkpoint_eligible = should_auto_checkpoint(
@@ -1504,22 +2487,32 @@ async def iter_thinking_stream_events(
         answered_ghost_milestone = bool(snap.answered_ghost_map) and not is_incomplete_trailing_clause(
             last_ckpt_snapshot, body.body
         )
+        if await is_disconnected():
+            yield make_done_event(
+                seq=body.seq,
+                skipped=False,
+                ops_count=turn.ops_count,
+                completion_reason="cancelled",
+            )
+            return
+
         if (
             body.auto_checkpoint
             and len(turn.working_graph["nodes"]) > 0
             and (
                 ((checkpoint_eligible or answered_ghost_milestone) and turn.ops_count > 0)
-                or ((snap.force_deletion_reconcile or body.pruned_locally) and snap.local_graph_changed)
+                or snap.local_graph_changed
             )
         ):
             try:
                 stream_cache_hit = getattr(engine.stream_client, "last_cache_hit", None)
+                graph_for_checkpoint = realign_graph_evidence_offsets(turn.working_graph, body.body)
                 saved_ckpt = create_checkpoint(
                     db,
                     diary_id=body.diary_id,
                     parent_ckpt_id=snap.effective_parent_ckpt_id,
                     diary_body_snapshot=body.body,
-                    graph=turn.working_graph,
+                    graph=graph_for_checkpoint,
                     metrics={
                         "gate_ms": round(gate.gate_ms, 1),
                         "effort": gate.profile.effort,
@@ -1589,11 +2582,17 @@ async def iter_thinking_stream_events(
                 graph=turn.working_graph,
             )
 
+        empty_incomplete_only = (
+            turn.ops_count == 0
+            and not snap.force_deletion_reconcile
+            and not snap.local_graph_changed
+            and not snap.answered_ghost_map
+        )
         yield make_done_event(
             seq=body.seq,
-            skipped=False,
+            skipped=empty_incomplete_only,
             ops_count=turn.ops_count,
-            completion_reason="completed",
+            completion_reason="skipped" if empty_incomplete_only else "completed",
             ckpt_id=saved_ckpt["ckpt_id"] if saved_ckpt else body.parent_ckpt_id,
             include_ckpt_id=True,
             tok_per_sec=round(turn.latest_tps, 1),
@@ -1818,6 +2817,9 @@ async def iter_diverge_node_events(
             )
             return
 
+    if not client_disconnected and await is_disconnected():
+        client_disconnected = True
+
     if client_disconnected:
         yield make_done_event(
             seq=body.seq,
@@ -1829,6 +2831,14 @@ async def iter_diverge_node_events(
 
     saved_ckpt: dict[str, Any] | None = None
     if body.auto_commit and ops_count > 0:
+        if await is_disconnected():
+            yield make_done_event(
+                seq=body.seq,
+                skipped=False,
+                ops_count=ops_count,
+                completion_reason="cancelled",
+            )
+            return
         ancestor_chain = get_ancestor_chain(db, body.parent_ckpt_id, diary_id=body.diary_id)
         effective_parent = ancestor_chain[-1]["ckpt_id"] if ancestor_chain else None
         try:

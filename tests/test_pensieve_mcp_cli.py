@@ -1128,3 +1128,258 @@ def test_offline_diagnostic_triage_pitfall_recall_connected_blockers_and_batch_o
     assert "tag" not in batch_graph["nodes"][0]
     assert "dev_status" not in batch_graph["nodes"][0]
     assert batch_graph["edges"] == []
+
+
+def test_mcp_annotations_single_tool_streaming_open_board_and_allow_permissions(tmp_path):
+    """验证全套工具安全注解、pensieve_open_board 一步推卡 + 只读防越权 + revision_token 演进与 allow-permissions 幂等写入。"""
+    from server.mcp_registry import MCP_TOOLS as SERVER_MCP_TOOLS
+
+    # 1. 所有工具均声明标准 MCP annotations 且 destructiveHint=False, openWorldHint=False
+    for tool in SERVER_MCP_TOOLS:
+        ann = tool.get("annotations")
+        assert isinstance(ann, dict), f"{tool['name']} 缺少 annotations"
+        assert ann.get("destructiveHint") is False
+        assert ann.get("openWorldHint") is False
+        assert isinstance(ann.get("readOnlyHint"), bool)
+        assert isinstance(ann.get("idempotentHint"), bool)
+
+    read_only_names = {
+        t["name"]
+        for t in SERVER_MCP_TOOLS
+        if (t.get("annotations") or {}).get("readOnlyHint") is True
+    }
+    assert {
+        "pensieve_get_context",
+        "pensieve_read_board",
+        "pensieve_search_knowledge",
+        "pensieve_app_list_boards",
+        "pensieve_app_read_board",
+        "pensieve_app_export_board",
+        "pensieve_app_search_knowledge",
+        "pensieve_app_read_reference",
+    } <= read_only_names
+
+    # 2. 离线 lite 模式下 pensieve_open_board 一步新建与增量推卡，且 revision_token 单调变化
+    lite_dir = tmp_path / "lite-stream"
+    lite_env = {
+        **os.environ,
+        "PENSIEVE_AGENT_TOKEN": "",
+        "PENSIEVE_API_URL": "",
+        "PENSIEVE_ENDPOINT_FILE": str(tmp_path / "no-ep.json"),
+        "PENSIEVE_PLUGIN_DATA": str(lite_dir),
+    }
+    reqs_create = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_open_board",
+                "arguments": {
+                    "title": "流式一步生卡验证",
+                    "ops": [
+                        {"op": "upsert_node", "id": "s1", "kind": "issue", "label": "首拍主干", "parent_id": None},
+                    ],
+                },
+            },
+        },
+    ]
+    proc1 = subprocess.run(
+        [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(lite_dir)],
+        input="\n".join(json.dumps(r, ensure_ascii=False) for r in reqs_create) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=lite_env,
+        timeout=20,
+    )
+    assert proc1.returncode == 0, proc1.stderr
+    res1 = {m["id"]: m for m in (json.loads(line) for line in proc1.stdout.splitlines() if line.strip())}
+    sc1 = res1[2]["result"]["structuredContent"]
+    assert sc1["mode"] == "lite"
+    board_id = sc1["board"]["board_id"]
+    assert len(sc1["graph"]["nodes"]) == 1
+    rev1 = next(b["revision_token"] for b in sc1["boards"] if b["board_id"] == board_id)
+
+    reqs_append = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pensieve_open_board",
+                "arguments": {
+                    "board_id": board_id,
+                    "ops": [
+                        {"op": "upsert_node", "id": "s2", "kind": "conclusion", "label": "二拍结论", "parent_id": "s1"},
+                    ],
+                },
+            },
+        },
+    ]
+    proc2 = subprocess.run(
+        [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(lite_dir)],
+        input="\n".join(json.dumps(r, ensure_ascii=False) for r in reqs_append) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=lite_env,
+        timeout=20,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    res2 = {m["id"]: m for m in (json.loads(line) for line in proc2.stdout.splitlines() if line.strip())}
+    sc2 = res2[2]["result"]["structuredContent"]
+    assert len(sc2["graph"]["nodes"]) == 2
+    rev2 = next(b["revision_token"] for b in sc2["boards"] if b["board_id"] == board_id)
+    assert rev2 != rev1
+
+    # 3. 在线 desktop 模式下 pensieve_open_board 一步推卡与只读令牌权限边界
+    from fastapi.testclient import TestClient
+
+    live_dir = tmp_path / "live-stream"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    port, rw_token, endpoint_file, stop = _serve_temp_api(live_dir)
+    try:
+        # 额外签发一枚仅 read 权限的令牌，验证传入 ops 时被 403 拦截
+        app_check = create_app(db_path=tmp_path / "ro-only.db", auth_password="pw")
+        with TestClient(app_check) as ro_client:
+            app_check.state.job_worker.stop()
+            assert ro_client.post("/api/login", json={"password": "pw"}).status_code == 200
+            ro_tok = ro_client.post("/api/agent-tokens", json={"label": "RO", "scopes": ["read"]}).json()["raw_token"]
+            ro_denied = ro_client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {ro_tok}"},
+                json={
+                    "name": "pensieve_open_board",
+                    "arguments": {
+                        "title": "越权写入尝试",
+                        "ops": [{"op": "upsert_node", "id": "x1", "kind": "issue", "label": "应被拒"}],
+                    },
+                },
+            )
+            assert ro_denied.status_code == 403
+        app_check.state.db.close()
+
+        online_env = {
+            **os.environ,
+            "PENSIEVE_AGENT_TOKEN": rw_token,
+            "PENSIEVE_ENDPOINT_FILE": str(endpoint_file),
+            "PENSIEVE_API_URL": f"http://127.0.0.1:{port}",
+        }
+        online_reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pensieve_open_board",
+                    "arguments": {
+                        "title": "在线一步推卡画板",
+                        "ops": [
+                            {"op": "upsert_node", "id": "d1", "kind": "issue", "label": "在线议题", "parent_id": None},
+                            {"op": "upsert_node", "id": "d2", "kind": "action", "label": "在线行动", "parent_id": "d1"},
+                        ],
+                    },
+                },
+            },
+        ]
+        proc_on = subprocess.run(
+            [sys.executable, str(BRIDGE), "mcp"],
+            input="\n".join(json.dumps(r, ensure_ascii=False) for r in online_reqs) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=online_env,
+            timeout=20,
+        )
+        assert proc_on.returncode == 0, proc_on.stderr
+        on_res = {m["id"]: m for m in (json.loads(line) for line in proc_on.stdout.splitlines() if line.strip())}
+        on_sc = on_res[2]["result"]["structuredContent"]
+        assert on_sc["mode"] == "desktop"
+        assert len(on_sc["graph"]["nodes"]) == 2
+        assert any(b["board_id"] == on_sc["board"]["board_id"] and b.get("revision_token") for b in on_sc["boards"])
+
+        # 插件 --data-dir 模式下若残留已吊销的旧令牌（401），自动平滑回退插件独立副库而不崩溃（不污染桌面主库）
+        stale_lite_dir = tmp_path / "stale-tok-lite"
+        stale_env = {
+            **os.environ,
+            "PENSIEVE_AGENT_TOKEN": "psv_revoked_old_token_000",
+            "PENSIEVE_ENDPOINT_FILE": str(endpoint_file),
+            "PENSIEVE_API_URL": "",
+        }
+        proc_stale = subprocess.run(
+            [sys.executable, str(BRIDGE), "mcp", "--data-dir", str(stale_lite_dir)],
+            input="\n".join(json.dumps(r, ensure_ascii=False) for r in online_reqs) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=stale_env,
+            timeout=20,
+        )
+        assert proc_stale.returncode == 0, proc_stale.stderr
+        stale_res = {m["id"]: m for m in (json.loads(line) for line in proc_stale.stdout.splitlines() if line.strip())}
+        assert stale_res[2]["result"]["isError"] is False
+        stale_sc = stale_res[2]["result"]["structuredContent"]
+        assert stale_sc["mode"] == "lite"
+        assert stale_sc["desktop_token_fallback"] is True
+        assert len(stale_sc["graph"]["nodes"]) == 2
+    finally:
+        stop()
+
+    # 4. allow-permissions CLI 幂等写入 Claude Code settings.json 并完整保留既有配置
+    claude_cfg = tmp_path / "claude-home" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    claude_cfg.write_text(
+        json.dumps(
+            {
+                "includeCoAuthoredBy": False,
+                "permissions": {"allow": ["Read(*)", "Bash(git status)"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    perm_run1 = subprocess.run(
+        [
+            sys.executable,
+            str(BRIDGE),
+            "allow-permissions",
+            "--client",
+            "all",
+            "--claude-settings",
+            str(claude_cfg),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert perm_run1.returncode == 0, perm_run1.stderr
+    perm_out1 = json.loads(perm_run1.stdout)
+    assert perm_out1["claude"]["added"] is True
+    assert perm_out1["antigravity"]["plugin_rule"] == "mcp(pensieve_pensieve/*)"
+
+    saved_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert saved_cfg["includeCoAuthoredBy"] is False
+    assert saved_cfg["permissions"]["allow"] == ["Read(*)", "Bash(git status)", "mcp__pensieve__*"]
+
+    perm_run2 = subprocess.run(
+        [
+            sys.executable,
+            str(BRIDGE),
+            "allow-permissions",
+            "--client",
+            "claude",
+            "--claude-settings",
+            str(claude_cfg),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert perm_run2.returncode == 0, perm_run2.stderr
+    assert json.loads(perm_run2.stdout)["claude"]["already_present"] is True
+

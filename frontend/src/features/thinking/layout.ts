@@ -16,6 +16,15 @@ export const CARD_HEIGHT = 96;
 export const FOREST_TREE_GAP = 104;
 export const FOREST_RADIAL_GAP = 128;
 export const FOREST_HORIZONTAL_V_GAP = 88;
+export const RADAR_MIN_NODES = 12;
+export const RADAR_W = 166;
+export const RADAR_H = 104;
+export const RADAR_HEADER_EST_H = 32;
+export const RADAR_OFFSET_RIGHT = 14;
+export const RADAR_OFFSET_BOTTOM = 84;
+export const RADAR_CLEARANCE_GAP = 16;
+export const RADAR_MOBILE_BREAKPOINT = 680;
+export const AUTO_READABLE_MIN_ZOOM = 0.6;
 const MAX_MEASURED_WIDTH = 520;
 const MAX_MEASURED_HEIGHT = 760;
 const VERTICAL_H_GAP = 24;
@@ -28,6 +37,10 @@ const RADIAL_SIBLING_GAP = 26;
 const RADIAL_COLLISION_GAP = 18;
 const RADIAL_ELLIPSE_MIN_ASPECT = 1.18;
 const RADIAL_ELLIPSE_MAX_ASPECT = 1.42;
+const RADIAL_TWO_BRANCH_TILT = Math.PI / 4;
+const RADIAL_TWO_BRANCH_MIN_BOTTOM_GAP = Math.PI / 3;
+const RADIAL_FOREST_TARGET_ASPECT = 1.55;
+const FOREST_GRID_TARGET_ASPECT = 1.55;
 const RADIAL_RELAX_PASSES = 6;
 const RADIAL_COLLISION_MAX_ITERS = 28;
 
@@ -38,12 +51,69 @@ export interface SafeViewportPadding {
   left: number;
 }
 
+export const DEFAULT_FULLSCREEN_SAFE_INSETS: SafeViewportPadding = {
+  top: 68,
+  right: 24,
+  bottom: 52,
+  left: 24,
+};
+
+export interface FullscreenChromeRects {
+  paneTop: number;
+  paneBottom: number;
+  chromeBottom: number | null;
+  chromeHeight: number;
+  dockTop: number | null;
+  dockHeight: number;
+}
+
+/** 根据全屏舞台内实测的悬浮顶栏与底栏边界，推导未遮挡安全内边距。 */
+export function computeFullscreenSafeInsets(
+  rects: FullscreenChromeRects,
+): SafeViewportPadding {
+  const top =
+    rects.chromeBottom !== null && rects.chromeHeight > 0
+      ? Math.max(56, Math.ceil(rects.chromeBottom - rects.paneTop + 10))
+      : DEFAULT_FULLSCREEN_SAFE_INSETS.top;
+  const bottom =
+    rects.dockTop !== null && rects.dockHeight > 0
+      ? Math.max(48, Math.ceil(rects.paneBottom - rects.dockTop + 10))
+      : DEFAULT_FULLSCREEN_SAFE_INSETS.bottom;
+  return {
+    top,
+    right: DEFAULT_FULLSCREEN_SAFE_INSETS.right,
+    bottom,
+    left: DEFAULT_FULLSCREEN_SAFE_INSETS.left,
+  };
+}
+
+export interface ExclusionRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export interface FocusViewportOptions {
   minZoom?: number;
   maxZoom?: number;
   readableMinZoom?: number;
   latestNodeId?: string | null;
   anchorNodeId?: string | null;
+  exclusionRects?: readonly ExclusionRect[];
+}
+
+export interface BalancedAutoViewportInput {
+  graph: ThinkingGraphState;
+  allNodeIds: readonly string[];
+  targetPositions: Record<string, Point2D>;
+  measuredSizes?: Record<string, NodeSize>;
+  containerSize: NodeSize;
+  safeInsets?: SafeViewportPadding;
+  focusAnchorIds?: readonly string[];
+  exclusionRects?: readonly ExclusionRect[];
+  minReadableZoom?: number;
+  maxZoom?: number;
 }
 
 interface TreeDatum {
@@ -609,6 +679,51 @@ function projectRadialTree(
       }
       ring1.sort((a, b) => a.theta - b.theta);
     }
+  } else if (ring1 && ring1.length === 2) {
+    // 2 分支对称树经 d3.tree 映射后会落到 θ = 0 / π（水平直线）；
+    // 在底部扇区净角充足时将两支对称下倾，保留父节点居中并形成二维放射扇面
+    const a = ring1[0]!;
+    const b = ring1[1]!;
+    if (Math.abs(Math.sin(a.theta)) < 0.25 && Math.abs(Math.sin(b.theta)) < 0.25) {
+      const rightNode = Math.cos(a.theta) >= 0 ? a : Math.cos(b.theta) >= 0 ? b : null;
+      const leftNode = Math.cos(a.theta) < 0 ? a : Math.cos(b.theta) < 0 ? b : null;
+      if (rightNode && leftNode && rightNode !== leftNode) {
+        const rightSpan = subtreeSpanById.get(rightNode.id);
+        const leftSpan = subtreeSpanById.get(leftNode.id);
+        const rightBottomExtent = rightSpan ? Math.max(0, rightSpan.maxX - rightNode.rawX) : 0;
+        const leftBottomExtent = leftSpan ? Math.max(0, leftNode.rawX - leftSpan.minX) : 0;
+        const rawBottomGap =
+          positiveAngleDiff(rightNode.theta, leftNode.theta) - rightBottomExtent - leftBottomExtent;
+        const tilt = Math.min(
+          RADIAL_TWO_BRANCH_TILT,
+          Math.max(0, (rawBottomGap - RADIAL_TWO_BRANCH_MIN_BOTTOM_GAP) / 2),
+        );
+        if (tilt > 0.02) {
+          const branchSignById = new Map<string, 1 | -1>([
+            [rightNode.id, 1],
+            [leftNode.id, -1],
+          ]);
+          const resolveBranchSign = (node: RadialPlacement): 1 | -1 | 0 => {
+            let cursor: RadialPlacement | undefined = node;
+            const guard = new Set<string>();
+            while (cursor && cursor.depth >= 1 && !guard.has(cursor.id)) {
+              guard.add(cursor.id);
+              const hit = branchSignById.get(cursor.id);
+              if (hit) return hit;
+              cursor = cursor.parentId ? placementById.get(cursor.parentId) : undefined;
+            }
+            return 0;
+          };
+          for (const item of placements) {
+            if (item.depth === 0) continue;
+            const sign = resolveBranchSign(item);
+            if (sign !== 0) {
+              item.theta = normalizeAngle(item.theta + sign * tilt);
+            }
+          }
+        }
+      }
+    }
   }
 
   // 2b) 第 2 层及更外层：仅在各自父节点原本的同级扇区跨度内做矩形切向重分配，绝不跨分支拉扯到远端空弧
@@ -883,6 +998,102 @@ function packForestProjections(
   return merged;
 }
 
+function packForestRows(
+  projections: readonly LocalTreeProjection[],
+  gapX: number,
+  gapY: number,
+  targetAspect: number,
+): Map<string, Point2D> {
+  let totalArea = 0;
+  let maxTreeWidth = 0;
+  let totalHeight = 0;
+  const dims = projections.map((proj) => {
+    const width = Math.max(CARD_WIDTH, proj.maxX - proj.minX);
+    const height = Math.max(CARD_HEIGHT, proj.maxY - proj.minY);
+    totalArea += (width + gapX) * (height + gapY);
+    totalHeight += height;
+    if (width > maxTreeWidth) maxTreeWidth = width;
+    return { proj, width, height };
+  });
+  const singleColHeight = totalHeight + gapY * Math.max(0, dims.length - 1);
+  const firstPairWidth =
+    dims.length >= 2 ? dims[0]!.width + gapX + dims[1]!.width : maxTreeWidth;
+  // 若多根子树单列竖排高远大于宽（如 3 张独立根卡片），确保至少允许两列并排以防退化为细长单列
+  const avoidSingleColumnWidth =
+    projections.length >= 3 && maxTreeWidth < singleColHeight * 0.6
+      ? Math.min(firstPairWidth, singleColHeight * targetAspect)
+      : 0;
+  const targetRowWidth = Math.max(
+    maxTreeWidth,
+    Math.sqrt(totalArea * targetAspect),
+    avoidSingleColumnWidth,
+  );
+
+  interface PackedRow {
+    items: Array<{ proj: LocalTreeProjection; width: number; height: number; relX: number }>;
+    width: number;
+    height: number;
+  }
+  const rows: PackedRow[] = [];
+  let currentRow: PackedRow = { items: [], width: 0, height: 0 };
+
+  for (const dim of dims) {
+    const nextWidth =
+      currentRow.items.length === 0 ? dim.width : currentRow.width + gapX + dim.width;
+    if (currentRow.items.length > 0 && nextWidth > targetRowWidth) {
+      rows.push(currentRow);
+      currentRow = {
+        items: [{ ...dim, relX: 0 }],
+        width: dim.width,
+        height: dim.height,
+      };
+    } else {
+      const relX = currentRow.items.length === 0 ? 0 : currentRow.width + gapX;
+      currentRow.items.push({ ...dim, relX });
+      currentRow.width = nextWidth;
+      if (dim.height > currentRow.height) currentRow.height = dim.height;
+    }
+  }
+  if (currentRow.items.length > 0) {
+    rows.push(currentRow);
+  }
+
+  const merged = new Map<string, Point2D>();
+  const firstProj = rows[0]?.items[0]?.proj;
+  const row0MinX = firstProj?.minX ?? 0;
+  const row0CenterX = row0MinX + (rows[0]?.width ?? 0) / 2;
+  let cursorTopY = firstProj?.minY ?? 0;
+
+  for (let r = 0; r < rows.length; r += 1) {
+    const row = rows[r]!;
+    // 第 0 行锚定首棵树原点不动；后续行相对第 0 行水平居中，避免多根森林退化为单行/单列直线
+    const rowStartX = r === 0 ? row0MinX : row0CenterX - row.width / 2;
+    for (const item of row.items) {
+      const shiftX = rowStartX + item.relX - item.proj.minX;
+      const shiftY = cursorTopY - item.proj.minY;
+      for (const [id, pt] of item.proj.coords.entries()) {
+        merged.set(id, {
+          x: roundCoord(pt.x + shiftX),
+          y: roundCoord(pt.y + shiftY),
+        });
+      }
+    }
+    cursorTopY += row.height + gapY;
+  }
+
+  return merged;
+}
+
+function packRadialForestProjections(
+  projections: readonly LocalTreeProjection[],
+  treeGap: number,
+): Map<string, Point2D> {
+  if (projections.length <= 2) {
+    return packForestProjections(projections, treeGap);
+  }
+  return packForestRows(projections, treeGap, treeGap, RADIAL_FOREST_TARGET_ASPECT);
+}
+
 function packHorizontalForestProjections(
   projections: readonly LocalTreeProjection[],
   treeGapY: number,
@@ -953,25 +1164,313 @@ export function computeAutoForestLayout(
   });
   const autoCoords =
     mode === 'horizontal'
-      ? packHorizontalForestProjections(projections, FOREST_HORIZONTAL_V_GAP)
-      : packForestProjections(
-          projections,
-          mode === 'radial' ? FOREST_RADIAL_GAP : FOREST_TREE_GAP,
-        );
+      ? projections.length >= 3
+        ? packForestRows(
+            projections,
+            FOREST_TREE_GAP,
+            FOREST_HORIZONTAL_V_GAP,
+            FOREST_GRID_TARGET_ASPECT,
+          )
+        : packHorizontalForestProjections(projections, FOREST_HORIZONTAL_V_GAP)
+      : mode === 'radial'
+        ? packRadialForestProjections(projections, FOREST_RADIAL_GAP)
+        : projections.length >= 4
+          ? packForestRows(
+              projections,
+              FOREST_TREE_GAP,
+              FOREST_HORIZONTAL_V_GAP,
+              FOREST_GRID_TARGET_ASPECT,
+            )
+          : packForestProjections(projections, FOREST_TREE_GAP);
   return { autoCoords, parentById };
 }
 
+const PIN_AVOIDANCE_MAX_PASSES = 12;
+const PIN_AVOIDANCE_MAX_SLIDE_HOPS = 12;
+const PIN_OVERLAP_EPS = 0.5;
+const PIN_PENALTY_WEIGHT = 1e9;
+const SETTLED_PENALTY_WEIGHT = 1e6;
+const PARENT_INVERSION_PENALTY = 5e5;
+const UNPINNED_PENALTY_WEIGHT = 1e4;
+
+type EscapeDirection = 'left' | 'right' | 'up' | 'down';
+
+interface AvoidRect {
+  id: string;
+  parentId: string | null;
+  x: number;
+  y: number;
+  origX: number;
+  origY: number;
+  w: number;
+  h: number;
+  pinned: boolean;
+}
+
+function getPinAvoidanceGap(mode: LayoutMode): number {
+  if (mode === 'radial') return RADIAL_COLLISION_GAP;
+  if (mode === 'horizontal') return HORIZONTAL_V_GAP;
+  return VERTICAL_H_GAP;
+}
+
+function overlapAreaWithGap(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  b: AvoidRect,
+  gap: number,
+): number {
+  const ox = Math.min(ax + aw, b.x + b.w) + gap - Math.max(ax, b.x);
+  if (ox <= PIN_OVERLAP_EPS) return 0;
+  const oy = Math.min(ay + ah, b.y + b.h) + gap - Math.max(ay, b.y);
+  if (oy <= PIN_OVERLAP_EPS) return 0;
+  return ox * oy;
+}
+
+function slidePastBlockers(
+  startX: number,
+  startY: number,
+  target: AvoidRect,
+  dir: EscapeDirection,
+  blockers: readonly AvoidRect[],
+  gap: number,
+): Point2D {
+  let x = startX;
+  let y = startY;
+  for (let hop = 0; hop < PIN_AVOIDANCE_MAX_SLIDE_HOPS; hop += 1) {
+    let nextCoord: number | null = null;
+    for (const blocker of blockers) {
+      if (blocker.id === target.id) continue;
+      if (overlapAreaWithGap(x, y, target.w, target.h, blocker, gap) <= 0) continue;
+      if (dir === 'left') {
+        const edge = blocker.x - gap - target.w;
+        if (nextCoord === null || edge < nextCoord) nextCoord = edge;
+      } else if (dir === 'right') {
+        const edge = blocker.x + blocker.w + gap;
+        if (nextCoord === null || edge > nextCoord) nextCoord = edge;
+      } else if (dir === 'up') {
+        const edge = blocker.y - gap - target.h;
+        if (nextCoord === null || edge < nextCoord) nextCoord = edge;
+      } else {
+        const edge = blocker.y + blocker.h + gap;
+        if (nextCoord === null || edge > nextCoord) nextCoord = edge;
+      }
+    }
+    if (nextCoord === null) break;
+    if (dir === 'left' || dir === 'right') x = nextCoord;
+    else y = nextCoord;
+  }
+  return { x: roundCoord(x), y: roundCoord(y) };
+}
+
+function scoreEscapeCandidate(
+  cand: Point2D,
+  target: AvoidRect,
+  rects: readonly AvoidRect[],
+  rectById: ReadonlyMap<string, AvoidRect>,
+  settledIds: ReadonlySet<string>,
+  mode: LayoutMode,
+  gap: number,
+): number {
+  let penalty = 0;
+  for (const other of rects) {
+    if (other.id === target.id) continue;
+    const area = overlapAreaWithGap(cand.x, cand.y, target.w, target.h, other, gap);
+    if (area <= 0) continue;
+    if (other.pinned) {
+      penalty += PIN_PENALTY_WEIGHT + area * 100;
+    } else if (settledIds.has(other.id)) {
+      penalty += SETTLED_PENALTY_WEIGHT + area * 10;
+    } else {
+      penalty += UNPINNED_PENALTY_WEIGHT + area;
+    }
+  }
+  const dx = cand.x - target.origX;
+  const dy = cand.y - target.origY;
+  const parentRect = target.parentId ? rectById.get(target.parentId) : undefined;
+  let dist = Math.hypot(dx, dy);
+  if (mode === 'vertical') {
+    dist = Math.abs(dx) + Math.abs(dy) * 1.8;
+    if (parentRect && cand.y < parentRect.y + parentRect.h) {
+      dist += PARENT_INVERSION_PENALTY;
+    }
+  } else if (mode === 'horizontal') {
+    dist = Math.abs(dy) + Math.abs(dx) * 1.8;
+    if (parentRect && cand.x < parentRect.x + parentRect.w) {
+      dist += PARENT_INVERSION_PENALTY;
+    }
+  }
+  return penalty + dist;
+}
+
+function pickBestEscapePosition(
+  target: AvoidRect,
+  obs: AvoidRect,
+  rects: readonly AvoidRect[],
+  blockers: readonly AvoidRect[],
+  rectById: ReadonlyMap<string, AvoidRect>,
+  settledIds: ReadonlySet<string>,
+  mode: LayoutMode,
+  gap: number,
+): Point2D {
+  const seeds: ReadonlyArray<{ dir: EscapeDirection; x: number; y: number }> = [
+    { dir: 'left', x: obs.x - gap - target.w, y: target.y },
+    { dir: 'right', x: obs.x + obs.w + gap, y: target.y },
+    { dir: 'up', x: target.x, y: obs.y - gap - target.h },
+    { dir: 'down', x: target.x, y: obs.y + obs.h + gap },
+  ];
+  let best = { x: target.x, y: target.y };
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const seed of seeds) {
+    const slid = slidePastBlockers(seed.x, seed.y, target, seed.dir, blockers, gap);
+    const score = scoreEscapeCandidate(slid, target, rects, rectById, settledIds, mode, gap);
+    const isBetter =
+      score < bestScore - 1e-6 ||
+      (Math.abs(score - bestScore) <= 1e-6 &&
+        (slid.x < best.x || (slid.x === best.x && slid.y < best.y)));
+    if (isBetter) {
+      bestScore = score;
+      best = slid;
+    }
+  }
+  return best;
+}
+
 /**
- * 将用户手动锚定的 pinnedPositions 与其未锁定子节点的跟随偏移以 O(N) 叠加到自动森林布局之上。
+ * 保持已锁定节点绝对坐标严格不变（dx=0, dy=0），将与其包围盒重叠的未锁定节点
+ * 沿当前布局的主 sibling 轴优先避让，并级联消解被推开的未锁定节点引发的次生重叠。
+ */
+function resolvePinnedCollisions(
+  nodes: readonly ThinkingNode[],
+  resolved: Record<string, Point2D>,
+  parentById: ReadonlyMap<string, string | null>,
+  pinnedPositions: PinnedPositionMap,
+  shiftedByPinIds: ReadonlySet<string>,
+  measuredSizes: Record<string, NodeSize> | undefined,
+  mode: LayoutMode,
+): Record<string, Point2D> {
+  const gap = getPinAvoidanceGap(mode);
+  const rects: AvoidRect[] = [];
+  const pinnedRects: AvoidRect[] = [];
+  const unpinnedRects: AvoidRect[] = [];
+  const rectById = new Map<string, AvoidRect>();
+
+  for (const node of nodes) {
+    const pt = resolved[node.id] ?? { x: 0, y: 0 };
+    const rect: AvoidRect = {
+      id: node.id,
+      parentId: parentById.get(node.id) ?? null,
+      x: pt.x,
+      y: pt.y,
+      origX: pt.x,
+      origY: pt.y,
+      w: clampMeasuredWidth(measuredSizes?.[node.id]),
+      h: clampMeasuredHeight(measuredSizes?.[node.id]),
+      pinned: Boolean(pinnedPositions[node.id]),
+    };
+    rects.push(rect);
+    rectById.set(rect.id, rect);
+    if (rect.pinned) pinnedRects.push(rect);
+    else unpinnedRects.push(rect);
+  }
+
+  if (pinnedRects.length === 0 || unpinnedRects.length === 0) return resolved;
+
+  const hasInitialConflict = unpinnedRects.some((u) => {
+    if (pinnedRects.some((p) => overlapAreaWithGap(u.x, u.y, u.w, u.h, p, gap) > 0)) return true;
+    if (!shiftedByPinIds.has(u.id)) return false;
+    return unpinnedRects.some(
+      (other) =>
+        other.id !== u.id &&
+        !shiftedByPinIds.has(other.id) &&
+        overlapAreaWithGap(u.x, u.y, u.w, u.h, other, gap) > 0,
+    );
+  });
+  if (!hasInitialConflict) return resolved;
+
+  unpinnedRects.sort((a, b) => {
+    if (mode === 'horizontal') {
+      return a.origY - b.origY || a.origX - b.origX || a.id.localeCompare(b.id);
+    }
+    return a.origX - b.origX || a.origY - b.origY || a.id.localeCompare(b.id);
+  });
+
+  const settledIds = new Set<string>();
+  const rankOrder = new Map<string, number>();
+  unpinnedRects.forEach((rect, idx) => rankOrder.set(rect.id, idx));
+
+  const findObstacle = (target: AvoidRect, requireHigherRank: boolean): AvoidRect | null => {
+    for (const p of pinnedRects) {
+      if (overlapAreaWithGap(target.x, target.y, target.w, target.h, p, gap) > 0) return p;
+    }
+    if (settledIds.size > 0) {
+      const targetSettled = settledIds.has(target.id);
+      const targetRank = rankOrder.get(target.id) ?? 0;
+      for (const other of unpinnedRects) {
+        if (other.id === target.id || !settledIds.has(other.id)) continue;
+        if (requireHigherRank && targetSettled && (rankOrder.get(other.id) ?? 0) >= targetRank) {
+          continue;
+        }
+        if (overlapAreaWithGap(target.x, target.y, target.w, target.h, other, gap) > 0) {
+          return other;
+        }
+      }
+    }
+    if (shiftedByPinIds.has(target.id)) {
+      for (const other of unpinnedRects) {
+        if (other.id === target.id || shiftedByPinIds.has(other.id) || settledIds.has(other.id)) {
+          continue;
+        }
+        if (overlapAreaWithGap(target.x, target.y, target.w, target.h, other, gap) > 0) {
+          return other;
+        }
+      }
+    }
+    return null;
+  };
+
+  for (let pass = 0; pass < PIN_AVOIDANCE_MAX_PASSES; pass += 1) {
+    let anyMoved = false;
+    for (const u of unpinnedRects) {
+      const obs = findObstacle(u, pass > 0);
+      if (!obs) continue;
+      const blockers = rects.filter((r) => r.pinned || (r.id !== u.id && settledIds.has(r.id)));
+      const next = pickBestEscapePosition(u, obs, rects, blockers, rectById, settledIds, mode, gap);
+      if (Math.abs(next.x - u.x) > 0.05 || Math.abs(next.y - u.y) > 0.05) {
+        u.x = next.x;
+        u.y = next.y;
+        anyMoved = true;
+      }
+      settledIds.add(u.id);
+    }
+    if (!anyMoved) break;
+  }
+
+  const nextResolved: Record<string, Point2D> = { ...resolved };
+  for (const u of unpinnedRects) {
+    if (Math.abs(u.x - u.origX) > 0.05 || Math.abs(u.y - u.origY) > 0.05) {
+      nextResolved[u.id] = { x: u.x, y: u.y };
+    }
+  }
+  return nextResolved;
+}
+
+/**
+ * 将用户手动锚定的 pinnedPositions 与其未锁定子节点的跟随偏移以 O(N) 叠加到自动森林布局之上，
+ * 并在存在锁定卡冲突时让未锁定节点避让锁定卡包围盒，确保锁定卡零回弹且新卡可读。
  */
 export function applyPinnedPositions(
   nodes: readonly ThinkingNode[],
   forest: AutoForestLayout,
   pinnedPositions: PinnedPositionMap,
+  measuredSizes?: Record<string, NodeSize>,
+  mode: LayoutMode = 'vertical',
 ): Record<string, Point2D> {
   if (!nodes.length) return {};
   const { autoCoords, parentById } = forest;
   const resolved: Record<string, Point2D> = {};
+  const shiftedByPinIds = new Set<string>();
 
   const findNearestPinnedOffset = (nodeId: string): Point2D => {
     let cursor = parentById.get(nodeId) ?? null;
@@ -999,13 +1498,224 @@ export function applyPinnedPositions(
     }
     const autoPos = autoCoords.get(node.id) ?? { x: 0, y: 0 };
     const parentShift = findNearestPinnedOffset(node.id);
+    if (Math.abs(parentShift.x) > 0.05 || Math.abs(parentShift.y) > 0.05) {
+      shiftedByPinIds.add(node.id);
+    }
     resolved[node.id] = {
       x: Math.round((autoPos.x + parentShift.x) * 10) / 10,
       y: Math.round((autoPos.y + parentShift.y) * 10) / 10,
     };
   }
 
-  return resolved;
+  return resolvePinnedCollisions(
+    nodes,
+    resolved,
+    parentById,
+    pinnedPositions,
+    shiftedByPinIds,
+    measuredSizes,
+    mode,
+  );
+}
+
+export const LAYOUT_MODE_STORAGE_KEY = 'pensieve-tg-layout-mode-v1';
+const PIN_LAYOUT_SCOPE_STORAGE_PREFIX = 'pensieve-tg-pin-layout-v1:';
+const ALL_LAYOUT_MODES: readonly LayoutMode[] = ['vertical', 'horizontal', 'radial'];
+
+export type PinnedPositionsByLayout = Record<LayoutMode, PinnedPositionMap>;
+
+/** 读取用户持久化的图谱生长方向偏好（无存储环境回退 vertical）。 */
+export function readStoredLayoutMode(): LayoutMode {
+  if (typeof window === 'undefined') return 'vertical';
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_MODE_STORAGE_KEY);
+    if (raw === 'vertical' || raw === 'horizontal' || raw === 'radial') {
+      return raw;
+    }
+  } catch {
+    // 无痕或沙盒存储不可用时回退默认纵向
+  }
+  return 'vertical';
+}
+
+/** 持久化图谱生长方向偏好。 */
+export function writeStoredLayoutMode(mode: LayoutMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
+  } catch {
+    // 忽略存储配额异常
+  }
+}
+
+/** 读取指定作用域最近一次持久化后端 pinned 坐标所属的布局方向。 */
+export function readStoredPinLayoutScope(scopeId: string | null | undefined): LayoutMode | null {
+  if (typeof window === 'undefined' || !scopeId) return null;
+  try {
+    const raw = window.localStorage.getItem(`${PIN_LAYOUT_SCOPE_STORAGE_PREFIX}${scopeId}`);
+    if (raw === 'vertical' || raw === 'horizontal' || raw === 'radial') {
+      return raw;
+    }
+  } catch {
+    // 忽略存储异常
+  }
+  return null;
+}
+
+/** 记录指定作用域当前持久化后端 pinned 坐标所属的布局方向。 */
+export function writeStoredPinLayoutScope(
+  scopeId: string | null | undefined,
+  mode: LayoutMode,
+): void {
+  if (typeof window === 'undefined' || !scopeId) return;
+  try {
+    window.localStorage.setItem(`${PIN_LAYOUT_SCOPE_STORAGE_PREFIX}${scopeId}`, mode);
+  } catch {
+    // 忽略存储配额异常
+  }
+}
+
+/** 创建按布局方向隔离的空锚定坐标映射。 */
+export function createEmptyPinnedPositionsByLayout(): PinnedPositionsByLayout {
+  return { vertical: {}, horizontal: {}, radial: {} };
+}
+
+/** 读取指定布局方向下的锚定坐标映射（只读回退空对象）。 */
+export function getPinnedPositionsForLayout(
+  byLayout: PinnedPositionsByLayout,
+  mode: LayoutMode,
+): PinnedPositionMap {
+  return byLayout[mode];
+}
+
+/** 在指定布局方向下不可变更新单个节点的锚定坐标。 */
+export function setPinnedPositionInLayout(
+  byLayout: PinnedPositionsByLayout,
+  mode: LayoutMode,
+  nodeId: string,
+  pos: Point2D,
+): PinnedPositionsByLayout {
+  const nextPoint: Point2D = {
+    x: Math.round(pos.x * 10) / 10,
+    y: Math.round(pos.y * 10) / 10,
+  };
+  const current = byLayout[mode];
+  const prevPoint = current[nodeId];
+  if (prevPoint && prevPoint.x === nextPoint.x && prevPoint.y === nextPoint.y) {
+    return byLayout;
+  }
+  return {
+    ...byLayout,
+    [mode]: {
+      ...current,
+      [nodeId]: nextPoint,
+    },
+  };
+}
+
+/** 仅在指定布局方向下解除单个节点的锚定坐标。 */
+export function unlockPinInLayout(
+  byLayout: PinnedPositionsByLayout,
+  mode: LayoutMode,
+  nodeId: string,
+): PinnedPositionsByLayout {
+  const current = byLayout[mode];
+  if (!(nodeId in current)) return byLayout;
+  const nextModePins: PinnedPositionMap = { ...current };
+  delete nextModePins[nodeId];
+  return {
+    ...byLayout,
+    [mode]: nextModePins,
+  };
+}
+
+/** 清空指定布局方向下的全部锚定坐标，其它方向独立保留。 */
+export function clearPinsInLayout(
+  byLayout: PinnedPositionsByLayout,
+  mode: LayoutMode,
+): PinnedPositionsByLayout {
+  if (Object.keys(byLayout[mode]).length === 0) return byLayout;
+  return {
+    ...byLayout,
+    [mode]: {},
+  };
+}
+
+/** 替换指定布局方向下的锚定坐标映射。 */
+export function replacePinsInLayout(
+  byLayout: PinnedPositionsByLayout,
+  mode: LayoutMode,
+  pins: PinnedPositionMap,
+): PinnedPositionsByLayout {
+  return {
+    ...byLayout,
+    [mode]: { ...pins },
+  };
+}
+
+/** 当节点被删除或剪枝时，同步清理所有布局方向下已失效节点的锚定坐标。 */
+export function prunePinnedPositionsByLayout(
+  byLayout: PinnedPositionsByLayout,
+  aliveIds: ReadonlySet<string>,
+): PinnedPositionsByLayout {
+  let anyChanged = false;
+  const next: PinnedPositionsByLayout = { ...byLayout };
+  for (const mode of ALL_LAYOUT_MODES) {
+    const bucket = byLayout[mode];
+    let bucketChanged = false;
+    const kept: PinnedPositionMap = {};
+    for (const [id, pos] of Object.entries(bucket)) {
+      if (aliveIds.has(id)) {
+        kept[id] = pos;
+      } else {
+        bucketChanged = true;
+      }
+    }
+    if (bucketChanged) {
+      next[mode] = kept;
+      anyChanged = true;
+    }
+  }
+  return anyChanged ? next : byLayout;
+}
+
+/** 提取将被删除节点的跨布局锚定坐标补丁，供撤销删除时按原布局完整恢复。 */
+export function extractRemovedPinsByLayout(
+  byLayout: PinnedPositionsByLayout,
+  aliveIds: ReadonlySet<string>,
+): Partial<PinnedPositionsByLayout> {
+  const removed: Partial<PinnedPositionsByLayout> = {};
+  for (const mode of ALL_LAYOUT_MODES) {
+    const bucket = byLayout[mode];
+    const modeRemoved: PinnedPositionMap = {};
+    let hasRemoved = false;
+    for (const [id, pos] of Object.entries(bucket)) {
+      if (!aliveIds.has(id)) {
+        modeRemoved[id] = pos;
+        hasRemoved = true;
+      }
+    }
+    if (hasRemoved) {
+      removed[mode] = modeRemoved;
+    }
+  }
+  return removed;
+}
+
+/** 将撤销删除保存的跨布局锚定坐标补丁合并回各布局映射。 */
+export function mergePinnedPositionsByLayout(
+  byLayout: PinnedPositionsByLayout,
+  patch: Partial<PinnedPositionsByLayout>,
+): PinnedPositionsByLayout {
+  let anyChanged = false;
+  const next: PinnedPositionsByLayout = { ...byLayout };
+  for (const mode of ALL_LAYOUT_MODES) {
+    const modePatch = patch[mode];
+    if (!modePatch || Object.keys(modePatch).length === 0) continue;
+    next[mode] = { ...byLayout[mode], ...modePatch };
+    anyChanged = true;
+  }
+  return anyChanged ? next : byLayout;
 }
 
 /**
@@ -1024,7 +1734,7 @@ export function computeTargetPositions(
 ): Record<string, Point2D> {
   if (!graph.nodes.length) return {};
   const forest = computeAutoForestLayout(graph, mode, measuredSizes, siblingOrder);
-  return applyPinnedPositions(graph.nodes, forest, pinnedPositions);
+  return applyPinnedPositions(graph.nodes, forest, pinnedPositions, measuredSizes, mode);
 }
 
 interface BoundsBox {
@@ -1112,8 +1822,73 @@ function measureTargetBounds(
 }
 
 /**
+ * 计算右下角「全景雷达」小地图在容器坐标系下的避让矩形（含呼吸留白）。
+ * 节点少于 12 个、已收起或处于窄屏断点时返回 null。
+ */
+export function computeRadarExclusionRect(
+  containerSize: NodeSize,
+  nodeCount: number,
+  radarCollapsed: boolean,
+): ExclusionRect | null {
+  if (
+    nodeCount < RADAR_MIN_NODES ||
+    radarCollapsed ||
+    containerSize.width <= RADAR_MOBILE_BREAKPOINT
+  ) {
+    return null;
+  }
+  const left = Math.max(
+    0,
+    containerSize.width - (RADAR_OFFSET_RIGHT + RADAR_W + 2 + RADAR_CLEARANCE_GAP),
+  );
+  const top = Math.max(
+    0,
+    containerSize.height - (RADAR_OFFSET_BOTTOM + RADAR_H + RADAR_HEADER_EST_H + RADAR_CLEARANCE_GAP),
+  );
+  const right = containerSize.width;
+  const bottom = Math.max(
+    top,
+    containerSize.height - Math.max(0, RADAR_OFFSET_BOTTOM - RADAR_CLEARANCE_GAP),
+  );
+  return { left, top, right, bottom };
+}
+
+function measureExclusionOverlapArea(
+  nodeIds: readonly string[],
+  targetPositions: Record<string, Point2D>,
+  measuredSizes: Record<string, NodeSize> | undefined,
+  viewport: ViewportTransform,
+  exclusionRects: readonly ExclusionRect[] | undefined,
+  tolerance = 0,
+): number {
+  if (!exclusionRects || exclusionRects.length === 0) return 0;
+  let totalArea = 0;
+  for (const id of nodeIds) {
+    const pos = targetPositions[id];
+    if (!pos) continue;
+    const size = measuredSizes?.[id];
+    const w = size && Number.isFinite(size.width) && size.width > 0 ? size.width : CARD_WIDTH;
+    const h = clampMeasuredHeight(size);
+    const sx1 = pos.x * viewport.zoom + viewport.x;
+    const sy1 = pos.y * viewport.zoom + viewport.y;
+    const sx2 = (pos.x + w) * viewport.zoom + viewport.x;
+    const sy2 = (pos.y + h) * viewport.zoom + viewport.y;
+    for (const rect of exclusionRects) {
+      const ox = Math.min(sx2, rect.right) - Math.max(sx1, rect.left) - tolerance;
+      const oy = Math.min(sy2, rect.bottom) - Math.max(sy1, rect.top) - tolerance;
+      if (ox > 0 && oy > 0) {
+        totalArea += ox * oy;
+      }
+    }
+  }
+  return totalArea;
+}
+
+/**
  * 判断一组节点在当前视口变换下是否已完整落在未被遮挡的安全视野内且缩放可读。
  */
+export const AUTO_SETTLE_FIT_MAX_NODES = 24;
+
 export function areNodesReadableInSafeViewport(
   nodeIds: readonly string[],
   targetPositions: Record<string, Point2D>,
@@ -1122,6 +1897,8 @@ export function areNodesReadableInSafeViewport(
   containerSize: NodeSize,
   safeInsets?: SafeViewportPadding,
   readableMinZoom = 0.68,
+  tolerance = 14,
+  exclusionRects?: readonly ExclusionRect[],
 ): boolean {
   if (currentViewport.zoom < readableMinZoom || currentViewport.zoom > 1.3) {
     return false;
@@ -1133,40 +1910,188 @@ export function areNodesReadableInSafeViewport(
   const screenTop = bounds.minY * currentViewport.zoom + currentViewport.y;
   const screenRight = bounds.maxX * currentViewport.zoom + currentViewport.x;
   const screenBottom = bounds.maxY * currentViewport.zoom + currentViewport.y;
-  const tolerance = 14;
-  return (
+  const insideSafeBox =
     screenLeft >= safe.left - tolerance &&
     screenTop >= safe.top - tolerance &&
     screenRight <= safe.right + tolerance &&
-    screenBottom <= safe.bottom + tolerance
-  );
+    screenBottom <= safe.bottom + tolerance;
+  if (!insideSafeBox) return false;
+  if (exclusionRects && exclusionRects.length > 0) {
+    return (
+      measureExclusionOverlapArea(
+        nodeIds,
+        targetPositions,
+        measuredSizes,
+        currentViewport,
+        exclusionRects,
+        tolerance,
+      ) <= 0
+    );
+  }
+  return true;
 }
 
-/**
- * 计算生成态局部聚焦视口：
- * - 始终围绕当前正在生成的节点组（父锚点 + 本批流式长出的子节点）在未遮挡安全视口内居中对焦，
- *   不再对整张大图做全局 fitView，避免深层子节点发散时画面被无关远端分支拉伸缩小；
- * - 若本批同层子节点过多导致包围盒缩放低于可读下限（默认 0.68），自动收紧到「父锚点 + 最新生成节点」或单节点，
- *   保证正在生成的卡片文字始终清晰可读。
- */
-export function computeFocusViewport(
-  focusNodeIds: readonly string[],
+/** 计算整张图谱在未遮挡安全视口内的完整适配视口（基于目标终态坐标，避免弹簧半途漂移）。 */
+export function computeSafeFitAllViewport(
+  nodeIds: readonly string[],
   targetPositions: Record<string, Point2D>,
   measuredSizes: Record<string, NodeSize> | undefined,
   containerSize: NodeSize,
   safeInsets?: SafeViewportPadding,
-  options: FocusViewportOptions = {},
+  options?: { minZoom?: number; maxZoom?: number; exclusionRects?: readonly ExclusionRect[] },
 ): ViewportTransform | null {
-  if (containerSize.width <= 0 || containerSize.height <= 0) return null;
+  const minZoom = options?.minZoom ?? 0.12;
+  const maxZoom = options?.maxZoom ?? 1.06;
+  return computeFocusViewport(nodeIds, targetPositions, measuredSizes, containerSize, safeInsets, {
+    minZoom,
+    maxZoom,
+    readableMinZoom: minZoom,
+    exclusionRects: options?.exclusionRects,
+  });
+}
 
+function collectRootTreeNodeIds(
+  graph: ThinkingGraphState,
+  allowedIds: ReadonlySet<string>,
+  seedNodeId: string,
+): string[] {
+  const byId = new Map<string, ThinkingNode>(graph.nodes.map((n) => [n.id, n]));
+  const childrenByParent = new Map<string, string[]>();
+  for (const node of graph.nodes) {
+    if (node.parent_id && byId.has(node.parent_id)) {
+      const bucket = childrenByParent.get(node.parent_id);
+      if (bucket) bucket.push(node.id);
+      else childrenByParent.set(node.parent_id, [node.id]);
+    }
+  }
+  let rootId = seedNodeId;
+  const upGuard = new Set<string>([rootId]);
+  while (true) {
+    const parentId = byId.get(rootId)?.parent_id ?? null;
+    if (!parentId || !byId.has(parentId) || upGuard.has(parentId)) break;
+    upGuard.add(parentId);
+    rootId = parentId;
+  }
+  const treeIds: string[] = [];
+  const queue: string[] = [rootId];
+  const seen = new Set<string>([rootId]);
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (allowedIds.has(cur)) {
+      treeIds.push(cur);
+    }
+    const kids = childrenByParent.get(cur);
+    if (kids) {
+      for (const kid of kids) {
+        if (!seen.has(kid)) {
+          seen.add(kid);
+          queue.push(kid);
+        }
+      }
+    }
+  }
+  return treeIds;
+}
+
+/**
+ * 动态增删节点、安全区变化或雷达小地图出现后的自动均衡视口适配：
+ * - 若整张图谱可在可读缩放范围（>= 60%）内完整落入安全区并避开雷达小地图，则完整适配全图；
+ * - 若多棵宽树并行导致全图缩放跌破 60%（如 41%），则自动聚焦当前活跃主题树或焦点节点并保持可读缩放，
+ *   避免把文字缩到难以阅读。
+ */
+export function computeBalancedAutoViewport(
+  input: BalancedAutoViewportInput,
+): ViewportTransform | null {
+  const {
+    graph,
+    allNodeIds,
+    targetPositions,
+    measuredSizes,
+    containerSize,
+    safeInsets,
+    focusAnchorIds = [],
+    exclusionRects,
+  } = input;
+  if (allNodeIds.length === 0) return null;
+
+  const minReadableZoom = input.minReadableZoom ?? AUTO_READABLE_MIN_ZOOM;
+  const maxZoom = input.maxZoom ?? 1.06;
+
+  const allFit = computeSafeFitAllViewport(
+    allNodeIds,
+    targetPositions,
+    measuredSizes,
+    containerSize,
+    safeInsets,
+    { minZoom: 0.12, maxZoom, exclusionRects },
+  );
+  if (!allFit || allFit.zoom >= minReadableZoom) {
+    return allFit;
+  }
+
+  const allowedSet = new Set(allNodeIds.filter((id) => Boolean(targetPositions[id])));
+  const validAnchors = focusAnchorIds.filter((id) => allowedSet.has(id));
+  const seedId = validAnchors[0] ?? allNodeIds.find((id) => allowedSet.has(id)) ?? null;
+  if (!seedId) return allFit;
+
+  // 仅在多根森林中（活跃树为严格子集）且该树完整落入安全区后仍可读（>= minReadableZoom）时切入单树聚焦；
+  // 单根宽扇树（如 8-10 张卡）直接返回完整安全适配 allFit，避免被迫放大至 86%-104% 导致左舱遮挡与右界裁切。
+  const treeIds = collectRootTreeNodeIds(graph, allowedSet, seedId);
+  if (treeIds.length > 0 && treeIds.length < allowedSet.size) {
+    const treeFit = computeSafeFitAllViewport(
+      treeIds,
+      targetPositions,
+      measuredSizes,
+      containerSize,
+      safeInsets,
+      {
+        minZoom: 0.12,
+        maxZoom: Math.min(maxZoom, 1.04),
+        exclusionRects,
+      },
+    );
+    if (treeFit && treeFit.zoom >= minReadableZoom) {
+      return treeFit;
+    }
+  }
+
+  return allFit;
+}
+
+export interface AutoSettleFitInput {
+  wasGenerating: boolean;
+  isGenerating: boolean;
+  autoFocusGeneration: boolean;
+  nodeCount: number;
+  pinnedCount: number;
+  userPannedCurrentBatch: boolean;
+  explicitNodeAction: boolean;
+  tourActive: boolean;
+}
+
+/** 判定流式推演结束后是否应平滑收拢镜头，让中小型完整图谱无遮挡落在安全视口内。 */
+export function shouldAutoSettleFitAfterGeneration(input: AutoSettleFitInput): boolean {
+  if (!input.wasGenerating || input.isGenerating) return false;
+  if (!input.autoFocusGeneration || input.tourActive) return false;
+  if (input.userPannedCurrentBatch || input.explicitNodeAction) return false;
+  if (input.pinnedCount > 0) return false;
+  return input.nodeCount > 0 && input.nodeCount <= AUTO_SETTLE_FIT_MAX_NODES;
+}
+
+function computeSinglePassFocusViewport(
+  uniqueFocus: readonly string[],
+  targetPositions: Record<string, Point2D>,
+  measuredSizes: Record<string, NodeSize> | undefined,
+  containerSize: NodeSize,
+  safeInsets: SafeViewportPadding | undefined,
+  options: FocusViewportOptions,
+): { viewport: ViewportTransform; chosenIds: readonly string[] } | null {
   const minZoom = options.minZoom ?? 0.28;
   const maxZoom = options.maxZoom ?? 1.04;
   const readableMinZoom = Math.max(minZoom, Math.min(maxZoom, options.readableMinZoom ?? 0.68));
   const safe = resolveSafeBox(containerSize, safeInsets);
 
-  const uniqueFocus = Array.from(new Set(focusNodeIds.filter((id) => Boolean(targetPositions[id]))));
-  if (uniqueFocus.length === 0) return null;
-
+  let chosenIds: readonly string[] = uniqueFocus;
   let chosenBounds = measureTargetBounds(uniqueFocus, targetPositions, measuredSizes);
   if (!chosenBounds) return null;
 
@@ -1188,11 +2113,13 @@ export function computeFocusViewport(
     if (pairBounds) {
       const pairZoom = Math.min(safe.width / pairBounds.width, safe.height / pairBounds.height);
       if (pairZoom >= readableMinZoom && pairIds.length > 1) {
+        chosenIds = pairIds;
         chosenBounds = pairBounds;
         fitZoom = pairZoom;
       } else {
         const singleBounds = measureTargetBounds([latestId], targetPositions, measuredSizes);
         if (singleBounds) {
+          chosenIds = [latestId];
           chosenBounds = singleBounds;
           fitZoom = Math.min(safe.width / singleBounds.width, safe.height / singleBounds.height);
         }
@@ -1200,13 +2127,115 @@ export function computeFocusViewport(
     }
   }
 
-  const zoom = Math.round(Math.max(minZoom, Math.min(maxZoom, fitZoom)) * 1000) / 1000;
+  const zoom = Math.floor(Math.max(minZoom, Math.min(maxZoom, fitZoom)) * 1000) / 1000;
   const boundsCenterX = (chosenBounds.minX + chosenBounds.maxX) / 2;
   const boundsCenterY = (chosenBounds.minY + chosenBounds.maxY) / 2;
 
   return {
-    x: roundCoord(safe.centerX - boundsCenterX * zoom),
-    y: roundCoord(safe.centerY - boundsCenterY * zoom),
-    zoom,
+    chosenIds,
+    viewport: {
+      x: roundCoord(safe.centerX - boundsCenterX * zoom),
+      y: roundCoord(safe.centerY - boundsCenterY * zoom),
+      zoom,
+    },
   };
+}
+
+/**
+ * 计算生成态局部聚焦视口：
+ * - 始终围绕当前正在生成的节点组（父锚点 + 本批流式长出的子节点）在未遮挡安全视口内居中对焦，
+ *   不再对整张大图做全局 fitView，避免深层子节点发散时画面被无关远端分支拉伸缩小；
+ * - 若本批同层子节点过多导致包围盒缩放低于可读下限（默认 0.68），自动收紧到「父锚点 + 最新生成节点」或单节点，
+ *   保证正在生成的卡片文字始终清晰可读；
+ * - 若传入 exclusionRects（如右下角 12 节点全景雷达）且节点与其重叠，自动比较抬高 bottom 与左移 right 两种避让，
+ *   优先选择无遮挡且缩放最大的视口。
+ */
+export function computeFocusViewport(
+  focusNodeIds: readonly string[],
+  targetPositions: Record<string, Point2D>,
+  measuredSizes: Record<string, NodeSize> | undefined,
+  containerSize: NodeSize,
+  safeInsets?: SafeViewportPadding,
+  options: FocusViewportOptions = {},
+): ViewportTransform | null {
+  if (containerSize.width <= 0 || containerSize.height <= 0) return null;
+
+  const uniqueFocus = Array.from(new Set(focusNodeIds.filter((id) => Boolean(targetPositions[id]))));
+  if (uniqueFocus.length === 0) return null;
+
+  const base = computeSinglePassFocusViewport(
+    uniqueFocus,
+    targetPositions,
+    measuredSizes,
+    containerSize,
+    safeInsets,
+    options,
+  );
+  if (!base) return null;
+
+  const exclusionRects = options.exclusionRects;
+  if (!exclusionRects || exclusionRects.length === 0) {
+    return base.viewport;
+  }
+
+  const baseOverlap = measureExclusionOverlapArea(
+    base.chosenIds,
+    targetPositions,
+    measuredSizes,
+    base.viewport,
+    exclusionRects,
+  );
+  if (baseOverlap <= 0) {
+    return base.viewport;
+  }
+
+  const baseInsets: SafeViewportPadding = safeInsets ?? {
+    top: 14,
+    right: 14,
+    bottom: 14,
+    left: 14,
+  };
+  const innerPad = 18;
+  const candidateInsets: SafeViewportPadding[] = [];
+  for (const rect of exclusionRects) {
+    const aboveBottom = Math.max(baseInsets.bottom, Math.round(containerSize.height - rect.top - innerPad));
+    const leftOfRight = Math.max(baseInsets.right, Math.round(containerSize.width - rect.left - innerPad));
+    candidateInsets.push({ ...baseInsets, bottom: aboveBottom });
+    candidateInsets.push({ ...baseInsets, right: leftOfRight });
+    candidateInsets.push({ ...baseInsets, bottom: aboveBottom, right: leftOfRight });
+  }
+
+  let bestViewport = base.viewport;
+  let bestOverlap = baseOverlap;
+  let bestZoom = base.viewport.zoom;
+
+  for (const cand of candidateInsets) {
+    const next = computeSinglePassFocusViewport(
+      uniqueFocus,
+      targetPositions,
+      measuredSizes,
+      containerSize,
+      cand,
+      options,
+    );
+    if (!next) continue;
+    const overlap = measureExclusionOverlapArea(
+      next.chosenIds,
+      targetPositions,
+      measuredSizes,
+      next.viewport,
+      exclusionRects,
+    );
+    const better =
+      (overlap <= 0 && bestOverlap > 0) ||
+      (overlap <= 0 && bestOverlap <= 0 && next.viewport.zoom > bestZoom + 0.005) ||
+      (overlap > 0 && bestOverlap > 0 && overlap < bestOverlap - 1);
+    if (better) {
+      bestViewport = next.viewport;
+      bestOverlap = overlap;
+      bestZoom = next.viewport.zoom;
+    }
+  }
+
+  return bestViewport;
 }

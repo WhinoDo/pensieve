@@ -5,21 +5,18 @@ export type DevBriefMode = 'root_cause' | 'anti_pitfall_impl' | 'verification';
 
 export const DEV_BRIEF_MODE_META: Record<
   DevBriefMode,
-  { label: string; icon: string; subtitle: string }
+  { label: string; subtitle: string }
 > = {
   root_cause: {
     label: '根因排障',
-    icon: '🩺',
     subtitle: '携带故障现象、上游因果链与可疑 file:line 锚点交给 Agent 深挖根因',
   },
   anti_pitfall_impl: {
     label: '防坑实现',
-    icon: '🛠️',
-    subtitle: '锁定架构执行脉络、数学不变量与已知 🕳️ 踩坑护栏，防止改代码重蹈覆辙',
+    subtitle: '锁定架构执行脉络、数学不变量与已知踩坑护栏，防止改代码重蹈覆辙',
   },
   verification: {
     label: '验收清单',
-    icon: '✅',
     subtitle: '汇总未闭环卡点、修复行动项与关联文件锚点，生成可逐项勾选的回归清单',
   },
 };
@@ -230,7 +227,7 @@ export function analyzeBoardDevLogic(
 function formatStatusTag(node: ThinkingNode): string {
   if (node.dev_status) {
     const m = DEV_STATUS_META[node.dev_status];
-    return `[${m.icon} ${m.label}]`;
+    return `[${m.label}]`;
   }
   return node.stage === 'candidate' ? '[待确认候选]' : '';
 }
@@ -270,7 +267,7 @@ export function composeCodingAgentBrief(
     lines.push('', '## 2. 关联踩坑护栏（修改代码时严禁触犯）');
     for (const { node, anchors } of branchPitfalls) {
       const ancText = anchors.length > 0 ? ` [${anchors.map((a) => a.canonical).join(', ')}]` : '';
-      lines.push(`- 🕳️ ${node.label}${ancText}`);
+      lines.push(`- [踩坑] ${node.label}${ancText}`);
       if (node.note && node.note.trim()) {
         lines.push(`  - 边界说明：${node.note.trim().replace(/\s+/g, ' ').slice(0, 180)}`);
       }
@@ -280,7 +277,7 @@ export function composeCodingAgentBrief(
   if (mode === 'anti_pitfall_impl' && formulas.length > 0) {
     lines.push('', '## 3. 复杂度与数学不变量约束');
     for (const fn of formulas.slice(0, 3)) {
-      lines.push(`- ∑ ${fn.label}${fn.latex ? `：\`${fn.latex}\`` : ''}`);
+      lines.push(`- [公式] ${fn.label}${fn.latex ? `：\`${fn.latex}\`` : ''}`);
     }
   }
 
@@ -290,12 +287,12 @@ export function composeCodingAgentBrief(
     for (const blk of orderedBlockers.slice(0, 6)) {
       const ancs = extractNodeSourceAnchors(blk);
       const ancText = ancs.length > 0 ? ` (${ancs.map((a) => a.canonical).join(', ')})` : '';
-      lines.push(`- [ ] 🔴 [待解卡点] ${blk.label}${ancText}`);
+      lines.push(`- [ ] [待解卡点] ${blk.label}${ancText}`);
     }
     for (const { node, anchors } of actionSteps.slice(0, 5)) {
       const checked = node.dev_status === 'verified' ? 'x' : ' ';
       const ancText = anchors.length > 0 ? ` (${anchors.map((a) => a.canonical).join(', ')})` : '';
-      lines.push(`- [${checked}] 🛠️ ${node.label}${ancText}`);
+      lines.push(`- [${checked}] [行动] ${node.label}${ancText}`);
     }
   }
 

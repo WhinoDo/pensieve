@@ -614,17 +614,37 @@ def test_qwen3_thinking_switch_payload_and_qwen4_zero_regression(tmp_path):
     assert p_xhigh["max_tokens"] == 2048
     assert "reasoning_effort" not in p_xhigh
 
-    # Qwen4（比赛 48GB 默认配置）保持原样：传 reasoning_effort，不附带 chat_template_kwargs
+    # Qwen4（比赛 48GB 默认配置）：传 reasoning_effort，不附带 chat_template_kwargs，
+    # 且按档位分配 thinking_budget 与充足 max_tokens（保证 max_tokens - thinking_budget >= 2048 专供 XGrammar JSON）
     qwen4_client = ThinkingStreamClient(model="Qwen4-35B-A3B")
+    assert qwen4_client.timeout == 120.0
+    assert qwen3_client.timeout == 45.0
     q4_off = qwen4_client.build_request_payload(messages=sample_messages, profile=select_reasoning_profile(2, 0.92))
     assert q4_off["reasoning_effort"] == "off"
+    assert q4_off["max_tokens"] == 1536
+    assert "custom_params" not in q4_off
     assert "chat_template_kwargs" not in q4_off
+
+    q4_low = qwen4_client.build_request_payload(messages=sample_messages, profile=select_reasoning_profile(3, 0.92))
+    assert q4_low["reasoning_effort"] == "low"
+    assert q4_low["max_tokens"] == 2560
+    assert q4_low["custom_params"] == {"thinking_budget": 512}
+    assert q4_low["max_tokens"] - q4_low["custom_params"]["thinking_budget"] >= 2048
+
+    q4_high = qwen4_client.build_request_payload(messages=sample_messages, profile=select_reasoning_profile(5, 0.70))
+    assert q4_high["reasoning_effort"] == "high"
+    assert q4_high["max_tokens"] == 3584
+    assert q4_high["custom_params"] == {"thinking_budget": 1024}
+    assert q4_high["max_tokens"] - q4_high["custom_params"]["thinking_budget"] >= 2560
 
     q4_xhigh = qwen4_client.build_request_payload(
         messages=sample_messages,
         profile=select_reasoning_profile(5, 0.40, allow_xhigh=True),
     )
     assert q4_xhigh["reasoning_effort"] == "xhigh"
+    assert q4_xhigh["max_tokens"] == 4096
+    assert q4_xhigh["custom_params"] == {"thinking_budget": 1536}
+    assert q4_xhigh["max_tokens"] - q4_xhigh["custom_params"]["thinking_budget"] >= 2560
     assert "chat_template_kwargs" not in q4_xhigh
 
     # 端到端 SSE 校验：若服务端严格拒绝 Qwen3 请求中的 reasoning_effort（模拟 422），effort=off 与 effort=high 均可正常流式出图

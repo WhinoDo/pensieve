@@ -314,11 +314,18 @@ export function CheckpointBranchGraph({
 
               {activeRow.delta.addedNodes.length > 0 || activeRow.delta.removedNodeCount > 0 ? (
                 <div className="tg-archived-tags">
-                  {activeRow.delta.addedNodes.slice(0, 3).map((node) => (
-                    <span key={node.id} className="tg-archived-tag tg-archived-tag--added">
-                      <strong>+</strong> {getCardDisplayMeta(node).icon} {node.label.slice(0, 18)}
-                    </span>
-                  ))}
+                  {activeRow.delta.addedNodes.slice(0, 3).map((node) => {
+                    const icon = getCardDisplayMeta(node).icon;
+                    return (
+                      <span
+                        key={node.id}
+                        className="tg-archived-tag tg-archived-tag--added"
+                        title={`+ ${icon} ${node.label}`}
+                      >
+                        <strong>+</strong> {icon} {node.label}
+                      </span>
+                    );
+                  })}
                   {activeRow.delta.removedNodeCount > 0 ? (
                     <span className="tg-archived-tag tg-archived-tag--removed">
                       −{activeRow.delta.removedNodeCount} 张旧卡

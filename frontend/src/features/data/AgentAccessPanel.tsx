@@ -146,6 +146,17 @@ async function copyToClipboard(value: string): Promise<boolean> {
   }
 }
 
+function renderInlineCodeText(raw: string) {
+  if (!raw.includes('`')) return raw;
+  const parts = raw.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={`code-${idx}`}>{part.slice(1, -1)}</code>;
+    }
+    return <span key={`txt-${idx}`}>{part}</span>;
+  });
+}
+
 export function AgentAccessPanel({
   onFeedback,
   onBoardsChanged,
@@ -535,7 +546,7 @@ export function AgentAccessPanel({
 
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--ps-text-muted)' }}>
-                {activeClientMeta.tagline}
+                {renderInlineCodeText(activeClientMeta.tagline)}
               </span>
               {setupGuide.hasLiveToken ? (
                 <span className="ps-badge ps-badge--issue">已自动填入新令牌明文</span>
@@ -586,7 +597,7 @@ export function AgentAccessPanel({
                       <code>{setupGuide.primarySnippet}</code>
                     </pre>
                     <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
-                      {activeClientMeta.configHint}
+                      {renderInlineCodeText(activeClientMeta.configHint)}
                     </span>
                   </div>
 
@@ -801,6 +812,14 @@ export function AgentAccessPanel({
               ↗ 打开已合流画板
             </button>
           </div>
+        ) : null}
+        {openConflictCount === 0 && !lastResolvedBoardId ? (
+          <p
+            data-testid="lite-conflict-empty-state"
+            style={{ margin: 0, fontSize: 12.5, color: 'var(--ps-text-muted)' }}
+          >
+            当前无待处理同步冲突。离线插件暂存的画板、参考文献与收件箱沉淀可点击右上方「立即同步插件副库」幂等合入主库。
+          </p>
         ) : null}
         {lastSyncSummary ? (
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ps-text-muted)' }}>

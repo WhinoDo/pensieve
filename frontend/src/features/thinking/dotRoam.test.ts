@@ -578,3 +578,104 @@ test('沉入中途按键平滑反转浮出且端口唤醒保护防止单帧盲�
   assert.equal(rmState.presence, 'awake');
   assert.equal(rmState.visibility, 1);
 });
+
+test('BUG-20a4e0-R4-7: 纵向 8 子节点树下按住 ArrowDown 穿入底部端口、纯 ArrowRight 不误跳子卡、子节点偏移后按住 ArrowUp 返回父卡', () => {
+  const childIds = ['n2', 'n3', 'n7', 'n8', 'n9', 'n10', 'n11', 'n12'];
+  const nodes: ThinkingNode[] = [
+    makeNode('n1', null, 'issue'),
+    ...childIds.map((id) => makeNode(id, 'n1', 'fact')),
+  ];
+  const edges: ThinkingEdge[] = childIds.map((id) => makeEdge(`e_n1_${id}`, 'n1', id));
+  const positions: Record<string, Point2D> = {
+    n1: { x: 0, y: 0 },
+    ...Object.fromEntries(
+      childIds.map((id, idx) => [id, { x: (idx - 3.5) * 280, y: 200 }]),
+    ),
+  };
+  const sizes: Record<string, { width: number; height: number }> = {
+    n1: { width: CARD_WIDTH, height: 112 },
+    ...Object.fromEntries(
+      childIds.map((id) => [id, { width: CARD_WIDTH, height: id === 'n9' ? 68 : 104 }]),
+    ),
+  };
+  const scene = buildDotRoamScene(nodes, edges, positions, sizes, 'vertical');
+  const rootCard = scene.cardsById.get('n1')!;
+  const n9Card = scene.cardsById.get('n9')!;
+
+  // 1) 8 子节点时中心正下方位于第 4/5 端口死区之间；按住 Shift+ArrowDown 900ms 仍应顺滑漏斗入轨抵达子节点
+  let stDown = createInitialDotRoamState({ x: rootCard.centerX, y: rootCard.centerY }, 'n1');
+  let now = 1000;
+  let arrivedChild: string | null = null;
+  for (let i = 0; i < 56; i += 1) {
+    now += 16;
+    const res = stepDotRoamPhysics(stDown, { x: 0, y: 1 }, scene, 0.016, now, 1, {
+      boost: true,
+    });
+    stDown = res.state;
+    const arrive = res.events.find((ev) => ev.type === 'rail_arrive');
+    if (arrive && arrive.type === 'rail_arrive') {
+      arrivedChild = arrive.targetNodeId;
+      break;
+    }
+  }
+  assert.ok(arrivedChild !== null && childIds.includes(arrivedChild), `expected child arrival, got ${arrivedChild}`);
+
+  // 2) 在 n1 底壁纯按 Shift+ArrowRight（无右侧端口），不应被底边端口误吸跳入下方子节点
+  let stSide = createInitialDotRoamState(
+    { x: rootCard.centerX, y: rootCard.y + rootCard.height - DOT_CONFINEMENT_INSET },
+    'n1',
+    { x: rootCard.centerX, y: rootCard.centerY },
+  );
+  now = 3000;
+  for (let i = 0; i < 56; i += 1) {
+    now += 16;
+    const res = stepDotRoamPhysics(stSide, { x: 1, y: 0 }, scene, 0.016, now, 1, {
+      boost: true,
+    });
+    stSide = res.state;
+    assert.equal(res.state.phase, 'free', 'pure ArrowRight along bottom wall must not trigger vertical bottom port');
+    assert.equal(res.state.activeCardId, 'n1');
+  }
+
+  // 3) 在 compact 子节点 n9 内水平偏右（如从右键滑至右壁）后，按住 Shift+ArrowUp 900ms 应回到父节点 n1
+  let stUp = createInitialDotRoamState(
+    { x: n9Card.x + n9Card.width - DOT_CONFINEMENT_INSET, y: n9Card.centerY },
+    'n9',
+    { x: n9Card.centerX, y: n9Card.centerY },
+  );
+  now = 5000;
+  let returnedToRoot = false;
+  for (let i = 0; i < 56; i += 1) {
+    now += 16;
+    const res = stepDotRoamPhysics(stUp, { x: 0, y: -1 }, scene, 0.016, now, 1, {
+      boost: true,
+    });
+    stUp = res.state;
+    if (res.events.some((ev) => ev.type === 'rail_arrive' && ev.targetNodeId === 'n1')) {
+      returnedToRoot = true;
+      break;
+    }
+  }
+  assert.equal(returnedToRoot, true, 'expected Shift+ArrowUp from offset position in n9 to return to n1 within 900ms');
+  assert.equal(stUp.activeCardId, 'n1');
+
+  // 4) 刚抵达紧凑子节点 n9（height=68px）后持续按住 Shift+ArrowUp 也不应卡死在防回吸门控内
+  let stCompact = createInitialDotRoamState({ x: n9Card.centerX, y: n9Card.centerY }, 'n9');
+  stCompact.disarmedEdgeId = 'e_n1_n9';
+  stCompact.cooldownUntilMs = 7240;
+  stCompact.settleUntilMs = 7130;
+  now = 7000;
+  let escapedCompact = false;
+  for (let i = 0; i < 60; i += 1) {
+    now += 16;
+    const res = stepDotRoamPhysics(stCompact, { x: 0, y: -1 }, scene, 0.016, now, 1, {
+      boost: true,
+    });
+    stCompact = res.state;
+    if (res.events.some((ev) => ev.type === 'rail_arrive' && ev.targetNodeId === 'n1')) {
+      escapedCompact = true;
+      break;
+    }
+  }
+  assert.equal(escapedCompact, true, 'expected compact child n9 to re-arm top port and return to n1 after cooldown');
+});

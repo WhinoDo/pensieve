@@ -64,3 +64,45 @@ test('V04: extractSnapshot ignores upsert_board mode append/replace and prefers 
   assert.equal(upsertedWithGraph.checkpoint_id, 'ckpt_c1');
   assert.deepEqual(resolveSnapshotTransition('board_A', upsertedWithGraph), { kind: 'apply_resolved' });
 });
+
+test('extractSnapshot strips legacy emoji icons and pictographic emojis while keeping math symbols', () => {
+  const snap = extractSnapshot({
+    ok: true,
+    board: {
+      board_id: 'board_legacy',
+      title: '🛠️ [TEST-1] 复合Emoji · ∑ 压测',
+    },
+    boards: [
+      {
+        board_id: 'board_legacy',
+        title: '🎨 旧版图标画板',
+        node_count: 1,
+      },
+    ],
+    graph: {
+      nodes: [
+        {
+          id: 'n1',
+          kind: 'formula',
+          icon: '⚡',
+          tag: '📌 显存预算',
+          label: '🚀 前缀共享满足 ∑ M_i ≤ B',
+          note: '📄 server/thinking_service.py:1270',
+          ai_review: '⚖️ 隐含前提成立',
+          parent_id: null,
+        },
+      ],
+      edges: [],
+    },
+  });
+  assert.ok(snap);
+  assert.equal(snap.board?.title, '[TEST-1] 复合Emoji · ∑ 压测');
+  assert.equal(snap.boards?.[0]?.title, '旧版图标画板');
+  const node = snap.graph?.nodes[0];
+  assert.ok(node);
+  assert.equal(node.icon, undefined);
+  assert.equal(node.tag, '显存预算');
+  assert.equal(node.label, '前缀共享满足 ∑ M_i ≤ B');
+  assert.equal(node.note, 'server/thinking_service.py:1270');
+  assert.equal(node.ai_review, '隐含前提成立');
+});

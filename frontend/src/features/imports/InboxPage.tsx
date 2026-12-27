@@ -4,6 +4,8 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { isLocalDesktop } from '../../api/base';
 import { useTouchInput } from '../../hooks/useTouchInput';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, SideDrawer } from '../../ui/motion';
+import { StructuredDocumentView } from '../../ui/StructuredDocumentView';
+import { formatPlainExcerptSummary } from '../../ui/structuredDocument';
 import {
   applyInbox,
   loadDocument,
@@ -20,7 +22,7 @@ import {
   fetchKnowledgeDocuments,
   updateKnowledgeMode,
 } from '../thinking/api';
-import type { KbMode } from '../thinking/types';
+import { KB_MODE_LABELS, KB_MODE_OPTIONS, type KbMode } from '../thinking/types';
 import {
   characterCount,
   MAX_BATCH_CHARS,
@@ -37,41 +39,43 @@ import './inbox.css';
 const STATUS_LABELS = { new: '新增', duplicate: '重复', invalid: '无效' } as const;
 const FORMAT_CHIPS = ['MD', 'TXT', 'CSV', 'TSV', 'XLSX', 'DOCX', 'PDF'] as const;
 
-const KB_MODES: readonly { value: KbMode; label: string }[] = [
-  { value: 'context', label: '知识库注入' },
-  { value: 'sidecar', label: '仅旁路' },
-  { value: 'off', label: '停用' },
-];
-
 const KB_RAIL_COLORS: Record<KbMode, string> = {
   context: 'var(--ps-issue)',
   sidecar: 'var(--ps-option)',
   off: 'var(--ps-border-strong)',
 };
 
-const KB_MODE_SHORT_META: Record<KbMode, { short: string; tone: string; next: KbMode; tip: string }> = {
+const KB_MODE_CYCLE_META: Record<KbMode, { tone: string; next: KbMode; tip: string }> = {
   context: {
-    short: '注入',
     tone: 'ps-badge--issue',
     next: 'sidecar',
-    tip: '当前：作为知识库背景注入（点击切换为「仅旁路」）',
+    tip: `当前：${KB_MODE_LABELS.context}（点击切换为「${KB_MODE_LABELS.sidecar}」）`,
   },
   sidecar: {
-    short: '仅旁路',
     tone: 'ps-badge--option',
     next: 'off',
-    tip: '当前：仅作为旁路参考召回（点击切换为「停用」）',
+    tip: `当前：${KB_MODE_LABELS.sidecar}（点击切换为「${KB_MODE_LABELS.off}」）`,
   },
   off: {
-    short: '已停用',
     tone: '',
     next: 'context',
-    tip: '当前：不参与思考检索（点击切换为「知识库注入」）',
+    tip: `当前：${KB_MODE_LABELS.off}（点击切换为「${KB_MODE_LABELS.context}」）`,
   },
 };
 
 type KbFilter = 'all' | KbMode;
 type Original = { id?: string; title: string; content: string; source: string; modified: string | null };
+
+function hasRichMarkdownOrLatex(text: string): boolean {
+  if (!text) return false;
+  return (
+    /^#{1,6}\s+\S/m.test(text) ||
+    /```/.test(text) ||
+    /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\$[^$\n0-9\s][^$\n]*?\$/.test(text) ||
+    /^\|.+\|\s*$/m.test(text) ||
+    /^(?:>\s+|[-*]\s+\S|\d+\.\s+\S)/m.test(text)
+  );
+}
 
 export function InboxPage() {
   const navigate = useNavigate();
@@ -105,6 +109,7 @@ export function InboxPage() {
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
   const [batchUpdatingKb, setBatchUpdatingKb] = useState(false);
   const [original, setOriginal] = useState<Original | null>(null);
+  const [originalViewMode, setOriginalViewMode] = useState<'rendered' | 'raw'>('rendered');
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState('');
   const [clearing, setClearing] = useState(false);
@@ -116,6 +121,9 @@ export function InboxPage() {
   const filesInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const pasteInput = useRef<HTMLTextAreaElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const originalTriggerRef = useRef<HTMLElement | null>(null);
+  const batchesTriggerRef = useRef<HTMLElement | null>(null);
   const listGeneration = useRef(0);
   const detailGeneration = useRef(0);
 
@@ -213,7 +221,7 @@ export function InboxPage() {
         return next;
       });
       setSelectedDocIds(new Set());
-      const modeLabel = KB_MODES.find((m) => m.value === targetMode)?.label ?? targetMode;
+      const modeLabel = KB_MODE_LABELS[targetMode];
       setMessage(`已将 ${res.updated} 份资料批量切换为「${modeLabel}」`);
     } catch (cause) {
       setError(messageOf(cause));
@@ -237,6 +245,14 @@ export function InboxPage() {
     setRejected([]);
     setFileWarnings([]);
     invalidate();
+  }
+
+  function resetFilters() {
+    setQuery('');
+    setKbFilter('all');
+    setServerHits(null);
+    setSearchingFullText(false);
+    searchInputRef.current?.focus({ preventScroll: true });
   }
 
   async function addFiles(files: File[]) {
@@ -359,7 +375,8 @@ export function InboxPage() {
     }
   }
 
-  async function showOriginal(item: InboxItem) {
+  async function showOriginal(item: InboxItem, trigger?: HTMLElement | null) {
+    if (trigger) originalTriggerRef.current = trigger;
     const generation = ++detailGeneration.current;
     setOriginal({
       id: item.id,
@@ -373,6 +390,7 @@ export function InboxPage() {
     try {
       const detail = await loadDocument(item.id);
       if (generation === detailGeneration.current) {
+        setOriginalViewMode(hasRichMarkdownOrLatex(detail.content) ? 'rendered' : 'raw');
         setOriginal({
           id: item.id,
           title: detail.title,
@@ -481,13 +499,16 @@ export function InboxPage() {
           <p>收集笔记与领域文档，保留原文并按需作为思考图谱的背景知识库。</p>
         </div>
         <div className="ps-page-header-right">
-          <span className="ps-badge ps-badge--issue">注入 {modeCounts.context}</span>
-          <span className="ps-badge ps-badge--option">旁路 {modeCounts.sidecar}</span>
+          <span className="ps-badge ps-badge--issue">{KB_MODE_LABELS.context} {modeCounts.context}</span>
+          <span className="ps-badge ps-badge--option">{KB_MODE_LABELS.sidecar} {modeCounts.sidecar}</span>
           <span className="ps-badge">{inventory.length} 条原文</span>
           <button
             type="button"
             className="ps-btn ps-btn--sm"
-            onClick={() => setBatchesOpen(true)}
+            onClick={(e) => {
+              batchesTriggerRef.current = e.currentTarget;
+              setBatchesOpen(true);
+            }}
           >
             批次记录 · {batches.length}
           </button>
@@ -503,6 +524,7 @@ export function InboxPage() {
                 已收集原文
               </h2>
               <input
+                ref={searchInputRef}
                 type="search"
                 className="ps-input ps-search-input"
                 aria-label="筛选资料"
@@ -518,9 +540,9 @@ export function InboxPage() {
                 onChange={setKbFilter}
                 options={[
                   { value: 'all', label: '全部', count: inventory.length },
-                  { value: 'context', label: '注入', count: modeCounts.context },
-                  { value: 'sidecar', label: '旁路', count: modeCounts.sidecar },
-                  { value: 'off', label: '停用', count: modeCounts.off },
+                  { value: 'context', label: KB_MODE_LABELS.context, count: modeCounts.context },
+                  { value: 'sidecar', label: KB_MODE_LABELS.sidecar, count: modeCounts.sidecar },
+                  { value: 'off', label: KB_MODE_LABELS.off, count: modeCounts.off },
                 ]}
               />
             </div>
@@ -591,7 +613,7 @@ export function InboxPage() {
                   disabled={selectedDocIds.size === 0 || batchUpdatingKb}
                   onClick={() => void batchChangeSelectedKbMode('context')}
                 >
-                  设为注入
+                  设为{KB_MODE_LABELS.context}
                 </button>
                 <button
                   type="button"
@@ -600,7 +622,7 @@ export function InboxPage() {
                   disabled={selectedDocIds.size === 0 || batchUpdatingKb}
                   onClick={() => void batchChangeSelectedKbMode('sidecar')}
                 >
-                  设为仅旁路
+                  设为{KB_MODE_LABELS.sidecar}
                 </button>
                 <button
                   type="button"
@@ -609,7 +631,7 @@ export function InboxPage() {
                   disabled={selectedDocIds.size === 0 || batchUpdatingKb}
                   onClick={() => void batchChangeSelectedKbMode('off')}
                 >
-                  设为停用
+                  设为{KB_MODE_LABELS.off}
                 </button>
               </div>
             </div>
@@ -634,9 +656,17 @@ export function InboxPage() {
               <p>从右侧拖入一份笔记或文档开始。导入只保存原文，不会改写日记或自动批准个人数据。</p>
             </div>
           ) : !loading && !listError && visibleInventory.length === 0 ? (
-            <div className="ps-empty">
+            <div className="ps-empty" data-testid="inbox-empty-filtered">
               <h3>没有匹配的资料</h3>
               <p>尝试清空关键词或切换上方的知识库模式筛选。</p>
+              <button
+                type="button"
+                className="ps-btn ps-btn--sm"
+                data-testid="inbox-reset-filters-btn"
+                onClick={resetFilters}
+              >
+                清空筛选
+              </button>
             </div>
           ) : (
             <ul className="inbox-doc-grid">
@@ -654,7 +684,7 @@ export function InboxPage() {
                       <button
                         type="button"
                         className="inbox-doc-trigger"
-                        onClick={() => void showOriginal(item)}
+                        onClick={(e) => void showOriginal(item, e.currentTarget)}
                         aria-label={`打开原文 ${item.title}`}
                       >
                         <div className="inbox-doc-title-row">
@@ -665,8 +695,8 @@ export function InboxPage() {
                         </div>
                         <p className="inbox-doc-excerpt">
                           {hitSnippet && normalizedQuery
-                            ? `🔍 全文命中：${hitSnippet}`
-                            : item.preview || '空白原文'}
+                            ? `🔍 全文命中：${formatPlainExcerptSummary(hitSnippet)}`
+                            : formatPlainExcerptSummary(item.preview) || '空白原文'}
                         </p>
                         <div className="inbox-doc-meta">
                           <span>{item.source_path || '粘贴文本'}</span>
@@ -712,13 +742,13 @@ export function InboxPage() {
                           </button>
                           <button
                             type="button"
-                            className={`ps-badge inbox-kb-cycle-pill ${KB_MODE_SHORT_META[kbInfo.mode].tone}`}
+                            className={`ps-badge inbox-kb-cycle-pill ${KB_MODE_CYCLE_META[kbInfo.mode].tone}`}
                             disabled={updatingKbId === item.id}
-                            aria-label={`${item.title} 的知识库参与方式：${KB_MODE_SHORT_META[kbInfo.mode].short}（点击切换）`}
-                            title={KB_MODE_SHORT_META[kbInfo.mode].tip}
-                            onClick={() => void changeDocKbMode(item.id, KB_MODE_SHORT_META[kbInfo.mode].next)}
+                            aria-label={`${item.title} 的知识库参与方式：${KB_MODE_LABELS[kbInfo.mode]}（点击切换）`}
+                            title={KB_MODE_CYCLE_META[kbInfo.mode].tip}
+                            onClick={() => void changeDocKbMode(item.id, KB_MODE_CYCLE_META[kbInfo.mode].next)}
                           >
-                            {KB_MODE_SHORT_META[kbInfo.mode].short}
+                            {KB_MODE_LABELS[kbInfo.mode]}
                           </button>
                         </div>
                       </div>
@@ -1037,10 +1067,12 @@ export function InboxPage() {
                             type="button"
                             className="ps-btn ps-btn--ghost ps-btn--sm"
                             aria-label={`查看原文 ${item.title}`}
-                            onClick={() => {
+                            onClick={(e) => {
                               const doc = documents[item.index];
                               if (doc) {
+                                originalTriggerRef.current = e.currentTarget;
                                 setDetailError('');
+                                setOriginalViewMode('raw');
                                 setOriginal({
                                   title: doc.title,
                                   content: doc.content,
@@ -1080,7 +1112,7 @@ export function InboxPage() {
                         ariaLabel="导入后知识库参与方式"
                         value={importKbMode}
                         disabled={Boolean(busy)}
-                        options={KB_MODES}
+                        options={KB_MODE_OPTIONS}
                         onChange={setImportKbMode}
                       />
                     </div>
@@ -1192,30 +1224,46 @@ export function InboxPage() {
           original ? `${original.source} · 修改时间：${formatTime(original.modified)}` : undefined
         }
         width={560}
+        returnFocusRef={originalTriggerRef}
         onClose={closeOriginal}
       >
-        {original?.id ? (
-          <div className="ps-toolbar" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+        {original ? (
+          <div className="ps-toolbar inbox-original-toolbar" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
             <SegmentedPill
               size="sm"
-              layoutId="inbox-drawer-kb-mode"
-              ariaLabel="当前资料的知识库参与方式"
-              value={kbModes[original.id]?.mode ?? 'context'}
-              disabled={updatingKbId === original.id}
-              options={KB_MODES}
-              onChange={(nextMode) => void changeDocKbMode(original.id!, nextMode)}
+              layoutId="inbox-original-view-mode"
+              ariaLabel="原文阅读视图模式"
+              value={originalViewMode}
+              options={[
+                { value: 'rendered', label: '渲染阅读' },
+                { value: 'raw', label: '原文' },
+              ]}
+              onChange={setOriginalViewMode}
             />
-            <button
-              type="button"
-              className="ps-btn ps-btn--soft ps-btn--sm"
-              onClick={() => {
-                const targetId = original.id!;
-                closeOriginal();
-                navigate(buildAttachDocThinkingRoute(targetId).route);
-              }}
-            >
-              ↗ 以此资料开启思考
-            </button>
+            {original.id ? (
+              <div className="ps-focus-secondary-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <SegmentedPill
+                  size="sm"
+                  layoutId="inbox-drawer-kb-mode"
+                  ariaLabel="当前资料的知识库参与方式"
+                  value={kbModes[original.id]?.mode ?? 'context'}
+                  disabled={updatingKbId === original.id}
+                  options={KB_MODE_OPTIONS}
+                  onChange={(nextMode) => void changeDocKbMode(original.id!, nextMode)}
+                />
+                <button
+                  type="button"
+                  className="ps-btn ps-btn--soft ps-btn--sm"
+                  onClick={() => {
+                    const targetId = original.id!;
+                    closeOriginal();
+                    navigate(buildAttachDocThinkingRoute(targetId).route);
+                  }}
+                >
+                  ↗ 以此资料开启思考
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
         {detailBusy ? (
@@ -1226,6 +1274,8 @@ export function InboxPage() {
           <p className="ps-banner ps-banner--error" role="alert">
             {detailError}
           </p>
+        ) : originalViewMode === 'rendered' ? (
+          <StructuredDocumentView content={original?.content ?? ''} />
         ) : (
           <pre className="inbox-original">{original?.content ?? ''}</pre>
         )}
@@ -1237,6 +1287,7 @@ export function InboxPage() {
         title={`批次记录 · ${batches.length}`}
         subtitle="每次确认收集都会记录在此，支持按批次安全撤销收件箱原文。"
         width={420}
+        returnFocusRef={batchesTriggerRef}
         onClose={() => setBatchesOpen(false)}
       >
         {batches.length === 0 ? (

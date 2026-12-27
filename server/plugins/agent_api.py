@@ -952,7 +952,16 @@ _load_board_reference_lookup = load_board_reference_lookup
 def _validate_push_card_op_enums(ops: list[dict[str, Any]]) -> None:
     """在触碰数据库前预检所有 upsert_node 操作的显式枚举字段，非法值一律 422 拒绝。"""
     for raw_op in ops:
-        if not isinstance(raw_op, dict) or raw_op.get("op") != "upsert_node":
+        if not isinstance(raw_op, dict):
+            continue
+        op_name = str(raw_op.get("op") or "").strip()
+        is_node_op = op_name in ("upsert_node", "add_node", "create_node", "update_node") or (
+            not op_name
+            and bool(raw_op.get("id"))
+            and not (raw_op.get("from") and raw_op.get("to"))
+            and any(k in raw_op for k in ("label", "kind", "latex", "note", "dev_status", "tag"))
+        )
+        if not is_node_op:
             continue
         if "kind" in raw_op and raw_op["kind"] is not None:
             raw_kind = raw_op["kind"]
@@ -2192,8 +2201,33 @@ async def agent_mcp_call(
         return _format_mcp_call_envelope(name, res)
 
     if name == "pensieve_open_board":
-        _assert_token_scopes(token_record, "read")
         bid = str(args.get("board_id") or "").strip() or None
+        raw_ops = args.get("ops")
+        if raw_ops is not None and not isinstance(raw_ops, list):
+            raise HTTPException(422, "ops 必须是数组")
+        raw_title = args.get("title")
+        has_title = raw_title is not None and bool(str(raw_title).strip())
+        has_body = args.get("body") is not None
+        replace_graph = bool(args.get("replace_graph"))
+        has_mutation = bool(raw_ops) or replace_graph or has_title or has_body
+        if has_mutation:
+            _assert_token_scopes(token_record, "write")
+            push_payload: dict[str, Any] = {"ops": list(raw_ops or [])}
+            if bid:
+                push_payload["board_id"] = bid
+            if has_title:
+                push_payload["title"] = str(raw_title).strip()
+            if has_body:
+                push_payload["body"] = str(args["body"])
+            if replace_graph:
+                push_payload["replace_graph"] = True
+            req_model = _validate_model(AgentPushCardsRequest, push_payload)
+            res = await run_in_threadpool(agent_push_cards, body=req_model, request=request, _=token_record)
+            res["mode"] = "desktop"
+            res["boards"] = await run_in_threadpool(list_thinking_boards, request.app.state.db, limit=20)
+            return _format_mcp_call_envelope(name, res)
+
+        _assert_token_scopes(token_record, "read")
         if bid:
             res = await run_in_threadpool(agent_read_board, board_id=bid, request=request, _=token_record)
             res["mode"] = "desktop"

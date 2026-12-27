@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { WorkspaceKnowledgeAtlas } from './api.ts';
 import {
+  ATLAS_DOC_PILL_CO_CITED,
+  ATLAS_DOC_PILL_SINGLE,
   collectSelectionNeighborhood,
   computeHubRadius,
   computeKnowledgeAtlasLayout,
+  groupAtlasDocCitationsByHub,
+  measureAtlasLabelWidth,
   resolveAtlasDefaultSelection,
+  resolveAtlasEmptyMode,
+  trimQuadraticCurveToBoundaries,
 } from './knowledgeAtlasLayout.ts';
 
 function buildFixtureAtlas(): WorkspaceKnowledgeAtlas {
@@ -357,5 +363,203 @@ describe('knowledgeAtlasLayout 确定性星图布局与多透镜过滤引擎', (
     assert.ok(docNeighbors.activeHubIds.has('board-rocm'));
     assert.ok(!docNeighbors.activeHubIds.has('board-isolated'));
     assert.ok(docNeighbors.activeBridgeIds.has('board-radix::board-rocm'));
+  });
+
+  it('结论透镜（conclusions）仅保留含已沉淀结论的画板，并与搜索联动准确', () => {
+    const fixture = buildFixtureAtlas();
+    const zeroConclusion = {
+      ...fixture.hubs[3]!,
+      hub_id: 'board-no-conclusion',
+      board_id: 'board-no-conclusion',
+      conclusion_count: 0,
+      cited_docs: [
+        {
+          doc_id: 'doc-sglang',
+          title: 'SGLang Efficient Execution of Structured LM Programs',
+          kb_mode: 'context' as const,
+          node_id: 'n-x',
+          route: '/write?board=board-no-conclusion&focus_node=n-x',
+        },
+      ],
+    };
+    const withZero: WorkspaceKnowledgeAtlas = {
+      ...fixture,
+      hubs: [...fixture.hubs, zeroConclusion],
+      documents: fixture.documents.map((d) =>
+        d.doc_id === 'doc-sglang'
+          ? {
+              ...d,
+              citations: [
+                ...d.citations,
+                {
+                  hub_id: 'board-no-conclusion',
+                  hub_title: zeroConclusion.title,
+                  hub_kind: 'board' as const,
+                  node_id: 'n-x',
+                  node_label: '无结论卡片',
+                  anchor_quote: null,
+                  route: '/write?board=board-no-conclusion&focus_node=n-x',
+                },
+              ],
+            }
+          : d,
+      ),
+    };
+
+    const conclusions = computeKnowledgeAtlasLayout(withZero, { lens: 'conclusions' });
+    assert.ok(!conclusions.hubById.has('board-no-conclusion'));
+    assert.ok(conclusions.hubById.has('board-radix'));
+    assert.ok(conclusions.hubById.has('board-rocm'));
+
+    const conclusionsWithPaperQuery = computeKnowledgeAtlasLayout(withZero, {
+      lens: 'conclusions',
+      query: 'Structured LM Programs',
+    });
+    assert.ok(!conclusionsWithPaperQuery.hubById.has('board-no-conclusion'));
+    assert.deepEqual(
+      conclusionsWithPaperQuery.hubs.map((h) => h.hub.hub_id).sort(),
+      ['board-radix', 'board-rocm'],
+    );
+  });
+
+  it('resolveAtlasEmptyMode 准确区分真冷启动空库与筛选无结果', () => {
+    const emptyAtlas: WorkspaceKnowledgeAtlas = {
+      summary: {
+        total_hubs: 0,
+        board_hubs: 0,
+        diary_hubs: 0,
+        total_cards: 0,
+        total_conclusions: 0,
+        total_formulas: 0,
+        total_open_issues: 0,
+        cited_doc_count: 0,
+        co_cited_doc_count: 0,
+        bridge_edge_count: 0,
+        isolated_hub_count: 0,
+      },
+      hubs: [],
+      documents: [],
+      bridges: [],
+    };
+    assert.equal(resolveAtlasEmptyMode(emptyAtlas), 'workspace_empty');
+    assert.equal(resolveAtlasEmptyMode(buildFixtureAtlas()), 'filtered_empty');
+    assert.equal(resolveAtlasEmptyMode(null), 'workspace_empty');
+  });
+
+  it('桥接与文献系留曲线均止步于节点圆盘/胶囊外边界，不穿刺中心数字', () => {
+    const trimmed = trimQuadraticCurveToBoundaries(
+      100,
+      100,
+      100,
+      300,
+      100,
+      200,
+      { kind: 'circle', r: 28 },
+      { kind: 'rect', halfW: ATLAS_DOC_PILL_CO_CITED.w / 2, halfH: ATLAS_DOC_PILL_CO_CITED.h / 2 },
+      3,
+    );
+    const matches = trimmed.match(/M ([\d.-]+) ([\d.-]+) Q ([\d.-]+) ([\d.-]+) ([\d.-]+) ([\d.-]+)/);
+    assert.ok(matches, `unexpected pathD: ${trimmed}`);
+    const sx = Number(matches[1]);
+    const sy = Number(matches[2]);
+    const ex = Number(matches[5]);
+    const ey = Number(matches[6]);
+    assert.ok(Math.hypot(sx - 100, sy - 100) >= 30, `start too close to hub center: (${sx}, ${sy})`);
+    assert.ok(
+      Math.abs(ey - 300) >= ATLAS_DOC_PILL_CO_CITED.h / 2 + 2,
+      `end penetrated doc pill: (${ex}, ${ey})`,
+    );
+
+    const fixture = buildFixtureAtlas();
+    const layout = computeKnowledgeAtlasLayout(fixture);
+    for (const br of layout.bridges) {
+      const src = layout.hubById.get(br.edge.source_hub_id)!;
+      const dst = layout.hubById.get(br.edge.target_hub_id)!;
+      const m = br.pathD.match(/M ([\d.-]+) ([\d.-]+) Q [\d.-]+ [\d.-]+ ([\d.-]+) ([\d.-]+)/);
+      assert.ok(m);
+      assert.ok(Math.hypot(Number(m[1]) - src.x, Number(m[2]) - src.y) >= src.radius + 1);
+      assert.ok(Math.hypot(Number(m[3]) - dst.x, Number(m[4]) - dst.y) >= dst.radius + 1);
+    }
+    for (const t of layout.tethers) {
+      const doc = layout.docById.get(t.docId)!;
+      const hub = layout.hubById.get(t.hubId)!;
+      const pill = doc.doc.is_co_cited ? ATLAS_DOC_PILL_CO_CITED : ATLAS_DOC_PILL_SINGLE;
+      const m = t.pathD.match(/M ([\d.-]+) ([\d.-]+) Q [\d.-]+ [\d.-]+ ([\d.-]+) ([\d.-]+)/);
+      assert.ok(m);
+      const dx = Math.abs(Number(m[1]) - doc.x);
+      const dy = Math.abs(Number(m[2]) - doc.y);
+      assert.ok(
+        dx >= pill.w / 2 + 1 || dy >= pill.h / 2 + 1,
+        `tether start entered doc pill: (${m[1]}, ${m[2]}) vs (${doc.x}, ${doc.y})`,
+      );
+      assert.ok(Math.hypot(Number(m[3]) - hub.x, Number(m[4]) - hub.y) >= hub.radius + 1);
+    }
+  });
+
+  it('顶部画板标签置顶避免压住内侧连线，且文献胶囊间距避让、中文标签宽度估算准确', () => {
+    const fixture = buildFixtureAtlas();
+    const layout = computeKnowledgeAtlasLayout(fixture);
+    const topHub = layout.hubs.reduce((acc, h) => (h.y < acc.y ? h : acc));
+    const bottomHub = layout.hubs.reduce((acc, h) => (h.y > acc.y ? h : acc));
+    assert.equal(topHub.labelPlacement, 'above');
+    assert.equal(bottomHub.labelPlacement, 'below');
+    assert.ok(measureAtlasLabelWidth('分布式 KV 缓存', 11.5) > measureAtlasLabelWidth('RadixTree', 11.5));
+
+    // 多篇共引与单引文献同时存在时，胶囊之间保持足够垂直/径向间距容纳标签
+    const singleDoc = layout.docById.get('doc-rocm')!;
+    const hostHub = layout.hubById.get('board-rocm')!;
+    assert.ok(Math.hypot(singleDoc.x - hostHub.x, singleDoc.y - hostHub.y) >= hostHub.radius + 54);
+  });
+
+  it('groupAtlasDocCitationsByHub 按画板分组并保持首次出现顺序与原始索引（不修改原数组）', () => {
+    const raw = [
+      {
+        hub_id: 'board-a',
+        hub_title: '超长画板标题 A',
+        hub_kind: 'board' as const,
+        node_id: 'n1',
+        node_label: '锚点 1',
+        anchor_quote: '引用切片 1',
+        route: '/write?board=board-a&focus_node=n1',
+      },
+      {
+        hub_id: 'board-b',
+        hub_title: '画板 B',
+        hub_kind: 'diary' as const,
+        node_id: 'n2',
+        node_label: '锚点 2',
+        anchor_quote: null,
+        route: '/write?date=2026-12-26&focus_node=n2',
+      },
+      {
+        hub_id: 'board-a',
+        hub_title: '超长画板标题 A',
+        hub_kind: 'board' as const,
+        node_id: 'n3',
+        node_label: '锚点 3',
+        anchor_quote: '引用切片 3',
+        route: '/write?board=board-a&focus_node=n3',
+      },
+    ];
+    const snapshot = JSON.stringify(raw);
+    const grouped = groupAtlasDocCitationsByHub(raw);
+
+    assert.equal(JSON.stringify(raw), snapshot);
+    assert.equal(grouped.length, 2);
+    assert.equal(grouped[0]!.hubId, 'board-a');
+    assert.equal(grouped[0]!.hubTitle, '超长画板标题 A');
+    assert.deepEqual(
+      grouped[0]!.citations.map((item) => ({
+        originalIndex: item.originalIndex,
+        nodeId: item.citation.node_id,
+      })),
+      [
+        { originalIndex: 0, nodeId: 'n1' },
+        { originalIndex: 2, nodeId: 'n3' },
+      ],
+    );
+    assert.equal(grouped[1]!.hubId, 'board-b');
+    assert.equal(grouped[1]!.citations.length, 1);
+    assert.equal(grouped[1]!.citations[0]!.originalIndex, 1);
   });
 });

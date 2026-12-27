@@ -26,6 +26,31 @@ export interface AgentJevSamplePreview {
   formattedJson: string;
 }
 
+export type PruneBoxMode =
+  | 'disambiguate'
+  | 'auto_retracted_rewrite'
+  | 'bad_model_output'
+  | null;
+
+/**
+ * 计算删废卡纠偏提示容器（.rc-prune-box）的渲染模式；
+ * 返回 null 时跳过挂载外层虚线框，避免已确认样本出现空白琥珀色容器。
+ */
+export function resolvePruneBoxMode(
+  item: Pick<
+    RoutingCaseItem,
+    'status' | 'review_mode' | 'signal_kind' | 'retract_reason' | 'prune_resolution'
+  >,
+): PruneBoxMode {
+  const isPruneDisambiguate =
+    item.review_mode === 'prune_disambiguate' || item.signal_kind === 'wheel_noise_prune';
+  if (!isPruneDisambiguate) return null;
+  if (item.status === 'draft' || item.status === 'needs_review') return 'disambiguate';
+  if (item.retract_reason === 'auto_retracted_rewrite') return 'auto_retracted_rewrite';
+  if (item.prune_resolution === 'bad_model_output') return 'bad_model_output';
+  return null;
+}
+
 const ALL_STATUSES: readonly RoutingCaseStatus[] = [
   'approved',
   'draft',

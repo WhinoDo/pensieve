@@ -24,7 +24,6 @@ const SAMPLE_GRAPH: ThinkingGraphState = {
       id: 'n_root',
       kind: 'issue',
       tag: '核心议题',
-      icon: '🩺',
       dev_status: 'investigating',
       label: '插件对话桥接易误触且多卡附加互相覆盖',
       parent_id: null,
@@ -35,7 +34,6 @@ const SAMPLE_GRAPH: ThinkingGraphState = {
       id: 'n_branch_a',
       kind: 'option',
       tag: '方案分支 A',
-      icon: '📎',
       dev_status: 'located',
       label: '维护 stagedNodeIds 多卡队列映射为独立 Context Pill',
       parent_id: 'n_root',
@@ -46,7 +44,6 @@ const SAMPLE_GRAPH: ThinkingGraphState = {
       id: 'n_formula',
       kind: 'formula',
       tag: '视野增益',
-      icon: '∑',
       label: '图谱视图折叠重复搜索筛选行释放纵向画布空间',
       parent_id: 'n_root',
       stage: 'committed',
@@ -71,9 +68,9 @@ test('multi-card staging accumulates multiple independent Context Pill blocks wi
   assert.equal(step1.action, 'added');
   assert.deepEqual(step1.next.nodeIds, ['n_branch_a']);
 
-  // Button label when selecting a second unstaged card becomes "📎 追加进输入框 (1)"
+  // Button label when selecting a second unstaged card becomes "追加进输入框 (1)"
   const btnForSecond = resolveAttachButtonPresentation(SAMPLE_GRAPH.nodes[2]!, step1.next);
-  assert.equal(btnForSecond.label, '📎 追加进输入框 (1)');
+  assert.equal(btnForSecond.label, '追加进输入框 (1)');
   assert.equal(btnForSecond.isStaged, false);
 
   // Stage second card across another branch: preserves first card instead of overwriting
@@ -94,13 +91,13 @@ test('multi-card staging accumulates multiple independent Context Pill blocks wi
   assert.equal(blocks.length, 2);
 
   const pill0 = blocks[0]!._meta['com.google.antigravity/ui'];
-  assert.ok(pill0.label.startsWith('Pensieve · 📎 '));
-  assert.ok(pill0.description?.includes('[方案分支 A · 🔵已定位]'));
+  assert.ok(pill0.label.startsWith('Pensieve · [方案分支 A] '));
+  assert.ok(pill0.description?.includes('[方案分支 A · 已定位]'));
   assert.ok(pill0.description?.includes('contextBridge.ts:190-245'));
   assert.ok(blocks[0]!.text.includes('上游因果链：插件对话桥接易误触且多卡附加互相覆盖 ➔ 维护 stagedNodeIds 多卡队列映射为独立 Context Pill'));
 
   const pill1 = blocks[1]!._meta['com.google.antigravity/ui'];
-  assert.ok(pill1.label.startsWith('Pensieve · ∑ '));
+  assert.ok(pill1.label.startsWith('Pensieve · [视野增益] '));
   assert.ok(pill1.description?.includes('公式: \\Delta H_{\\text{canvas}}'));
 
   // Removing one card leaves the other intact
@@ -137,7 +134,7 @@ test('whole-board and dev-brief staging exclude unconfirmed candidates and prune
   assert.equal(briefBlocks.length, 1);
   assert.equal(
     briefBlocks[0]!._meta['com.google.antigravity/ui'].label,
-    'Pensieve · 🛠️ 防坑实现简报',
+    'Pensieve · 防坑实现简报',
   );
   assert.ok(briefBlocks[0]!._meta['com.google.antigravity/ui'].description?.includes('踩坑护栏'));
 

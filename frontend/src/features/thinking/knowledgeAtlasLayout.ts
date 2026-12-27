@@ -1,11 +1,23 @@
 import type {
   AtlasBridgeEdge,
+  AtlasDocCitation,
   AtlasGraphHub,
   AtlasReferenceDoc,
   WorkspaceKnowledgeAtlas,
 } from './api';
 
-export type AtlasLensMode = 'all' | 'co_citation' | 'open_issues' | 'formulas';
+export type AtlasLensMode = 'all' | 'co_citation' | 'open_issues' | 'formulas' | 'conclusions';
+
+export type AtlasEmptyMode = 'workspace_empty' | 'filtered_empty';
+
+export type AtlasLabelPlacement = 'above' | 'below';
+
+export type AtlasNodeBoundary =
+  | { kind: 'circle'; r: number }
+  | { kind: 'rect'; halfW: number; halfH: number };
+
+export const ATLAS_DOC_PILL_CO_CITED = { w: 56, h: 28 } as const;
+export const ATLAS_DOC_PILL_SINGLE = { w: 44, h: 24 } as const;
 
 export type AtlasSelection =
   | { kind: 'hub'; id: string }
@@ -18,6 +30,7 @@ export interface PositionedAtlasHub {
   y: number;
   radius: number;
   ring: 'connected' | 'isolated';
+  labelPlacement: AtlasLabelPlacement;
 }
 
 export interface PositionedAtlasDoc {
@@ -25,6 +38,7 @@ export interface PositionedAtlasDoc {
   x: number;
   y: number;
   radius: number;
+  labelPlacement: AtlasLabelPlacement;
 }
 
 export interface PositionedAtlasBridge {
@@ -64,6 +78,44 @@ function clamp(val: number, min: number, max: number): number {
 export function computeHubRadius(nodeCount: number): number {
   const safe = Math.max(0, nodeCount);
   return Math.round(clamp(19 + 4.2 * Math.log2(safe + 2), 22, 39) * 10) / 10;
+}
+
+/**
+ * 区分「真冷启动空库」与「当前筛选/透镜下暂无匹配结果」，避免空库提示误导用户切换透镜。
+ */
+export function resolveAtlasEmptyMode(atlas: WorkspaceKnowledgeAtlas | null): AtlasEmptyMode {
+  if (
+    !atlas ||
+    (atlas.summary.total_hubs === 0 &&
+      atlas.summary.cited_doc_count === 0 &&
+      atlas.hubs.length === 0 &&
+      atlas.documents.length === 0)
+  ) {
+    return 'workspace_empty';
+  }
+  return 'filtered_empty';
+}
+
+/**
+ * 按 Unicode 字符宽窄估算 SVG 单行标签像素宽度，用于渲染贴合文字的背景衬底胶囊。
+ */
+export function measureAtlasLabelWidth(text: string, fontSize: number): number {
+  let emWidth = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === '…') {
+      emWidth += 0.9;
+    } else if (code >= 0x2e80) {
+      emWidth += 1.02;
+    } else if (ch === ' ' || ch === '.' || ch === ':' || ch === '·' || ch === 'i' || ch === 'l') {
+      emWidth += 0.4;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      emWidth += 0.72;
+    } else {
+      emWidth += 0.62;
+    }
+  }
+  return Math.max(32, Math.round((emWidth * fontSize + 12) * 10) / 10);
 }
 
 function hubMatchesQuery(hub: AtlasGraphHub, needle: string): boolean {
@@ -175,7 +227,121 @@ function orderConnectedHubsByAffinity(
   return ordered;
 }
 
-function buildQuadraticCurve(
+function evalQuadBezier(
+  x0: number,
+  y0: number,
+  cx: number,
+  cy: number,
+  x1: number,
+  y1: number,
+  t: number,
+): [number, number] {
+  const mt = 1 - t;
+  return [
+    mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+    mt * mt * y0 + 2 * mt * t * cy + t * t * y1,
+  ];
+}
+
+function isInsideNodeBoundary(
+  px: number,
+  py: number,
+  ox: number,
+  oy: number,
+  boundary: AtlasNodeBoundary,
+  gap: number,
+): boolean {
+  if (boundary.kind === 'circle') {
+    return Math.hypot(px - ox, py - oy) < boundary.r + gap;
+  }
+  return Math.abs(px - ox) < boundary.halfW + gap && Math.abs(py - oy) < boundary.halfH + gap;
+}
+
+/**
+ * 利用 de Casteljau 细分将二次贝塞尔连线精确裁剪到起止节点外边界 + gap 处，防止曲线穿刺圆盘或胶囊。
+ */
+export function trimQuadraticCurveToBoundaries(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  ctrlX: number,
+  ctrlY: number,
+  startBoundary: AtlasNodeBoundary,
+  endBoundary: AtlasNodeBoundary,
+  gap = 3,
+): string {
+  const sampleStep = 0.02;
+
+  let tStart = 0;
+  if (isInsideNodeBoundary(x0, y0, x0, y0, startBoundary, gap)) {
+    let foundOutside = false;
+    let hi = sampleStep;
+    while (hi <= 1) {
+      const [sx, sy] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, hi);
+      if (!isInsideNodeBoundary(sx, sy, x0, y0, startBoundary, gap)) {
+        foundOutside = true;
+        break;
+      }
+      hi += sampleStep;
+    }
+    if (foundOutside) {
+      let lo = Math.max(0, hi - sampleStep);
+      let upper = Math.min(1, hi);
+      for (let i = 0; i < 12; i++) {
+        const mid = (lo + upper) * 0.5;
+        const [mx, my] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, mid);
+        if (isInsideNodeBoundary(mx, my, x0, y0, startBoundary, gap)) lo = mid;
+        else upper = mid;
+      }
+      tStart = upper;
+    }
+  }
+
+  let tEnd = 1;
+  if (isInsideNodeBoundary(x1, y1, x1, y1, endBoundary, gap)) {
+    let foundOutside = false;
+    let lo = 1 - sampleStep;
+    while (lo >= tStart) {
+      const [ex, ey] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, lo);
+      if (!isInsideNodeBoundary(ex, ey, x1, y1, endBoundary, gap)) {
+        foundOutside = true;
+        break;
+      }
+      lo -= sampleStep;
+    }
+    if (foundOutside) {
+      let lower = Math.max(tStart, lo);
+      let hi = Math.min(1, lo + sampleStep);
+      for (let i = 0; i < 12; i++) {
+        const mid = (lower + hi) * 0.5;
+        const [mx, my] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, mid);
+        if (isInsideNodeBoundary(mx, my, x1, y1, endBoundary, gap)) hi = mid;
+        else lower = mid;
+      }
+      tEnd = lower;
+    }
+  }
+
+  if (tStart >= tEnd - 0.02) {
+    return `M ${x0.toFixed(1)} ${y0.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+  }
+
+  // 先在 tStart 分割得到右半段 [tStart, 1]
+  const [a0x, a0y] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, tStart);
+  const a1x = (1 - tStart) * ctrlX + tStart * x1;
+  const a1y = (1 - tStart) * ctrlY + tStart * y1;
+
+  // 再在 u = (tEnd - tStart) / (1 - tStart) 分割得到目标段 [tStart, tEnd]
+  const u = (tEnd - tStart) / (1 - tStart);
+  const q1x = (1 - u) * a0x + u * a1x;
+  const q1y = (1 - u) * a0y + u * a1y;
+  const [q2x, q2y] = evalQuadBezier(x0, y0, ctrlX, ctrlY, x1, y1, tEnd);
+
+  return `M ${a0x.toFixed(1)} ${a0y.toFixed(1)} Q ${q1x.toFixed(1)} ${q1y.toFixed(1)} ${q2x.toFixed(1)} ${q2y.toFixed(1)}`;
+}
+
+function buildTrimmedQuadraticCurve(
   x1: number,
   y1: number,
   x2: number,
@@ -183,12 +349,15 @@ function buildQuadraticCurve(
   cx: number,
   cy: number,
   pullFactor: number,
+  startBoundary: AtlasNodeBoundary,
+  endBoundary: AtlasNodeBoundary,
+  gap = 3,
 ): string {
   const midX = (x1 + x2) * 0.5;
   const midY = (y1 + y2) * 0.5;
   const ctrlX = midX + (cx - midX) * pullFactor;
   const ctrlY = midY + (cy - midY) * pullFactor;
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+  return trimQuadraticCurveToBoundaries(x1, y1, x2, y2, ctrlX, ctrlY, startBoundary, endBoundary, gap);
 }
 
 /**
@@ -241,6 +410,8 @@ export function computeKnowledgeAtlasLayout(
       passLens = hub.open_issue_count > 0;
     } else if (lens === 'formulas') {
       passLens = hub.formula_count > 0;
+    } else if (lens === 'conclusions') {
+      passLens = hub.conclusion_count > 0;
     }
     if (!passLens) continue;
 
@@ -264,6 +435,7 @@ export function computeKnowledgeAtlasLayout(
         if (!hub) continue;
         if (lens === 'open_issues' && hub.open_issue_count === 0) continue;
         if (lens === 'formulas' && hub.formula_count === 0) continue;
+        if (lens === 'conclusions' && hub.conclusion_count === 0) continue;
         keptHubIds.add(hid);
       }
     }
@@ -319,13 +491,14 @@ export function computeKnowledgeAtlasLayout(
       y: cy,
       radius: computeHubRadius(only.node_count),
       ring: 'connected',
+      labelPlacement: 'below',
     };
     positionedHubs.push(item);
     hubById.set(only.hub_id, item);
   } else {
     const connCount = connectedHubs.length;
-    const baseRx = connCount <= 6 ? 186 : connCount <= 14 ? 216 : 244;
-    const baseRy = connCount <= 6 ? 148 : connCount <= 14 ? 172 : 194;
+    const baseRx = connCount <= 6 ? 196 : connCount <= 14 ? 218 : 244;
+    const baseRy = connCount <= 6 ? 156 : connCount <= 14 ? 174 : 194;
     for (let i = 0; i < connCount; i++) {
       const hub = connectedHubs[i]!;
       const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, connCount);
@@ -336,6 +509,7 @@ export function computeKnowledgeAtlasLayout(
         y: cy + Math.sin(angle) * baseRy * stagger,
         radius: computeHubRadius(hub.node_count),
         ring: 'connected',
+        labelPlacement: 'below',
       };
       positionedHubs.push(item);
       hubById.set(hub.hub_id, item);
@@ -343,8 +517,8 @@ export function computeKnowledgeAtlasLayout(
 
     const isoCount = isolatedHubs.length;
     if (isoCount > 0) {
-      const outerRx = connCount > 0 ? Math.min(width * 0.43, baseRx + 108) : 204;
-      const outerRy = connCount > 0 ? Math.min(height * 0.41, baseRy + 74) : 162;
+      const outerRx = connCount > 0 ? Math.min(width * 0.42, baseRx + 106) : 204;
+      const outerRy = connCount > 0 ? Math.min(height * 0.4, baseRy + 72) : 162;
       for (let i = 0; i < isoCount; i++) {
         const hub = isolatedHubs[i]!;
         const angle = -Math.PI / 2 + Math.PI / Math.max(4, isoCount) + (2 * Math.PI * i) / isoCount;
@@ -354,6 +528,7 @@ export function computeKnowledgeAtlasLayout(
           y: cy + Math.sin(angle) * outerRy,
           radius: computeHubRadius(hub.node_count),
           ring: 'isolated',
+          labelPlacement: 'below',
         };
         positionedHubs.push(item);
         hubById.set(hub.hub_id, item);
@@ -403,6 +578,7 @@ export function computeKnowledgeAtlasLayout(
       x,
       y,
       radius: clamp(16 + doc.cited_hub_count * 2, 18, 26),
+      labelPlacement: 'below',
     };
     positionedDocs.push(item);
     docById.set(doc.doc_id, item);
@@ -420,21 +596,22 @@ export function computeKnowledgeAtlasLayout(
       const norm = Math.hypot(dx, dy) || 1;
       const ux = dx / norm;
       const uy = dy / norm;
-      const tangentOffset = ((idx % 3) - 1) * 26;
-      x = host.x + ux * (host.radius + 44) - uy * tangentOffset;
-      y = host.y + uy * (host.radius + 44) + ux * tangentOffset;
+      const tangentOffset = ((idx % 3) - 1) * 28;
+      x = host.x + ux * (host.radius + 64) - uy * tangentOffset;
+      y = host.y + uy * (host.radius + 64) + ux * tangentOffset;
     }
     const item: PositionedAtlasDoc = {
       doc,
       x,
       y,
       radius: 16,
+      labelPlacement: 'below',
     };
     positionedDocs.push(item);
     docById.set(doc.doc_id, item);
   }
 
-  // 4. 确定性碰撞消解（5 轮轻量解析推开，确保标签与节点圆盘不重叠）
+  // 4. 确定性碰撞消解（5 轮圆盘解析推开保证高密度 36+ 画板零重叠越界，随后对文献宽标题胶囊做专项防叠交错）
   interface DiscBody {
     x: number;
     y: number;
@@ -454,7 +631,7 @@ export function computeKnowledgeAtlasLayout(
     ...positionedDocs.map((d) => ({
       x: d.x,
       y: d.y,
-      r: d.radius + 14,
+      r: Math.max(d.radius + 20, 38),
       apply: (nx: number, ny: number) => {
         d.x = nx;
         d.y = ny;
@@ -462,8 +639,8 @@ export function computeKnowledgeAtlasLayout(
     })),
   ];
 
-  const padX = 56;
-  const padY = 48;
+  const padX = 82;
+  const padY = 56;
   for (let pass = 0; pass < 5; pass++) {
     for (let i = 0; i < bodies.length; i++) {
       const bi = bodies[i]!;
@@ -498,7 +675,27 @@ export function computeKnowledgeAtlasLayout(
     b.apply(Math.round(b.x * 10) / 10, Math.round(b.y * 10) / 10);
   }
 
-  // 5. 生成平滑二次贝塞尔桥接曲线与文献系留线
+  for (const h of positionedHubs) {
+    h.labelPlacement = h.y < cy - 28 ? 'above' : 'below';
+  }
+  for (const d of positionedDocs) {
+    d.labelPlacement = d.doc.is_co_cited && d.y < cy - 18 ? 'above' : 'below';
+  }
+  // 文献宽标题胶囊专项防叠：若两个相邻文献节点在水平方向存在标题宽度交叠且 y 接近，自动交错上下标签朝向
+  const docsSortedByX = [...positionedDocs].sort((a, b) => a.x - b.x);
+  for (let i = 1; i < docsSortedByX.length; i++) {
+    const prev = docsSortedByX[i - 1]!;
+    const curr = docsSortedByX[i]!;
+    if (
+      curr.labelPlacement === prev.labelPlacement &&
+      Math.abs(curr.x - prev.x) < 176 &&
+      Math.abs(curr.y - prev.y) < 42
+    ) {
+      curr.labelPlacement = prev.labelPlacement === 'below' ? 'above' : 'below';
+    }
+  }
+
+  // 5. 生成裁剪至节点外边界的平滑二次贝塞尔桥接曲线与文献系留线
   const positionedBridges: PositionedAtlasBridge[] = [];
   for (const edge of filteredBridges) {
     const src = hubById.get(edge.source_hub_id);
@@ -507,7 +704,18 @@ export function computeKnowledgeAtlasLayout(
     const pull = edge.bridge_kind === 'concept' ? 0.22 : 0.34;
     positionedBridges.push({
       edge,
-      pathD: buildQuadraticCurve(src.x, src.y, dst.x, dst.y, cx, cy, pull),
+      pathD: buildTrimmedQuadraticCurve(
+        src.x,
+        src.y,
+        dst.x,
+        dst.y,
+        cx,
+        cy,
+        pull,
+        { kind: 'circle', r: src.radius },
+        { kind: 'circle', r: dst.radius },
+        2.5,
+      ),
       strokeWidth: clamp(1.25 + edge.weight * 0.36, 1.35, 3.8),
     });
   }
@@ -517,6 +725,7 @@ export function computeKnowledgeAtlasLayout(
     if (!activeDocIds.has(doc.doc_id)) continue;
     const pDoc = docById.get(doc.doc_id);
     if (!pDoc) continue;
+    const pill = doc.is_co_cited ? ATLAS_DOC_PILL_CO_CITED : ATLAS_DOC_PILL_SINGLE;
     const linkedHubs = new Set<string>();
     for (const c of doc.citations) {
       if (linkedHubs.has(c.hub_id)) continue;
@@ -528,7 +737,18 @@ export function computeKnowledgeAtlasLayout(
         docId: doc.doc_id,
         hubId: c.hub_id,
         isCoCited: doc.is_co_cited,
-        pathD: buildQuadraticCurve(pDoc.x, pDoc.y, pHub.x, pHub.y, cx, cy, 0.14),
+        pathD: buildTrimmedQuadraticCurve(
+          pDoc.x,
+          pDoc.y,
+          pHub.x,
+          pHub.y,
+          cx,
+          cy,
+          0.14,
+          { kind: 'rect', halfW: pill.w / 2, halfH: pill.h / 2 },
+          { kind: 'circle', r: pHub.radius },
+          2.5,
+        ),
       });
     }
   }
@@ -622,4 +842,40 @@ export function collectSelectionNeighborhood(
   }
 
   return { activeHubIds, activeDocIds, activeBridgeIds, activeTetherIds };
+}
+
+export interface GroupedAtlasDocCitations {
+  hubId: string;
+  hubTitle: string;
+  hubKind: AtlasDocCitation['hub_kind'];
+  citations: Array<{
+    citation: AtlasDocCitation;
+    originalIndex: number;
+  }>;
+}
+
+/**
+ * 将单篇文献在多画板中的引用锚点按画板 ID 聚合，保留首次出现的画板与锚点顺序及原始扁平索引。
+ */
+export function groupAtlasDocCitationsByHub(
+  citations: ReadonlyArray<AtlasDocCitation>,
+): GroupedAtlasDocCitations[] {
+  const groups: GroupedAtlasDocCitations[] = [];
+  const groupByHubId = new Map<string, GroupedAtlasDocCitations>();
+  citations.forEach((citation, originalIndex) => {
+    const existing = groupByHubId.get(citation.hub_id);
+    if (existing) {
+      existing.citations.push({ citation, originalIndex });
+      return;
+    }
+    const created: GroupedAtlasDocCitations = {
+      hubId: citation.hub_id,
+      hubTitle: citation.hub_title,
+      hubKind: citation.hub_kind,
+      citations: [{ citation, originalIndex }],
+    };
+    groupByHubId.set(citation.hub_id, created);
+    groups.push(created);
+  });
+  return groups;
 }

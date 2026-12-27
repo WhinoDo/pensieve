@@ -195,6 +195,23 @@ export function findWeighableIssueContext(
 }
 
 /**
+ * 解析画布底部「拍板倾向」浮条上下文：
+ * 只读分支对比（comparePair）、时间轴预演态（scrubCkpt）或已打开节点聚焦栏时严禁弹出可写拍板条。
+ */
+export function resolveCanvasWeighableContext(params: {
+  graph: ThinkingGraphState;
+  selectedNode: ThinkingNode | null | undefined;
+  focusedNode: ThinkingNode | null | undefined;
+  isComparingBranches: boolean;
+  isScrubbingTimeline: boolean;
+}): WeighableIssueContext | null {
+  if (params.focusedNode || params.isComparingBranches || params.isScrubbingTimeline) {
+    return null;
+  }
+  return findWeighableIssueContext(params.graph, params.selectedNode);
+}
+
+/**
  * 与后端 compute_ibis_soft_probabilities 同构的前端软倾向实时预览公式（Spec §4.1）。
  */
 export function previewIbisSoftProbabilities(
@@ -347,4 +364,32 @@ export function buildCompactGraphSummary(graph: ThinkingGraphState, maxNodes = 1
     if (parts.length >= maxNodes) break;
   }
   return parts.join('；');
+}
+
+/**
+ * 剪枝、删卡或切换检查点后清理已失效的会话拍板倾向记录：
+ * 父议题或所选方案任一不在 aliveNodeIds 中时移除，避免孤立卡残留「★ 已倾向」徽标。
+ */
+export function pruneWeighedIssueSelections<T extends { selectedOptionId: string }>(
+  selections: Record<string, T>,
+  aliveNodeIds: ReadonlySet<string>,
+): Record<string, T> {
+  const entries = Object.entries(selections);
+  if (entries.length === 0) return selections;
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [issueKey, sel] of entries) {
+    const rawOptId = sel.selectedOptionId.startsWith('opt_')
+      ? sel.selectedOptionId.slice(4)
+      : sel.selectedOptionId;
+    const hasIssue = aliveNodeIds.has(issueKey);
+    const hasOption =
+      aliveNodeIds.has(sel.selectedOptionId) || aliveNodeIds.has(rawOptId);
+    if (hasIssue && hasOption) {
+      next[issueKey] = sel;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : selections;
 }

@@ -17,6 +17,7 @@ export interface ThinkingEdgeData extends Record<string, unknown> {
   isHighlighted: boolean;
   isStreamingTarget?: boolean;
   isPreviewDimmed: boolean;
+  isFilterDimmed?: boolean;
   isFoldingOut?: boolean;
   isSpineEdge?: boolean;
   isChosenPath?: boolean;
@@ -80,6 +81,8 @@ function ThinkingEdgeComponent({
   const isHighlighted = Boolean(data?.isHighlighted);
   const isStreamingTarget = Boolean(data?.isStreamingTarget);
   const isPreviewDimmed = Boolean(data?.isPreviewDimmed);
+  const isFilterDimmed = Boolean(data?.isFilterDimmed);
+  const isAnyDimmed = isPreviewDimmed || isFilterDimmed;
   const isFoldingOut = Boolean(data?.isFoldingOut);
   const isSpineEdge = Boolean(data?.isSpineEdge);
   const isChosenPath = Boolean(data?.isChosenPath);
@@ -215,7 +218,7 @@ function ThinkingEdgeComponent({
     !reducedMotion &&
     active &&
     !isFoldingOut &&
-    !isPreviewDimmed &&
+    !isAnyDimmed &&
     !isGhost &&
     !isCandidate &&
     !isRefLink &&
@@ -230,7 +233,7 @@ function ThinkingEdgeComponent({
         ref={pathRef}
         d={edgePath}
         fill="none"
-        className={`tg-edge-path${isFoldingOut ? ' tg-edge-path--folding' : ''}${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isSpineEdge ? ' tg-edge-path--spine' : ' tg-edge-path--support'}${isChosenPath ? ' tg-edge-path--chosen' : ''}${isUnselectedBranch ? ' tg-edge-path--unselected' : ''}${isSupportMuted && !isHighlighted ? ' tg-edge-path--support-muted' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isPreviewDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
+        className={`tg-edge-path${isFoldingOut ? ' tg-edge-path--folding' : ''}${isGhost ? ' tg-edge-path--ghost' : ''}${isCandidate ? ' tg-edge-path--candidate' : ''}${isRefLink ? ' tg-edge-path--ref-link' : ''}${isSpineEdge ? ' tg-edge-path--spine' : ' tg-edge-path--support'}${isChosenPath ? ' tg-edge-path--chosen' : ''}${isUnselectedBranch ? ' tg-edge-path--unselected' : ''}${isSupportMuted && !isHighlighted ? ' tg-edge-path--support-muted' : ''}${isHighlighted ? ' tg-edge-path--active' : ''}${isStreamingTarget && !isAnyDimmed ? ` tg-edge-path--streaming tg-edge-path--${targetKind}` : ''}${isPreviewDimmed ? ' tg-edge-path--dimmed' : ''}${isFilterDimmed && !isPreviewDimmed ? ' tg-edge-path--filter-dimmed' : ''}${freshGlow && !reducedMotion && active ? ` tg-edge-path--born tg-edge-path--${targetKind}` : ''}`}
       />
       {canAnimatePulse ? (
         <g
@@ -252,7 +255,7 @@ function ThinkingEdgeComponent({
       {relation && !isFoldingOut && isHighlighted ? (
         <EdgeLabelRenderer>
           <div
-            className={`tg-edge-label${isHighlighted ? ' tg-edge-label--active' : ''}${isPreviewDimmed ? ' tg-edge-label--dimmed' : ''}${freshGlow && !reducedMotion && active ? ' tg-edge-label--fresh' : ''}`}
+            className={`tg-edge-label${isHighlighted ? ' tg-edge-label--active' : ''}${isAnyDimmed ? ' tg-edge-label--dimmed' : ''}${freshGlow && !reducedMotion && active ? ' tg-edge-label--fresh' : ''}`}
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}

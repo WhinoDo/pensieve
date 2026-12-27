@@ -18,6 +18,7 @@ export interface BranchDiffHudProps {
   selectedNode: ThinkingNode | null;
   selectedDiffInfo: BranchNodeDiffInfo | null;
   canCherryPickSelected: boolean;
+  statusNotice?: string | null;
   onFilterChange: (next: BranchDiffFilter) => void;
   onStepDiff: (delta: -1 | 1) => void;
   onSwapPair: () => void;
@@ -37,6 +38,7 @@ export function BranchDiffHud({
   selectedNode,
   selectedDiffInfo,
   canCherryPickSelected,
+  statusNotice,
   onFilterChange,
   onStepDiff,
   onSwapPair,
@@ -134,6 +136,12 @@ export function BranchDiffHud({
           </div>
         ) : !loading ? (
           <span className="tg-branch-diff-identical">两分支结构一致</span>
+        ) : null}
+
+        {statusNotice ? (
+          <span className="tg-branch-diff-adopted-notice" role="status" aria-live="polite">
+            {statusNotice}
+          </span>
         ) : null}
 
         {canCherryPickSelected &&

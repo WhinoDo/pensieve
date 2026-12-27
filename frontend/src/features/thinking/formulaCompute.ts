@@ -123,12 +123,31 @@ function hasErrorOrNothing(expr: Expression): boolean {
   );
 }
 
+function collectQuantityUnits(node: unknown, out: Set<string>): void {
+  if (!Array.isArray(node)) return;
+  if (node[0] === 'Quantity' && typeof node[2] === 'string' && node[2].trim()) {
+    out.add(node[2].trim());
+  }
+  for (const child of node) {
+    collectQuantityUnits(child, out);
+  }
+}
+
 function extractVariables(expr: Expression): string[] {
+  const unitSymbols = new Set<string>();
+  collectQuantityUnits(expr.json, unitSymbols);
   const out: string[] = [];
   const seen = new Set<string>();
   for (const name of expr.unknowns) {
     const trimmed = name.trim();
-    if (!trimmed || BUILTIN_CONSTANT_SYMBOLS.has(trimmed) || seen.has(trimmed)) continue;
+    if (
+      !trimmed ||
+      BUILTIN_CONSTANT_SYMBOLS.has(trimmed) ||
+      unitSymbols.has(trimmed) ||
+      seen.has(trimmed)
+    ) {
+      continue;
+    }
     seen.add(trimmed);
     out.push(trimmed);
     if (out.length >= MAX_DISPLAY_VARIABLES) break;

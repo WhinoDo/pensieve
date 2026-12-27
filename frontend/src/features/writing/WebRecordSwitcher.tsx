@@ -52,6 +52,7 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const atlasTriggerRef = useRef<HTMLButtonElement>(null);
   const originFocusRef = useRef<HTMLElement | null>(null);
 
   const isMac = typeof navigator !== 'undefined' && navigator.platform.includes('Mac');
@@ -275,12 +276,15 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
   return (
     <>
       <button
+        ref={atlasTriggerRef}
         type="button"
         className="ps-btn ps-btn--ghost ps-btn--sm"
         data-testid="web-open-atlas-btn"
         aria-label="打开跨画板知识谱系"
         title={`跨画板知识谱系与共引文献网络（${isMac ? '⌘⇧G' : 'Ctrl+Shift+G'}）`}
-        onClick={() => setAtlasOpen(true)}
+        onClick={() => {
+          if (location.pathname !== '/atlas') setAtlasOpen(true);
+        }}
       >
         <span>⬡ 知识谱系</span>
       </button>
@@ -359,7 +363,7 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
                   className="ps-btn ps-btn--ghost ps-btn--sm"
                   onClick={() => {
                     closeModal(false);
-                    setAtlasOpen(true);
+                    if (location.pathname !== '/atlas') setAtlasOpen(true);
                   }}
                 >
                   ⬡ 知识谱系
@@ -457,14 +461,16 @@ export function WebRecordSwitcher({ diaryRevision }: { diaryRevision: number }) 
           )
         : null}
 
-      {atlasOpen ? (
+      {atlasOpen && location.pathname !== '/atlas' ? (
         <Suspense fallback={null}>
           <KnowledgeAtlasModal
             open={atlasOpen}
             activeBoardId={activeBoardId}
             activeDiaryDate={activeDate}
+            returnFocusRef={atlasTriggerRef}
             onClose={() => setAtlasOpen(false)}
             onNavigateRoute={(route) => {
+              setAtlasOpen(false);
               if (route.startsWith('/write')) {
                 recordLastEditedThinkingRoute(route.split('&focus_node=')[0] ?? route);
               }

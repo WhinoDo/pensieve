@@ -15,6 +15,8 @@ export interface ThinkingTourHudProps {
   fallbackUsed: boolean;
   hasTimeline?: boolean;
   reducedMotion?: boolean;
+  active?: boolean;
+  escapeActive?: boolean;
   onPrev: () => void;
   onNext: () => void;
   onTogglePlayPause: () => void;
@@ -36,6 +38,8 @@ export function ThinkingTourHud({
   fallbackUsed,
   hasTimeline = false,
   reducedMotion = false,
+  active = true,
+  escapeActive,
   onPrev,
   onNext,
   onTogglePlayPause,
@@ -45,7 +49,7 @@ export function ThinkingTourHud({
   onClose,
 }: ThinkingTourHudProps) {
   const open = status !== 'idle';
-  useEscapeLayer(open, onClose);
+  useEscapeLayer(escapeActive ?? (open && active), onClose);
 
   const activeStep = steps[activeStepIndex] ?? null;
   const isStreamingActiveStep =
@@ -75,6 +79,7 @@ export function ThinkingTourHud({
       {open ? (
         <motion.aside
           key="tg-tour-hud"
+          hidden={!active}
           className={`tg-tour-hud${hasTimeline ? ' has-timeline' : ''}`}
           role="region"
           aria-label="AI 全局导读讲解"

@@ -60,6 +60,7 @@ export interface EdgePortalOverlayProps {
   windowActive: boolean;
   onJumpToNode: (node: ThinkingNode) => void;
   onPeekNodeChange?: (nodeId: string | null) => void;
+  hideEmojiIcons?: boolean;
 }
 
 interface ActivePeekState {
@@ -113,6 +114,7 @@ function EdgePortalOverlayActive({
   windowActive,
   onJumpToNode,
   onPeekNodeChange,
+  hideEmojiIcons = false,
 }: EdgePortalOverlayProps) {
   const transform = useViewportStore((state) => state.transform);
   const { getViewport, setViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
@@ -574,7 +576,7 @@ function EdgePortalOverlayActive({
                   </svg>
                 </span>
 
-                {portal.isReferenceLink ? (
+                {portal.isReferenceLink && !hideEmojiIcons ? (
                   <span className="tg-edge-portal-ref-icon" aria-hidden="true">📎</span>
                 ) : (
                   <span className="tg-edge-portal-kind-dot" aria-hidden="true" />
@@ -670,12 +672,14 @@ function EdgePortalOverlayActive({
             <div className="tg-edge-portal-summary">
               <div className="tg-edge-portal-summary-head">
                 <span className={`tg-card-kind tg-card-kind--${hoveredPortal.sourceNode.kind}`}>
-                  <span aria-hidden="true">{getCardDisplayMeta(hoveredPortal.sourceNode).icon}</span>
+                  {!hideEmojiIcons ? (
+                    <span aria-hidden="true">{getCardDisplayMeta(hoveredPortal.sourceNode).icon}</span>
+                  ) : null}
                   <span>{getCardDisplayMeta(hoveredPortal.sourceNode).badge}</span>
                 </span>
                 {hoveredPortal.relation ? (
                   <span className="tg-edge-portal-rel-badge">
-                    {hoveredPortal.isReferenceLink ? '📎' : '↳'} {hoveredPortal.relation}
+                    {hoveredPortal.isReferenceLink && !hideEmojiIcons ? '📎' : '↳'} {hoveredPortal.relation}
                   </span>
                 ) : null}
               </div>

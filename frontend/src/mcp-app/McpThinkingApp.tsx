@@ -3,8 +3,9 @@ import {
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BoardIoMenu, type ExportPreviewPayload } from '../features/thinking/BoardIoMenu';
+import { useEscapeLayer } from '../ui/escapeLayer';
 import { BrandMark, EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../ui/motion';
 import {
   buildClientResearchDossier,
@@ -24,7 +25,20 @@ import { collectCollapsedAncestorsToUnfold } from '../features/thinking/graphNav
 import type { ManualAddNodeInput } from '../features/thinking/NodeActionWheel';
 import { ThinkingGraphPane } from '../features/thinking/ThinkingGraphPane';
 import {
-  cleanCardIcon,
+  clearPinsInLayout,
+  createEmptyPinnedPositionsByLayout,
+  getPinnedPositionsForLayout,
+  prunePinnedPositionsByLayout,
+  readStoredLayoutMode,
+  readStoredPinLayoutScope,
+  replacePinsInLayout,
+  setPinnedPositionInLayout,
+  unlockPinInLayout,
+  writeStoredLayoutMode,
+  writeStoredPinLayoutScope,
+  type PinnedPositionsByLayout,
+} from '../features/thinking/layout';
+import {
   cleanCardTag,
   computeDeleteNodeImpact,
   DEV_STATUS_META,
@@ -34,8 +48,10 @@ import {
   getCardDisplayMeta,
   getCardMeta,
   normalizeLatexInput,
+  stripEmojiText,
   type CardKind,
   type DevStatus,
+  type LayoutMode,
   type PinnedPositionMap,
   type Point2D,
   type ThinkingGraphState,
@@ -43,8 +59,10 @@ import {
   type ThinkingTelemetry,
 } from '../features/thinking/types';
 import {
+  classifyHostConnectError,
   extractSnapshot,
   isRecord,
+  isStandaloneWindow,
   parseEnvelopeJson,
   resolveSnapshotTransition,
   type BoardSnapshotPayload,
@@ -95,11 +113,17 @@ import {
   buildExcerptStudyCardFromChunk,
   filterReferenceChunks,
   parsePluginReferenceDetail,
+  parseReferenceChunkSegments,
   parseWorkspaceSearchHits,
   type ExcerptStudyKind,
   type PluginReferenceDetail,
   type PluginWorkspaceSearchHit,
 } from './studyReader';
+import {
+  computeBoardSummarySignature,
+  detectExternalBoardUpdate,
+  projectPartialStreamingGraph,
+} from './streamingOps';
 
 interface ExportToolPayload {
   ok?: boolean;
@@ -117,7 +141,6 @@ interface InspectorDraft {
   label: string;
   kind: CardKind;
   tag: string;
-  icon: string;
   devStatus: DevStatus | '';
   note: string;
   latex: string;
@@ -150,6 +173,11 @@ const IDLE_TELEMETRY: ThinkingTelemetry = {
   activeKb: [],
 };
 
+const STREAMING_TELEMETRY: ThinkingTelemetry = {
+  ...IDLE_TELEMETRY,
+  phase: 'streaming',
+};
+
 const AUX_PANE_RESPONSE_SCHEMA = {
   '~standard': {
     version: 1 as const,
@@ -164,7 +192,6 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_root',
       kind: 'issue',
       tag: '线上卡点',
-      icon: '🩺',
       dev_status: 'investigating',
       label: 'SSE 流式推卡偶发阻塞主事件循环 680ms',
       parent_id: null,
@@ -176,7 +203,6 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_h1',
       kind: 'option',
       tag: '根因分支 A',
-      icon: '🔬',
       dev_status: 'located',
       label: 'async 路由内同步执行 SQLite 批量写锁与重规范化',
       parent_id: 'dbg_root',
@@ -188,7 +214,6 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_pitfall',
       kind: 'con',
       tag: '高频踩坑',
-      icon: '🕳️',
       dev_status: 'pitfall',
       label: 'SQLite LIKE 误删下划线导致带 _ 的符号检索漏召回',
       parent_id: 'dbg_root',
@@ -200,7 +225,6 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_formula',
       kind: 'formula',
       tag: '复杂度对比',
-      icon: '∑',
       label: '单步重洗 vs 哈希索引批量合入复杂度',
       parent_id: 'dbg_h1',
       origin: 'node_input',
@@ -213,20 +237,18 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_source_doc',
       kind: 'source',
       tag: '新知识文献',
-      icon: '📚',
       label: '精读论文：SGLang RadixAttention 前缀树 KV 缓存与复杂度边界',
       parent_id: 'dbg_root',
       origin: 'reference',
       stage: 'committed',
       personal_eligible: false,
       ref_doc_ids: ['doc-radix-paper'],
-      note: '点击「📖 精读原文」可按章节浏览偏移分块，并一键摘录公式卡、结论卡或边界踩坑卡。',
+      note: '点击「精读原文」可按章节浏览偏移分块，并一键摘录公式卡、结论卡或边界踩坑卡。',
     },
     {
       id: 'dbg_fix',
       kind: 'action',
       tag: '修复补丁',
-      icon: '🛠️',
       dev_status: 'open',
       label: '接入 run_in_threadpool + apply_graph_ops_batch 卸载同步 I/O',
       parent_id: 'dbg_h1',
@@ -238,7 +260,6 @@ function buildDemoSeedSnapshot(): BoardSnapshotPayload {
       id: 'dbg_cand',
       kind: 'conclusion',
       tag: '回归结论',
-      icon: '💡',
       dev_status: 'verified',
       label: '拖拽仅原地更新坐标（layout_only），消除检查点膨胀',
       parent_id: 'dbg_root',
@@ -441,7 +462,14 @@ export function McpThinkingApp() {
   const [activeTitle, setActiveTitle] = useState('思考画板');
   const [activeBody, setActiveBody] = useState('');
   const [graph, setGraph] = useState<ThinkingGraphState>(EMPTY_GRAPH);
-  const [pinnedPositions, setPinnedPositions] = useState<PinnedPositionMap>({});
+  const [layoutMode, setLayoutModeState] = useState<LayoutMode>(readStoredLayoutMode);
+  const [pinnedByLayout, setPinnedByLayout] = useState<PinnedPositionsByLayout>(
+    createEmptyPinnedPositionsByLayout,
+  );
+  const pinnedPositions = useMemo(
+    () => getPinnedPositionsForLayout(pinnedByLayout, layoutMode),
+    [pinnedByLayout, layoutMode],
+  );
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
@@ -457,9 +485,10 @@ export function McpThinkingApp() {
   const [undoSnapshot, setUndoSnapshot] = useState<{
     label: string;
     graph: ThinkingGraphState;
-    pinned: PinnedPositionMap;
+    pinnedByLayout: PinnedPositionsByLayout;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [streamingCardCount, setStreamingCardCount] = useState<number | null>(null);
   const [distilling, setDistilling] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [canUpdateContext, setCanUpdateContext] = useState(isStandaloneDemo);
@@ -485,6 +514,13 @@ export function McpThinkingApp() {
     }
   }, [darkTheme]);
 
+  useEscapeLayer(boardPickerOpen, () => setBoardPickerOpen(false));
+  useEscapeLayer(composeOpen, () => setComposeOpen(false));
+  useEscapeLayer(refReaderOpen, () => setRefReaderOpen(false));
+  useEscapeLayer(triageSheetOpen, () => setTriageSheetOpen(false));
+  useEscapeLayer(logicBriefOpen, () => setLogicBriefOpen(false));
+  useEscapeLayer(Boolean(inspectorDraft), () => setInspectorDraft(null));
+
   useEffect(() => {
     if (!boardPickerOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
@@ -492,16 +528,9 @@ export function McpThinkingApp() {
         setBoardPickerOpen(false);
       }
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setBoardPickerOpen(false);
-      }
-    };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
     };
   }, [boardPickerOpen]);
 
@@ -538,6 +567,44 @@ export function McpThinkingApp() {
   const boardBodyLoadedRef = useRef<boolean>(false);
   const persistSuspendedRef = useRef<boolean>(false);
   const boardLoadSeqRef = useRef<number>(0);
+  const inspectorDraftRef = useRef<InspectorDraft | null>(null);
+  inspectorDraftRef.current = inspectorDraft;
+  const layoutModeRef = useRef<LayoutMode>(layoutMode);
+  layoutModeRef.current = layoutMode;
+  const pinnedByLayoutRef = useRef<PinnedPositionsByLayout>(pinnedByLayout);
+  pinnedByLayoutRef.current = pinnedByLayout;
+  const pinnedPositionsRef = useRef<PinnedPositionMap>(pinnedPositions);
+  pinnedPositionsRef.current = pinnedPositions;
+  const commitPinnedByLayout = useCallback((next: PinnedPositionsByLayout) => {
+    pinnedByLayoutRef.current = next;
+    setPinnedByLayout(next);
+    pinnedPositionsRef.current = getPinnedPositionsForLayout(next, layoutModeRef.current);
+  }, []);
+  const handleLayoutModeChange = useCallback((next: LayoutMode) => {
+    setLayoutModeState(next);
+    writeStoredLayoutMode(next);
+  }, []);
+  const streamBaselineRef = useRef<{
+    boardId: string | null;
+    title: string;
+    graph: ThinkingGraphState;
+    pinnedByLayout: PinnedPositionsByLayout;
+  } | null>(null);
+  const streamRafRef = useRef<number | null>(null);
+  const latestPartialArgsRef = useRef<unknown>(null);
+  const knownBoardSignaturesRef = useRef<Map<string, string>>(new Map());
+  const knownTopBoardIdRef = useRef<string | null>(null);
+  const boardSignaturesReadyRef = useRef<boolean>(false);
+
+  const recordBoardListSignatures = useCallback((items: readonly BoardSummaryItem[]) => {
+    const nextMap = new Map<string, string>();
+    for (const item of items) {
+      nextMap.set(item.board_id, computeBoardSummarySignature(item));
+    }
+    knownBoardSignaturesRef.current = nextMap;
+    knownTopBoardIdRef.current = items[0]?.board_id ?? null;
+    boardSignaturesReadyRef.current = true;
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -597,7 +664,6 @@ export function McpThinkingApp() {
                 id: 'rx_root',
                 kind: 'issue',
                 tag: '核心机理',
-                icon: '📚',
                 dev_status: 'verified',
                 label: 'RadixAttention 如何实现多轮分支推理零重算复用',
                 parent_id: null,
@@ -609,7 +675,6 @@ export function McpThinkingApp() {
                 id: 'rx_formula',
                 kind: 'formula',
                 tag: '命中率模型',
-                icon: '∑',
                 label: '公共前缀共享率与首字延迟缩减关系',
                 parent_id: 'rx_root',
                 origin: 'node_input',
@@ -659,7 +724,7 @@ export function McpThinkingApp() {
               node_id: 'n-ckpt-scan',
               title: '历史踩坑：NOT EXISTS 扫描全表 thought_checkpoints 引发溢出页读放大',
               snippet: '画板《SQLite 检索调优》 · server/thinking_graph.py:4518 改用标量窗口函数 + _SEARCH_CKPT_NODE_CACHE',
-              badge: '🕳️ 历史踩坑',
+              badge: '历史踩坑',
               card_kind: 'con',
               dev_status: 'pitfall',
               note: 'server/thinking_graph.py:4518',
@@ -671,7 +736,7 @@ export function McpThinkingApp() {
               node_id: 'n-radix-lru',
               title: 'RadixAttention 以不可变 Checkpoint 块为单位做 LRU 前缀复用',
               snippet: '画板《新知识精读：RadixAttention》 · 严禁原地改写已固化前缀字节',
-              badge: '💡 精读结论',
+              badge: '精读结论',
               card_kind: 'conclusion',
               dev_status: 'verified',
               latex: String.raw`\text{HitRate}_{\text{Radix}} = \frac{L_{\text{shared}}}{L_{\text{prompt}}}`,
@@ -682,7 +747,7 @@ export function McpThinkingApp() {
               doc_id: 'doc-radix-paper',
               title: 'SGLang RadixAttention & Prefix Cache 架构精读笔记',
               snippet: '章节：1. 前缀树共享机理 / 2. 驱逐与并发一致性边界 · 支持精确偏移摘录生卡',
-              badge: '📚 资料库',
+              badge: '资料库',
             },
           ].filter((item) => !q || `${item.title} ${item.snippet} ${item.badge}`.toLowerCase().includes(q));
           return { ok: true, mode: 'desktop', query: String(args.query ?? ''), hits: demoHits };
@@ -770,6 +835,7 @@ export function McpThinkingApp() {
       if (snap.boards) {
         boardsRef.current = snap.boards;
         setBoards(snap.boards);
+        recordBoardListSignatures(snap.boards);
       }
       const incomingBoardId = snap.board?.board_id ?? snap.board_id ?? null;
       const prevBoardId = activeBoardIdRef.current;
@@ -802,7 +868,15 @@ export function McpThinkingApp() {
         if (snap.graph) {
           graphRef.current = snap.graph;
           setGraph(snap.graph);
-          setPinnedPositions(extractPinnedPositions(snap.graph));
+          const extracted = extractPinnedPositions(snap.graph);
+          const ownerLayout =
+            readStoredPinLayoutScope(incomingBoardId ? `mcp:${incomingBoardId}` : null) ??
+            'vertical';
+          commitPinnedByLayout(
+            Object.keys(extracted).length > 0
+              ? replacePinsInLayout(createEmptyPinnedPositionsByLayout(), ownerLayout, extracted)
+              : createEmptyPinnedPositionsByLayout(),
+          );
         }
         return;
       }
@@ -855,14 +929,25 @@ export function McpThinkingApp() {
         persistSuspendedRef.current = false;
         graphRef.current = snap.graph;
         setGraph(snap.graph);
-        setPinnedPositions(extractPinnedPositions(snap.graph));
+        const extracted = extractPinnedPositions(snap.graph);
+        const scopeKey = incomingBoardId
+          ? `mcp:${incomingBoardId}`
+          : activeBoardIdRef.current
+            ? `mcp:${activeBoardIdRef.current}`
+            : null;
+        const ownerLayout = readStoredPinLayoutScope(scopeKey) ?? 'vertical';
+        commitPinnedByLayout(
+          Object.keys(extracted).length > 0
+            ? replacePinsInLayout(createEmptyPinnedPositionsByLayout(), ownerLayout, extracted)
+            : createEmptyPinnedPositionsByLayout(),
+        );
       }
     },
-    [cancelPendingSave],
+    [cancelPendingSave, commitPinnedByLayout, recordBoardListSignatures],
   );
 
   const loadBoardById = useCallback(
-    async (boardId: string, options?: { clearCurrent?: boolean }) => {
+    async (boardId: string, options?: { clearCurrent?: boolean; silent?: boolean }) => {
       if (!boardId) return;
       const loadSeq = ++boardLoadSeqRef.current;
       cancelPendingSave();
@@ -870,7 +955,7 @@ export function McpThinkingApp() {
       if (options?.clearCurrent) {
         graphRef.current = EMPTY_GRAPH;
         setGraph(EMPTY_GRAPH);
-        setPinnedPositions({});
+        commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
         setResolvedAnchors({});
         setMissingAnchors(new Set());
         setSelectedNodeId(null);
@@ -883,7 +968,7 @@ export function McpThinkingApp() {
           void appRef.current.updateModelContext({ content: [] }).catch(() => {});
         }
       }
-      const busyToken = beginBusy();
+      const busyToken = options?.silent ? null : beginBusy();
       try {
         const res = await callServerTool('pensieve_app_read_board', { board_id: boardId });
         if (boardLoadSeqRef.current !== loadSeq) return;
@@ -895,14 +980,14 @@ export function McpThinkingApp() {
           persistSuspendedRef.current = true;
         }
       } catch (err) {
-        if (boardLoadSeqRef.current === loadSeq) {
+        if (boardLoadSeqRef.current === loadSeq && !options?.silent) {
           showToast(err instanceof Error ? err.message : '打开画板失败，已暂停自动保存');
         }
       } finally {
         endBusy(busyToken);
       }
     },
-    [applyResolvedSnapshot, beginBusy, callServerTool, cancelPendingSave, endBusy, showToast],
+    [applyResolvedSnapshot, beginBusy, callServerTool, cancelPendingSave, commitPinnedByLayout, endBusy, showToast],
   );
 
   const applySnapshot = useCallback(
@@ -916,6 +1001,7 @@ export function McpThinkingApp() {
         if (snap.boards) {
           boardsRef.current = snap.boards;
           setBoards(snap.boards);
+          recordBoardListSignatures(snap.boards);
         }
         cancelPendingSave();
         persistSuspendedRef.current = true;
@@ -938,7 +1024,7 @@ export function McpThinkingApp() {
         }
         graphRef.current = EMPTY_GRAPH;
         setGraph(EMPTY_GRAPH);
-        setPinnedPositions({});
+        commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
         setSelectedNodeId(null);
         setHoveredNodeId(null);
         setCollapsedNodeIds(new Set());
@@ -954,7 +1040,7 @@ export function McpThinkingApp() {
 
       applyResolvedSnapshot(snap);
     },
-    [applyResolvedSnapshot, cancelPendingSave, loadBoardById],
+    [applyResolvedSnapshot, cancelPendingSave, commitPinnedByLayout, loadBoardById, recordBoardListSignatures],
   );
 
   const refreshBoardList = useCallback(
@@ -969,6 +1055,7 @@ export function McpThinkingApp() {
           if (snap.boards) {
             boardsRef.current = snap.boards;
             setBoards(snap.boards);
+            recordBoardListSignatures(snap.boards);
             const currentId = activeBoardIdRef.current;
             if (currentId && activeTitleRef.current === '思考画板') {
               const matched = snap.boards.find((b) => b.board_id === currentId);
@@ -989,7 +1076,7 @@ export function McpThinkingApp() {
         }
       }
     },
-    [callServerTool, loadBoardById, showToast],
+    [callServerTool, loadBoardById, recordBoardListSignatures, showToast],
   );
 
   const schedulePersistGraph = useCallback(
@@ -1011,17 +1098,84 @@ export function McpThinkingApp() {
         if (boardBodyLoadedRef.current) {
           saveArgs.body = activeBodyRef.current;
         }
-        void callServerTool('pensieve_app_save_graph', saveArgs).catch((err: unknown) => {
-          showToast(err instanceof Error ? err.message : '自动保存失败');
-        });
+        void callServerTool('pensieve_app_save_graph', saveArgs)
+          .then(() => {
+            void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
+          })
+          .catch((err: unknown) => {
+            showToast(err instanceof Error ? err.message : '自动保存失败');
+          });
       }, 320);
     },
-    [callServerTool, cancelPendingSave, showToast],
+    [callServerTool, cancelPendingSave, refreshBoardList, showToast],
+  );
+
+  const clearStreamPreviewTimer = useCallback(() => {
+    if (streamRafRef.current !== null) {
+      window.cancelAnimationFrame(streamRafRef.current);
+      streamRafRef.current = null;
+    }
+    latestPartialArgsRef.current = null;
+  }, []);
+
+  const rollbackStreamPreviewIfNeeded = useCallback(() => {
+    clearStreamPreviewTimer();
+    const base = streamBaselineRef.current;
+    if (!base) {
+      setStreamingCardCount(null);
+      return;
+    }
+    streamBaselineRef.current = null;
+    setStreamingCardCount(null);
+    activeBoardIdRef.current = base.boardId;
+    setActiveBoardId(base.boardId);
+    activeTitleRef.current = base.title;
+    setActiveTitle(base.title);
+    graphRef.current = base.graph;
+    setGraph(base.graph);
+    commitPinnedByLayout(base.pinnedByLayout);
+    persistSuspendedRef.current = false;
+  }, [clearStreamPreviewTimer, commitPinnedByLayout]);
+
+  const applyStreamingToolArgs = useCallback(
+    (rawArgs: unknown): boolean => {
+      const base = streamBaselineRef.current ?? {
+        boardId: activeBoardIdRef.current,
+        title: activeTitleRef.current,
+        graph: graphRef.current,
+        pinnedByLayout: pinnedByLayoutRef.current,
+      };
+      const projected = projectPartialStreamingGraph({
+        baseGraph: base.graph,
+        baseBoardId: base.boardId,
+        baseTitle: base.title,
+        rawArgs,
+      });
+      if (!projected) return false;
+
+      if (!streamBaselineRef.current) {
+        cancelPendingSave();
+        persistSuspendedRef.current = true;
+        streamBaselineRef.current = base;
+      }
+      activeTitleRef.current = projected.title;
+      setActiveTitle(projected.title);
+      graphRef.current = projected.graph;
+      setGraph(projected.graph);
+      setStreamingCardCount(projected.graph.nodes.length);
+      return true;
+    },
+    [cancelPendingSave],
   );
 
   useEffect(() => {
     if (isStandaloneDemo) {
       applyResolvedSnapshot(buildDemoSeedSnapshot());
+      return;
+    }
+
+    if (typeof window !== 'undefined' && isStandaloneWindow(window)) {
+      appRef.current = null;
       return;
     }
 
@@ -1031,32 +1185,66 @@ export function McpThinkingApp() {
     );
     appRef.current = app;
 
-    app.ontoolinput = () => {
+    app.ontoolinputpartial = (params) => {
+      latestPartialArgsRef.current = params.arguments;
+      if (hostToolBusyTimerRef.current !== null) {
+        window.clearTimeout(hostToolBusyTimerRef.current);
+      }
+      hostToolBusyTimerRef.current = window.setTimeout(() => {
+        releaseHostToolBusy();
+        setStreamingCardCount(null);
+      }, 15000);
+      if (streamRafRef.current === null) {
+        streamRafRef.current = window.requestAnimationFrame(() => {
+          streamRafRef.current = null;
+          applyStreamingToolArgs(latestPartialArgsRef.current);
+        });
+      }
+    };
+
+    app.ontoolinput = (params) => {
+      clearStreamPreviewTimer();
       releaseHostToolBusy();
-      hostToolBusyTokenRef.current = beginBusy();
+      const streamed = applyStreamingToolArgs(params.arguments);
+      if (!streamed) {
+        hostToolBusyTokenRef.current = beginBusy();
+      }
       // 若宿主在 >1MiB 历史步骤重放时仅下发 tool-input 不下发 tool-result，超时自动释放防锁死
       hostToolBusyTimerRef.current = window.setTimeout(() => {
         releaseHostToolBusy();
+        streamBaselineRef.current = null;
+        setStreamingCardCount(null);
+        persistSuspendedRef.current = false;
       }, 12000);
       setStagedContext(EMPTY_STAGED_CONTEXT);
       setComposeOpen(false);
     };
 
     app.ontoolresult = (result) => {
+      clearStreamPreviewTimer();
       releaseHostToolBusy();
       const envelope = result as ToolCallEnvelope;
+      if (envelope.isError) {
+        rollbackStreamPreviewIfNeeded();
+        return;
+      }
+      streamBaselineRef.current = null;
+      setStreamingCardCount(null);
       const parsed = parseEnvelopeJson(envelope);
       const snap = extractSnapshot(parsed);
       if (snap) {
         applySnapshot(snap);
         if (!snap.boards) {
-          void refreshBoardList();
+          void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
         }
+      } else {
+        persistSuspendedRef.current = false;
       }
     };
 
     app.ontoolcancelled = () => {
       releaseHostToolBusy();
+      rollbackStreamPreviewIfNeeded();
     };
 
     app.onhostcontextchanged = (ctx) => {
@@ -1087,16 +1275,102 @@ export function McpThinkingApp() {
         void refreshBoardList();
       })
       .catch((err: unknown) => {
-        showToast(err instanceof Error ? err.message : '连接宿主失败');
+        const classified = classifyHostConnectError(err);
+        if (classified.isStandaloneFallback) {
+          appRef.current = null;
+        }
+        if (classified.message) {
+          showToast(classified.message);
+        }
       });
 
     return () => {
+      clearStreamPreviewTimer();
       releaseHostToolBusy();
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     };
-  }, [applyResolvedSnapshot, applySnapshot, beginBusy, isStandaloneDemo, refreshBoardList, releaseHostToolBusy, showToast]);
+  }, [
+    applyResolvedSnapshot,
+    applySnapshot,
+    applyStreamingToolArgs,
+    beginBusy,
+    clearStreamPreviewTimer,
+    isStandaloneDemo,
+    refreshBoardList,
+    releaseHostToolBusy,
+    rollbackStreamPreviewIfNeeded,
+    showToast,
+  ]);
+
+  // 后台轻量指纹监听：当左侧 Agent 通过 pensieve_push_cards / triage_diagnostic / attach_reference
+  // 或桌面端更新画板时，无需二次调用 pensieve_open_board 即可在 1 秒内无感长出新卡片。
+  useEffect(() => {
+    if (!connected || isStandaloneDemo) return;
+    let disposed = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (disposed) return;
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, 1100);
+    };
+
+    const pollOnce = async () => {
+      if (disposed) return;
+      if (
+        (typeof document !== 'undefined' && document.hidden) ||
+        streamBaselineRef.current !== null ||
+        busyTokensRef.current.size > 0 ||
+        saveTimerRef.current !== null ||
+        persistSuspendedRef.current ||
+        inspectorDraftRef.current !== null
+      ) {
+        scheduleNext();
+        return;
+      }
+      try {
+        const res = await callServerTool('pensieve_app_list_boards', {});
+        if (disposed || streamBaselineRef.current !== null) {
+          scheduleNext();
+          return;
+        }
+        const snap = extractSnapshot(res);
+        if (snap?.mode) setRuntimeMode(snap.mode);
+        if (snap?.boards) {
+          const decision = detectExternalBoardUpdate({
+            activeBoardId: activeBoardIdRef.current,
+            knownSignatures: knownBoardSignaturesRef.current,
+            knownTopBoardId: knownTopBoardIdRef.current,
+            isBaselineInitialized: boardSignaturesReadyRef.current,
+            boards: snap.boards,
+          });
+          boardsRef.current = snap.boards;
+          setBoards(snap.boards);
+          recordBoardListSignatures(snap.boards);
+
+          if (decision.action === 'switch_to_board' || decision.action === 'reload_active_board') {
+            await loadBoardById(decision.boardId, { clearCurrent: false, silent: true });
+          } else if (!activeBoardIdRef.current && snap.boards.length > 0) {
+            const preferred = snap.boards.find((b) => b.node_count > 0) ?? snap.boards[0]!;
+            await loadBoardById(preferred.board_id, { clearCurrent: false, silent: true });
+          }
+        }
+      } catch {
+        // 静默忽略后台心跳瞬时抖动，不弹 toast 打断用户
+      } finally {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    return () => {
+      disposed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [callServerTool, connected, isStandaloneDemo, loadBoardById, recordBoardListSignatures]);
 
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
@@ -1140,28 +1414,46 @@ export function McpThinkingApp() {
 
   const handlePinPosition = useCallback(
     (nodeId: string, pos: Point2D) => {
-      setPinnedPositions((prev) => ({ ...prev, [nodeId]: pos }));
+      const mode = layoutModeRef.current;
+      const scopeKey = activeBoardIdRef.current ? `mcp:${activeBoardIdRef.current}` : null;
+      writeStoredPinLayoutScope(scopeKey, mode);
+      const nextByLayout = setPinnedPositionInLayout(
+        pinnedByLayoutRef.current,
+        mode,
+        nodeId,
+        pos,
+      );
+      commitPinnedByLayout(nextByLayout);
+      const activePins = getPinnedPositionsForLayout(nextByLayout, mode);
       setGraph((prev) => {
         const next: ThinkingGraphState = {
-          nodes: prev.nodes.map((n) =>
-            n.id === nodeId ? { ...n, pinned: true, x: Math.round(pos.x), y: Math.round(pos.y) } : n,
-          ),
+          nodes: prev.nodes.map((n) => {
+            const pinnedCoord = activePins[n.id];
+            return pinnedCoord
+              ? {
+                  ...n,
+                  pinned: true,
+                  x: Math.round(pinnedCoord.x),
+                  y: Math.round(pinnedCoord.y),
+                }
+              : n.pinned
+                ? { ...n, pinned: false, x: undefined, y: undefined }
+                : n;
+          }),
           edges: prev.edges,
         };
         schedulePersistGraph(next, { layoutOnly: true });
         return next;
       });
     },
-    [schedulePersistGraph],
+    [commitPinnedByLayout, schedulePersistGraph],
   );
 
   const handleUnlockPin = useCallback(
     (nodeId: string) => {
-      setPinnedPositions((prev) => {
-        const next = { ...prev };
-        delete next[nodeId];
-        return next;
-      });
+      commitPinnedByLayout(
+        unlockPinInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nodeId),
+      );
       setGraph((prev) => {
         const next: ThinkingGraphState = {
           nodes: prev.nodes.map((n) =>
@@ -1173,11 +1465,13 @@ export function McpThinkingApp() {
         return next;
       });
     },
-    [schedulePersistGraph],
+    [commitPinnedByLayout, schedulePersistGraph],
   );
 
   const handleResetAllPins = useCallback(() => {
-    setPinnedPositions({});
+    commitPinnedByLayout(
+      clearPinsInLayout(pinnedByLayoutRef.current, layoutModeRef.current),
+    );
     setGraph((prev) => {
       if (!prev.nodes.some((n) => n.pinned)) return prev;
       const next: ThinkingGraphState = {
@@ -1189,7 +1483,7 @@ export function McpThinkingApp() {
       schedulePersistGraph(next, { layoutOnly: true });
       return next;
     });
-  }, [schedulePersistGraph]);
+  }, [commitPinnedByLayout, schedulePersistGraph]);
 
   const handleOpenInspector = useCallback((node: ThinkingNode) => {
     setSelectedNodeId(node.id);
@@ -1198,7 +1492,6 @@ export function McpThinkingApp() {
       label: node.label,
       kind: node.kind === 'ghost_question' ? 'issue' : node.kind,
       tag: node.tag ?? '',
-      icon: node.icon ?? '',
       devStatus: node.dev_status ?? '',
       note: node.note ?? '',
       latex: node.latex ?? '',
@@ -1213,19 +1506,18 @@ export function McpThinkingApp() {
       return;
     }
     const cleanTag = cleanCardTag(inspectorDraft.tag);
-    const cleanIcon = cleanCardIcon(inspectorDraft.icon);
     const cleanLatex = normalizeLatexInput(inspectorDraft.latex);
     const cleanNote = inspectorDraft.note.trim();
     const nextGraph: ThinkingGraphState = {
       nodes: graphRef.current.nodes.map((n) => {
         if (n.id !== inspectorDraft.nodeId) return n;
+        const { icon: _removedIcon, ...restNode } = n;
         const updated: ThinkingNode = {
-          ...n,
+          ...restNode,
           kind: inspectorDraft.kind,
           label: cleanLabel,
           stage: 'committed',
           tag: cleanTag || undefined,
-          icon: cleanIcon || undefined,
           dev_status: inspectorDraft.devStatus || undefined,
           note: cleanNote || undefined,
           latex: cleanLatex || undefined,
@@ -1355,7 +1647,7 @@ export function McpThinkingApp() {
       setUndoSnapshot({
         label: targetNode.label,
         graph: prevGraphSnapshot,
-        pinned: pinnedPositions,
+        pinnedByLayout: pinnedByLayoutRef.current,
       });
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = window.setTimeout(() => {
@@ -1385,6 +1677,8 @@ export function McpThinkingApp() {
         }
       }
       const nextGraph: ThinkingGraphState = { nodes: nextNodes, edges: nextEdges };
+      const aliveIds = new Set(nextNodes.map((n) => n.id));
+      commitPinnedByLayout(prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds));
       setGraph(nextGraph);
       setSelectedNodeId((prev) => (prev && impact.removedIds.has(prev) ? null : prev));
       setInspectorDraft((prev) => (prev && impact.removedIds.has(prev.nodeId) ? null : prev));
@@ -1402,7 +1696,7 @@ export function McpThinkingApp() {
       });
       schedulePersistGraph(nextGraph);
     },
-    [canUpdateContext, pinnedPositions, schedulePersistGraph],
+    [canUpdateContext, commitPinnedByLayout, schedulePersistGraph],
   );
 
   const handleUndoDelete = useCallback(() => {
@@ -1412,11 +1706,11 @@ export function McpThinkingApp() {
       undoTimerRef.current = null;
     }
     setGraph(undoSnapshot.graph);
-    setPinnedPositions(undoSnapshot.pinned);
+    commitPinnedByLayout(undoSnapshot.pinnedByLayout);
     schedulePersistGraph(undoSnapshot.graph);
     setUndoSnapshot(null);
     showToast('已恢复刚删除的卡片');
-  }, [schedulePersistGraph, showToast, undoSnapshot]);
+  }, [commitPinnedByLayout, schedulePersistGraph, showToast, undoSnapshot]);
 
   const handleImportFile = useCallback(
     async (filePayload: ReadImportFileResult) => {
@@ -1452,6 +1746,7 @@ export function McpThinkingApp() {
           graph: graphRef.current,
           title: activeTitleRef.current,
           pinnedPositions,
+          layoutMode,
           includeCandidates,
           dark: darkTheme,
           svgTheme,
@@ -1493,7 +1788,7 @@ export function McpThinkingApp() {
         endBusy(busyToken);
       }
     },
-    [beginBusy, callServerTool, darkTheme, endBusy, pinnedPositions, showToast],
+    [beginBusy, callServerTool, darkTheme, endBusy, layoutMode, pinnedPositions, showToast],
   );
 
   const handlePreviewExportFormat = useCallback(
@@ -1507,6 +1802,7 @@ export function McpThinkingApp() {
           graph: graphRef.current,
           title: activeTitleRef.current,
           pinnedPositions,
+          layoutMode,
           includeCandidates: opts.includeCandidates,
           dark: darkTheme,
           svgTheme: opts.svgTheme,
@@ -1546,7 +1842,7 @@ export function McpThinkingApp() {
         }),
       };
     },
-    [callServerTool, connected, darkTheme, pinnedPositions],
+    [callServerTool, connected, darkTheme, layoutMode, pinnedPositions],
   );
 
   const selectedNode = useMemo(
@@ -1917,7 +2213,7 @@ export function McpThinkingApp() {
                 void handleOpenReferenceReader(docId, node.id);
               }}
             >
-              📖 精读原文
+              精读原文
             </button>
           ))}
           {anchors.slice(0, 3).map((anc) => (
@@ -1932,7 +2228,7 @@ export function McpThinkingApp() {
                 void handleOpenOrCopyAnchor(anc);
               }}
             >
-              📄 {anc.shortDisplay}
+              {anc.shortDisplay}
             </button>
           ))}
         </div>
@@ -2388,7 +2684,7 @@ export function McpThinkingApp() {
             title="按执行深度顺序循环跳至下一个未闭环开发卡点"
             onClick={handleJumpNextBlocker}
           >
-            ⏭ 下一卡点 ({devLogic.progress.blockerCount})
+            下一卡点 ({devLogic.progress.blockerCount})
           </button>
         ) : (
           <span className="mcp-all-clear-pill">✓ 卡点已闭环</span>
@@ -2554,10 +2850,21 @@ export function McpThinkingApp() {
           <BoardIoMenu
             hasNodes={graph.nodes.length > 0}
             busy={busy}
+            hideEmojiIcons
             onImportFile={connected ? handleImportFile : undefined}
             onExportFormat={connected ? handleExportFormat : undefined}
             onPreviewFormat={handlePreviewExportFormat}
           />
+          {streamingCardCount !== null ? (
+            <span
+              className="mcp-mode-pill is-streaming"
+              data-testid="mcp-streaming-pill"
+              title="Agent 正在左侧输出并同步流式生成语义卡片"
+            >
+              <span className="mcp-dot is-pulsing" />
+              实时生卡 {streamingCardCount}
+            </span>
+          ) : null}
           <span
             className={`mcp-mode-pill${runtimeMode === 'desktop' ? ' is-desktop' : ''}`}
             title={
@@ -2619,7 +2926,7 @@ export function McpThinkingApp() {
                   setSearchScopeMode((prev) => (prev === 'board' ? 'workspace' : 'board'))
                 }
               >
-                {searchScopeMode === 'workspace' ? '🌐 全库' : '本板'}
+                {searchScopeMode === 'workspace' ? '全库' : '本板'}
               </button>
               {renderWorkbenchActionButtons()}
               {viewMode === 'graph' ? (
@@ -2644,10 +2951,10 @@ export function McpThinkingApp() {
               {(
                 [
                   { id: 'all', label: `全部 ${triageCounts.all}` },
-                  { id: 'blockers', label: `🔴 卡点 ${triageCounts.blockers}` },
-                  { id: 'pitfalls', label: `🕳️ 踩坑 ${triageCounts.pitfalls}` },
-                  { id: 'solutions', label: `💡 根因&行动 ${triageCounts.solutions}` },
-                  { id: 'knowledge', label: `📚 知识&公式 ${triageCounts.knowledge}` },
+                  { id: 'blockers', label: `卡点 ${triageCounts.blockers}` },
+                  { id: 'pitfalls', label: `踩坑 ${triageCounts.pitfalls}` },
+                  { id: 'solutions', label: `根因&行动 ${triageCounts.solutions}` },
+                  { id: 'knowledge', label: `知识&公式 ${triageCounts.knowledge}` },
                 ] as const
               ).map((chip) => (
                 <button
@@ -2693,7 +3000,7 @@ export function McpThinkingApp() {
           <div className="mcp-outline-scroll" data-testid="mcp-global-search-results">
             <div className="mcp-global-search-head">
               <span>
-                🌐 跨全库检索「<strong>{searchQuery.trim()}</strong>」
+                跨全库检索「<strong>{searchQuery.trim()}</strong>」
                 {workspaceSearching ? ' · 检索中…' : ` · 命中 ${workspaceHits.length} 条`}
               </span>
               <button
@@ -2722,10 +3029,12 @@ export function McpThinkingApp() {
                     >
                       <div className="mcp-outline-card-head">
                         <div className="mcp-outline-badges">
-                          <span className="mcp-kind-badge">{hit.badge}</span>
+                          <span className="mcp-kind-badge">
+                            {cleanCardTag(hit.badge) || stripEmojiText(hit.badge) || hit.badge}
+                          </span>
                           {hitDs ? (
                             <span className={`mcp-status-pill mcp-status-pill--${hit.dev_status}`}>
-                              {hitDs.icon} {hitDs.label}
+                              {hitDs.label}
                             </span>
                           ) : null}
                         </div>
@@ -2742,7 +3051,7 @@ export function McpThinkingApp() {
                                 )
                               }
                             >
-                              📖 精读
+                              精读
                             </button>
                           ) : null}
                           {hit.board_id && hit.board_id !== activeBoardId ? (
@@ -2770,13 +3079,17 @@ export function McpThinkingApp() {
                           ) : null}
                         </div>
                       </div>
-                      <div className="mcp-outline-label">{hit.title}</div>
+                      <div className="mcp-outline-label">
+                        {stripEmojiText(hit.title) || hit.title}
+                      </div>
                       {hit.latex ? (
                         <div className="mcp-outline-formula">
                           <FormulaRenderer latex={hit.latex} displayMode />
                         </div>
                       ) : null}
-                      {hit.snippet ? <p className="mcp-outline-note">{hit.snippet}</p> : null}
+                      {hit.snippet ? (
+                        <p className="mcp-outline-note">{stripEmojiText(hit.snippet)}</p>
+                      ) : null}
                     </li>
                   );
                 })}
@@ -2822,6 +3135,7 @@ export function McpThinkingApp() {
                       aria-expanded={childCount > 0 ? !isCollapsed : undefined}
                       aria-selected={isSelected}
                       data-kind={node.kind}
+                      data-root={depth === 0 ? 'true' : undefined}
                       data-indented={depth > 0 ? 'true' : undefined}
                       className={`mcp-outline-card${isSelected ? ' is-selected' : ''}${isStaged ? ' is-staged' : ''}${isCandidate ? ' is-candidate' : ''}`}
                       data-testid={`mcp-outline-card-${node.id}`}
@@ -2850,7 +3164,7 @@ export function McpThinkingApp() {
                             </button>
                           ) : null}
                           <span className={`mcp-kind-badge mcp-kind-badge--${node.kind}`}>
-                            {meta.icon} {meta.badge}
+                            {meta.badge}
                           </span>
                           <button
                             type="button"
@@ -2862,7 +3176,7 @@ export function McpThinkingApp() {
                               handleCycleNodeDevStatus(node);
                             }}
                           >
-                            {dsMeta ? `${dsMeta.icon} ${dsMeta.label}` : '+ 状态'}
+                            {dsMeta ? dsMeta.label : '+ 状态'}
                           </button>
                           {isCandidate ? <span className="mcp-cand-tag">待确认候选</span> : null}
                         </div>
@@ -2944,7 +3258,7 @@ export function McpThinkingApp() {
                                 void handleOpenReferenceReader(docId, node.id);
                               }}
                             >
-                              📖 精读原文
+                              精读原文
                             </button>
                           ))}
                           {anchors.map((anc) => (
@@ -2959,7 +3273,7 @@ export function McpThinkingApp() {
                                 void handleOpenOrCopyAnchor(anc);
                               }}
                             >
-                              📄 {anc.shortDisplay}
+                              {anc.shortDisplay}
                             </button>
                           ))}
                         </div>
@@ -3000,9 +3314,11 @@ export function McpThinkingApp() {
           <ThinkingGraphPane
             graph={graph}
             rawText={activeBody}
-            telemetry={IDLE_TELEMETRY}
+            telemetry={streamingCardCount !== null ? STREAMING_TELEMETRY : IDLE_TELEMETRY}
             hideTelemetryRow
             externalFocusRequest={externalFocusReq}
+            layoutMode={layoutMode}
+            onLayoutModeChange={handleLayoutModeChange}
             pinnedPositions={pinnedPositions}
             onPinPosition={handlePinPosition}
             onUnlockPin={handleUnlockPin}
@@ -3030,6 +3346,7 @@ export function McpThinkingApp() {
             onAddManualNode={handleAddManualNode}
             onDeleteNode={handleDeleteNode}
             renderPluginFooterSlot={renderGraphCardAnchorSlot}
+            hideEmojiIcons
             fullScreenStage
           />
         )}
@@ -3045,7 +3362,7 @@ export function McpThinkingApp() {
             >
               <div className="mcp-inspector-head">
                 <div className="mcp-triage-head-title">
-                  <strong>📖 {refReaderDetail?.title ?? '正在加载文献原文…'}</strong>
+                  <strong>{refReaderDetail?.title ?? '正在加载文献原文…'}</strong>
                   {refReaderDetail ? (
                     <span className="mcp-triage-kind-pill">
                       {refReaderDetail.chunks.length} 个偏移分块 · {refReaderDetail.chars} 字
@@ -3125,7 +3442,25 @@ export function McpThinkingApp() {
                             [{chunk.char_start}..{chunk.char_end})
                           </span>
                         </div>
-                        <p className="mcp-ref-chunk-text">{chunk.chunk_text}</p>
+                        <div className="mcp-ref-chunk-text">
+                          {parseReferenceChunkSegments(chunk.chunk_text).map((seg, segIdx) =>
+                            seg.type === 'math' ? (
+                              <FormulaRenderer
+                                key={segIdx}
+                                latex={seg.latex}
+                                displayMode={seg.displayMode}
+                                compact={!seg.displayMode}
+                                className={
+                                  seg.displayMode
+                                    ? 'mcp-ref-chunk-formula'
+                                    : 'mcp-ref-inline-math'
+                                }
+                              />
+                            ) : (
+                              <Fragment key={segIdx}>{seg.text}</Fragment>
+                            ),
+                          )}
+                        </div>
                         <div className="mcp-ref-spawn-bar">
                           <span className="mcp-ref-spawn-hint">摘录生卡：</span>
                           <button
@@ -3134,7 +3469,7 @@ export function McpThinkingApp() {
                             data-testid={`mcp-spawn-chunk-${chunk.chunk_index}-fact`}
                             onClick={() => handleSpawnStudyCardFromChunk(chunk.chunk_index, 'fact')}
                           >
-                            + 📖 事实
+                            + 事实
                           </button>
                           <button
                             type="button"
@@ -3144,7 +3479,7 @@ export function McpThinkingApp() {
                               handleSpawnStudyCardFromChunk(chunk.chunk_index, 'formula')
                             }
                           >
-                            + ∑ 公式
+                            + 公式
                           </button>
                           <button
                             type="button"
@@ -3154,7 +3489,7 @@ export function McpThinkingApp() {
                               handleSpawnStudyCardFromChunk(chunk.chunk_index, 'conclusion')
                             }
                           >
-                            + 💡 结论
+                            + 结论
                           </button>
                           <button
                             type="button"
@@ -3162,7 +3497,7 @@ export function McpThinkingApp() {
                             data-testid={`mcp-spawn-chunk-${chunk.chunk_index}-con`}
                             onClick={() => handleSpawnStudyCardFromChunk(chunk.chunk_index, 'con')}
                           >
-                            + 🕳️ 踩坑
+                            + 踩坑
                           </button>
                         </div>
                       </div>
@@ -3186,10 +3521,9 @@ export function McpThinkingApp() {
             >
             <div className="mcp-inspector-head">
               <div className="mcp-triage-head-title">
-                <strong>⚡ 零模型拆解堆栈 / Git Diff</strong>
+                <strong>零模型拆解堆栈 / Git Diff</strong>
                 {triagePreview ? (
                   <span className="mcp-triage-kind-pill" data-testid="mcp-triage-kind-pill">
-                    {DIAGNOSTIC_KIND_META[triagePreview.diagnosticKind].icon}{' '}
                     {DIAGNOSTIC_KIND_META[triagePreview.diagnosticKind].label}
                   </span>
                 ) : null}
@@ -3213,7 +3547,7 @@ export function McpThinkingApp() {
                   data-testid="mcp-triage-sample-tb"
                   onClick={() => setTriageRawText(SAMPLE_PYTHON_TRACEBACK)}
                 >
-                  🐍 示例 Traceback
+                  示例 Traceback
                 </button>
                 <button
                   type="button"
@@ -3221,7 +3555,7 @@ export function McpThinkingApp() {
                   data-testid="mcp-triage-sample-diff"
                   onClick={() => setTriageRawText(SAMPLE_GIT_DIFF)}
                 >
-                  🔍 示例 Git Diff
+                  示例 Git Diff
                 </button>
                 <button
                   type="button"
@@ -3229,7 +3563,7 @@ export function McpThinkingApp() {
                   data-testid="mcp-triage-sample-flow"
                   onClick={() => setTriageRawText(SAMPLE_CALL_FLOW)}
                 >
-                  ⛓️ 示例调用脉络
+                  示例调用脉络
                 </button>
               </div>
             </div>
@@ -3255,7 +3589,7 @@ export function McpThinkingApp() {
                   </span>
                   {triagePreview.riskCount > 0 ? (
                     <span className="mcp-triage-risk-badge">
-                      🕳️ 检出 {triagePreview.riskCount} 处潜在踩坑风险
+                      检出 {triagePreview.riskCount} 处潜在踩坑风险
                     </span>
                   ) : null}
                 </div>
@@ -3263,7 +3597,7 @@ export function McpThinkingApp() {
                   <div className="mcp-anchor-row">
                     {triagePreview.anchors.slice(0, 5).map((anc) => (
                       <span key={anc.canonical} className="mcp-anchor-chip is-static">
-                        📄 {anc.shortDisplay}
+                        {anc.shortDisplay}
                       </span>
                     ))}
                   </div>
@@ -3316,7 +3650,7 @@ export function McpThinkingApp() {
                   disabled={!triagePreview || triageSubmitting}
                   onClick={() => void handleSubmitDiagnosticTriage()}
                 >
-                  {triageSubmitting ? '拆解中…' : '⚡ 生成排障子树'}
+                  {triageSubmitting ? '拆解中…' : '生成排障子树'}
                 </button>
               </div>
             </div>
@@ -3335,7 +3669,7 @@ export function McpThinkingApp() {
             >
             <div className="mcp-inspector-head">
               <div className="mcp-triage-head-title">
-                <strong>🧭 开发逻辑脉络与防坑简报</strong>
+                <strong>开发逻辑脉络与防坑简报</strong>
                 <span className="mcp-triage-kind-pill">
                   完成度 {devLogic.progress.completionPercent}%
                 </span>
@@ -3354,7 +3688,7 @@ export function McpThinkingApp() {
             {devLogic.causalChain.length > 0 ? (
               <div className="mcp-logic-section">
                 <div className="mcp-logic-sec-title">
-                  ⛓️ 上游执行与因果链（点击定位节点或打开源码）
+                  上游执行与因果链（点击定位节点或打开源码）
                 </div>
                 <ol className="mcp-causal-chain-list">
                   {devLogic.causalChain.map(({ node, anchors }, idx) => {
@@ -3372,8 +3706,8 @@ export function McpThinkingApp() {
                             onClick={() => setSelectedNodeId(node.id)}
                           >
                             <span className="mcp-causal-idx">{idx + 1}</span>
-                            {st ? <span>{st.icon}</span> : null}
-                            <span>{node.label}</span>
+                            {st ? <span className={`mcp-status-pill mcp-status-pill--${node.dev_status}`}>{st.shortLabel}</span> : null}
+                            <span className="mcp-causal-node-label">{node.label}</span>
                           </button>
                           {node.dev_status === 'open' || node.dev_status === 'investigating' ? (
                             <button
@@ -3396,7 +3730,7 @@ export function McpThinkingApp() {
                                 className="mcp-anchor-chip"
                                 onClick={() => void handleOpenOrCopyAnchor(anc)}
                               >
-                                📄 {anc.shortDisplay}
+                                {anc.shortDisplay}
                               </button>
                             ))}
                           </div>
@@ -3411,20 +3745,20 @@ export function McpThinkingApp() {
             {devLogic.branchPitfalls.length > 0 ? (
               <div className="mcp-logic-section">
                 <div className="mcp-logic-sec-title">
-                  🕳️ 关联踩坑护栏（{devLogic.branchPitfalls.length} 项边界约束）
+                  关联踩坑护栏（{devLogic.branchPitfalls.length} 项边界约束）
                 </div>
                 <ul className="mcp-pitfall-guard-list">
                   {devLogic.branchPitfalls.map(({ node, anchors }) => (
                     <li key={node.id} className="mcp-pitfall-guard-item">
                       <div className="mcp-pitfall-guard-title">
-                        🕳️ {node.label}
+                        {node.label}
                         {anchors[0] ? (
                           <button
                             type="button"
                             className="mcp-anchor-chip"
                             onClick={() => void handleOpenOrCopyAnchor(anchors[0]!)}
                           >
-                            📄 {anchors[0].shortDisplay}
+                            {anchors[0].shortDisplay}
                           </button>
                         ) : null}
                       </div>
@@ -3437,7 +3771,7 @@ export function McpThinkingApp() {
 
             <div className="mcp-logic-section">
               <div className="mcp-logic-sec-head">
-                <span className="mcp-logic-sec-title">📋 Agent 协同攻关简报模式</span>
+                <span className="mcp-logic-sec-title">Agent 协同攻关简报模式</span>
                 <div
                   ref={briefCapsule.trackRef}
                   className="mcp-brief-seg"
@@ -3465,7 +3799,7 @@ export function McpThinkingApp() {
                         title={mMeta.subtitle}
                         onClick={() => setBriefMode(mKey)}
                       >
-                        {mMeta.icon} {mMeta.label}
+                        {mMeta.label}
                       </button>
                     );
                   })}
@@ -3483,7 +3817,7 @@ export function McpThinkingApp() {
                 data-testid="mcp-copy-brief-btn"
                 onClick={() => void handleCopyOrInjectDevBrief(false)}
               >
-                📋 复制简报
+                复制简报
               </button>
               <div className="mcp-topbar-right">
                 <button
@@ -3499,7 +3833,7 @@ export function McpThinkingApp() {
                   data-testid="mcp-inject-brief-btn"
                   onClick={() => void handleCopyOrInjectDevBrief(true)}
                 >
-                  ⚡ 注入 Agent 上下文
+                  注入 Agent 上下文
                 </button>
               </div>
             </div>
@@ -3554,7 +3888,7 @@ export function McpThinkingApp() {
                   >
                     {EDITABLE_KINDS.map((k) => (
                       <option key={k} value={k}>
-                        {getCardMeta(k).icon} {getCardMeta(k).badge}
+                        {getCardMeta(k).badge}
                       </option>
                     ))}
                   </select>
@@ -3574,39 +3908,25 @@ export function McpThinkingApp() {
                     <option value="">无状态标记</option>
                     {DEV_STATUS_ORDER.map((st) => (
                       <option key={st} value={st}>
-                        {DEV_STATUS_META[st].icon} {DEV_STATUS_META[st].label}
+                        {DEV_STATUS_META[st].label}
                       </option>
                     ))}
                   </select>
                 </label>
               </div>
 
-              <div className="mcp-field-row">
-                <label className="mcp-field">
-                  <span>短标签（2-6字）</span>
-                  <input
-                    type="text"
-                    maxLength={12}
-                    placeholder="如：根因定位 / 踩坑"
-                    value={inspectorDraft.tag}
-                    onChange={(e) =>
-                      setInspectorDraft((prev) => (prev ? { ...prev, tag: e.target.value } : null))
-                    }
-                  />
-                </label>
-                <label className="mcp-field mcp-field--icon">
-                  <span>图标</span>
-                  <input
-                    type="text"
-                    maxLength={4}
-                    placeholder="🩺"
-                    value={inspectorDraft.icon}
-                    onChange={(e) =>
-                      setInspectorDraft((prev) => (prev ? { ...prev, icon: e.target.value } : null))
-                    }
-                  />
-                </label>
-              </div>
+              <label className="mcp-field">
+                <span>短标签（2-6字纯文本）</span>
+                <input
+                  type="text"
+                  maxLength={12}
+                  placeholder="如：根因定位 / 踩坑"
+                  value={inspectorDraft.tag}
+                  onChange={(e) =>
+                    setInspectorDraft((prev) => (prev ? { ...prev, tag: e.target.value } : null))
+                  }
+                />
+              </label>
 
               <label className="mcp-field">
                 <span>源码锚点与排障备注（支持多处 path/file.py:120-145）</span>
@@ -3805,7 +4125,7 @@ export function McpThinkingApp() {
                     className="mcp-staged-pill-focus"
                     onClick={() => setSelectedNodeId(node.id)}
                   >
-                    <span>{meta.icon}</span>
+                    <span>[{meta.badge}]</span>
                     <span>{truncateGraphemes(node.label, 14)}</span>
                   </button>
                   <button
@@ -3827,7 +4147,7 @@ export function McpThinkingApp() {
                 title={`画板《${activeTitle}》全部已确认语义卡片与拓扑脉络`}
               >
                 <span className="mcp-staged-pill-focus">
-                  📋 全图 ({graph.nodes.filter((n) => n.stage !== 'candidate').length}卡)
+                  全图 ({graph.nodes.filter((n) => n.stage !== 'candidate').length}卡)
                 </span>
                 <button
                   type="button"
@@ -3846,7 +4166,6 @@ export function McpThinkingApp() {
                 title={DEV_BRIEF_MODE_META[stagedContext.briefMode].subtitle}
               >
                 <span className="mcp-staged-pill-focus">
-                  {DEV_BRIEF_MODE_META[stagedContext.briefMode].icon}{' '}
                   {DEV_BRIEF_MODE_META[stagedContext.briefMode].label}简报
                 </span>
                 <button
@@ -3902,7 +4221,7 @@ export function McpThinkingApp() {
               title={`打开或复制源码锚点：${anc.canonical}`}
               onClick={() => void handleOpenOrCopyAnchor(anc)}
             >
-              📄 {anc.shortDisplay}
+              {anc.shortDisplay}
             </button>
           ))}
           <button
@@ -3913,7 +4232,7 @@ export function McpThinkingApp() {
             title="将选中分支或画板踩坑/公式结论以 sidecar 模式沉淀至资料收件箱（不污染个人日记）"
             onClick={() => void handleDistillToInbox()}
           >
-            {distilling ? '沉淀中…' : '📥 沉淀知识库'}
+            {distilling ? '沉淀中…' : '沉淀知识库'}
           </button>
           {canSendMessage && composeTargetNodes.length > 0 ? (
             <button
@@ -3925,7 +4244,7 @@ export function McpThinkingApp() {
               title="打开附言框，补充你的问题或约束后再发送给当前对话 Agent（防单次误触盲发）"
               onClick={() => setComposeOpen((prev) => !prev)}
             >
-              💬 附言发给 Agent
+              附言发给 Agent
             </button>
           ) : null}
           {canUpdateContext ? (

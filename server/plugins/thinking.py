@@ -836,6 +836,32 @@ def get_thinking_reference_detail(
         raise HTTPException(404, str(exc)) from exc
 
 
+def _resolve_attach_create_source_node(body: AttachReferenceRequest) -> bool:
+    """解析是否新建文献源节点；指定 node_id 与 attached_ref 时禁止静默改绑到 src_*。"""
+    clean_node_id = (body.node_id or "").strip()
+    spawn_kind = body.spawn_card_kind or "source"
+    explicit_create_source = "create_source_node" in body.model_fields_set
+    explicit_spawn_kind = "spawn_card_kind" in body.model_fields_set
+
+    if clean_node_id and body.role == "attached_ref" and spawn_kind == "source":
+        if explicit_create_source and body.create_source_node:
+            raise HTTPException(
+                422,
+                "同时指定 node_id、role=attached_ref 与 create_source_node=true 存在参数冲突；"
+                "若需挂载到已有节点请将 create_source_node 设为 false，若需新建文献源节点请改用 parent_node_id",
+            )
+        if not explicit_create_source:
+            if explicit_spawn_kind:
+                raise HTTPException(
+                    422,
+                    "同时指定 node_id、role=attached_ref 与 spawn_card_kind=source 存在参数冲突；"
+                    "若需挂载到已有节点请省略 spawn_card_kind 或传 create_source_node=false",
+                )
+            return False
+
+    return body.create_source_node
+
+
 @router.post("/api/thinking/references/attach", response_model=AttachReferenceResponse)
 def attach_thinking_reference(
     body: AttachReferenceRequest,
@@ -844,6 +870,7 @@ def attach_thinking_reference(
 ) -> dict[str, Any]:
     """为指定节点或空画布挂载参考文献，可选生成独立 ``source`` 文献源节点。"""
     db = request.app.state.db
+    effective_create_source_node = _resolve_attach_create_source_node(body)
     try:
         if body.doc_id and body.doc_id.strip():
             doc_id = body.doc_id.strip()
@@ -859,7 +886,7 @@ def attach_thinking_reference(
             raise HTTPException(422, "请提供已有 doc_id，或提供文献标题与正文内容")
 
         ops: list[dict[str, Any]] = []
-        if body.create_source_node:
+        if effective_create_source_node:
             parent_id = body.parent_node_id or body.node_id
             spawn_kind = body.spawn_card_kind or "source"
             seed = f"{doc_id}:{parent_id or 'root'}:{spawn_kind}:{body.anchor_start or ''}:{body.anchor_quote or ''}"
@@ -979,7 +1006,7 @@ def attach_thinking_reference(
         saved_ckpt: dict[str, Any] | None = None
         if body.auto_checkpoint and body.current_graph is not None:
             working = apply_graph_ops_batch(body.current_graph.to_wire_dict(), ops)
-            if not body.create_source_node:
+            if not effective_create_source_node:
                 for node in working["nodes"]:
                     if node.get("id") == bound["node_id"]:
                         existing_refs = list(node.get("ref_doc_ids") or [])

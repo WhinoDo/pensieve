@@ -1,5 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
+import { captureActiveTriggerElement, restoreFocusTarget } from '../../ui/focusTrap';
+import { SegmentedPill } from '../../ui/motion';
+import { StructuredDocumentView } from '../../ui/StructuredDocumentView';
+import { buildSafeChunkSlice, type CodePointSpan } from '../../ui/structuredDocument';
 import { fetchReferenceDetail } from './api';
 import {
   buildDesktopExcerptPayload,
@@ -10,6 +14,7 @@ import {
 } from './desktopStudyExcerpt';
 import {
   codePointToUtf16Offset,
+  utf16OffsetToCodePoint,
   type ReferenceDetailRecord,
 } from './types';
 
@@ -29,6 +34,9 @@ export interface ReferenceReaderDrawerProps {
   highlight: ReferenceHighlightSpan | null;
   parentNodeId: string | null;
   availableReferences?: ReadonlyArray<ReferenceReaderDocOption>;
+  active?: boolean;
+  escapeActive?: boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onSelectDoc?: (docId: string) => void;
   onClose: () => void;
   onSpawnFromSelection: (params: {
@@ -62,6 +70,9 @@ export function ReferenceReaderDrawer({
   highlight,
   parentNodeId,
   availableReferences,
+  active = true,
+  escapeActive,
+  returnFocusRef,
   onSelectDoc,
   onClose,
   onSpawnFromSelection,
@@ -74,6 +85,13 @@ export function ReferenceReaderDrawer({
     start: number;
     end: number;
   } | null>(null);
+  const [selectedChunk, setSelectedChunk] = useState<{
+    quote: string;
+    start: number;
+    end: number;
+    chunkId?: string;
+  } | null>(null);
+  const [viewMode, setViewMode] = useState<'rendered' | 'raw'>('rendered');
   const [spawningKind, setSpawningKind] = useState<DesktopStudySpawnKind | null>(null);
   const [spawnNotice, setSpawnNotice] = useState<string | null>(null);
   const [activeOutlineIdx, setActiveOutlineIdx] = useState<number | null>(null);
@@ -81,6 +99,11 @@ export function ReferenceReaderDrawer({
   const [drawerMatchIdx, setDrawerMatchIdx] = useState(0);
   const [showFullLongDoc, setShowFullLongDoc] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const preRef = useRef<HTMLPreElement>(null);
   const markRef = useRef<HTMLElement>(null);
   const currentWinStartRef = useRef(0);
@@ -89,6 +112,7 @@ export function ReferenceReaderDrawer({
     if (!docId) {
       setDetail(null);
       setSelectionQuote(null);
+      setSelectedChunk(null);
       setSpawnNotice(null);
       return;
     }
@@ -96,6 +120,7 @@ export function ReferenceReaderDrawer({
     setLoading(true);
     setError(null);
     setSelectionQuote(null);
+    setSelectedChunk(null);
     setSpawnNotice(null);
     setDrawerQuery('');
     setDrawerMatchIdx(0);
@@ -115,7 +140,24 @@ export function ReferenceReaderDrawer({
     return () => controller.abort();
   }, [docId]);
 
-  useEscapeLayer(Boolean(docId), onClose);
+  const isOpen = Boolean(docId);
+  useEscapeLayer(escapeActive ?? (isOpen && active), onClose);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current = returnFocusRef?.current ?? captureActiveTriggerElement();
+    const raf = requestAnimationFrame(() => {
+      if (!activeRef.current) return;
+      const drawer = drawerRef.current;
+      if (drawer && !drawer.contains(document.activeElement)) {
+        (closeBtnRef.current ?? drawer).focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      restoreFocusTarget(returnFocusRef?.current, previousFocusRef.current);
+    };
+  }, [isOpen, returnFocusRef]);
 
   const effectiveHighlight = useMemo<ReferenceHighlightSpan | null>(() => {
     if (!highlight) return null;
@@ -148,8 +190,26 @@ export function ReferenceReaderDrawer({
   const scrollToCharOffset = (charOffset: number, outlineIdx: number) => {
     setActiveOutlineIdx(outlineIdx);
     const container = contentRef.current;
+    if (!container) return;
+
+    if (viewMode === 'rendered') {
+      const blocks = Array.from(container.querySelectorAll<HTMLElement>('[data-cp-start]'));
+      const matched =
+        blocks.find((el) => {
+          const cpEnd = Number.parseInt(el.dataset.cpEnd ?? '0', 10);
+          return Number.isFinite(cpEnd) && cpEnd > charOffset;
+        }) ?? blocks[blocks.length - 1];
+      if (matched) {
+        const targetRect = matched.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+        const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 34;
+        container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+      }
+      return;
+    }
+
     const preEl = preRef.current;
-    if (!container || !preEl) return;
+    if (!preEl) return;
 
     const walker = document.createTreeWalker(preEl, NodeFilter.SHOW_TEXT);
     let remaining = Math.max(
@@ -181,6 +241,18 @@ export function ReferenceReaderDrawer({
   };
 
   const computeDomRangeUtf16Offset = (range: Range): number => {
+    if (viewMode === 'rendered' && detail) {
+      const anchorEl =
+        range.startContainer instanceof HTMLElement
+          ? range.startContainer
+          : range.startContainer.parentElement;
+      const blockEl = anchorEl?.closest<HTMLElement>('[data-cp-start]');
+      const cpStart = blockEl ? Number.parseInt(blockEl.dataset.cpStart ?? '', 10) : Number.NaN;
+      if (Number.isFinite(cpStart) && cpStart >= 0) {
+        return codePointToUtf16Offset(detail.content, cpStart);
+      }
+      return currentWinStartRef.current;
+    }
     const preEl = preRef.current;
     if (!preEl || !preEl.contains(range.startContainer)) {
       return currentWinStartRef.current;
@@ -213,10 +285,33 @@ export function ReferenceReaderDrawer({
       400,
     );
     setSelectionQuote(exactSpan);
-    if (exactSpan) setSpawnNotice(null);
+    if (exactSpan) {
+      setSelectedChunk(null);
+      setSpawnNotice(null);
+    }
   };
 
-  // 支持对用户新划选段落或当前定位高亮引用段落一键提炼五类结构化卡片
+  const handleSelectBlockForDistill = (params: {
+    start: number;
+    end: number;
+    chunkId?: string;
+    kindHint?: 'formula';
+  }) => {
+    if (!detail) return;
+    const slice = buildSafeChunkSlice(detail.content, params.start, params.end, 400);
+    if (!slice) return;
+    setSelectionQuote(null);
+    window.getSelection()?.removeAllRanges();
+    setSelectedChunk({
+      quote: slice.quote,
+      start: slice.start,
+      end: slice.end,
+      chunkId: params.chunkId,
+    });
+    setSpawnNotice(null);
+  };
+
+  // 支持对用户新划选段落、点击的引用块/公式块或当前定位高亮段落一键提炼五类结构化卡片
   const activeDistillSpan = useMemo<{
     quote: string;
     start: number;
@@ -225,6 +320,14 @@ export function ReferenceReaderDrawer({
   } | null>(() => {
     if (selectionQuote) {
       return { ...selectionQuote, fromHighlight: false };
+    }
+    if (selectedChunk) {
+      return {
+        quote: selectedChunk.quote,
+        start: selectedChunk.start,
+        end: selectedChunk.end,
+        fromHighlight: false,
+      };
     }
     if (detail && effectiveHighlight && effectiveHighlight.end > effectiveHighlight.start && effectiveHighlight.start >= 0) {
       const cps = Array.from(detail.content);
@@ -241,7 +344,7 @@ export function ReferenceReaderDrawer({
       }
     }
     return null;
-  }, [selectionQuote, detail, effectiveHighlight]);
+  }, [selectionQuote, selectedChunk, detail, effectiveHighlight]);
 
   const detectedLatex = useMemo(
     () => (activeDistillSpan ? extractLatexFromSelection(activeDistillSpan.quote) : ''),
@@ -273,6 +376,7 @@ export function ReferenceReaderDrawer({
         spawnLatex: spec.spawnLatex,
       });
       setSelectionQuote(null);
+      setSelectedChunk(null);
       window.getSelection()?.removeAllRanges();
       setSpawnNotice(`✓ 已提炼「${spec.spawnLabel.slice(0, 24)}」入图（第 ${activeDistillSpan.start + 1}–${activeDistillSpan.end} 字）`);
     } finally {
@@ -311,10 +415,29 @@ export function ReferenceReaderDrawer({
     return () => cancelAnimationFrame(raf);
   }, [activeDrawerUtf16Match, detail, showFullLongDoc]);
 
+  const activeMarkSpan = useMemo<CodePointSpan | null>(() => {
+    if (!detail) return null;
+    if (activeDrawerUtf16Match !== null && drawerQuery.trim()) {
+      const q = drawerQuery.trim();
+      return {
+        start: utf16OffsetToCodePoint(detail.content, activeDrawerUtf16Match),
+        end: utf16OffsetToCodePoint(detail.content, activeDrawerUtf16Match + q.length),
+      };
+    }
+    if (
+      effectiveHighlight &&
+      effectiveHighlight.end > effectiveHighlight.start &&
+      effectiveHighlight.start >= 0
+    ) {
+      return { start: effectiveHighlight.start, end: effectiveHighlight.end };
+    }
+    return null;
+  }, [detail, activeDrawerUtf16Match, drawerQuery, effectiveHighlight]);
+
   if (!docId) return null;
 
-  const renderDocumentBody = () => {
-    if (!detail) return null;
+  const getDocumentWindow = () => {
+    if (!detail) return { text: '', winStart: 0, baseCpOffset: 0 };
     const fullText = detail.content;
     const isUltraLong = !showFullLongDoc && fullText.length > 100_000 && activeDrawerUtf16Match === null;
     const winStart = isUltraLong && effectiveHighlight
@@ -322,7 +445,19 @@ export function ReferenceReaderDrawer({
       : 0;
     currentWinStartRef.current = winStart;
     const winEnd = isUltraLong ? Math.min(fullText.length, winStart + 70_000) : fullText.length;
-    const text = isUltraLong ? fullText.slice(winStart, winEnd) : fullText;
+    return {
+      text: isUltraLong ? fullText.slice(winStart, winEnd) : fullText,
+      winStart,
+      baseCpOffset: winStart > 0 ? utf16OffsetToCodePoint(fullText, winStart) : 0,
+    };
+  };
+
+  const docWindow = getDocumentWindow();
+
+  const renderDocumentBody = () => {
+    if (!detail) return null;
+    const { text, winStart } = docWindow;
+    const fullText = detail.content;
 
     if (activeDrawerUtf16Match !== null && drawerQuery.trim()) {
       const mStart = activeDrawerUtf16Match - winStart;
@@ -360,6 +495,9 @@ export function ReferenceReaderDrawer({
 
   return (
     <aside
+      ref={drawerRef}
+      tabIndex={-1}
+      hidden={!active}
       className="tg-ref-reader-drawer"
       aria-label="参考文献原文阅读器"
     >
@@ -388,6 +526,7 @@ export function ReferenceReaderDrawer({
           ) : null}
         </div>
         <button
+          ref={closeBtnRef}
           type="button"
           className="tg-icon-btn"
           aria-label="关闭文献阅读器"
@@ -398,7 +537,7 @@ export function ReferenceReaderDrawer({
       </div>
 
       {availableReferences && availableReferences.length > 1 && onSelectDoc ? (
-        <div className="tg-ref-outline-strip" role="tablist" aria-label="切换已挂载参考文献">
+        <div className="tg-ref-outline-strip tg-ref-outline-strip--tabs" role="tablist" aria-label="切换已挂载参考文献">
           {availableReferences.map((ref) => {
             const active = ref.docId === docId;
             return (
@@ -424,15 +563,35 @@ export function ReferenceReaderDrawer({
         <div className="tg-ref-selection-bar tg-ref-selection-bar--rich" role="region" aria-label="从文献段落提炼知识卡">
           <div className="tg-ref-selection-top">
             <span className="tg-ref-selection-preview">
-              {activeDistillSpan.fromHighlight ? '引用段落' : '已划选'}（第 {activeDistillSpan.start + 1}–{activeDistillSpan.end} 字）：“
+              {activeDistillSpan.fromHighlight
+                ? '引用段落'
+                : selectedChunk
+                  ? '已选引用块'
+                  : '已划选'}
+              （第 {activeDistillSpan.start + 1}–{activeDistillSpan.end} 字）：“
               {activeDistillSpan.quote.replace(/\s+/g, ' ').slice(0, 36)}
               {activeDistillSpan.quote.length > 36 ? '…' : ''}”
             </span>
-            {detectedLatex ? (
-              <span className="tg-ref-latex-pill" title={`已识别公式：${detectedLatex}`}>
-                ∑ 含 LaTeX 公式
-              </span>
-            ) : null}
+            <div className="ps-doc-selection-badges">
+              {detectedLatex ? (
+                <span className="tg-ref-latex-pill" title={`已识别公式：${detectedLatex}`}>
+                  ∑ 含 LaTeX 公式
+                </span>
+              ) : null}
+              {!activeDistillSpan.fromHighlight ? (
+                <button
+                  type="button"
+                  className="ps-doc-selection-clear-btn"
+                  onClick={() => {
+                    setSelectionQuote(null);
+                    setSelectedChunk(null);
+                    window.getSelection()?.removeAllRanges();
+                  }}
+                >
+                  取消
+                </button>
+              ) : null}
+            </div>
           </div>
           <div className="tg-ref-distill-actions" role="group" aria-label="选择提炼卡片类型">
             {DISTILL_BUTTONS.map((btn) => (
@@ -458,10 +617,10 @@ export function ReferenceReaderDrawer({
       ) : null}
 
       {detail ? (
-        <div className="tg-ref-outline-strip" aria-label="文献内关键词定位">
+        <div className="tg-ref-outline-strip ps-doc-reader-toolbar" aria-label="文献内关键词定位与阅读模式">
           <input
             type="search"
-            className="tg-cognitive-search-input"
+            className="tg-cognitive-search-input ps-doc-reader-search"
             placeholder="在文献内查找关键词…"
             aria-label="在文献内查找关键词"
             value={drawerQuery}
@@ -485,6 +644,17 @@ export function ReferenceReaderDrawer({
                 : '0 处'}
             </span>
           ) : null}
+          <SegmentedPill
+            size="sm"
+            layoutId="tg-ref-reader-mode"
+            ariaLabel="文献阅读视图模式"
+            value={viewMode}
+            options={[
+              { value: 'rendered', label: '渲染阅读' },
+              { value: 'raw', label: '原文划选' },
+            ]}
+            onChange={setViewMode}
+          />
           {!showFullLongDoc && detail.content.length > 100_000 ? (
             <button
               type="button"
@@ -498,7 +668,7 @@ export function ReferenceReaderDrawer({
       ) : null}
 
       {detail && detail.outline.length > 0 ? (
-        <div className="tg-ref-outline-strip" aria-label="文献目录">
+        <div className="tg-ref-outline-strip tg-ref-outline-strip--nav" aria-label="文献目录">
           {detail.outline.slice(0, 8).map((item, idx) => (
             <button
               key={`${item.char_start}-${idx}`}
@@ -524,6 +694,17 @@ export function ReferenceReaderDrawer({
           <p className="tg-error-strip" role="alert">
             {error}
           </p>
+        ) : viewMode === 'rendered' && detail ? (
+          <StructuredDocumentView
+            content={docWindow.text}
+            baseCpOffset={docWindow.baseCpOffset}
+            highlight={activeMarkSpan}
+            markRef={markRef}
+            chunks={detail.chunks}
+            activeChunkId={selectedChunk?.chunkId ?? null}
+            selectedSpan={selectedChunk ? { start: selectedChunk.start, end: selectedChunk.end } : null}
+            onSelectBlockForDistill={handleSelectBlockForDistill}
+          />
         ) : (
           <pre ref={preRef} className="tg-ref-reader-pre">
             {renderDocumentBody()}

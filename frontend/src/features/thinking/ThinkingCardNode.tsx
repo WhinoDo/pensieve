@@ -16,6 +16,7 @@ import {
   resolveCandidateCardActions,
   type CandidateActionIntent,
 } from './cardActions';
+import { shouldIgnoreCardMouseLeave } from './cardHover';
 import { FormulaRenderer } from './FormulaRenderer';
 import {
   extractBoardPortalLinks,
@@ -24,8 +25,14 @@ import {
 import type { FormulaEquivalenceStatus } from './types';
 import {
   DEV_STATUS_META,
+  formatPortAddAriaLabel,
   getCardDisplayMeta,
+  getCardMeta,
   extractGhostSkeletonPrefix,
+  computeCompactFormulaScale,
+  shouldIsolateFormulaWheel,
+  shouldShowCardExpandButton,
+  stripEmojiText,
   type BranchDiffStatus,
   type BranchNodeDiffInfo,
   type LayoutMode,
@@ -64,6 +71,8 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isCursorLinked: boolean;
   isPreviewDimmed: boolean;
   isPreviewTarget: boolean;
+  isFilterDimmed?: boolean;
+  isFilterTarget?: boolean;
   isDeletePreview?: boolean;
   isDeleteBranchPreview?: boolean;
   isPromotePreview?: boolean;
@@ -89,6 +98,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   active: boolean;
   sidecarHints: RagHintItem[];
   onHoverNode: (nodeId: string | null) => void;
+  onHoverLeaveNode?: (nodeId: string) => void;
   onSelectNode: (node: ThinkingNode) => void;
   onEditNode?: (node: ThinkingNode) => void;
   onUnlockPin: (nodeId: string) => void;
@@ -111,6 +121,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   onRegisterCardDom?: (nodeId: string, el: HTMLDivElement | null) => void;
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
   renderPluginFooterSlot?: (node: ThinkingNode) => ReactNode;
+  hideEmojiIcons?: boolean;
 }
 
 export type ThinkingFlowNode = Node<ThinkingCardNodeData, 'thinkingCard'>;
@@ -160,6 +171,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isCursorLinked,
     isPreviewDimmed,
     isPreviewTarget,
+    isFilterDimmed = false,
+    isFilterTarget = false,
     isDeletePreview = false,
     isDeleteBranchPreview = false,
     isPromotePreview = false,
@@ -185,6 +198,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     active,
     sidecarHints,
     onHoverNode,
+    onHoverLeaveNode,
     onSelectNode,
     onEditNode,
     onUnlockPin,
@@ -207,9 +221,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onRegisterCardDom,
     renderSidecarBadge,
     renderPluginFooterSlot,
+    hideEmojiIcons = false,
   } = data;
 
   const meta = getCardDisplayMeta(node);
+  const kindBadge = getCardMeta(node.kind).badge;
+  const plainCardLabel = hideEmojiIcons ? stripEmojiText(node.label) : node.label;
+  const cardAriaLabel =
+    meta.badge && meta.badge !== kindBadge
+      ? `${kindBadge} · ${meta.badge}：${plainCardLabel}`
+      : `${kindBadge}：${plainCardLabel}`;
   const portalLinks = extractBoardPortalLinks(node.note);
   const displayNote = portalLinks.length > 0 ? stripPortalMarkersFromNote(node.note) : (node.note ?? '');
   const isGhost = node.kind === 'ghost_question';
@@ -226,6 +247,10 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     () => typeof node.bornAt === 'number' && Date.now() - node.bornAt < 1800,
   );
   const [domTruncated, setDomTruncated] = useState(false);
+  const [formulaOverflowing, setFormulaOverflowing] = useState(false);
+  const [formulaScale, setFormulaScale] = useState(1);
+  const formulaScaleRef = useRef(1);
+  formulaScaleRef.current = formulaScale;
   const [aiReviewOpen, setAiReviewOpen] = useState(false);
 
   useEffect(() => {
@@ -256,21 +281,57 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   }, [bornBloom]);
 
   useLayoutEffect(() => {
-    if (isExpanded || isMacroLod) return;
+    if (isMacroLod) return;
     const checkOverflow = () => {
-      const labelEl = labelRef.current;
       const formulaEl = formulaRef.current;
+      if (formulaEl && !isExpanded) {
+        const currentScale = formulaScaleRef.current > 0 ? formulaScaleRef.current : 1;
+        const style = window.getComputedStyle(formulaEl);
+        const padX =
+          (Number.parseFloat(style.paddingLeft) || 0) +
+          (Number.parseFloat(style.paddingRight) || 0);
+        const availWidth = Math.max(0, formulaEl.clientWidth - padX);
+        const katexHtml = formulaEl.querySelector<HTMLElement>(
+          '.katex-display > .katex > .katex-html',
+        );
+        const hasTag = Boolean(katexHtml?.querySelector(':scope > .katex-tag'));
+        let nextScale = currentScale;
+        if (availWidth > 0 && katexHtml && !hasTag && katexHtml.offsetWidth > 0) {
+          const naturalWidth = katexHtml.offsetWidth / currentScale;
+          nextScale = computeCompactFormulaScale(naturalWidth, availWidth);
+        } else if (availWidth > 0 && formulaEl.scrollWidth > formulaEl.clientWidth + 1) {
+          const naturalWidth = Math.max(0, formulaEl.scrollWidth - padX) / currentScale;
+          nextScale = computeCompactFormulaScale(naturalWidth, availWidth);
+        } else if (availWidth > 0 && !katexHtml) {
+          nextScale = 1;
+        }
+        if (
+          Math.abs(nextScale - currentScale) >= 0.02 ||
+          (nextScale === 1 && currentScale !== 1)
+        ) {
+          formulaScaleRef.current = nextScale;
+          setFormulaScale(nextScale);
+        }
+      } else if (isExpanded && formulaScaleRef.current !== 1) {
+        formulaScaleRef.current = 1;
+        setFormulaScale(1);
+      }
+
+      const formulaOverflows = Boolean(
+        formulaEl &&
+          (formulaEl.scrollWidth > formulaEl.clientWidth + 1 ||
+            formulaEl.scrollHeight > formulaEl.clientHeight + 1),
+      );
+      setFormulaOverflowing((prev) => (prev === formulaOverflows ? prev : formulaOverflows));
+      if (isExpanded) return;
+      const labelEl = labelRef.current;
       const noteEl = noteRef.current;
       const aiReviewEl = aiReviewRef.current;
       const quoteEl = quoteRef.current;
       const refQuoteEl = refQuoteRef.current;
       const truncated =
         Boolean(labelEl && labelEl.scrollHeight > labelEl.clientHeight + 1) ||
-        Boolean(
-          formulaEl &&
-            (formulaEl.scrollWidth > formulaEl.clientWidth + 1 ||
-              formulaEl.scrollHeight > formulaEl.clientHeight + 1),
-        ) ||
+        formulaOverflows ||
         Boolean(noteEl && noteEl.scrollHeight > noteEl.clientHeight + 1) ||
         Boolean(aiReviewEl && aiReviewEl.scrollHeight > aiReviewEl.clientHeight + 1) ||
         Boolean(quoteEl && quoteEl.scrollWidth > quoteEl.clientWidth + 1) ||
@@ -280,17 +341,29 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     checkOverflow();
     const el = cardRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(checkOverflow);
+    let rafId: number | null = null;
+    const scheduleCheck = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        checkOverflow();
+      });
+    };
+    const ro = new ResizeObserver(scheduleCheck);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, [
     isExpanded,
+    formulaScale,
     node.kind,
     node.tag,
     node.icon,
     node.label,
     node.latex,
-    node.note,
+    displayNote,
     node.ai_review,
     aiReviewOpen,
     node.evidence?.quote,
@@ -298,6 +371,27 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isRefEvidence,
     isMacroLod,
   ]);
+
+  useEffect(() => {
+    const el = formulaRef.current;
+    if (!el || isMacroLod || (!isFormula && !hasLatex)) return;
+    const handleWheelCapture = (event: WheelEvent) => {
+      const isolate = shouldIsolateFormulaWheel(
+        {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        },
+        event,
+      );
+      el.classList.toggle('nowheel', isolate);
+    };
+    el.addEventListener('wheel', handleWheelCapture, { capture: true, passive: true });
+    return () => {
+      el.removeEventListener('wheel', handleWheelCapture, { capture: true });
+    };
+  }, [isMacroLod, isFormula, hasLatex, node.latex, isExpanded]);
 
   const rawVerifiedQuote =
     hasVerifiedEvidence && node.evidence?.quote ? node.evidence.quote : '';
@@ -319,15 +413,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     !isSource &&
     (attachedRefs.length > 2 ||
       attachedRefs.some((r) => Array.from(r.title).length > 14));
-  const heuristicLong =
-    Array.from(node.label).length > 46 ||
-    node.label.includes('\n') ||
-    Boolean(node.latex && (Array.from(node.latex).length > 44 || node.latex.includes('\n'))) ||
-    Boolean(node.note && (Array.from(node.note).length > 32 || node.note.includes('\n'))) ||
-    Boolean(aiReviewOpen && node.ai_review && (Array.from(node.ai_review).length > 52 || node.ai_review.includes('\n'))) ||
-    Boolean(shownQuote && (Array.from(shownQuote).length > 16 || shownQuote.includes('\n')));
-  const canToggleExpand =
-    Boolean(onToggleExpand) && (isExpanded || domTruncated || heuristicLong || hasExtraRefs);
+  const canToggleExpand = shouldShowCardExpandButton({
+    hasToggleHandler: Boolean(onToggleExpand),
+    isExpanded,
+    domTruncated,
+    hasExtraRefs,
+    label: node.label,
+    latex: node.latex,
+    note: displayNote,
+    shownQuote,
+  });
 
   const handleCardActivate = () => {
     if (isGhost) {
@@ -346,6 +441,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       onSelectNode(node);
       return;
     }
+    cardRef.current?.focus({ preventScroll: true });
     onSelectNode(node);
   };
 
@@ -456,7 +552,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isSelected || isFocused || isHovered || isWheelTarget || isTourFocus || isPeekTarget;
   const restingOpacity = isFoldingOut
     ? 0
-    : isPreviewDimmed
+    : isPreviewDimmed || isFilterDimmed
       ? 0.3
       : isDiffMuted
         ? 0.46
@@ -491,10 +587,21 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       data-pos-y={Math.round(positionAbsoluteY)}
       data-preview-dimmed={isPreviewDimmed ? 'true' : 'false'}
       data-preview-target={isPreviewTarget ? 'true' : 'false'}
+      data-filter-dimmed={isFilterDimmed ? 'true' : 'false'}
+      data-filter-target={isFilterTarget ? 'true' : 'false'}
       data-tour-focus={isTourFocus ? 'true' : undefined}
       data-peek-target={isPeekTarget ? 'true' : undefined}
       onMouseEnter={() => onHoverNode(node.id)}
-      onMouseLeave={() => onHoverNode(null)}
+      onMouseLeave={(event) => {
+        if (shouldIgnoreCardMouseLeave(event.currentTarget, event.relatedTarget)) {
+          return;
+        }
+        if (onHoverLeaveNode) {
+          onHoverLeaveNode(node.id);
+        } else {
+          onHoverNode(null);
+        }
+      }}
     >
       <Handle
         type="target"
@@ -506,9 +613,10 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
       <motion.div
         ref={cardRef}
-        role={isGhost ? 'button' : undefined}
+        role={isGhost ? 'button' : 'article'}
+        aria-label={cardAriaLabel}
         tabIndex={isFoldingOut ? -1 : 0}
-        className={`tg-card tg-card--${node.kind}${isSpineCard ? ' tg-card--spine' : !isGhost ? ' tg-card--support' : ''}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExternalReference ? ' tg-card--external-ref' : ''}${isWeighedSelected ? ' tg-card--weighed-selected' : ''}${isWeighedUnselected ? ' tg-card--weighed-unselected' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isSpineCard ? ' tg-card--spine' : !isGhost ? ' tg-card--support' : ''}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExternalReference ? ' tg-card--external-ref' : ''}${isWeighedSelected ? ' tg-card--weighed-selected' : ''}${isWeighedUnselected ? ' tg-card--weighed-unselected' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isFilterDimmed ? ' tg-card--filter-dimmed' : ''}${isFilterTarget ? ' tg-card--filter-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-lod={effectiveLod}
         data-branch-diff={branchDiff?.status}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
@@ -538,7 +646,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
             : isFoldingOut
               ? { duration: 0.16, ease: [0.32, 0, 0.67, 0] }
               : {
-                  opacity: { duration: isPreviewDimmed ? 0.14 : 0.18, ease: 'easeOut' },
+                  opacity: { duration: isPreviewDimmed || isFilterDimmed ? 0.14 : 0.18, ease: 'easeOut' },
                   scale: { type: 'spring', stiffness: 410, damping: 30 },
                   x: { type: 'spring', stiffness: 410, damping: 30 },
                   y: { type: 'spring', stiffness: 410, damping: 30 },
@@ -554,7 +662,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         <div className="tg-card-header">
           <span className={`tg-card-kind tg-card-kind--${node.kind}`} title={meta.badge}>
-            <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
+            {!hideEmojiIcons ? (
+              <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
+            ) : null}
             <span className="tg-card-kind-text">{meta.badge}</span>
           </span>
 
@@ -578,8 +688,14 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 className={`tg-dev-status-pill tg-dev-status-pill--${node.dev_status}`}
                 title={`开发排障状态：${DEV_STATUS_META[node.dev_status].label}`}
               >
-                <span aria-hidden="true">{DEV_STATUS_META[node.dev_status].icon}</span>
-                {!isMacroLod ? <span>{DEV_STATUS_META[node.dev_status].shortLabel}</span> : null}
+                {hideEmojiIcons ? (
+                  <span>{DEV_STATUS_META[node.dev_status].shortLabel}</span>
+                ) : (
+                  <>
+                    <span aria-hidden="true">{DEV_STATUS_META[node.dev_status].icon}</span>
+                    {!isMacroLod ? <span>{DEV_STATUS_META[node.dev_status].shortLabel}</span> : null}
+                  </>
+                )}
               </span>
             ) : null}
             {isMacroLod ? (
@@ -608,6 +724,11 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
               <button
                 type="button"
                 className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : ''}`}
+                aria-label={
+                  isIssueDecided
+                    ? '该分叉议题已拍板，点击查看或调整倾向'
+                    : `待拍板（${weighableOptionCount} 个选项），点击记录取舍判断`
+                }
                 title={
                   isIssueDecided
                     ? '该分叉议题已记录拍板倾向（点击可查看或调整）'
@@ -619,7 +740,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                   else onSelectNode(node);
                 }}
               >
-                {isIssueDecided ? '✓ 已拍板' : `⚖️ 待拍板 (${weighableOptionCount})`}
+                {isIssueDecided ? (
+                  '✓ 已拍板'
+                ) : hideEmojiIcons ? (
+                  `待拍板 (${weighableOptionCount})`
+                ) : (
+                  <>
+                    <span aria-hidden="true">⚖️</span>
+                    <span>{` 待拍板 (${weighableOptionCount})`}</span>
+                  </>
+                )}
               </button>
             ) : null}
             {isWeighedSelected ? (
@@ -709,7 +839,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </div>
         </div>
 
-        <p ref={labelRef} className="tg-card-label">{node.label}</p>
+        <p ref={labelRef} className="tg-card-label">
+          {hideEmojiIcons ? stripEmojiText(node.label) : node.label}
+        </p>
 
         {!isMacroLod && branchDiff?.status === 'modified' && branchDiff.baseLabel ? (
           <p className="tg-card-diff-base" title={`基线 A 原文案：${branchDiff.baseLabel}`}>
@@ -723,7 +855,18 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         {isFormula || hasLatex ? (
           <div
             ref={formulaRef}
-            className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}`}
+            className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}${formulaOverflowing && !isExpanded ? ' is-overflowing nowheel' : ''}`}
+            data-formula-overflow={formulaOverflowing && !isExpanded ? 'true' : undefined}
+            style={
+              formulaScale < 1 && !isExpanded
+                ? ({ '--tg-formula-scale': String(formulaScale) } as CSSProperties)
+                : undefined
+            }
+            title={
+              !isExpanded && formulaOverflowing && node.latex
+                ? `公式较宽，可横向滑动或展开查看完整公式：${node.latex}`
+                : undefined
+            }
             onMouseDownCapture={(event) => {
               const el = event.currentTarget;
               el.classList.toggle('nodrag', el.scrollWidth > el.clientWidth + 2);
@@ -764,7 +907,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                   onNavigateBoardPortal(portal.route);
                 }}
               >
-                <span aria-hidden="true">{portal.direction === 'to_child' ? '🧭' : '↖'}</span>
+                <span aria-hidden="true">
+                  {portal.direction === 'to_child' ? (hideEmojiIcons ? '→' : '🧭') : '↖'}
+                </span>
                 <span>{portal.label}</span>
               </button>
             ))}
@@ -773,7 +918,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         {displayNote ? (
           <p ref={noteRef} className="tg-card-note" title={isExpanded ? undefined : displayNote}>
-            {displayNote}
+            {hideEmojiIcons ? stripEmojiText(displayNote) : displayNote}
           </p>
         ) : null}
 
@@ -804,7 +949,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 setAiReviewOpen((prev) => !prev);
               }}
             >
-              <span className="tg-card-ai-review-tag">💭 前提自检 · AI 评价</span>
+              <span className="tg-card-ai-review-tag">
+                {hideEmojiIcons ? '前提自检 · AI 评价' : '💭 前提自检 · AI 评价'}
+              </span>
               <span className="tg-card-ai-review-chevron" aria-hidden="true">
                 {aiReviewOpen ? '▴' : '▾'}
               </span>
@@ -812,10 +959,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
             {aiReviewOpen ? (
               <p
                 ref={aiReviewRef}
-                className={`tg-card-ai-review-text${isExpanded ? ' is-expanded' : ''}`}
-                title={isExpanded ? undefined : node.ai_review}
+                className="tg-card-ai-review-text is-expanded"
               >
-                {node.ai_review}
+                {hideEmojiIcons ? stripEmojiText(node.ai_review) : node.ai_review}
               </p>
             ) : null}
           </div>
@@ -838,7 +984,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
               }
             }}
           >
-            📚 “{node.evidence.quote}”
+            {!hideEmojiIcons ? '📚 ' : ''}“{node.evidence.quote}”
           </button>
         ) : null}
 
@@ -867,7 +1013,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                   );
                 }}
               >
-                📚 {isExpanded ? ref.title : ref.title.slice(0, 14)}
+                {!hideEmojiIcons ? '📚 ' : ''}
+                {isExpanded ? ref.title : ref.title.slice(0, 14)}
               </button>
             ))}
           </div>
@@ -905,7 +1052,12 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 data-cand-action={act.id}
                 title={act.title}
                 className={`tg-cand-btn tg-cand-btn--${act.variant}`}
-                style={{ '--cand-accent': `var(${act.accentVar})` } as CSSProperties}
+                style={
+                  {
+                    '--cand-accent': `var(${act.accentVar})`,
+                    '--cand-accent-text': `var(${act.accentVar}-text, var(${act.accentVar}))`,
+                  } as CSSProperties
+                }
                 onClick={(event) => {
                   event.stopPropagation();
                   if (act.intent.type === 'open_reference') {
@@ -929,7 +1081,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                   onAdoptCandidate?.(node, act.intent.type === 'adopt_and_diverge');
                 }}
               >
-                {act.label}
+                {hideEmojiIcons ? stripEmojiText(act.label) : act.label}
               </button>
             ))}
             <button
@@ -949,7 +1101,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         {isGhost ? (
           <div className={`tg-ghost-cta${isGhostSeeded ? ' tg-ghost-cta--seeded' : ''}`}>
-            <span>{isGhostSeeded ? '✍️ 已在左侧待答 · 点击定位' : '点击飞入光标处续写'}</span>
+            <span>
+              {isGhostSeeded
+                ? hideEmojiIcons
+                  ? '已在左侧待答 · 点击定位'
+                  : '✍️ 已在左侧待答 · 点击定位'
+                : '点击飞入光标处续写'}
+            </span>
             <kbd>↵</kbd>
           </div>
         ) : null}
@@ -977,7 +1135,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           aria-label={
             hasChildren && isCollapsed && hiddenChildCount > 0
               ? `端口展开 ${hiddenChildCount} 个子节点`
-              : `为 ${node.label.slice(0, 18)} 添加子节点`
+              : formatPortAddAriaLabel(plainCardLabel)
           }
           onClick={(event) => {
             event.stopPropagation();

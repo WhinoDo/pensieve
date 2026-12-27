@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ARROW_KEY_ANGLE_DEG, pickSectorByArrow } from './wheelGeometry.ts';
+import { ARROW_KEY_ANGLE_DEG, formatWheelMenuAriaLabel, pickSectorByArrow } from './wheelGeometry.ts';
 
 // 与 ThinkingGraphPane 构建的 5 扇区轮盘同序：AI 发散(上)、挂载文献(右上)、添加节点(右下)、删除(左下)、检视(左上)
 const WHEEL = [{ angleDeg: -90 }, { angleDeg: -18 }, { angleDeg: 54 }, { angleDeg: 126 }, { angleDeg: -162 }];
@@ -36,4 +36,13 @@ test('pickSectorByArrow 同向连按在该方向候选间轮换，保证每个�
 test('pickSectorByArrow 在方向半平面内没有扇区时返回 -1', () => {
   assert.equal(pickSectorByArrow([{ angleDeg: -90 }], angle('ArrowDown'), -1), -1);
   assert.equal(pickSectorByArrow([], angle('ArrowUp'), -1), -1);
+});
+
+test('BUG-20a4e0-R1-10: formatWheelMenuAriaLabel strips decorative emojis and preserves clean menu labels', () => {
+  assert.equal(formatWheelMenuAriaLabel('AI 发散'), 'AI 发散');
+  assert.equal(formatWheelMenuAriaLabel('📎 挂载文献'), '挂载文献');
+  assert.equal(formatWheelMenuAriaLabel('🗑 删除…'), '删除…');
+  assert.equal(formatWheelMenuAriaLabel('🔀 展开方案', '生成对比'), '展开方案 生成对比');
+  assert.equal(formatWheelMenuAriaLabel('仅删此卡', '保留子节点并上移'), '仅删此卡 保留子节点并上移');
+  assert.equal(formatWheelMenuAriaLabel('✦ AI 发散'), 'AI 发散');
 });

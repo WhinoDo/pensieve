@@ -17,7 +17,9 @@ import {
   clampWheelAnchor,
   computeSubSliceAngles,
   computeTwoTierWheelHit,
+  computeWheelSafeBand,
   computeWheelSector,
+  formatWheelMenuAriaLabel,
   pickSectorByArrow,
   rimArcPath,
   roundedWedgePath,
@@ -232,8 +234,12 @@ export function NodeActionWheel({
   const [activeSubIndex, setActiveSubIndex] = useState(-1);
   const [expandedParentIndex, setExpandedParentIndex] = useState(-1);
   const [isRing2Locked, setIsRing2Locked] = useState(false);
+  const [effectStageTop, setEffectStageTop] = useState<number | null>(null);
+  const [effectStageBottom, setEffectStageBottom] = useState(false);
   const [effectPillStack, setEffectPillStack] = useState<WheelEffectPillItem[]>([]);
   const effectPillUidRef = useRef(0);
+  const focusRafRef = useRef<number>(0);
+  const lastFocusedBeforeOpenRef = useRef<HTMLElement | null>(null);
 
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
@@ -567,9 +573,16 @@ export function NodeActionWheel({
   }, []);
 
   const closeWheel = useCallback(
-    (committingIdx = -1, committingSubIdx = -1) => {
+    (committingIdx = -1, committingSubIdx = -1, restoreFocus = false) => {
+      if (focusRafRef.current) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = 0;
+      }
       const rt = runtimeRef.current;
       if (!rt.open && !rt.closing) return;
+      const shouldRestore = restoreFocus && committingIdx < 0 && rt.sticky;
+      const prevTrigger = shouldRestore ? lastFocusedBeforeOpenRef.current : null;
+      lastFocusedBeforeOpenRef.current = null;
       rt.open = false;
       rt.closing = true;
       rt.sticky = false;
@@ -587,6 +600,15 @@ export function NodeActionWheel({
       onPreviewRef.current?.(null);
       onStateRef.current?.(false, null);
       ensurePhysicsLoop();
+      if (prevTrigger) {
+        requestAnimationFrame(() => {
+          if (runtimeRef.current.open || !prevTrigger.isConnected) return;
+          const active = document.activeElement;
+          if (!active || active === document.body || rootRef.current?.contains(active)) {
+            prevTrigger.focus({ preventScroll: true });
+          }
+        });
+      }
     },
     [ensurePhysicsLoop],
   );
@@ -661,7 +683,33 @@ export function NodeActionWheel({
     const hasAnyOuter = actionsRef.current.some(
       (a) => !a.disabled && Boolean(a.children && a.children.length > 0),
     );
-    const clamped = clampWheelAnchor(rawX, rawY, rect.width, rect.height, hasAnyOuter);
+    const headerEl = container.querySelector<HTMLElement>('.tg-header');
+    const headerRect = headerEl?.getBoundingClientRect();
+    const headerBottom =
+      headerRect && headerRect.height > 0 ? headerRect.bottom - rect.top : 0;
+    const openBand = computeWheelSafeBand({
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      headerBottomInContainer: headerBottom,
+      hasOuterRing: hasAnyOuter,
+    });
+    const clamped = clampWheelAnchor(
+      rawX,
+      rawY,
+      rect.width,
+      rect.height,
+      hasAnyOuter,
+      openBand.topInset,
+    );
+    const resolvedBand = computeWheelSafeBand({
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      headerBottomInContainer: headerBottom,
+      hasOuterRing: hasAnyOuter,
+      anchorY: clamped.y,
+    });
+    setEffectStageTop(resolvedBand.effectStageTop);
+    setEffectStageBottom(resolvedBand.flipEffectBottom);
 
     const rt = runtimeRef.current;
     rt.open = true;
@@ -722,6 +770,27 @@ export function NodeActionWheel({
     emitPreview(runtimeRef.current.activeIndex, runtimeRef.current.activeSubIndex);
     onStateRef.current?.(true, request.node.id);
     ensurePhysicsLoop();
+
+    if (focusRafRef.current) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = 0;
+    }
+    if (request.mode === 'sticky') {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLElement && !rootRef.current?.contains(activeEl)) {
+        lastFocusedBeforeOpenRef.current = activeEl;
+      } else {
+        lastFocusedBeforeOpenRef.current = null;
+      }
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = 0;
+        if (runtimeRef.current.open && runtimeRef.current.sticky) {
+          hubRef.current?.focus({ preventScroll: true });
+        }
+      });
+    } else {
+      lastFocusedBeforeOpenRef.current = null;
+    }
   }, [request, containerRef, emitPreview, ensurePhysicsLoop, syncSelection]);
 
   // 全局指针与键盘追踪（capture 隔离 React Flow d3-drag，滑动轮盘时底层卡片纹丝不动）
@@ -892,7 +961,7 @@ export function NodeActionWheel({
         if (rt.activeSubIndex >= 0 || rt.ring2Locked) {
           syncSelection(rt.activeIndex, -1, false);
         } else {
-          closeWheel(-1, -1);
+          closeWheel(-1, -1, true);
         }
         return;
       }
@@ -951,9 +1020,12 @@ export function NodeActionWheel({
         return;
       }
       if (e.key === 'Enter' || e.key === ' ') {
-        // 尚未选中扇区时吞掉确认键，避免穿透到卡片触发编辑
+        // 尚未选中扇区时吞掉确认键，避免穿透到卡片触发编辑；焦点位于中心取消钮时关闭轮盘
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement === hubRef.current) {
+          closeWheel(-1, -1, true);
+        }
       }
     };
 
@@ -978,6 +1050,7 @@ export function NodeActionWheel({
     const rt = runtimeRef.current;
     return () => {
       if (rt.rafId) cancelAnimationFrame(rt.rafId);
+      if (focusRafRef.current) cancelAnimationFrame(focusRafRef.current);
     };
   }, []);
 
@@ -1116,10 +1189,77 @@ export function NodeActionWheel({
     return () => window.clearTimeout(settleTimer);
   }, [effectPill, reducedMotion]);
 
+  useEffect(() => {
+    if (!isWheelOpen) {
+      setEffectStageTop(null);
+      setEffectStageBottom(false);
+      return;
+    }
+    const measureTop = () => {
+      const containerEl = containerRef.current;
+      const headerEl = containerEl?.querySelector<HTMLElement>('.tg-header');
+      if (!containerEl) return;
+      const containerRect = containerEl.getBoundingClientRect();
+      const headerRect = headerEl?.getBoundingClientRect();
+      const headerBottom =
+        headerRect && headerRect.height > 0 ? headerRect.bottom - containerRect.top : 0;
+      const hasAnyOuter = actionsRef.current.some(
+        (a) => !a.disabled && Boolean(a.children && a.children.length > 0),
+      );
+      const rt = runtimeRef.current;
+      const band = computeWheelSafeBand({
+        containerWidth: containerRect.width,
+        containerHeight: containerRect.height,
+        headerBottomInContainer: headerBottom,
+        hasOuterRing: hasAnyOuter,
+        anchorY: rt.open ? rt.anchorY : undefined,
+      });
+      if (rt.open) {
+        const reclamped = clampWheelAnchor(
+          rt.anchorX,
+          rt.anchorY,
+          containerRect.width,
+          containerRect.height,
+          hasAnyOuter,
+          band.topInset,
+        );
+        if (reclamped.x !== rt.anchorX || reclamped.y !== rt.anchorY) {
+          rt.anchorX = reclamped.x;
+          rt.anchorY = reclamped.y;
+          if (rootRef.current) {
+            rootRef.current.style.transform = `translate3d(${reclamped.x.toFixed(1)}px,${reclamped.y.toFixed(1)}px,0)`;
+          }
+        }
+        const finalBand = computeWheelSafeBand({
+          containerWidth: containerRect.width,
+          containerHeight: containerRect.height,
+          headerBottomInContainer: headerBottom,
+          hasOuterRing: hasAnyOuter,
+          anchorY: rt.anchorY,
+        });
+        setEffectStageTop(finalBand.effectStageTop);
+        setEffectStageBottom(finalBand.flipEffectBottom);
+        return;
+      }
+      setEffectStageTop(band.effectStageTop);
+      setEffectStageBottom(band.flipEffectBottom);
+    };
+    measureTop();
+    window.addEventListener('resize', measureTop);
+    return () => window.removeEventListener('resize', measureTop);
+  }, [isWheelOpen, containerRef]);
+
   return (
     <>
       <div
         className="tg-wheel-effect-stage"
+        style={
+          effectStageBottom
+            ? { top: 'auto', bottom: '20px' }
+            : effectStageTop !== null
+              ? { top: `${effectStageTop}px` }
+              : undefined
+        }
         aria-live="polite"
         aria-atomic="true"
       >
@@ -1263,7 +1403,7 @@ export function NodeActionWheel({
               disabled={act.disabled}
               className="tg-wheel-slice-btn"
               data-wheel-action={act.id}
-              aria-label={`${act.icon} ${act.label}`}
+              aria-label={formatWheelMenuAriaLabel(act.label)}
               aria-haspopup={hasSubs ? 'menu' : undefined}
               aria-expanded={hasSubs ? isPrimarySelected : undefined}
               style={{ left: `${geom.labelX.toFixed(1)}px`, top: `${geom.labelY.toFixed(1)}px` }}
@@ -1317,7 +1457,7 @@ export function NodeActionWheel({
               disabled={item.sub.disabled}
               className={`tg-wheel-sub-btn${isOuterInteractive ? ' is-interactive' : ''}`}
               data-wheel-sub-action={item.sub.id}
-              aria-label={`${item.sub.icon} ${item.sub.label}${item.sub.caption ? ` ${item.sub.caption}` : ''}`}
+              aria-label={formatWheelMenuAriaLabel(item.sub.label, item.sub.caption)}
               style={{ left: `${item.labelX.toFixed(1)}px`, top: `${item.labelY.toFixed(1)}px` }}
               onMouseEnter={() => {
                 if (runtimeRef.current.open && runtimeRef.current.sticky && expandedParentIndex >= 0) {
@@ -1362,7 +1502,7 @@ export function NodeActionWheel({
         onClick={(e) => {
           e.stopPropagation();
           if (runtimeRef.current.open) {
-            closeWheel(-1, -1);
+            closeWheel(-1, -1, true);
           }
         }}
       >
@@ -1418,6 +1558,7 @@ export interface ManualNodePopoverProps {
     input: ManualAddNodeInput,
     options?: { keepOpen?: boolean },
   ) => Promise<unknown> | void;
+  hideEmojiIcons?: boolean;
 }
 
 export function ManualNodePopover({
@@ -1425,6 +1566,7 @@ export function ManualNodePopover({
   draft,
   onClose,
   onSubmit,
+  hideEmojiIcons = false,
 }: ManualNodePopoverProps) {
   const [kind, setKind] = useState<CardKind>('fact');
   const [label, setLabel] = useState('');
@@ -1452,8 +1594,8 @@ export function ManualNodePopover({
   const rect = containerRef.current?.getBoundingClientRect();
   const maxW = rect?.width ?? 640;
   const maxH = rect?.height ?? 480;
-  const boxW = 276;
-  const boxH = kind === 'formula' ? 276 : 178;
+  const boxW = 308;
+  const boxH = kind === 'formula' ? 282 : 184;
   const left = Math.max(12, Math.min(maxW - boxW - 12, draft.anchorX - boxW / 2));
   const top = Math.max(14, Math.min(maxH - boxH - 14, draft.anchorY - 36));
   const parentMeta = draft.parentNode ? getCardDisplayMeta(draft.parentNode) : null;
@@ -1527,11 +1669,14 @@ export function ManualNodePopover({
         <span className="tg-manual-node-title">
           {draft.parentNode && parentMeta ? (
             <>
-              ✎ 添加子节点
+              <span className="tg-manual-node-title-main">✎ 添加子节点</span>
               <small title={draft.parentNode.label}>
-                {parentMeta.icon} {draft.parentNode.label.slice(0, 12)}
+                {!hideEmojiIcons ? `${parentMeta.icon} ` : ''}
+                {draft.parentNode.label}
               </small>
             </>
+          ) : hideEmojiIcons ? (
+            '新建核心议题'
           ) : (
             '🎯 新建核心议题'
           )}
@@ -1571,7 +1716,7 @@ export function ManualNodePopover({
         aria-label="知识节点内容"
         maxLength={120}
         value={label}
-        placeholder={kind === 'formula' ? '输入公式名称（如「勾股定理」）…' : '输入知识要点、事实或子思考，回车添加…'}
+        placeholder={kind === 'formula' ? '输入公式名称（如「勾股定理」）' : '输入要点、事实或子思考，回车添加'}
         onChange={(e) => setLabel(e.target.value)}
         onCompositionStart={() => setComposing(true)}
         onCompositionEnd={() => setComposing(false)}

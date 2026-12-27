@@ -22,6 +22,7 @@ export interface ZoomControlBarProps {
   minZoom?: number;
   maxZoom?: number;
   className?: string;
+  onMenuOpenChange?: (open: boolean) => void;
 }
 
 const MIN_PERCENT_FALLBACK = Math.round(CANVAS_MIN_ZOOM * 100);
@@ -32,6 +33,7 @@ function ZoomControlBarComponent({
   minZoom = CANVAS_MIN_ZOOM,
   maxZoom = CANVAS_MAX_ZOOM,
   className,
+  onMenuOpenChange,
 }: ZoomControlBarProps) {
   const zoomPercent = useSyncExternalStore(
     bus.subscribe,
@@ -40,6 +42,13 @@ function ZoomControlBarComponent({
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onMenuOpenChange?.(menuOpen);
+    return () => {
+      if (menuOpen) onMenuOpenChange?.(false);
+    };
+  }, [menuOpen, onMenuOpenChange]);
 
   const minPercent = Math.round(minZoom * 100);
   const maxPercent = Math.round(maxZoom * 100);
@@ -108,7 +117,7 @@ function ZoomControlBarComponent({
   return (
     <div
       ref={wrapRef}
-      className={`tg-zoom-control${className ? ` ${className}` : ''}`}
+      className={`tg-zoom-control${menuOpen ? ' is-open' : ''}${className ? ` ${className}` : ''}`}
       data-testid="tg-zoom-control"
       role="group"
       aria-label="画布缩放控制"

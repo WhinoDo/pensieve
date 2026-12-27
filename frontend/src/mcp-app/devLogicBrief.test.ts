@@ -101,10 +101,10 @@ test('composeCodingAgentBrief formats high-signal briefs across root_cause, anti
   const implBrief = composeCodingAgentBrief(analysis, 'anti_pitfall_impl');
   assert.ok(implBrief.includes('[Pensieve 防坑实现简报] 双库画板摘要快路径'));
   assert.ok(implBrief.includes('tools/pensieve_lite_store.py:783-805'));
-  assert.ok(implBrief.includes('🕳️ 桌面端以 mode=ro 并发读取副库'));
+  assert.ok(implBrief.includes('[踩坑] 桌面端以 mode=ro 并发读取副库'));
   assert.ok(implBrief.includes('T_{\\text{list}}(B)'));
 
   const verifyBrief = composeCodingAgentBrief(analysis, 'verification');
-  assert.ok(verifyBrief.includes('- [ ] 🔴 [待解卡点] 裸 SQL 插入的旧画板行'));
-  assert.ok(verifyBrief.includes('- [ ] 🔴 [待解卡点] 主库 list_thinking_boards'));
+  assert.ok(verifyBrief.includes('- [ ] [待解卡点] 裸 SQL 插入的旧画板行'));
+  assert.ok(verifyBrief.includes('- [ ] [待解卡点] 主库 list_thinking_boards'));
 });

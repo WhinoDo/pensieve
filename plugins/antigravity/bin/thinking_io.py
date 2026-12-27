@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
@@ -39,6 +40,9 @@ VALID_CARD_KINDS: frozenset[str] = frozenset(
 )
 VALID_ORIGINS: frozenset[str] = frozenset({"body", "node_input", "reference", "ai_diverged"})
 VALID_STAGES: frozenset[str] = frozenset({"committed", "candidate"})
+VALID_DEV_STATUSES: frozenset[str] = frozenset(
+    {"open", "investigating", "located", "verified", "pitfall"}
+)
 VALID_IMPORT_FORMATS: frozenset[str] = frozenset({"json", "md", "xmind", "canvas", "opml"})
 VALID_EXPORT_FORMATS: frozenset[str] = frozenset(
     {"dossier", "json", "md", "xmind", "canvas", "opml", "mermaid", "svg"}
@@ -303,6 +307,136 @@ _IO_EMPTY_TAGS = frozenset(
 )
 _IO_TAG_WRAP = " \t\r\n[]【】「」『』（）()<>《》:：·-—_"
 _IO_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+_PRIORITY_OR_CODE_BRACKET_RE = re.compile(r"^(?:[A-Za-z]{1,4}\d+(?:[.\-_/:].*)?|\d+.*)$")
+_MD_META_COMMENT_RE = re.compile(r"\s*<!--\s*pensieve:([a-z0-9_=\s]+?)\s*-->\s*$", re.IGNORECASE)
+_MD_META_KV_RE = re.compile(r"([a-z_]+)=([a-z_]+)", re.IGNORECASE)
+_MD_NOTE_LINE_MARKER_RE = re.compile(r"\s*<!--\s*pensieve:note\s*-->\s*$", re.IGNORECASE)
+_MD_AI_REVIEW_LINE_MARKER_RE = re.compile(r"\s*<!--\s*pensieve:ai_review\s*-->\s*$", re.IGNORECASE)
+_AI_REVIEW_PREFIX_RE = re.compile(
+    r"^(?:💡\s*)?(?:AI\s*(?:评价|审视|点评)|评价)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_MD_AI_REVIEW_QUOTE_RE = re.compile(
+    r"^(?:💡\s*)?(?:AI\s*(?:评价|审视|点评)|评价)\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+_NOTE_LATEX_BLOCK_RE = re.compile(r"^(?:公式\s*[:：]\s*)?\$\$([\s\S]+?)\$\$$")
+_NOTE_AI_REVIEW_BLOCK_RE = re.compile(
+    r"^(?:>\s*)?(?:💡\s*)?(?:AI\s*(?:评价|审视|点评))\s*[:：]\s*([\s\S]+)$",
+    re.IGNORECASE,
+)
+_MD_REF_EDGE_LINE_RE = re.compile(r"^[-*+]\s+(.+?)\s+—\(([^()\n]+)\)→\s+(.+)$")
+
+
+def _clean_ai_review_text(raw: Any) -> str:
+    """规范化 AI 评价文本并循环剥离重复前导 ``AI 评价：``，防止往返导出叠加前缀。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    while True:
+        stripped = _AI_REVIEW_PREFIX_RE.sub("", text, count=1).strip()
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
+def _strip_markdown_meta_comment(raw: str) -> tuple[str, CardKind | None, str | None]:
+    match = _MD_META_COMMENT_RE.search(raw)
+    if not match:
+        return raw, None, None
+    pairs = _MD_META_KV_RE.findall(match.group(1))
+    if not pairs:
+        return raw, None, None
+    explicit_kind: CardKind | None = None
+    explicit_dev_status: str | None = None
+    for key_raw, val_raw in pairs:
+        key = key_raw.strip().lower()
+        val = val_raw.strip().lower()
+        if key == "kind" and val in VALID_CARD_KINDS:
+            explicit_kind = val  # type: ignore[assignment]
+        elif key == "dev_status" and val in VALID_DEV_STATUSES:
+            explicit_dev_status = val
+    cleaned = raw[: match.start()].rstrip()
+    return cleaned, explicit_kind, explicit_dev_status
+
+
+def _split_note_fields_for_export(node: dict[str, Any]) -> tuple[str, str, str]:
+    raw_note = str(node.get("note") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw_latex = _clean_latex(node.get("latex"))
+    ai_review_clean = _clean_ai_review_text(node.get("ai_review"))
+    return raw_note, raw_latex, ai_review_clean
+
+
+def _apply_explicit_kind(
+    parsed_kind: CardKind,
+    custom_tag: str | None,
+    custom_icon: str | None,
+    explicit_kind: CardKind | None,
+) -> tuple[CardKind, str | None, str | None]:
+    if explicit_kind is None:
+        return parsed_kind, custom_tag, custom_icon
+    next_tag = None if custom_tag and custom_tag == KIND_TAG_BY_KIND.get(explicit_kind) else custom_tag
+    next_icon = None if custom_icon and custom_icon == KIND_EMOJI_BY_KIND.get(explicit_kind) else custom_icon
+    return explicit_kind, next_tag, next_icon
+
+
+def _has_pensieve_card_prefix(raw_heading_content: str) -> bool:
+    """判断标题文本是否携带 Pensieve 导出的结构化语义前缀（图标、标准标签或 pensieve 元数据注释）。"""
+    cleaned, explicit_kind, explicit_dev_status = _strip_markdown_meta_comment(raw_heading_content)
+    if explicit_kind is not None or explicit_dev_status is not None:
+        return True
+    text = cleaned.strip()
+    if not text:
+        return False
+    checkbox_match = re.match(r"^\[(?: |x|X)\]\s+(.*)$", text)
+    if checkbox_match:
+        text = checkbox_match.group(1).strip()
+    lead_icon = _clean_io_icon(text)
+    if lead_icon and text.startswith(lead_icon):
+        after_icon = text[len(lead_icon) :]
+        if after_icon and (after_icon[0].isspace() or after_icon[0] in "[【"):
+            return True
+    bracket_match = re.match(r"^[\[\【]\s*([^\]\】\n]{1,16}?)\s*[\]\】]\s*(.+)$", text)
+    if bracket_match and bracket_match.group(1).strip().lower() in _TAG_TO_KIND:
+        return True
+    return False
+
+
+def _extract_note_latex_and_ai_review(raw_text: str | None) -> tuple[str | None, str | None, str | None]:
+    """从 XMind / OPML / Canvas 段落文本中分离独立 ``公式：$$...$$`` 与 ``AI 评价：...`` 块，保留真实备注。"""
+    normalized = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return None, None, None
+    blocks = [blk.strip() for blk in re.split(r"\n\s*\n", normalized) if blk.strip()]
+    note_parts: list[str] = []
+    extracted_latex: str | None = None
+    extracted_ai_review: str | None = None
+
+    for block in blocks:
+        if extracted_latex is None:
+            latex_match = _NOTE_LATEX_BLOCK_RE.match(block)
+            if latex_match:
+                cleaned = _clean_latex(latex_match.group(1))
+                if cleaned:
+                    extracted_latex = cleaned
+                    continue
+        if extracted_ai_review is None:
+            ai_match = _NOTE_AI_REVIEW_BLOCK_RE.match(block)
+            if ai_match:
+                raw_lines = ai_match.group(1).splitlines()
+                unquoted = [
+                    re.sub(r"^>\s?", "", ln).strip() if idx > 0 else ln.strip()
+                    for idx, ln in enumerate(raw_lines)
+                ]
+                cleaned_review = _clean_ai_review_text("\n".join(ln for ln in unquoted if ln))
+                if cleaned_review:
+                    extracted_ai_review = cleaned_review
+                    continue
+        note_parts.append(block)
+
+    note_out = "\n\n".join(note_parts).strip() or None
+    return note_out, extracted_latex, extracted_ai_review
 
 
 def _clean_io_icon(value: Any) -> str:
@@ -428,9 +562,16 @@ def _parse_card_prefix_from_text(
             and ";" not in raw_bracket
             and "=" not in raw_bracket
             and any(unicodedata.category(ch).startswith("L") for ch in raw_bracket)
+            and not _PRIORITY_OR_CODE_BRACKET_RE.match(raw_bracket)
         ):
             cleaned_tag = _clean_io_tag(raw_bracket)
-            if cleaned_tag and (parsed_icon is not None or len(cleaned_tag) >= 2):
+            if cleaned_tag and (
+                parsed_icon is not None
+                or (
+                    len(cleaned_tag) >= 2
+                    and bool(_IO_CJK_RE.search(raw_bracket))
+                )
+            ):
                 parsed_tag = cleaned_tag
                 text = rest_label or text
 
@@ -512,6 +653,7 @@ def _make_node(
     y: float | None = None,
     origin: str = "node_input",
     stage: str = "committed",
+    dev_status: str | None = None,
 ) -> dict[str, Any]:
     node: dict[str, Any] = {
         "id": node_id[:MAX_NODE_ID_CHARS],
@@ -521,6 +663,9 @@ def _make_node(
         "origin": origin if origin in VALID_ORIGINS else "node_input",
         "stage": stage if stage in VALID_STAGES else "committed",
     }
+    cleaned_dev_status = dev_status.strip() if isinstance(dev_status, str) else ""
+    if cleaned_dev_status in VALID_DEV_STATUSES:
+        node["dev_status"] = cleaned_dev_status
     cleaned_tag = _clean_io_tag(tag)
     if cleaned_tag:
         node["tag"] = cleaned_tag
@@ -709,6 +854,7 @@ def import_native_json(raw_text: str, *, fallback_title: str = "导入思考画�
             y=float(item["y"]) if _is_finite_number(item.get("y")) else None,
             origin=raw_origin,
             stage=raw_stage,
+            dev_status=str(item.get("dev_status") or "").strip() or None,
         )
         if isinstance(item.get("evidence"), dict):
             ev = item["evidence"]
@@ -784,11 +930,33 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
     code_buffer: list[str] = []
     in_math_block = False
     math_buffer: list[str] = []
+    in_body_snapshot = False
+    saw_body_snapshot = False
+    snapshot_body_lines: list[str] = []
+    in_ref_section = False
+    ref_edge_specs: list[tuple[str, str, str]] = []
+    in_ai_review_quote = False
+    pending_note_blank_lines = 0
     inferred_title: str | None = None
 
-    for raw_line in lines:
+    def _append_note_line(line_text: str) -> None:
+        nonlocal pending_note_blank_lines
+        if last_node is None:
+            return
+        existing_note = last_node.get("note") or ""
+        sep = "\n" * (1 + pending_note_blank_lines) if existing_note else ""
+        pending_note_blank_lines = 0
+        last_node["note"] = _truncate(f"{existing_note}{sep}{line_text}", MAX_NOTE_CHARS)
+
+    for line_idx, raw_line in enumerate(lines):
+        if in_body_snapshot:
+            snapshot_body_lines.append(raw_line)
+            continue
+
         stripped = raw_line.strip()
         if not in_math_block and stripped.startswith("```"):
+            in_ai_review_quote = False
+            pending_note_blank_lines = 0
             if in_code_block:
                 if last_node is not None and code_buffer:
                     block = "\n".join(code_buffer).strip()
@@ -807,6 +975,8 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
             continue
 
         if stripped == "$$":
+            in_ai_review_quote = False
+            pending_note_blank_lines = 0
             if in_math_block:
                 if last_node is not None and not last_node.get("latex") and math_buffer:
                     expr = _clean_latex("\n".join(math_buffer))
@@ -822,11 +992,25 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
             continue
 
         if not stripped:
+            in_ai_review_quote = False
+            pending_note_blank_lines = 0
             continue
+
+        if in_ref_section:
+            if not re.match(r"^(#{1,6})\s+", stripped):
+                ref_match = _MD_REF_EDGE_LINE_RE.match(stripped)
+                if ref_match:
+                    ref_edge_specs.append(
+                        (ref_match.group(1).strip(), ref_match.group(2).strip(), ref_match.group(3).strip())
+                    )
+                continue
+            in_ref_section = False
 
         # 独立块公式 $$...$$ 归入上一节点的 latex（若为 formula 或尚未填公式）
         inline_math_block = re.match(r"^\$\$(.+?)\$\$$", stripped)
         if inline_math_block and last_node is not None and not last_node.get("latex"):
+            in_ai_review_quote = False
+            pending_note_blank_lines = 0
             expr = _clean_latex(inline_math_block.group(1))
             if expr:
                 last_node["latex"] = expr
@@ -834,33 +1018,86 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
 
         # 跳过纯水平分隔线或表格分隔行
         if re.match(r"^(?:---+|\*\*\*+|___+)$", stripped):
+            in_ai_review_quote = False
+            pending_note_blank_lines = 0
             continue
 
-        # 引用块归入上一节点的 ai_review 或 note
+        # 引用块归入上一节点的 ai_review 或 note（优先识别显式 pensieve:note / pensieve:ai_review 行标记）
         quote_match = re.match(r"^>\s*(.*)$", stripped)
         if quote_match and last_node is not None:
             qtext = quote_match.group(1).strip()
-            ai_match = re.match(r"^(?:💡\s*)?(?:AI\s*(?:评价|审视|点评)|评价)\s*[:：]\s*(.+)$", qtext, re.IGNORECASE)
+            if _MD_NOTE_LINE_MARKER_RE.search(qtext):
+                clean_qtext = _MD_NOTE_LINE_MARKER_RE.sub("", qtext, count=1).rstrip()
+                _append_note_line(clean_qtext)
+                in_ai_review_quote = False
+                continue
+            if _MD_AI_REVIEW_LINE_MARKER_RE.search(qtext):
+                marked_review = _MD_AI_REVIEW_LINE_MARKER_RE.sub("", qtext, count=1).strip()
+                cleaned_review = _clean_ai_review_text(marked_review)
+                pending_note_blank_lines = 0
+                if cleaned_review:
+                    last_node["ai_review"] = _truncate(cleaned_review, MAX_AI_REVIEW_CHARS)
+                    in_ai_review_quote = True
+                continue
+            if not qtext:
+                if not in_ai_review_quote and last_node.get("note"):
+                    pending_note_blank_lines += 1
+                continue
+            ai_match = _MD_AI_REVIEW_QUOTE_RE.match(qtext)
             if ai_match:
-                last_node["ai_review"] = _truncate(ai_match.group(1), MAX_AI_REVIEW_CHARS)
-            elif qtext:
-                existing_note = last_node.get("note") or ""
-                last_node["note"] = _truncate(
-                    (existing_note + "\n" if existing_note else "") + qtext,
-                    MAX_NOTE_CHARS,
+                cleaned_review = _clean_ai_review_text(ai_match.group(1))
+                pending_note_blank_lines = 0
+                if cleaned_review:
+                    last_node["ai_review"] = _truncate(cleaned_review, MAX_AI_REVIEW_CHARS)
+                    in_ai_review_quote = True
+            elif in_ai_review_quote:
+                existing_review = last_node.get("ai_review") or ""
+                last_node["ai_review"] = _truncate(
+                    (existing_review + "\n" if existing_review else "") + qtext,
+                    MAX_AI_REVIEW_CHARS,
                 )
+            else:
+                _append_note_line(qtext)
             continue
+
+        in_ai_review_quote = False
+        pending_note_blank_lines = 0
 
         # Markdown 标题
         heading_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
         if heading_match:
             depth = len(heading_match.group(1))
-            content = heading_match.group(2).strip()
+            raw_content = heading_match.group(2).strip()
+            if depth == 2 and raw_content == "原始正文快照":
+                in_body_snapshot = True
+                saw_body_snapshot = True
+                continue
+            if depth == 2 and raw_content == "跨分支关联":
+                in_ref_section = True
+                continue
+            content, explicit_kind, explicit_dev_status = _strip_markdown_meta_comment(raw_content)
+            # 识别 export_markdown 生成的顶层 `# {title}` 文档标题封装，避免往返多出幽灵根节点
+            if (
+                not nodes
+                and depth == 1
+                and explicit_kind is None
+                and explicit_dev_status is None
+                and not _has_pensieve_card_prefix(content)
+            ):
+                next_non_empty = next(
+                    (ln.strip() for ln in lines[line_idx + 1 :] if ln.strip()),
+                    "",
+                )
+                next_h2 = re.match(r"^##\s+(.+)$", next_non_empty)
+                if next_h2 and _has_pensieve_card_prefix(next_h2.group(1).strip()):
+                    inferred_title = _truncate(content.strip(), 120)
+                    continue
             while stack and stack[-1][0] >= depth:
                 stack.pop()
             parent_id = stack[-1][1] if stack else None
             default_kind: CardKind = "issue" if parent_id is None else "fact"
             kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(content, default=default_kind)
+            kind, custom_tag, custom_icon = _apply_explicit_kind(kind, custom_tag, custom_icon, explicit_kind)
             if inferred_title is None and depth == 1:
                 inferred_title = _truncate(clean_label, 120)
             nid = _dedupe_node_id(None, seen_ids, "m")
@@ -873,6 +1110,7 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
                 icon=custom_icon,
                 origin="node_input",
                 stage="committed",
+                dev_status=explicit_dev_status,
             )
             nodes.append(node)
             if parent_id:
@@ -889,12 +1127,13 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
             indent_raw = list_match.group(1).replace("\t", "  ")
             indent_level = len(indent_raw) // 2
             depth = 100 + indent_level
-            content = list_match.group(2).strip()
+            content, explicit_kind, explicit_dev_status = _strip_markdown_meta_comment(list_match.group(2).strip())
             while stack and stack[-1][0] >= depth:
                 stack.pop()
             parent_id = stack[-1][1] if stack else None
             default_kind = "issue" if parent_id is None else "fact"
             kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(content, default=default_kind)
+            kind, custom_tag, custom_icon = _apply_explicit_kind(kind, custom_tag, custom_icon, explicit_kind)
             nid = _dedupe_node_id(None, seen_ids, "m")
             node = _make_node(
                 nid,
@@ -905,6 +1144,7 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
                 icon=custom_icon,
                 origin="node_input",
                 stage="committed",
+                dev_status=explicit_dev_status,
             )
             nodes.append(node)
             if parent_id:
@@ -933,12 +1173,28 @@ def import_markdown(raw_text: str, *, fallback_title: str = "导入 Markdown 画
     if not nodes:
         raise ThinkingIOError("Markdown 内容为空，无法生成思考画板节点")
 
+    if ref_edge_specs:
+        id_by_label: dict[str, str] = {}
+        for n in nodes:
+            id_by_label.setdefault(n["label"], n["id"])
+        for src_label, rel, dst_label in ref_edge_specs:
+            src_id = id_by_label.get(src_label)
+            dst_id = id_by_label.get(dst_label)
+            if src_id and dst_id and src_id != dst_id:
+                edges.append(_make_edge(src_id, dst_id, rel, edge_kind="reference_link"))
+
+    body_out = (
+        "\n".join(snapshot_body_lines).strip()[:MAX_BODY_CHARS]
+        if saw_body_snapshot
+        else text[:MAX_BODY_CHARS]
+    )
+
     return ImportedBoard(
         title=inferred_title or fallback_title,
-        body=text[:MAX_BODY_CHARS],
+        body=body_out,
         graph=_enforce_single_tree_parent(nodes, edges),
         source_format="md",
-        suggest_ai_extract=is_non_tree_report(text),
+        suggest_ai_extract=is_non_tree_report(body_out if saw_body_snapshot else text),
     )
 
 
@@ -1006,15 +1262,24 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
             kind, clean_label, text_tag, text_icon = _parse_card_prefix_from_text(raw_title, default=kind)
             custom_tag = text_tag or _custom_tag_from_labels(str_labels, kind=kind)
 
-        note: str | None = None
-        notes_obj = topic.get("notes")
-        if isinstance(notes_obj, dict):
-            plain = notes_obj.get("plain")
-            if isinstance(plain, dict) and plain.get("content"):
-                note = str(plain["content"])
-            elif notes_obj.get("realHTML") and isinstance(notes_obj["realHTML"], dict):
-                raw_html = str(notes_obj["realHTML"].get("content") or "")
-                note = re.sub(r"<[^>]+>", "", raw_html)
+        if topic.get("pensieve_structured_notes") is True:
+            note = str(topic.get("pensieve_note") or "").strip() or None
+            extracted_latex = _clean_latex(str(topic.get("pensieve_latex") or "")) or None
+            extracted_ai_review = _clean_ai_review_text(topic.get("pensieve_ai_review")) or None
+        else:
+            raw_note: str | None = None
+            notes_obj = topic.get("notes")
+            if isinstance(notes_obj, dict):
+                plain = notes_obj.get("plain")
+                if isinstance(plain, dict) and plain.get("content"):
+                    raw_note = str(plain["content"])
+                elif notes_obj.get("realHTML") and isinstance(notes_obj["realHTML"], dict):
+                    raw_html = str(notes_obj["realHTML"].get("content") or "")
+                    raw_note = re.sub(r"<[^>]+>", "", raw_html)
+            note, extracted_latex, extracted_ai_review = _extract_note_latex_and_ai_review(raw_note)
+
+        raw_dev_status = str(topic.get("pensieve_dev_status") or "").strip().lower()
+        explicit_dev_status = raw_dev_status if raw_dev_status in VALID_DEV_STATUSES else None
 
         nodes.append(
             _make_node(
@@ -1025,8 +1290,11 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
                 tag=custom_tag,
                 icon=text_icon,
                 note=note,
+                ai_review=extracted_ai_review,
+                latex=extracted_latex,
                 origin="node_input",
                 stage="committed",
+                dev_status=explicit_dev_status,
             )
         )
         if parent_id:
@@ -1048,7 +1316,17 @@ def import_xmind_bytes(raw_bytes: bytes, *, fallback_title: str = "导入 XMind 
         if isinstance(root, dict):
             if board_title is None:
                 board_title = _truncate(str(sheet.get("title") or root.get("title") or fallback_title), 120)
-            _walk_topic(root, None, 0)
+            if root.get("pensieve_virtual_root") is True:
+                children = root.get("children")
+                if isinstance(children, dict):
+                    for group_key in ("detached", "attached"):
+                        items = children.get(group_key)
+                        if isinstance(items, list):
+                            for child in items:
+                                if isinstance(child, dict):
+                                    _walk_topic(child, None, 0)
+            else:
+                _walk_topic(root, None, 0)
         rels = sheet.get("relationships")
         if isinstance(rels, list):
             relationships.extend(r for r in rels if isinstance(r, dict))
@@ -1106,11 +1384,32 @@ def import_canvas(raw_text: str, *, fallback_title: str = "导入 Canvas 白板"
             raw_content = str(item.get("text") or "未命名卡片")
             default_kind = "fact"
 
-        lines = [line.strip() for line in raw_content.splitlines() if line.strip()]
-        head = lines[0] if lines else "未命名卡片"
+        raw_norm = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+        raw_lines = raw_norm.split("\n")
+        first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
+        if first_idx is None:
+            head = "未命名卡片"
+            rest_text = ""
+        else:
+            head = raw_lines[first_idx].strip()
+            rest_text = "\n".join(raw_lines[first_idx + 1 :])
         head = re.sub(r"^#{1,6}\s+", "", head)
-        note = "\n".join(lines[1:]) if len(lines) > 1 else None
+        if item.get("pensieve_structured_notes") is True:
+            note = str(item.get("pensieve_note") or "").strip() or None
+            extracted_latex = _clean_latex(str(item.get("pensieve_latex") or "")) or None
+            extracted_ai_review = _clean_ai_review_text(item.get("pensieve_ai_review")) or None
+        else:
+            note, extracted_latex, extracted_ai_review = _extract_note_latex_and_ai_review(rest_text)
         kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(head, default=default_kind)
+        raw_canvas_kind = str(item.get("pensieve_kind") or "").strip().lower()
+        explicit_canvas_kind: CardKind | None = (
+            raw_canvas_kind if raw_canvas_kind in VALID_CARD_KINDS else None  # type: ignore[assignment]
+        )
+        kind, custom_tag, custom_icon = _apply_explicit_kind(kind, custom_tag, custom_icon, explicit_canvas_kind)
+        raw_canvas_dev_status = str(item.get("pensieve_dev_status") or "").strip().lower()
+        explicit_canvas_dev_status = (
+            raw_canvas_dev_status if raw_canvas_dev_status in VALID_DEV_STATUSES else None
+        )
 
         x = float(item["x"]) if _is_finite_number(item.get("x")) else None
         y = float(item["y"]) if _is_finite_number(item.get("y")) else None
@@ -1122,11 +1421,14 @@ def import_canvas(raw_text: str, *, fallback_title: str = "导入 Canvas 白板"
             tag=custom_tag,
             icon=custom_icon,
             note=note,
+            ai_review=extracted_ai_review,
+            latex=extracted_latex,
             pinned=x is not None and y is not None,
             x=x,
             y=y,
             origin="node_input",
             stage="committed",
+            dev_status=explicit_canvas_dev_status,
         )
         nodes.append(node)
         node_by_id[nid] = node
@@ -1183,16 +1485,54 @@ def import_opml(raw_text: str, *, fallback_title: str = "导入 OPML 大纲") ->
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     seen: set[str] = set()
+    id_map: dict[str, str] = {}
+    id_ref_edges: list[tuple[str, str, str]] = []
+    label_ref_edges: list[tuple[str, str, str]] = []
 
     def _walk_outline(el: ET.Element, parent_id: str | None, depth: int) -> None:
         if len(nodes) >= MAX_IMPORT_NODES:
             return
+        if el.attrib.get("_pensieve_section") == "reference_links":
+            for ref_el in el.findall("./outline"):
+                src_raw = (ref_el.attrib.get("_from") or "").strip()
+                dst_raw = (ref_el.attrib.get("_to") or "").strip()
+                rel_raw = (ref_el.attrib.get("_relation") or "关联引用").strip()
+                if src_raw and dst_raw:
+                    id_ref_edges.append((src_raw, dst_raw, rel_raw))
+                    continue
+                ref_text = (ref_el.attrib.get("text") or "").strip()
+                ref_match = _MD_REF_EDGE_LINE_RE.match(f"- {ref_text}")
+                if ref_match:
+                    label_ref_edges.append(
+                        (ref_match.group(1).strip(), ref_match.group(3).strip(), ref_match.group(2).strip())
+                    )
+            return
         raw_text_attr = (el.attrib.get("text") or el.attrib.get("title") or "").strip()
         note_attr = (el.attrib.get("_note") or el.attrib.get("note") or "").strip() or None
+        raw_opml_kind = (el.attrib.get("_kind") or el.attrib.get("pensieve_kind") or "").strip().lower()
+        explicit_opml_kind: CardKind | None = (
+            raw_opml_kind if raw_opml_kind in VALID_CARD_KINDS else None  # type: ignore[assignment]
+        )
+        raw_opml_dev_status = (
+            el.attrib.get("_dev_status") or el.attrib.get("pensieve_dev_status") or ""
+        ).strip().lower()
+        explicit_opml_dev_status = (
+            raw_opml_dev_status if raw_opml_dev_status in VALID_DEV_STATUSES else None
+        )
         if raw_text_attr:
             default_kind: CardKind = "issue" if depth == 0 else "fact"
             kind, clean_label, custom_tag, custom_icon = _parse_card_prefix_from_text(raw_text_attr, default=default_kind)
-            nid = _dedupe_node_id(el.attrib.get("id"), seen, "o")
+            kind, custom_tag, custom_icon = _apply_explicit_kind(kind, custom_tag, custom_icon, explicit_opml_kind)
+            if el.attrib.get("_pensieve_structured_notes") == "1":
+                note = (el.attrib.get("_raw_note") or "").strip() or None
+                extracted_latex = _clean_latex(el.attrib.get("_latex")) or None
+                extracted_ai_review = _clean_ai_review_text(el.attrib.get("_ai_review")) or None
+            else:
+                note, extracted_latex, extracted_ai_review = _extract_note_latex_and_ai_review(note_attr)
+            orig_id = (el.attrib.get("id") or "").strip()
+            nid = _dedupe_node_id(orig_id, seen, "o")
+            if orig_id:
+                id_map[orig_id] = nid
             nodes.append(
                 _make_node(
                     nid,
@@ -1201,8 +1541,11 @@ def import_opml(raw_text: str, *, fallback_title: str = "导入 OPML 大纲") ->
                     parent_id,
                     tag=custom_tag,
                     icon=custom_icon,
-                    note=note_attr,
+                    note=note,
+                    ai_review=extracted_ai_review,
+                    latex=extracted_latex,
                     origin="node_input",
+                    dev_status=explicit_opml_dev_status,
                 )
             )
             if parent_id:
@@ -1221,6 +1564,21 @@ def import_opml(raw_text: str, *, fallback_title: str = "导入 OPML 大纲") ->
 
     if not nodes:
         raise ThinkingIOError("OPML 中未找到 <outline> 节点")
+
+    for src_raw, dst_raw, rel in id_ref_edges:
+        src_id = id_map.get(src_raw)
+        dst_id = id_map.get(dst_raw)
+        if src_id and dst_id and src_id != dst_id:
+            edges.append(_make_edge(src_id, dst_id, rel, edge_kind="reference_link"))
+    if label_ref_edges:
+        id_by_label: dict[str, str] = {}
+        for n in nodes:
+            id_by_label.setdefault(n["label"], n["id"])
+        for src_label, dst_label, rel in label_ref_edges:
+            src_id = id_by_label.get(src_label)
+            dst_id = id_by_label.get(dst_label)
+            if src_id and dst_id and src_id != dst_id:
+                edges.append(_make_edge(src_id, dst_id, rel, edge_kind="reference_link"))
 
     return ImportedBoard(
         title=title,
@@ -1416,29 +1774,57 @@ def export_markdown(
         else:
             marker = "- "
 
+        if tag.lower() in _TAG_TO_KIND:
+            inferred_kind: str = _TAG_TO_KIND[tag.lower()]
+        elif emoji in _EMOJI_TO_KIND:
+            inferred_kind = _EMOJI_TO_KIND[emoji]
+        elif kind == "action" and depth > 1:
+            inferred_kind = "action"
+        else:
+            inferred_kind = "issue" if depth == 0 else "fact"
+        meta_parts: list[str] = []
+        if kind in VALID_CARD_KINDS and inferred_kind != kind:
+            meta_parts.append(f"kind={kind}")
+        dev_status = str(node.get("dev_status") or "").strip()
+        if dev_status in VALID_DEV_STATUSES:
+            meta_parts.append(f"dev_status={dev_status}")
+        meta_comment = f" <!-- pensieve:{' '.join(meta_parts)} -->" if meta_parts else ""
+
         if depth <= 1:
             heading_level = min(6, depth + 2)
-            lines.append(f"{'#' * heading_level} {prefix}{label}")
+            lines.append(f"{'#' * heading_level} {prefix}{label}{meta_comment}")
         else:
             indent = "  " * (depth - 2)
-            lines.append(f"{indent}{marker}{prefix}{label}")
+            lines.append(f"{indent}{marker}{prefix}{label}{meta_comment}")
 
-        latex = _clean_latex(node.get("latex"))
+        note, latex, ai_review = _split_note_fields_for_export(node)
         if latex:
             math_indent = "  " * max(0, depth - 1) if depth > 1 else ""
             lines.append(f"{math_indent}$$\n{math_indent}{latex}\n{math_indent}$$")
 
-        note = str(node.get("note") or "").strip()
         if note:
             quote_indent = "  " * max(0, depth - 1) if depth > 1 else ""
             for nl in note.splitlines():
-                if nl.strip():
-                    lines.append(f"{quote_indent}> {nl.strip()}")
+                stripped_nl = nl.strip()
+                if not stripped_nl:
+                    lines.append(f"{quote_indent}>")
+                elif (
+                    _MD_NOTE_LINE_MARKER_RE.search(stripped_nl)
+                    or _MD_AI_REVIEW_LINE_MARKER_RE.search(stripped_nl)
+                    or _AI_REVIEW_PREFIX_RE.match(stripped_nl)
+                    or _MD_AI_REVIEW_QUOTE_RE.match(stripped_nl)
+                ):
+                    lines.append(f"{quote_indent}> {stripped_nl} <!-- pensieve:note -->")
+                else:
+                    lines.append(f"{quote_indent}> {stripped_nl}")
 
-        ai_review = str(node.get("ai_review") or "").strip()
         if ai_review:
             quote_indent = "  " * max(0, depth - 1) if depth > 1 else ""
-            lines.append(f"{quote_indent}> 💡 AI 评价：{ai_review}")
+            for r_idx, rl in enumerate(ln.strip() for ln in ai_review.splitlines() if ln.strip()):
+                if r_idx == 0:
+                    lines.append(f"{quote_indent}> 💡 AI 评价：{rl} <!-- pensieve:ai_review -->")
+                else:
+                    lines.append(f"{quote_indent}> {rl}")
 
         if depth <= 1:
             lines.append("")
@@ -1468,6 +1854,25 @@ def export_markdown(
         lines.append("")
 
     return "\n".join(lines).encode("utf-8")
+
+
+def _first_non_empty_note_line(raw: Any, limit: int = 80) -> str:
+    if not raw:
+        return ""
+    for line in str(raw).splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:limit]
+    return ""
+
+
+def _format_inline_code(text: str) -> str:
+    runs = re.findall(r"`+", text)
+    fence_len = max((len(r) for r in runs), default=0) + 1
+    fence = "`" * fence_len
+    if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ")):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
 
 
 def export_research_dossier(
@@ -1623,8 +2028,7 @@ def export_research_dossier(
     formulas = [
         n
         for n in nodes
-        if n.get("stage") != "candidate"
-        and (str(n.get("kind")) == "formula" or bool(_clean_latex(n.get("latex"))))
+        if n.get("stage") != "candidate" and bool(_clean_latex(n.get("latex")))
     ]
     open_issues = [n for n in nodes if str(n["id"]) in open_issue_ids]
     actions = [
@@ -1666,24 +2070,30 @@ def export_research_dossier(
             lines.append(
                 f"- 💡 **[{tag}]** {str(c_node.get('label') or '').strip()}{_fn_suffix(cid)}"
             )
-            ai_rev = str(c_node.get("ai_review") or "").strip()
+            c_latex = _clean_latex(c_node.get("latex"))
+            if c_latex:
+                lines.append("  $$")
+                for fl in c_latex.splitlines():
+                    lines.append(f"  {fl}")
+                lines.append("  $$")
+            ai_rev = _clean_ai_review_text(c_node.get("ai_review"))
             if ai_rev:
                 lines.append(f"  > 审视提示：{ai_rev}")
         for f_node in formulas:
+            if str(f_node.get("kind")) == "conclusion":
+                continue
             fid = str(f_node["id"])
             f_latex = _clean_latex(f_node.get("latex"))
-            if str(f_node.get("kind")) == "conclusion" and not f_latex:
+            if not f_latex:
                 continue
             tag = _resolve_node_tag(f_node)
-            if str(f_node.get("kind")) != "conclusion":
-                lines.append(
-                    f"- ∑ **[{tag}]** {str(f_node.get('label') or '').strip()}{_fn_suffix(fid)}"
-                )
-            if f_latex:
-                lines.append("  $$")
-                for fl in f_latex.splitlines():
-                    lines.append(f"  {fl}")
-                lines.append("  $$")
+            lines.append(
+                f"- ∑ **[{tag}]** {str(f_node.get('label') or '').strip()}{_fn_suffix(fid)}"
+            )
+            lines.append("  $$")
+            for fl in f_latex.splitlines():
+                lines.append(f"  {fl}")
+            lines.append("  $$")
         lines.append("")
 
     # 二、待闭环议题、踩坑点与行动清单
@@ -1698,7 +2108,8 @@ def export_research_dossier(
         for pf in pitfalls:
             pid = str(pf["id"])
             st_badge = _DEV_STATUS_EXPORT_LABELS.get(str(pf.get("dev_status") or ""), "排查项")
-            note_tail = f"（`{str(pf.get('note')).splitlines()[0][:80]}`）" if pf.get("note") else ""
+            note_first = _first_non_empty_note_line(pf.get("note"), 80)
+            note_tail = f"（{_format_inline_code(note_first)}）" if note_first else ""
             lines.append(
                 f"- [ ] **[{st_badge}]** {str(pf.get('label') or '').strip()}{note_tail}{_fn_suffix(pid)}"
             )
@@ -1747,7 +2158,7 @@ def export_research_dossier(
                     if nl.strip():
                         lines.append(f"{indent_inner}> {nl.strip()}")
 
-            ai_review = str(node.get("ai_review") or "").strip()
+            ai_review = _clean_ai_review_text(node.get("ai_review"))
             if ai_review:
                 lines.append(f"{indent_inner}> 💡 审视提示：{ai_review}")
 
@@ -1817,15 +2228,26 @@ def export_xmind_bytes(
             "title": title_str,
             "labels": labels_out,
         }
+        dev_status = str(node.get("dev_status") or "").strip()
+        if dev_status in VALID_DEV_STATUSES:
+            topic["pensieve_dev_status"] = dev_status
+        raw_note, raw_latex, ai_review_clean = _split_note_fields_for_export(node)
         note_parts: list[str] = []
-        if node.get("latex"):
-            note_parts.append(f"公式：$${_clean_latex(node.get('latex'))}$$")
-        if node.get("note"):
-            note_parts.append(str(node["note"]).strip())
-        if node.get("ai_review"):
-            note_parts.append(f"AI 评价：{str(node['ai_review']).strip()}")
+        if raw_latex:
+            note_parts.append(f"公式：$${raw_latex}$$")
+        if raw_note:
+            note_parts.append(raw_note)
+        if ai_review_clean:
+            note_parts.append(f"AI 评价：{ai_review_clean}")
         if note_parts:
             topic["notes"] = {"plain": {"content": "\n\n".join(note_parts)}}
+            topic["pensieve_structured_notes"] = True
+            if raw_note:
+                topic["pensieve_note"] = raw_note
+            if raw_latex:
+                topic["pensieve_latex"] = raw_latex
+            if ai_review_clean:
+                topic["pensieve_ai_review"] = ai_review_clean
         children = children_map.get(nid, [])
         if children:
             topic["children"] = {"attached": [_to_topic(c) for c in children]}
@@ -1837,7 +2259,8 @@ def export_xmind_bytes(
         root_topic = {
             "id": f"root_{uuid.uuid4().hex[:8]}",
             "title": title or "思考画板",
-            "children": {"attached": [_to_topic(r) for r in roots]},
+            "pensieve_virtual_root": True,
+            "children": {"detached": [_to_topic(r) for r in roots]},
         }
 
     relationships = [
@@ -1883,13 +2306,17 @@ def export_canvas(
         kind = str(node.get("kind") or "fact")
         tag = _resolve_node_tag(node)
         emoji = _resolve_node_emoji(node)
+        raw_note, raw_latex, ai_review_clean = _split_note_fields_for_export(node)
         text_parts = [f"**{emoji} [{tag}]** {str(node.get('label') or '').strip()}".strip()]
-        if node.get("latex"):
-            text_parts.append(f"$$\n{_clean_latex(node.get('latex'))}\n$$")
-        if node.get("note"):
-            text_parts.append(str(node["note"]).strip())
-        if node.get("ai_review"):
-            text_parts.append(f"> 💡 AI 评价：{str(node['ai_review']).strip()}")
+        if raw_latex:
+            text_parts.append(f"$$\n{raw_latex}\n$$")
+        if raw_note:
+            text_parts.append(raw_note)
+        if ai_review_clean:
+            review_lines = [rl.strip() for rl in ai_review_clean.splitlines() if rl.strip()]
+            if review_lines:
+                quoted = [f"> 💡 AI 评价：{review_lines[0]}"] + [f"> {rl}" for rl in review_lines[1:]]
+                text_parts.append("\n".join(quoted))
         x, y = positions.get(nid, (0, 0))
         entry: dict[str, Any] = {
             "id": nid,
@@ -1900,6 +2327,19 @@ def export_canvas(
             "height": 120 if len(text_parts) > 1 else 84,
             "text": "\n\n".join(text_parts),
         }
+        if kind in VALID_CARD_KINDS:
+            entry["pensieve_kind"] = kind
+        dev_status = str(node.get("dev_status") or "").strip()
+        if dev_status in VALID_DEV_STATUSES:
+            entry["pensieve_dev_status"] = dev_status
+        if raw_note or raw_latex or ai_review_clean:
+            entry["pensieve_structured_notes"] = True
+            if raw_note:
+                entry["pensieve_note"] = raw_note
+            if raw_latex:
+                entry["pensieve_latex"] = raw_latex
+            if ai_review_clean:
+                entry["pensieve_ai_review"] = ai_review_clean
         color = CANVAS_COLOR_BY_KIND.get(kind)
         if color:
             entry["color"] = color
@@ -1928,7 +2368,7 @@ def export_opml(
     graph: dict[str, Any],
     include_candidates: bool = False,
 ) -> bytes:
-    nodes, _, _ = _filter_graph_for_export(graph, include_candidates=include_candidates)
+    nodes, _, ref_edges = _filter_graph_for_export(graph, include_candidates=include_candidates)
     roots, children_map = _build_children_index(nodes)
 
     opml = ET.Element("opml", {"version": "2.0"})
@@ -1941,25 +2381,64 @@ def export_opml(
         kind = str(node.get("kind") or "fact")
         tag = _resolve_node_tag(node)
         emoji = _resolve_node_emoji(node)
-        default_emoji = KIND_EMOJI_BY_KIND.get(kind, "")
         label = str(node.get("label") or "").strip()
-        prefix_icon = f"{emoji} " if emoji and emoji != default_emoji else ""
-        attrib: dict[str, str] = {"text": f"{prefix_icon}[{tag}] {label}"}
+        prefix_icon = f"{emoji} " if emoji else ""
+        attrib: dict[str, str] = {
+            "id": str(node["id"]),
+            "text": f"{prefix_icon}[{tag}] {label}",
+        }
+        if kind in VALID_CARD_KINDS:
+            attrib["_kind"] = kind
+        dev_status = str(node.get("dev_status") or "").strip()
+        if dev_status in VALID_DEV_STATUSES:
+            attrib["_dev_status"] = dev_status
+        raw_note, raw_latex, ai_review_clean = _split_note_fields_for_export(node)
         notes: list[str] = []
-        if node.get("latex"):
-            notes.append(f"公式：$${_clean_latex(node.get('latex'))}$$")
-        if node.get("note"):
-            notes.append(str(node["note"]).strip())
-        if node.get("ai_review"):
-            notes.append(f"AI 评价：{str(node['ai_review']).strip()}")
+        if raw_latex:
+            notes.append(f"公式：$${raw_latex}$$")
+        if raw_note:
+            notes.append(raw_note)
+        if ai_review_clean:
+            notes.append(f"AI 评价：{ai_review_clean}")
         if notes:
             attrib["_note"] = "\n\n".join(notes)
+            attrib["_pensieve_structured_notes"] = "1"
+            if raw_note:
+                attrib["_raw_note"] = raw_note
+            if raw_latex:
+                attrib["_latex"] = raw_latex
+            if ai_review_clean:
+                attrib["_ai_review"] = ai_review_clean
         el = ET.SubElement(parent_el, "outline", attrib)
         for child in children_map.get(str(node["id"]), []):
             _emit_outline(el, child)
 
     for root in roots:
         _emit_outline(body, root)
+
+    if ref_edges:
+        ref_group = ET.SubElement(
+            body,
+            "outline",
+            {"text": "跨分支关联", "_pensieve_section": "reference_links"},
+        )
+        label_by_id = {str(n["id"]): str(n.get("label") or "") for n in nodes}
+        for e in ref_edges:
+            src_id = str(e.get("from") or "")
+            dst_id = str(e.get("to") or "")
+            rel = str(e.get("relation") or "关联引用")
+            src_label = label_by_id.get(src_id, src_id)
+            dst_label = label_by_id.get(dst_id, dst_id)
+            ET.SubElement(
+                ref_group,
+                "outline",
+                {
+                    "text": f"{src_label} —({rel})→ {dst_label}",
+                    "_from": src_id,
+                    "_to": dst_id,
+                    "_relation": rel,
+                },
+            )
 
     xml_bytes = ET.tostring(opml, encoding="utf-8", xml_declaration=True)
     return xml_bytes
@@ -1977,7 +2456,14 @@ def export_mermaid(
         safe_id_map[str(n["id"])] = f"N{idx}"
 
     def _esc(raw: str) -> str:
-        return raw.replace('"', "&quot;").replace("\n", " ").replace("[", "［").replace("]", "］")
+        return (
+            _escape_xml(raw)
+            .replace("\r\n", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("[", "［")
+            .replace("]", "］")
+        )
 
     lines = [
         f"flowchart {direction}",
@@ -2033,37 +2519,152 @@ def _escape_xml(raw: str) -> str:
     )
 
 
+def _split_graphemes(text: str) -> list[str]:
+    """按视觉字素簇切分文本，避免测宽或截断拆裂复合 Emoji（ZWJ / 肤色 / 国旗）与组合符。"""
+    clusters: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        start = i
+        first_cp = ord(text[i])
+        i += 1
+        if 0x1F1E6 <= first_cp <= 0x1F1FF and i < n and 0x1F1E6 <= ord(text[i]) <= 0x1F1FF:
+            i += 1
+        else:
+            while i < n:
+                cp = ord(text[i])
+                if (
+                    cp in (0xFE0E, 0xFE0F, 0x20E3)
+                    or 0x1F3FB <= cp <= 0x1F3FF
+                    or 0xE0020 <= cp <= 0xE007F
+                    or unicodedata.combining(text[i]) > 0
+                ):
+                    i += 1
+                    continue
+                if cp == 0x200D and i + 1 < n:
+                    i += 2
+                    continue
+                break
+        clusters.append(text[start:i])
+    return clusters
+
+
+def _is_emoji_grapheme(cluster: str) -> bool:
+    if not cluster:
+        return False
+    if "\u200d" in cluster or "\ufe0f" in cluster or "\u20e3" in cluster:
+        return True
+    first_cp = ord(cluster[0])
+    if 0x1F1E6 <= first_cp <= 0x1F1FF and len(cluster) >= 2 and 0x1F1E6 <= ord(cluster[1]) <= 0x1F1FF:
+        return True
+    return (
+        0x1F000 <= first_cp <= 0x1FAFF
+        or 0x2600 <= first_cp <= 0x27BF
+        or 0x2300 <= first_cp <= 0x23FF
+        or 0x2B50 <= first_cp <= 0x2B55
+    )
+
+
+def _svg_badge_grapheme_units(cluster: str) -> float:
+    if _is_emoji_grapheme(cluster):
+        return 2.45
+    cp = ord(cluster[0])
+    if cp <= 0x20:
+        return 0.55
+    if cp <= 0x7F:
+        ch = cluster[0]
+        if ch in "il1|.,:;!'\"()[]{}":
+            return 0.65
+        if ch in "MWmw":
+            return 1.55
+        if "A" <= ch <= "Z":
+            return 1.25
+        return 1.0
+    if unicodedata.east_asian_width(cluster[0]) in ("W", "F"):
+        return 1.85
+    return 1.25
+
+
+def _svg_text_grapheme_units(cluster: str) -> float:
+    if _is_emoji_grapheme(cluster):
+        return 1.85
+    return 1.85 if ord(cluster[0]) > 127 else 1.0
+
+
+def _truncate_graphemes_with_ellipsis(
+    text: str,
+    max_units: float,
+    unit_fn: Callable[[str], float],
+    *,
+    ellipsis_units: float = 1.5,
+) -> str:
+    clusters = _split_graphemes(text)
+    if not clusters:
+        return ""
+    if sum(unit_fn(g) for g in clusters) <= max_units:
+        return text
+    budget = max_units - ellipsis_units
+    out = ""
+    used = 0.0
+    for g in clusters:
+        step = unit_fn(g)
+        if used + step > budget:
+            return (out.rstrip() if out else g) + "…"
+        out += g
+        used += step
+    return out.rstrip() + "…"
+
+
+def _format_svg_badge(badge: str, dev_label: str = "") -> tuple[str, float]:
+    """按视觉字素簇计算 SVG 徽标胶囊宽度（左右留白 >= 10px），超宽时加省略号截断并避让状态徽标。"""
+    px_per_unit = 6.0
+    h_pad_px = 20.0
+    inner_w = float(SVG_CARD_WIDTH - 14 - 12)
+    dev_est_px = 0.0
+    if dev_label:
+        dev_est_px = (
+            sum(_svg_badge_grapheme_units(g) for g in _split_graphemes(dev_label))
+            * px_per_unit
+            * (10.0 / 10.5)
+        )
+    max_badge_w = inner_w - (round(dev_est_px + 10.0, 1) if dev_label else 0.0)
+    max_text_units = max(4.0, (max_badge_w - h_pad_px) / px_per_unit)
+
+    cleaned = re.sub(r"\s+", " ", badge).strip()
+    display = _truncate_graphemes_with_ellipsis(
+        cleaned,
+        max_text_units,
+        _svg_badge_grapheme_units,
+        ellipsis_units=1.85,
+    )
+    est_px = sum(_svg_badge_grapheme_units(g) for g in _split_graphemes(display)) * px_per_unit
+    badge_w = max(56.0, min(max_badge_w, round(est_px + h_pad_px, 1)))
+    return display, badge_w
+
+
 def _wrap_svg_text_lines(text: str, max_units: float = 26.0, max_lines: int = 2) -> list[str]:
     cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
     if not cleaned:
         return [""]
+    if max_lines <= 1:
+        return [_truncate_graphemes_with_ellipsis(cleaned, max_units, _svg_text_grapheme_units)]
+    clusters = _split_graphemes(cleaned)
     lines: list[str] = []
     current = ""
     units = 0.0
-    consumed = 0
-    for idx, ch in enumerate(cleaned):
-        step = 1.85 if ord(ch) > 127 else 1.0
+    for idx, cluster in enumerate(clusters):
+        step = _svg_text_grapheme_units(cluster)
         if units + step > max_units and current:
             lines.append(current)
-            consumed = idx
             if len(lines) == max_lines - 1:
-                rest = cleaned[consumed:].strip()
-                last = ""
-                last_units = 0.0
-                for rch in rest:
-                    rstep = 1.85 if ord(rch) > 127 else 1.0
-                    if last_units + rstep > max_units - 1.5:
-                        last += "…"
-                        break
-                    last += rch
-                    last_units += rstep
-                if last:
-                    lines.append(last)
+                rest = "".join(clusters[idx:]).strip()
+                if rest:
+                    lines.append(_truncate_graphemes_with_ellipsis(rest, max_units, _svg_text_grapheme_units))
                 return lines
-            current = ch
+            current = cluster
             units = step
         else:
-            current += ch
+            current += cluster
             units += step
     if current:
         lines.append(current)
@@ -2367,11 +2968,9 @@ def render_board_svg(
         badge_fill = f"var(--ps-fill-{safe_kind}, {badge_fill_fallback})"
         badge_tag = _resolve_node_tag(node)
         badge_icon = _resolve_node_emoji(node)
-        badge = f"{badge_icon} {badge_tag}".strip() if badge_icon else badge_tag
-        badge_units = sum(1.85 if ord(ch) > 127 else 1.0 for ch in badge)
-        badge_w = max(56.0, min(148.0, round(badge_units * 6.0 + 18.0, 1)))
-
+        raw_badge = f"{badge_icon} {badge_tag}".strip() if badge_icon else badge_tag
         dev_st = _DEV_STATUS_EXPORT_LABELS.get(str(node.get("dev_status") or ""), "")
+        badge, badge_w = _format_svg_badge(raw_badge, dev_st)
         dev_pill = ""
         if dev_st:
             dev_pill = (
@@ -2383,6 +2982,8 @@ def render_board_svg(
         if raw_latex:
             lines = _wrap_svg_text_lines(str(node.get("label") or ""), 26.0, 1)
             latex_line = _wrap_svg_text_lines(raw_latex.replace("\n", " "), 28.0, 1)[0]
+            if latex_line.endswith("…"):
+                latex_line = latex_line[:-1].rstrip(" \\") + "…"
             text_lines = (
                 f'<text x="{x + 16:.1f}" y="{y + 44:.1f}" font-size="13" font-weight="500" fill="var(--ps-ink, {text_main})">'
                 f"{_escape_xml(lines[0])}</text>"

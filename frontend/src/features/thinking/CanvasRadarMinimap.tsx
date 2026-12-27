@@ -9,13 +9,17 @@ import {
   type RefObject,
 } from 'react';
 import { useReactFlow, useViewportStore } from '@xyflow/react';
-import { CARD_HEIGHT, CARD_WIDTH } from './layout';
+import {
+  CARD_HEIGHT,
+  CARD_WIDTH,
+  RADAR_H,
+  RADAR_MIN_NODES,
+  RADAR_W,
+} from './layout';
 import type { ThinkingFlowNode } from './ThinkingCardNode';
 import type { ThinkingFlowEdge } from './ThinkingEdge';
 import type { CardKind, NodeSize, Point2D, ThinkingNode } from './types';
 
-const RADAR_W = 166;
-const RADAR_H = 104;
 const RADAR_PAD = 10;
 
 const KIND_RADAR_HEX: Record<CardKind, string> = {
@@ -38,6 +42,8 @@ export interface CanvasRadarMinimapProps {
   selectedNodeId: string | null;
   highlightedIds?: ReadonlySet<string>;
   canvasWrapRef: RefObject<HTMLDivElement | null>;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 }
 
 export const CanvasRadarMinimap = memo(function CanvasRadarMinimap({
@@ -47,8 +53,18 @@ export const CanvasRadarMinimap = memo(function CanvasRadarMinimap({
   selectedNodeId,
   highlightedIds,
   canvasWrapRef,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
 }: CanvasRadarMinimapProps) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const collapsed = controlledCollapsed ?? internalCollapsed;
+  const setCollapsed = useCallback(
+    (next: boolean) => {
+      if (onCollapsedChange) onCollapsedChange(next);
+      else setInternalCollapsed(next);
+    },
+    [onCollapsedChange],
+  );
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draggingRef = useRef(false);
   const transform = useViewportStore((s) => s.transform);
@@ -206,7 +222,7 @@ export const CanvasRadarMinimap = memo(function CanvasRadarMinimap({
     }
   };
 
-  if (nodes.length < 12) return null;
+  if (nodes.length < RADAR_MIN_NODES) return null;
 
   if (collapsed) {
     return (

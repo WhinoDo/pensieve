@@ -98,3 +98,27 @@ test('checkFormulaEquivalence detects algebraic identities, rearranged equations
   };
   assert.equal(collectFormulaChildPairs(graph).length, 1);
 });
+
+test('BUG-299cb0-R3-4: inspectFormula excludes physical units and English connector words from free variables', async () => {
+  const legacyN6 = String.raw`L \le \sqrt{2 M_{kv}/(d_h \cdot n_{layers})} , \alpha = 1/\sqrt{d_k} , M_{total} = (2 b s h l)/1024^3 + \sqrt{d_k \cdot \epsilon} \le 48 GB`;
+  const analysisN6 = await inspectFormula(legacyN6);
+  assert.equal(analysisN6.valid, true);
+  assert.equal(analysisN6.variables.includes('G'), false);
+  assert.equal(analysisN6.variables.includes('B'), false);
+
+  const restoredN6 = String.raw`L \le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}} ; \quad \alpha = \frac{1}{\sqrt{d_k}} ; \quad M_{total} = \frac{2 b s h l}{1024^3} + \sqrt{d_k \cdot \epsilon} \le 48\text{ GB}`;
+  const analysisRestored = await inspectFormula(restoredN6);
+  assert.equal(analysisRestored.valid, true);
+  assert.equal(analysisRestored.variables.includes('G'), false);
+  assert.equal(analysisRestored.variables.includes('B'), false);
+
+  const latency = await inspectFormula(String.raw`T_{p99} \le 12.5\text{ ms}`);
+  assert.equal(latency.valid, true);
+  assert.deepEqual(latency.variables, ['T_p99']);
+
+  const legacyN7 = String.raw`L = \lambda W, when \lambda < \mu (1 - \rho_0), W_q = \rho/(\mu - \lambda) + \sqrt{\sigma_s^2/(2n)}`;
+  const analysisN7 = await inspectFormula(legacyN7);
+  assert.equal(analysisN7.variables.includes('w'), false);
+  assert.equal(analysisN7.variables.includes('h'), false);
+  assert.equal(analysisN7.variables.includes('e'), false);
+});

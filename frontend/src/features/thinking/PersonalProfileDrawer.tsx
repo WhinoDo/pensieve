@@ -20,12 +20,14 @@ import {
   type MemoryRecallPreviewResult,
   type MemorySidecarPreviewItem,
 } from './memoryGovernance';
-import type {
-  ActiveKbItem,
-  GlossaryEntry,
-  KbMode,
-  KnowledgeDocumentItem,
-  PersonalProfileRecord,
+import {
+  KB_MODE_LABELS,
+  KB_MODE_OPTIONS,
+  type ActiveKbItem,
+  type GlossaryEntry,
+  type KbMode,
+  type KnowledgeDocumentItem,
+  type PersonalProfileRecord,
 } from './types';
 
 export interface PersonalProfileDrawerProps {
@@ -45,24 +47,6 @@ export interface PersonalProfileDrawerProps {
 
 type DrawerTab = 'profile' | 'knowledge' | 'sandbox';
 type KbFilter = 'all' | KbMode;
-
-const KB_MODE_OPTIONS: ReadonlyArray<{ value: KbMode; label: string; title: string }> = [
-  {
-    value: 'context',
-    label: '背景注入',
-    title: '按段落检索命中后，自动注入当轮思考尾部辅助理解术语与业务关系',
-  },
-  {
-    value: 'sidecar',
-    label: '仅旁路',
-    title: '仅作为卡片右上角 📎 旁路参考提示，不自动进入主拆解模型',
-  },
-  {
-    value: 'off',
-    label: '停用',
-    title: '仅保留原文存档，不参与实时思考检索',
-  },
-];
 
 function normalizeGlossaryEntries(entries: ReadonlyArray<GlossaryEntry>): GlossaryEntry[] {
   return entries
@@ -473,7 +457,7 @@ export function PersonalProfileDrawer({
       const nextDocs = kbDocs.map((doc) => updatedMap.get(doc.id) ?? doc);
       setKbDocs(nextDocs);
       setKbCounts(res.counts);
-      const modeName = nextMode === 'context' ? '背景注入' : nextMode === 'sidecar' ? '仅旁路' : '停用';
+      const modeName = KB_MODE_LABELS[nextMode];
       setNotice(`✓ 已批量将 ${res.updated} 篇资料设为「${modeName}」`);
       onProfileSummaryChange?.({
         profileEnabled: Boolean(profileMeta?.enabled && profileMeta?.compiled_preview),
@@ -934,9 +918,9 @@ export function PersonalProfileDrawer({
                     {(
                       [
                         { key: 'all', label: '全部', count: totalKbCount },
-                        { key: 'context', label: '背景注入', count: kbCounts.context },
-                        { key: 'sidecar', label: '仅旁路', count: kbCounts.sidecar },
-                        { key: 'off', label: '停用', count: kbCounts.off },
+                        { key: 'context', label: KB_MODE_LABELS.context, count: kbCounts.context },
+                        { key: 'sidecar', label: KB_MODE_LABELS.sidecar, count: kbCounts.sidecar },
+                        { key: 'off', label: KB_MODE_LABELS.off, count: kbCounts.off },
                       ] as const
                     ).map((item) => {
                       const active = kbFilter === item.key;
@@ -956,7 +940,7 @@ export function PersonalProfileDrawer({
                   </div>
 
                   <p className="tg-kb-mode-legend">
-                    <strong>背景注入</strong>：命中后自动辅助拆解 · <strong>仅旁路</strong>：仅在卡片右上角提示 📎
+                    <strong>{KB_MODE_LABELS.context}</strong>：命中后自动辅助拆解 · <strong>{KB_MODE_LABELS.sidecar}</strong>：仅在卡片右上角提示 📎
                   </p>
 
                   {totalKbCount > 3 ? (
@@ -1105,14 +1089,14 @@ export function PersonalProfileDrawer({
                         </div>
                         {previewResult.context_chunks.length === 0 ? (
                           <p className="tg-recall-empty">
-                            未命中「背景注入」模式的资料段落（仅旁路与已停用资料不会自动进入主提示词）。
+                            未命中「{KB_MODE_LABELS.context}」模式的资料段落（{KB_MODE_LABELS.sidecar}与{KB_MODE_LABELS.off}资料不会自动进入主提示词）。
                           </p>
                         ) : (
                           <ul className="tg-recall-list">
                             {previewResult.context_chunks.map((chunk, idx) => (
                               <li key={`${chunk.doc_id}-${idx}`} className="tg-recall-card is-context">
                                 <div className="tg-recall-card-top">
-                                  <span className="tg-recall-badge is-context">背景注入</span>
+                                  <span className="tg-recall-badge is-context">{KB_MODE_LABELS.context}</span>
                                   <small>相关度 {chunk.score.toFixed(2)}</small>
                                 </div>
                                 <div className="tg-recall-card-title">

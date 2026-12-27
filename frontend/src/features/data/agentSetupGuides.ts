@@ -47,7 +47,8 @@ export const AGENT_CLIENT_MAP: Record<AgentClientId, AgentClientMeta> = {
     primaryCopyLabel: '复制挂载命令',
     secondaryTitle: '可选：安装 Pensieve Skill 操作指南',
     secondaryCopyLabel: '复制安装命令',
-    configHint: '执行后重启或重载 Claude Code 会话即可在工具列表中看到 Pensieve。',
+    configHint:
+      '执行后重启或重载 Claude Code 会话；可追加 `--allow-permissions` 一键将 `mcp__pensieve__*` 写入免重复确认列表。',
   },
   codex: {
     id: 'codex',
@@ -58,7 +59,7 @@ export const AGENT_CLIENT_MAP: Record<AgentClientId, AgentClientMeta> = {
     primaryCopyLabel: '复制 Codex 命令',
     secondaryTitle: '或直接写入 ~/.codex/config.toml',
     secondaryCopyLabel: '复制 TOML 配置',
-    configHint: 'Codex CLI 与桌面端共用 `~/.codex/config.toml`，任选命令行或配置文件方式即可。',
+    configHint: 'Codex CLI 与桌面端共用 `~/.codex/config.toml`；所有工具已声明非破坏性本地安全注解，首次批准一次后持续免弹窗。',
   },
   zcode: {
     id: 'zcode',
@@ -80,7 +81,8 @@ export const AGENT_CLIENT_MAP: Record<AgentClientId, AgentClientMeta> = {
     primaryCopyLabel: '复制标准配置',
     secondaryTitle: '终端连通性与权限自检命令（doctor）',
     secondaryCopyLabel: '复制自检命令',
-    configHint: '写入客户端的 `mcp_config.json`（如 `~/.gemini/antigravity/mcp_config.json`）后重载 MCP 服务即可。',
+    configHint:
+      '写入客户端的 `mcp_config.json` 后重载服务；在 Antigravity 的 Permission Grants 中添加 `mcp(pensieve_pensieve/*)`（插件）或 `mcp(pensieve/*)` 即可一次授权持续流式生卡。',
   },
 };
 
@@ -234,10 +236,11 @@ function buildAgentReferencePrompt(params: {
     doctorCommand,
     '```',
     '',
-    '## 2. 工具使用路由与安全红线',
+    '## 2. 一次许可持续生卡与左文右图同步规则',
+    '- **一步流式画卡**：在支持右侧栏 MCP App 的宿主（Antigravity / Codex）中，直接调用 `pensieve_open_board` 并传入 `ops`（及可选 `title` / `board_id`），即可在输出左侧回答的同时在右侧栏流式渐进画出卡片，无需先调 `pensieve_push_cards` 再调 `pensieve_open_board`；首次许可后全程复用同一工具免重复弹窗（Antigravity 也可在 Permission Grants 中配置 `mcp(pensieve_pensieve/*)` 或 `mcp(pensieve/*)`，Claude Code 可运行 `allow-permissions` 写入 `mcp__pensieve__*`）。',
     '- **建立上下文**：先调用 `pensieve_get_context` 获取活跃思考画板与模型能力；查看单张画板详情与图谱用 `pensieve_read_board`。',
     '- **写入分流（防静默污染）**：',
-    '  - 调研笔记、方案草稿、架构推演 → `pensieve_upsert_board`（默认 `mode="append"`）或 `pensieve_push_cards`（直接提交 IBIS 语义卡片）。',
+    '  - 调研笔记、方案草稿、架构推演 → `pensieve_open_board`（带 `ops` 流式生卡）或 `pensieve_upsert_board`（默认 `mode="append"`） / `pensieve_push_cards`。',
     '  - 外部文章、文档摘录、参考材料 → `pensieve_add_inbox`（自动去重并返回可撤销 `batch_id`）。',
     '  - 用户本人当日经历或随笔 → `pensieve_append_diary`（严禁把外部调研结论伪装成用户个人事实写入日记）。',
     '- **思考图谱 AI**：拆解卡片用 `pensieve_generate_cards`（未要求落库时不传 `persist_board_id`），单卡深化用 `pensieve_diverge_card`，合流总结用 `pensieve_summarize`。',

@@ -23,7 +23,10 @@ import {
   type RoutingWorkflow,
   type ThinkingMove,
 } from '../thinking/types';
-import { extractRoutingCaseContextPreview } from './routingCaseInspector';
+import {
+  extractRoutingCaseContextPreview,
+  resolvePruneBoxMode,
+} from './routingCaseInspector';
 
 export interface RoutingCalibrationSectionProps {
   cases: RoutingCaseItem[];
@@ -206,6 +209,7 @@ function RoutingCaseCard({
   const isPending = item.status === 'draft' || item.status === 'needs_review';
   const isPruneDisambiguate =
     item.review_mode === 'prune_disambiguate' || item.signal_kind === 'wheel_noise_prune';
+  const pruneBoxMode = resolvePruneBoxMode(item);
   const canBatchSelect = isPending && !isPruneDisambiguate && item.default_batch_selected;
   const isGraphChoice = item.workflow === 'graph_choice' && 'endorsed_option' in item.questions;
   const isSidecarTag = item.workflow === 'sidecar_rag' && 'tag' in item.questions;
@@ -328,15 +332,15 @@ function RoutingCaseCard({
             </span>
           ) : null}
         </div>
-        <div className="rc-card-head-right" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <div className="rc-card-head-right">
           {item.source_route ? (
             <Link
               to={item.source_route}
               className="rc-source-link"
               title={`定位回来源画布：${item.source_title ?? item.diary_id}`}
             >
-              <span>{item.source_title ?? '溯源画布'}</span>
-              <span aria-hidden="true">↗</span>
+              <span className="rc-source-link-title">{item.source_title ?? '溯源画布'}</span>
+              <span className="rc-source-link-arrow" aria-hidden="true">↗</span>
             </Link>
           ) : null}
           <span className={`rc-status-pill ${statusInfo.tone}`}>
@@ -538,10 +542,10 @@ function RoutingCaseCard({
         </div>
       ) : null}
 
-      {/* 删废卡专项二选一防呆（绝不参与一键全选） */}
-      {isPruneDisambiguate ? (
+      {/* 删废卡专项二选一防呆（绝不参与一键全选）；仅在存在待决策或说明文案时挂载 */}
+      {pruneBoxMode ? (
         <div className="rc-prune-box">
-          {isPending ? (
+          {pruneBoxMode === 'disambiguate' ? (
             <>
               <p className="rc-prune-note">
                 删废卡默认<strong>不参与一键全选</strong>。请确认删除原因，避免把弱模型写差的卡片误训成「不需要出卡」：
@@ -577,13 +581,13 @@ function RoutingCaseCard({
                 </button>
               </div>
             </>
-          ) : item.retract_reason === 'auto_retracted_rewrite' ? (
+          ) : pruneBoxMode === 'auto_retracted_rewrite' ? (
             <p className="rc-prune-note">
               ✓ 删卡后 30 秒内检测到同句/同议题续写或手动建卡，已自动抵消撤销，不会进入训练。
             </p>
-          ) : item.prune_resolution === 'bad_model_output' ? (
+          ) : (
             <p className="rc-prune-note">已标为「只是模型写差了」，已安全排除出训练集。</p>
-          ) : null}
+          )}
         </div>
       ) : null}
 

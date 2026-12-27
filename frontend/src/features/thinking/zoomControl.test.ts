@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import {
   CANVAS_MAX_ZOOM,
@@ -95,4 +96,52 @@ test('createZoomControlBus 在连续快速点击 +/- 时按预期连续推进档
   bus.setZoom(1.03);
   assert.equal(bus.stepZoom('in'), 1.25);
   assert.deepEqual(targets, [1.1, 1.25]);
+});
+
+function extractCssZIndex(css: string, selectorRegex: RegExp): number[] {
+  const matches: number[] = [];
+  const blockRegex = /([^{}]+)\{([^{}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = blockRegex.exec(css)) !== null) {
+    const selector = m[1]!.trim();
+    const body = m[2]!;
+    if (!selectorRegex.test(selector)) continue;
+    const zMatch = /\bz-index\s*:\s*(\d+)\s*;/.exec(body);
+    if (zMatch) {
+      matches.push(Number(zMatch[1]));
+    }
+  }
+  return matches;
+}
+
+test('BUG-02d01b-R4-1: .tg-zoom-popover 展开时突破 z-index:12 层叠上下文压在判断草稿悬浮条之上', () => {
+  const css = fs.readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const zoomBarTsx = fs.readFileSync(new URL('./ZoomControlBar.tsx', import.meta.url), 'utf8');
+
+  const foregroundZ = Math.max(...extractCssZIndex(css, /^\.thinking-stage-foreground$/), 0);
+  const judgmentDockZ = Math.max(...extractCssZIndex(css, /^\.floating-judgment-dock$/), 0);
+  const minRequiredZ = Math.max(foregroundZ, judgmentDockZ);
+  assert.ok(minRequiredZ >= 20, `expected judgment dock stacking >= 20, got ${minRequiredZ}`);
+
+  // 全幅模式底栏容器在缩放弹出层展开时必须突破 z-index: 12，高于 .thinking-stage-foreground / .floating-judgment-dock
+  const fullscreenOpenZ = extractCssZIndex(
+    css,
+    /\.tg-pane--fullscreen\s+\.tg-bottom-right-dock(?::has\(\.tg-zoom-popover\)|\.is-zoom-open)/,
+  );
+  assert.ok(
+    fullscreenOpenZ.some((z) => z > minRequiredZ),
+    `expected fullscreen bottom-right dock open z-index > ${minRequiredZ}, got [${fullscreenOpenZ.join(', ')}]`,
+  );
+
+  // 嵌入模式控制条在缩放弹出层展开时同样不能锁死在 z-index: 12
+  const embeddedOpenZ = extractCssZIndex(
+    css,
+    /\.tg-zoom-control--embedded(?::has\(\.tg-zoom-popover\)|\.is-open)/,
+  );
+  assert.ok(
+    embeddedOpenZ.some((z) => z > minRequiredZ),
+    `expected embedded zoom control open z-index > ${minRequiredZ}, got [${embeddedOpenZ.join(', ')}]`,
+  );
+
+  assert.match(zoomBarTsx, /\bis-open\b/);
 });

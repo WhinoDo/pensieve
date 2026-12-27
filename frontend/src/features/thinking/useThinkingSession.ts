@@ -19,22 +19,50 @@ import {
   type AttachReferenceParams,
 } from './api';
 import {
+  computeArchiveSnapshotSignature,
+  shouldArchiveBeforeReset,
+} from './checkpointBranches';
+import {
   computeThinkingDebounceMs,
   shouldDeferCloudIncrementalSync,
 } from './debounce';
 import { applyGraphDeletionUndo, diffGraphDeletion, type GraphDeletionPatch } from './deleteUndo';
 import { playUiSound } from '../../ui/sound';
 import {
+  buildCellNodeIndex,
+  computeCellSpans,
+  pruneCellOwnerMapForNodes,
   pruneGraphForCellChange,
+  readStoredCellOwnerMap,
+  resolveSingleEditedCellId,
   shiftGraphEvidenceForCellEdit,
+  writeStoredCellOwnerMap,
+  type ThinkingCell,
   type ThinkingCellSpan,
 } from '../writing/thinkingCells';
+import {
+  clearPinsInLayout,
+  createEmptyPinnedPositionsByLayout,
+  extractRemovedPinsByLayout,
+  getPinnedPositionsForLayout,
+  mergePinnedPositionsByLayout,
+  prunePinnedPositionsByLayout,
+  readStoredPinLayoutScope,
+  replacePinsInLayout,
+  setPinnedPositionInLayout,
+  unlockPinInLayout,
+  writeStoredPinLayoutScope,
+  type PinnedPositionsByLayout,
+} from './layout';
 import {
   capturePrunedTombstones,
   detectTextDeletion,
   hasMatchingPrunedTombstone,
+  needsWhitespaceReanchorPersist,
   nonWhitespaceLength,
   pruneGraphForText,
+  reanchorGraphEvidenceForText,
+  reanchorGraphEvidenceForTextEdit,
   restoreGraphFromTombstones,
   type PrunedNodeTombstone,
 } from './prune';
@@ -43,6 +71,7 @@ import {
   findWeighableIssueContext,
   isNoisePruneEligibleNode,
   isPersonalEligibleNode,
+  pruneWeighedIssueSelections,
   resolveBodyEvidenceForQuote,
   resolveRootIssueId,
 } from './routingSampling';
@@ -61,6 +90,7 @@ import {
   type DivergeMode,
   type EngineTier,
   type GenerationFocusState,
+  type LayoutMode,
   type MirrorPrediction,
   type NodeReferenceItem,
   type PinnedPositionMap,
@@ -88,24 +118,11 @@ export interface UseThinkingSessionParams {
   mood?: string | null;
   energy?: string | null;
   manualMode?: boolean;
+  layoutMode?: LayoutMode;
   activeCellId?: string | null;
+  cells?: readonly ThinkingCell[];
   onRestoreBody?: (body: string) => void;
   onBoardTitleSuggested?: (title: string) => void;
-}
-
-function computeGraphSignature(graph: ThinkingGraphState): string {
-  const nodeSigs = graph.nodes
-    .map(
-      (n) =>
-        `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.tag ?? ''}|${n.icon ?? ''}|${n.label}|${n.latex ?? ''}|${n.note ?? ''}`,
-    )
-    .sort()
-    .join(';');
-  const edgeSigs = graph.edges
-    .map((e) => `${e.from}->${e.to}:${e.edge_kind ?? 'tree'}`)
-    .sort()
-    .join(';');
-  return `${nodeSigs}#${edgeSigs}`;
 }
 
 const NOISE_PRUNE_CONFIRM_DELAY_MS = 3000;
@@ -171,6 +188,15 @@ const INITIAL_TELEMETRY: ThinkingTelemetry = {
   activeKb: [],
 };
 
+function resetTelemetryToIdle(prev: ThinkingTelemetry): ThinkingTelemetry {
+  return {
+    ...INITIAL_TELEMETRY,
+    gatePulseKey: prev.gatePulseKey,
+    profileActive: prev.profileActive,
+    activeKb: prev.activeKb,
+  };
+}
+
 export function useThinkingSession({
   diaryId,
   diaryDate,
@@ -182,12 +208,20 @@ export function useThinkingSession({
   mood = null,
   energy = null,
   manualMode = false,
+  layoutMode = 'vertical',
   activeCellId = null,
+  cells,
   onRestoreBody,
   onBoardTitleSuggested,
 }: UseThinkingSessionParams) {
   const [graph, setGraph] = useState<ThinkingGraphState>(EMPTY_GRAPH);
-  const [pinnedPositions, setPinnedPositions] = useState<PinnedPositionMap>({});
+  const [pinnedByLayout, setPinnedByLayout] = useState<PinnedPositionsByLayout>(
+    createEmptyPinnedPositionsByLayout,
+  );
+  const pinnedPositions = useMemo(
+    () => getPinnedPositionsForLayout(pinnedByLayout, layoutMode),
+    [pinnedByLayout, layoutMode],
+  );
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
   const [activeCkptId, setActiveCkptId] = useState<string | null>(null);
   const [sidecarHints, setSidecarHints] = useState<RagHintItem[]>([]);
@@ -224,7 +258,7 @@ export function useThinkingSession({
   const [syncedBody, setSyncedBody] = useState('');
   const [runningCellId, setRunningCellId] = useState<string | null>(null);
   const [cellOwnerMap, setCellOwnerMap] = useState<ReadonlyMap<string, string>>(
-    () => new Map(),
+    () => readStoredCellOwnerMap(diaryId),
   );
 
   const latestSeqRef = useRef(0);
@@ -235,6 +269,8 @@ export function useThinkingSession({
   const textRef = useRef(text);
   const readyRef = useRef(ready);
   const graphRef = useRef<ThinkingGraphState>(graph);
+  const layoutModeRef = useRef<LayoutMode>(layoutMode);
+  const pinnedByLayoutRef = useRef<PinnedPositionsByLayout>(pinnedByLayout);
   const pinnedRef = useRef<PinnedPositionMap>(pinnedPositions);
   const collapsedRef = useRef<ReadonlySet<string>>(collapsedNodeIds);
   const capabilitiesRef = useRef<ThinkingCapabilities>(capabilities);
@@ -245,7 +281,9 @@ export function useThinkingSession({
   const energyRef = useRef<string | null>(energy);
   const manualModeRef = useRef<boolean>(manualMode);
   const activeCellIdRef = useRef<string | null>(activeCellId);
+  const cellsRef = useRef<readonly ThinkingCell[] | undefined>(cells);
   const activeRunCellIdRef = useRef<string | null>(null);
+  const activeRunSingleCellRef = useRef<boolean>(true);
   const cellOwnerMapRef = useRef<Map<string, string>>(new Map());
   const pendingInitCkptRef = useRef<{
     diaryId: string;
@@ -268,16 +306,20 @@ export function useThinkingSession({
   const lastDeletionRef = useRef<{
     token: number;
     patch: GraphDeletionPatch;
-    pins: PinnedPositionMap;
+    pinsByLayout: Partial<PinnedPositionsByLayout>;
     saved: Promise<void> | null;
   } | null>(null);
   const deletionTokenRef = useRef(0);
   const [deletionUndo, setDeletionUndo] = useState<{ token: number; label: string; count: number } | null>(null);
   const tombstonesRef = useRef<PrunedNodeTombstone[]>([]);
+  const prunePersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingPrunePersistKeyRef = useRef<string | null>(null);
 
   textRef.current = text;
   readyRef.current = ready;
   graphRef.current = graph;
+  layoutModeRef.current = layoutMode;
+  pinnedByLayoutRef.current = pinnedByLayout;
   pinnedRef.current = pinnedPositions;
   collapsedRef.current = collapsedNodeIds;
   checkpointsRef.current = checkpoints;
@@ -286,14 +328,49 @@ export function useThinkingSession({
   energyRef.current = energy;
   manualModeRef.current = manualMode;
   activeCellIdRef.current = activeCellId;
+  cellsRef.current = cells;
   diaryIdRef.current = diaryId;
 
-  const commitCellOwnerMap = useCallback((nextMap: Map<string, string>) => {
-    cellOwnerMapRef.current = nextMap;
-    setCellOwnerMap(new Map(nextMap));
+  const commitPinnedByLayout = useCallback((next: PinnedPositionsByLayout) => {
+    pinnedByLayoutRef.current = next;
+    setPinnedByLayout(next);
+    pinnedRef.current = getPinnedPositionsForLayout(next, layoutModeRef.current);
   }, []);
 
-  const clearCellOwnerMap = useCallback(() => {
+  const commitPinsForCurrentLayout = useCallback(
+    (nextPins: PinnedPositionMap) => {
+      commitPinnedByLayout(
+        replacePinsInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nextPins),
+      );
+    },
+    [commitPinnedByLayout],
+  );
+
+  const restorePinnedFromLoadedGraph = useCallback(
+    (loadedGraph: ThinkingGraphState, targetDiaryId: string) => {
+      const extracted = extractPinnedPositions(loadedGraph);
+      if (Object.keys(extracted).length === 0) {
+        commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
+        return;
+      }
+      const ownerLayout = readStoredPinLayoutScope(targetDiaryId) ?? 'vertical';
+      commitPinnedByLayout(
+        replacePinsInLayout(createEmptyPinnedPositionsByLayout(), ownerLayout, extracted),
+      );
+    },
+    [commitPinnedByLayout],
+  );
+
+  const commitCellOwnerMap = useCallback((nextMap: Map<string, string>, targetDiaryId?: string) => {
+    const scope = targetDiaryId ?? diaryIdRef.current;
+    cellOwnerMapRef.current = nextMap;
+    setCellOwnerMap(new Map(nextMap));
+    writeStoredCellOwnerMap(scope, nextMap);
+  }, []);
+
+  const clearCellOwnerMap = useCallback((targetDiaryId?: string) => {
+    const scope = targetDiaryId ?? diaryIdRef.current;
+    writeStoredCellOwnerMap(scope, new Map());
     if (cellOwnerMapRef.current.size === 0) return;
     cellOwnerMapRef.current = new Map();
     setCellOwnerMap(new Map());
@@ -301,6 +378,10 @@ export function useThinkingSession({
 
   const bumpRoutingCasesVersion = useCallback(() => {
     setRoutingCasesVersion((prev) => prev + 1);
+  }, []);
+
+  const pruneWeighedSelectionsForAlive = useCallback((aliveIds: ReadonlySet<string>) => {
+    setWeighedIssueSelections((prev) => pruneWeighedIssueSelections(prev, aliveIds));
   }, []);
 
   const clearPendingPrunes = useCallback(() => {
@@ -422,13 +503,17 @@ export function useThinkingSession({
           lastStreamedBodyRef.current = '';
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
+          clearCellOwnerMap(targetDiaryId);
           return;
+        }
+        const emptyAliveIds = new Set(reconciledEmpty.graph.nodes.map((n) => n.id));
+        const prunedEmptyOwners = pruneCellOwnerMapForNodes(cellOwnerMapRef.current, emptyAliveIds);
+        if (prunedEmptyOwners) {
+          commitCellOwnerMap(prunedEmptyOwners, targetDiaryId);
         }
         graphRef.current = reconciledEmpty.graph;
         setGraph(reconciledEmpty.graph);
-        const restoredPinned = extractPinnedPositions(reconciledEmpty.graph);
-        pinnedRef.current = restoredPinned;
-        setPinnedPositions(restoredPinned);
+        restorePinnedFromLoadedGraph(reconciledEmpty.graph, targetDiaryId);
         const restoredCollapsed = new Set(
           reconciledEmpty.graph.nodes.filter((n) => n.collapsed).map((n) => n.id),
         );
@@ -481,14 +566,21 @@ export function useThinkingSession({
           lastStreamedBodyRef.current = '';
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
+          clearCellOwnerMap(targetDiaryId);
           return;
         }
       }
+      const restoredAliveIds = new Set(restoredGraph.nodes.map((n) => n.id));
+      const prunedRestoredOwners = pruneCellOwnerMapForNodes(
+        cellOwnerMapRef.current,
+        restoredAliveIds,
+      );
+      if (prunedRestoredOwners) {
+        commitCellOwnerMap(prunedRestoredOwners, targetDiaryId);
+      }
       graphRef.current = restoredGraph;
       setGraph(restoredGraph);
-      const restoredPinned = extractPinnedPositions(restoredGraph);
-      pinnedRef.current = restoredPinned;
-      setPinnedPositions(restoredPinned);
+      restorePinnedFromLoadedGraph(restoredGraph, targetDiaryId);
       const restoredCollapsed = new Set(
         restoredGraph.nodes.filter((n) => n.collapsed).map((n) => n.id),
       );
@@ -522,11 +614,12 @@ export function useThinkingSession({
       }));
       setFitViewNonce((v) => v + 1);
     },
-    [],
+    [restorePinnedFromLoadedGraph, clearCellOwnerMap, commitCellOwnerMap],
   );
 
   // 切换日记时加载已有 Checkpoint 分支历史、节点文献绑定与引擎能力状态
   useEffect(() => {
+    commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
     clearPendingPrunes();
     recentCapturedPrunesRef.current = [];
     tombstonesRef.current = [];
@@ -542,7 +635,9 @@ export function useThinkingSession({
     activeRunCellIdRef.current = null;
     setRunningCellId(null);
     setSyncedBody('');
-    clearCellOwnerMap();
+    const restoredOwners = readStoredCellOwnerMap(diaryId);
+    cellOwnerMapRef.current = restoredOwners;
+    setCellOwnerMap(new Map(restoredOwners));
     setWeighedIssueSelections({});
     if (!diaryId || !isApiAvailable()) return;
     const controller = new AbortController();
@@ -568,7 +663,18 @@ export function useThinkingSession({
         const active = res.checkpoints.find(
           (item) => item.ckpt_id === res.active_ckpt_id,
         );
-        if (!active) return;
+        if (!active) {
+          if (
+            res.checkpoints.length === 0 &&
+            !res.active_ckpt_id &&
+            readyRef.current &&
+            graphRef.current.nodes.length === 0 &&
+            !abortRef.current
+          ) {
+            clearCellOwnerMap(diaryId);
+          }
+          return;
+        }
         if (readyRef.current) {
           reconcileInitialCheckpoint(diaryId, active);
         } else {
@@ -582,7 +688,7 @@ export function useThinkingSession({
       controller.abort();
       clearPendingPrunes();
     };
-  }, [diaryId, clearPendingPrunes, clearCellOwnerMap, reconcileInitialCheckpoint]);
+  }, [diaryId, clearPendingPrunes, clearCellOwnerMap, reconcileInitialCheckpoint, commitPinnedByLayout]);
 
   // 等草稿读取 ready=true 后再对齐初始 Checkpoint，彻底消除空框先返回后复活旧卡的竞态
   useEffect(() => {
@@ -645,14 +751,20 @@ export function useThinkingSession({
     [emitGenerationFocus],
   );
 
-  /** 清空或整篇重写前，若画布相对当前检查点仍有未落库的已确认变动，静默补存一份归档检查点（带去重防刷屏）。 */
+  /** 清空或整篇重写前，若画布或正文相对当前检查点仍有未落库变动，静默补存一份归档检查点（带去重防刷屏）。 */
   const archiveSnapshotSilently = useCallback(
     (snapshotBody: string, snapshotGraph: ThinkingGraphState, snapshotPinned: PinnedPositionMap) => {
       if (!isApiAvailable() || !diaryId || snapshotGraph.nodes.length === 0) return;
-      const sig = computeGraphSignature(snapshotGraph);
-      if (sig === lastClearArchiveSigRef.current) return;
+      const sig = computeArchiveSnapshotSignature(snapshotBody, snapshotGraph);
       const activeCkpt = checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current);
-      if (activeCkpt && computeGraphSignature(activeCkpt.graph) === sig) {
+      if (
+        !shouldArchiveBeforeReset({
+          body: snapshotBody,
+          graph: snapshotGraph,
+          activeCheckpoint: activeCkpt,
+          lastArchivedSignature: lastClearArchiveSigRef.current,
+        })
+      ) {
         lastClearArchiveSigRef.current = sig;
         return;
       }
@@ -690,20 +802,18 @@ export function useThinkingSession({
   const cleanupMetadataForRemovedNodes = useCallback(
     (
       removedIds: readonly string[],
-      prevPinned: PinnedPositionMap,
+      _prevPinned: PinnedPositionMap,
       prevCollapsed: ReadonlySet<string>,
     ): { nextPinned: PinnedPositionMap; nextCollapsed: Set<string> } => {
       const removedSet = new Set(removedIds);
-      const nextPinned: PinnedPositionMap = {};
-      let pinnedChanged = false;
-      for (const [id, pos] of Object.entries(prevPinned)) {
-        if (removedSet.has(id)) pinnedChanged = true;
-        else nextPinned[id] = pos;
+      const aliveIds = new Set(
+        graphRef.current.nodes.filter((n) => !removedSet.has(n.id)).map((n) => n.id),
+      );
+      const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
+      if (nextByLayout !== pinnedByLayoutRef.current) {
+        commitPinnedByLayout(nextByLayout);
       }
-      if (pinnedChanged) {
-        pinnedRef.current = nextPinned;
-        setPinnedPositions(nextPinned);
-      }
+      const nextPinned = getPinnedPositionsForLayout(nextByLayout, layoutModeRef.current);
 
       const nextCollapsed = new Set<string>();
       let collapsedChanged = false;
@@ -717,6 +827,7 @@ export function useThinkingSession({
       }
 
       if (removedSet.size > 0) {
+        pruneWeighedSelectionsForAlive(aliveIds);
         setSidecarHints((prev) =>
           prev.filter((h) => !h.target_node_id || !removedSet.has(h.target_node_id)),
         );
@@ -730,11 +841,11 @@ export function useThinkingSession({
         }
       }
       return {
-        nextPinned: pinnedChanged ? nextPinned : prevPinned,
+        nextPinned,
         nextCollapsed: collapsedChanged ? nextCollapsed : new Set(prevCollapsed),
       };
     },
-    [commitCellOwnerMap],
+    [commitCellOwnerMap, commitPinnedByLayout, pruneWeighedSelectionsForAlive],
   );
 
   /** 草稿归零 0ms 当帧同步剪枝：立即移除正文卡、归档未存变动、断开旧检查点链并写入严格 clearAllBatch 墓碑。 */
@@ -754,6 +865,7 @@ export function useThinkingSession({
         lastSyncedBodyRef.current = '';
         setSyncedBody('');
         clearCellOwnerMap();
+        setTelemetry((prev) => resetTelemetryToIdle(prev));
         return;
       }
 
@@ -770,17 +882,18 @@ export function useThinkingSession({
             prevCollapsed: prePruneCollapsed,
             removedNodeIds: pruned.removedNodeIds,
             prevBody: preClearBody,
+            postBody: '',
             clearAllBatch: true,
           });
         }
         graphRef.current = pruned.graph;
         setGraph(pruned.graph);
         if (pruned.graph.nodes.length === 0) {
-          pinnedRef.current = {};
-          setPinnedPositions({});
+          commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
           collapsedRef.current = new Set();
           setCollapsedNodeIds(new Set());
           setSidecarHints([]);
+          pruneWeighedSelectionsForAlive(new Set());
           clearCellOwnerMap();
           // 整张画布清空后立即断开旧检查点祖先链，下次输入新内容从干净根分支出发（历史检查点仍保留可回退）
           lastClearedCkptIdRef.current = preClearCkptId;
@@ -795,13 +908,13 @@ export function useThinkingSession({
       lastStreamedBodyRef.current = '';
       lastSyncedBodyRef.current = '';
       setSyncedBody('');
-      setTelemetry((prev) => ({
-        ...prev,
-        phase: graphRef.current.nodes.length > 0 ? 'ready' : 'idle',
-        errorMessage: null,
-      }));
+      setTelemetry((prev) =>
+        graphRef.current.nodes.length > 0
+          ? { ...prev, phase: 'ready', errorMessage: null }
+          : resetTelemetryToIdle(prev),
+      );
     },
-    [archiveSnapshotSilently, cleanupMetadataForRemovedNodes, clearCellOwnerMap],
+    [archiveSnapshotSilently, cleanupMetadataForRemovedNodes, clearCellOwnerMap, commitPinnedByLayout, pruneWeighedSelectionsForAlive],
   );
 
   /** 核心同步执行器：既供自动伴写防抖调用，也供 Jupyter 手动运行 / Shift+Enter / Cmd+Enter 立即触发。 */
@@ -810,6 +923,7 @@ export function useThinkingSession({
       bodyText: string;
       requestSeq: number;
       targetCellId?: string | null;
+      explicitTargetCell?: boolean;
       prunedLocallyHint?: boolean;
       bypassIncompleteSkip?: boolean;
     }) => {
@@ -857,10 +971,9 @@ export function useThinkingSession({
           workingPinned = restored.pinnedPositions;
           workingCollapsed = restored.collapsedNodeIds;
           graphRef.current = workingGraph;
-          pinnedRef.current = workingPinned;
           collapsedRef.current = workingCollapsed;
           setGraph(workingGraph);
-          setPinnedPositions(workingPinned);
+          commitPinsForCurrentLayout(workingPinned);
           setCollapsedNodeIds(workingCollapsed);
           if (restored.fullyCovered) {
             if (activeCkptRef.current === null && lastClearedCkptIdRef.current) {
@@ -941,6 +1054,7 @@ export function useThinkingSession({
               prevCollapsed: prePruneCollapsed,
               removedNodeIds: pruned.removedNodeIds,
               prevBody: baselineBody || lastStreamedBodyRef.current,
+              postBody: syncText,
               clearAllBatch: false,
             });
             const cleaned = cleanupMetadataForRemovedNodes(
@@ -951,6 +1065,43 @@ export function useThinkingSession({
             workingPinned = cleaned.nextPinned;
             workingCollapsed = cleaned.nextCollapsed;
           }
+        }
+      } else if (workingGraph.nodes.length > 0) {
+        // 纯句中插入同样需重锚或清除失配 evidence，防止旧偏移继续发往后端并落盘
+        const realigned = reanchorGraphEvidenceForText(workingGraph, syncText);
+        if (realigned.changed) {
+          const liveCells = cellsRef.current;
+          if (liveCells && liveCells.length > 0) {
+            const { cellIdByNodeId } = buildCellNodeIndex(
+              workingGraph,
+              computeCellSpans(liveCells),
+              cellOwnerMapRef.current,
+            );
+            const nextOwners = new Map(cellOwnerMapRef.current);
+            let ownerChanged = false;
+            const prevById = new Map(workingGraph.nodes.map((n) => [n.id, n]));
+            for (const nextNode of realigned.graph.nodes) {
+              const prevNode = prevById.get(nextNode.id);
+              const prevCid = cellIdByNodeId.get(nextNode.id);
+              if (
+                prevNode?.evidence &&
+                prevNode.evidence.source_type !== 'inbox_doc' &&
+                !nextNode.evidence &&
+                prevCid &&
+                nextOwners.get(nextNode.id) !== prevCid
+              ) {
+                nextOwners.set(nextNode.id, prevCid);
+                ownerChanged = true;
+              }
+            }
+            if (ownerChanged) {
+              commitCellOwnerMap(nextOwners);
+            }
+          }
+          workingGraph = realigned.graph;
+          graphRef.current = workingGraph;
+          setGraph(workingGraph);
+          prunedLocally = true;
         }
       }
 
@@ -980,8 +1131,25 @@ export function useThinkingSession({
 
       const controller = new AbortController();
       abortRef.current = controller;
-      const runCellId = options.targetCellId ?? activeCellIdRef.current ?? null;
+      const wireGraph = serializeGraphForWire(workingGraph, workingPinned);
+      const prevBodyForSync = resetCkptChainForRewrite
+        ? ''
+        : lastSyncedBodyRef.current || lastStreamedBodyRef.current;
+      const fallbackCellId = options.targetCellId ?? activeCellIdRef.current ?? null;
+      const liveCells = cellsRef.current;
+      const singleEditedCellId =
+        !options.explicitTargetCell && liveCells && liveCells.length > 0
+          ? resolveSingleEditedCellId(prevBodyForSync, syncText, computeCellSpans(liveCells))
+          : null;
+      const runCellId = options.explicitTargetCell
+        ? fallbackCellId
+        : singleEditedCellId ?? fallbackCellId;
       activeRunCellIdRef.current = runCellId;
+      activeRunSingleCellRef.current = options.explicitTargetCell
+        ? Boolean(runCellId)
+        : liveCells && liveCells.length > 1
+          ? singleEditedCellId !== null
+          : Boolean(runCellId);
       setRunningCellId(runCellId);
 
       setTelemetry((prev) => ({
@@ -989,11 +1157,6 @@ export function useThinkingSession({
         phase: 'gating',
         errorMessage: null,
       }));
-
-      const wireGraph = serializeGraphForWire(workingGraph, workingPinned);
-      const prevBodyForSync = resetCkptChainForRewrite
-        ? ''
-        : lastSyncedBodyRef.current || lastStreamedBodyRef.current;
       const streamBatchId = (generationBatchRef.current += 1);
       const batchNodeIds: string[] = [];
       const batchParentIds = new Set<string>();
@@ -1060,22 +1223,51 @@ export function useThinkingSession({
           onGraphOp: (evt) => {
             if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
             lastSyncedBodyRef.current = syncText;
-            const existedBefore =
-              evt.op.op === 'upsert_node' &&
-              graphRef.current.nodes.some((n) => n.id === evt.op.id);
-            const nextGraph = applyGraphOpClient(graphRef.current, evt.op);
+            const prevGraphSnapshot = graphRef.current;
+            const existedNode =
+              evt.op.op === 'upsert_node'
+                ? prevGraphSnapshot.nodes.find((n) => n.id === evt.op.id)
+                : undefined;
+            const existedBefore = Boolean(existedNode);
+            const nextGraph = applyGraphOpClient(prevGraphSnapshot, evt.op);
             graphRef.current = nextGraph;
             setGraph(nextGraph);
+            if (evt.op.op === 'remove_node') {
+              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+            }
             if (evt.op.op === 'upsert_node') {
               if (!existedBefore) {
                 playUiSound('card_spawn', { passive: true });
               }
               const ownerCellId = activeRunCellIdRef.current;
+              const opHasQuote = Boolean(evt.op.evidence?.quote?.trim());
               if (
+                existedNode?.evidence &&
+                existedNode.evidence.source_type !== 'inbox_doc' &&
+                !opHasQuote &&
+                (!evt.op.origin || evt.op.origin === 'body') &&
+                evt.op.kind !== 'source'
+              ) {
+                const liveCells = cellsRef.current;
+                if (liveCells && liveCells.length > 0) {
+                  const prevCid = buildCellNodeIndex(
+                    prevGraphSnapshot,
+                    computeCellSpans(liveCells),
+                    cellOwnerMapRef.current,
+                  ).cellIdByNodeId.get(evt.op.id);
+                  if (prevCid && cellOwnerMapRef.current.get(evt.op.id) !== prevCid) {
+                    const nextOwners = new Map(cellOwnerMapRef.current);
+                    nextOwners.set(evt.op.id, prevCid);
+                    commitCellOwnerMap(nextOwners);
+                  }
+                }
+              } else if (
                 ownerCellId &&
+                !existedBefore &&
+                activeRunSingleCellRef.current &&
                 (!evt.op.origin || evt.op.origin === 'body') &&
                 evt.op.kind !== 'source' &&
-                !evt.op.evidence?.quote
+                !opHasQuote
               ) {
                 const nextOwners = new Map(cellOwnerMapRef.current);
                 if (nextOwners.get(evt.op.id) !== ownerCellId) {
@@ -1111,16 +1303,9 @@ export function useThinkingSession({
             }
             if (evt.op.op === 'remove_node') {
               const aliveIds = new Set(nextGraph.nodes.map((n) => n.id));
-              const prevPins = pinnedRef.current;
-              let changed = false;
-              const kept: PinnedPositionMap = {};
-              for (const [id, pos] of Object.entries(prevPins)) {
-                if (aliveIds.has(id)) kept[id] = pos;
-                else changed = true;
-              }
-              if (changed) {
-                pinnedRef.current = kept;
-                setPinnedPositions(kept);
+              const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
+              if (nextByLayout !== pinnedByLayoutRef.current) {
+                commitPinnedByLayout(nextByLayout);
               }
               if (cellOwnerMapRef.current.size > 0) {
                 const nextOwners = new Map(cellOwnerMapRef.current);
@@ -1156,7 +1341,17 @@ export function useThinkingSession({
             activeCkptRef.current = ckpt.ckpt_id;
             setActiveCkptId(ckpt.ckpt_id);
             setCheckpoints((prev) => {
-              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+              const filtered = prev
+                .filter((item) => item.ckpt_id !== ckpt.ckpt_id)
+                .map((item) =>
+                  ckpt.parent_ckpt_id === null && item.status === 'active'
+                    ? {
+                        ...item,
+                        status: 'archived' as const,
+                        archive_note: item.archive_note ?? '重置或重写前自动归档',
+                      }
+                    : item,
+                );
               return [...filtered, ckpt];
             });
             setTelemetry((prev) => ({
@@ -1249,10 +1444,61 @@ export function useThinkingSession({
         bodyText: targetBody,
         requestSeq: reqSeq,
         targetCellId: options?.targetCellId ?? activeCellIdRef.current,
+        explicitTargetCell: Boolean(options?.targetCellId),
         bypassIncompleteSkip: targetBody.trim().length > 0,
       });
     },
     [enabled, composing, preemptInFlight, executeStreamSync],
+  );
+
+  /** 串行持久化轻量剪枝或偏移重锚检查点，防止连续清格→删格竞态覆盖较新快照。 */
+  const persistPrunedCheckpoint = useCallback(
+    (targetBody: string, targetGraph: ThinkingGraphState) => {
+      if (!isApiAvailable() || !diaryId || targetGraph.nodes.length === 0) return;
+      const targetDiaryId = diaryId;
+      const persistKey = `${targetDiaryId}\0${targetBody}`;
+      if (pendingPrunePersistKeyRef.current === persistKey) return;
+      pendingPrunePersistKeyRef.current = persistKey;
+      const wire = serializeGraphForWire(targetGraph, pinnedRef.current);
+      const runSave = async () => {
+        if (diaryIdRef.current !== targetDiaryId) return;
+        const parentCkptId = activeCkptRef.current;
+        try {
+          const created = await saveManualCheckpoint({
+            diary_id: targetDiaryId,
+            parent_ckpt_id: parentCkptId,
+            diary_body_snapshot: targetBody,
+            graph: wire,
+            metrics: {
+              effort: 'off',
+              thinking_move: 'weighing',
+              cache_hit: Boolean(parentCkptId),
+              ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+            },
+          });
+          if (diaryIdRef.current !== targetDiaryId) return;
+          activeCkptRef.current = created.ckpt_id;
+          setActiveCkptId(created.ckpt_id);
+          setCheckpoints((prev) => {
+            const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+            return [...filtered, created];
+          });
+          if (textRef.current === targetBody) {
+            lastStreamedBodyRef.current = targetBody;
+            lastSyncedBodyRef.current = targetBody;
+            setSyncedBody(targetBody);
+          }
+        } catch {
+          // 轻量剪枝/重锚落库失败不阻断本地编辑交互
+        } finally {
+          if (pendingPrunePersistKeyRef.current === persistKey) {
+            pendingPrunePersistKeyRef.current = null;
+          }
+        }
+      };
+      prunePersistChainRef.current = prunePersistChainRef.current.then(runSave, runSave);
+    },
+    [diaryId],
   );
 
   /** 按思考格区间 0ms 确定性剪枝（清格 / 删格 / 单格大幅覆盖重写）并写入 20 秒本地墓碑。 */
@@ -1289,6 +1535,7 @@ export function useThinkingSession({
           prevCollapsed: prePruneCollapsed,
           removedNodeIds: pruned.removedNodeIds,
           prevBody: params.prevBody,
+          postBody: params.nextBody,
           clearAllBatch: !params.nextBody.trim(),
         });
       }
@@ -1309,46 +1556,24 @@ export function useThinkingSession({
         activeCkptRef.current = null;
         setActiveCkptId(null);
       }
-      // 在手动模式下，纯删格/清格也即时落库一次轻量剪枝检查点，确保刷新页面不复活旧卡
-      if (
-        manualModeRef.current &&
+      // 删格/清格持久化轻量检查点：涵盖手动模式（含删空思考格），以及自动模式下删除已清空空思考格引发的下游偏移重锚
+      const shouldPersistPruneCheckpoint =
         (params.action === 'clear' || params.action === 'delete') &&
-        pruned.removedNodeIds.length > 0 &&
         isApiAvailable() &&
-        diaryId &&
-        pruned.graph.nodes.length > 0
-      ) {
-        const targetDiaryId = diaryId;
-        const wire = serializeGraphForWire(pruned.graph, pinnedRef.current);
-        void saveManualCheckpoint({
-          diary_id: targetDiaryId,
-          parent_ckpt_id: activeCkptRef.current,
-          diary_body_snapshot: params.nextBody,
-          graph: wire,
-          metrics: {
-            effort: 'off',
-            thinking_move: 'weighing',
-            cache_hit: Boolean(activeCkptRef.current),
-            ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
-          },
-        })
-          .then((created) => {
-            if (diaryIdRef.current !== targetDiaryId) return;
-            activeCkptRef.current = created.ckpt_id;
-            setActiveCkptId(created.ckpt_id);
-            setCheckpoints((prev) => {
-              const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
-              return [...filtered, created];
-            });
-            lastStreamedBodyRef.current = params.nextBody;
-            lastSyncedBodyRef.current = params.nextBody;
-            setSyncedBody(params.nextBody);
-          })
-          .catch(() => {});
+        Boolean(diaryId) &&
+        pruned.graph.nodes.length > 0 &&
+        (manualModeRef.current
+          ? pruned.removedNodeIds.length > 0 || pruned.changed
+          : pruned.removedNodeIds.length === 0 && pruned.changed && Boolean(activeCkptRef.current));
+      if (shouldPersistPruneCheckpoint) {
+        if (!manualModeRef.current && pruned.removedNodeIds.length === 0) {
+          preemptInFlight();
+        }
+        persistPrunedCheckpoint(params.nextBody, pruned.graph);
       }
       return pruned.removedNodeIds;
     },
-    [diaryId, commitCellOwnerMap, cleanupMetadataForRemovedNodes],
+    [diaryId, commitCellOwnerMap, cleanupMetadataForRemovedNodes, preemptInFlight, persistPrunedCheckpoint],
   );
 
   /** 普通格内打字导致前序格字数变化时，实时平移后续思考格的原文证据偏移。 */
@@ -1369,26 +1594,53 @@ export function useThinkingSession({
         graphRef.current = shifted.graph;
         setGraph(shifted.graph);
       }
+      if (shifted.ownerMapChanged) {
+        commitCellOwnerMap(shifted.nextOwnerMap);
+      }
+    },
+    [commitCellOwnerMap],
+  );
+
+  /** 全文视图编辑时按公共前后缀增量重锚下游卡片证据偏移（手动/自动模式均即时生效）。 */
+  const reanchorEvidenceForFullTextLocal = useCallback(
+    (params: { prevBody: string; nextBody: string }) => {
+      const realigned = reanchorGraphEvidenceForTextEdit(
+        graphRef.current,
+        params.prevBody,
+        params.nextBody,
+      );
+      if (realigned.changed) {
+        graphRef.current = realigned.graph;
+        setGraph(realigned.graph);
+      }
     },
     [],
   );
 
-  /** 显式「归档并清空画布」：先保存历史检查点，再清掉正文/手改/发散卡片（默认保留文献源节点，支持全清）并断开旧检查点链。 */
+  /** 显式「归档并清空画布」：先保存历史检查点（含未推演草稿正文），再清掉正文/手改/发散卡片并断开旧检查点链。 */
   const archiveAndResetCanvas = useCallback(
-    async (options?: { keepSources?: boolean }) => {
+    async (options?: { keepSources?: boolean; bodySnapshot?: string }) => {
       const keepSources = options?.keepSources ?? true;
+      const bodySnapshot = options?.bodySnapshot ?? textRef.current;
       preemptInFlight();
       const prevGraph = graphRef.current;
       const prevPinned = pinnedRef.current;
-      if (prevGraph.nodes.length > 0 && isApiAvailable() && diaryId) {
-        const sig = computeGraphSignature(prevGraph);
+      if (isApiAvailable() && diaryId) {
         const activeCkpt = checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current);
-        if (!activeCkpt || computeGraphSignature(activeCkpt.graph) !== sig) {
+        if (
+          shouldArchiveBeforeReset({
+            body: bodySnapshot,
+            graph: prevGraph,
+            activeCheckpoint: activeCkpt,
+            lastArchivedSignature: lastClearArchiveSigRef.current,
+          })
+        ) {
+          const sig = computeArchiveSnapshotSignature(bodySnapshot, prevGraph);
           try {
             const created = await saveManualCheckpoint({
               diary_id: diaryId,
               parent_ckpt_id: activeCkptRef.current,
-              diary_body_snapshot: textRef.current,
+              diary_body_snapshot: bodySnapshot,
               graph: serializeGraphForWire(prevGraph, prevPinned),
               metrics: {
                 gate_ms: telemetry.gateMs ?? undefined,
@@ -1430,12 +1682,8 @@ export function useThinkingSession({
       graphRef.current = nextGraph;
       setGraph(nextGraph);
 
-      const nextPinned: PinnedPositionMap = {};
-      for (const [id, pos] of Object.entries(prevPinned)) {
-        if (keptIds.has(id)) nextPinned[id] = pos;
-      }
-      pinnedRef.current = nextPinned;
-      setPinnedPositions(nextPinned);
+      commitPinnedByLayout(prunePinnedPositionsByLayout(pinnedByLayoutRef.current, keptIds));
+      pruneWeighedSelectionsForAlive(keptIds);
       collapsedRef.current = new Set();
       setCollapsedNodeIds(new Set());
       setFocusedNodeId(null);
@@ -1446,14 +1694,14 @@ export function useThinkingSession({
       lastStreamedBodyRef.current = '';
       lastSyncedBodyRef.current = '';
       setSyncedBody('');
-      setTelemetry((prev) => ({
-        ...prev,
-        phase: keptNodes.length > 0 ? 'ready' : 'idle',
-        errorMessage: null,
-      }));
+      setTelemetry((prev) =>
+        keptNodes.length > 0
+          ? { ...prev, phase: 'ready', errorMessage: null }
+          : resetTelemetryToIdle(prev),
+      );
       playUiSound('delete');
     },
-    [diaryId, preemptInFlight, telemetry, clearCellOwnerMap],
+    [diaryId, preemptInFlight, telemetry, clearCellOwnerMap, commitPinnedByLayout, pruneWeighedSelectionsForAlive],
   );
 
   // 正文归零 0ms 当帧剪枝断链；非空时在自动伴写模式下按双速自适应防抖触发 executeStreamSync；
@@ -1513,10 +1761,9 @@ export function useThinkingSession({
         if (restored.changed && restored.fullyCovered) {
           tombstonesRef.current = restored.remainingTombstones;
           graphRef.current = restored.graph;
-          pinnedRef.current = restored.pinnedPositions;
           collapsedRef.current = restored.collapsedNodeIds;
           setGraph(restored.graph);
-          setPinnedPositions(restored.pinnedPositions);
+          commitPinsForCurrentLayout(restored.pinnedPositions);
           setCollapsedNodeIds(restored.collapsedNodeIds);
           if (activeCkptRef.current === null && lastClearedCkptIdRef.current) {
             activeCkptRef.current = lastClearedCkptIdRef.current;
@@ -1562,6 +1809,34 @@ export function useThinkingSession({
       currentGraph.nodes.length > 0 &&
       !canRestoreTombstone
     ) {
+      return;
+    }
+    // 纯空白/换行增删（如新增或删除已清空的空白思考格）：绝不触发网关或模型重推前序未修改格；
+    // 若已造成后端检查点与当前正文之间的 evidence 偏移或切片失效，则持久化一次轻量重锚检查点。
+    if (
+      baselineBody.length > 0 &&
+      currentGraph.nodes.length > 0 &&
+      !bodyHasRemovalOrEdit &&
+      deletionDiff.addedChars === 0 &&
+      !canRestoreTombstone
+    ) {
+      const activeCkpt = activeCkptRef.current
+        ? checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current)
+        : undefined;
+      if (
+        activeCkpt &&
+        needsWhitespaceReanchorPersist({
+          checkpointBody: activeCkpt.diary_body_snapshot,
+          checkpointGraph: activeCkpt.graph,
+          currentGraph,
+          currentBody: text,
+        })
+      ) {
+        persistPrunedCheckpoint(text, currentGraph);
+      }
+      lastStreamedBodyRef.current = text;
+      lastSyncedBodyRef.current = text;
+      setSyncedBody(text);
       return;
     }
 
@@ -1618,6 +1893,7 @@ export function useThinkingSession({
     preemptInFlight,
     clearBodyNodesImmediately,
     executeStreamSync,
+    persistPrunedCheckpoint,
   ]);
 
   useEffect(() => {
@@ -1627,32 +1903,33 @@ export function useThinkingSession({
     };
   }, [clearPendingPrunes]);
 
-  const pinPosition = useCallback((nodeId: string, pos: Point2D) => {
-    setPinnedPositions((prev) => ({
-      ...prev,
-      [nodeId]: {
-        x: Math.round(pos.x * 10) / 10,
-        y: Math.round(pos.y * 10) / 10,
-      },
-    }));
-  }, []);
+  const pinPosition = useCallback(
+    (nodeId: string, pos: Point2D) => {
+      const mode = layoutModeRef.current;
+      writeStoredPinLayoutScope(diaryIdRef.current, mode);
+      commitPinnedByLayout(
+        setPinnedPositionInLayout(pinnedByLayoutRef.current, mode, nodeId, pos),
+      );
+    },
+    [commitPinnedByLayout],
+  );
 
-  const unlockPin = useCallback((nodeId: string) => {
-    setPinnedPositions((prev) => {
-      if (!(nodeId in prev)) return prev;
-      const next = { ...prev };
-      delete next[nodeId];
-      return next;
-    });
-  }, []);
+  const unlockPin = useCallback(
+    (nodeId: string) => {
+      commitPinnedByLayout(
+        unlockPinInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nodeId),
+      );
+    },
+    [commitPinnedByLayout],
+  );
 
   const resetAllPins = useCallback(() => {
+    const mode = layoutModeRef.current;
     const hasMapPins = Object.keys(pinnedRef.current).length > 0;
     const hasNodePins = graphRef.current.nodes.some((n) => n.pinned);
     if (!hasMapPins && !hasNodePins) return;
 
-    pinnedRef.current = {};
-    setPinnedPositions({});
+    commitPinnedByLayout(clearPinsInLayout(pinnedByLayoutRef.current, mode));
 
     if (hasNodePins) {
       const cleaned: ThinkingGraphState = {
@@ -1664,13 +1941,14 @@ export function useThinkingSession({
       graphRef.current = cleaned;
       setGraph(cleaned);
     }
-  }, []);
+  }, [commitPinnedByLayout]);
 
   const removeNodeLocal = useCallback((nodeId: string) => {
     const nextGraph = applyGraphOpClient(graphRef.current, { op: 'remove_node', id: nodeId });
     graphRef.current = nextGraph;
     setGraph(nextGraph);
-  }, []);
+    pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+  }, [pruneWeighedSelectionsForAlive]);
 
   const dismissSidecarHint = useCallback(
     (hintOrRefId: RagHintItem | string, nodeId?: string) => {
@@ -1833,9 +2111,8 @@ export function useThinkingSession({
         setActiveCkptId(target.ckpt_id);
         graphRef.current = target.graph;
         setGraph(target.graph);
-        const targetPinned = extractPinnedPositions(target.graph);
-        pinnedRef.current = targetPinned;
-        setPinnedPositions(targetPinned);
+        pruneWeighedSelectionsForAlive(new Set(target.graph.nodes.map((n) => n.id)));
+        restorePinnedFromLoadedGraph(target.graph, diaryId);
         const targetCollapsed = new Set(
           target.graph.nodes.filter((n) => n.collapsed).map((n) => n.id),
         );
@@ -1967,6 +2244,9 @@ export function useThinkingSession({
             const nextGraph = applyGraphOpClient(graphRef.current, evt.op);
             graphRef.current = nextGraph;
             setGraph(nextGraph);
+            if (evt.op.op === 'remove_node') {
+              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+            }
             if (evt.op.op === 'upsert_node') {
               if (lastGatePredictionRef.current) {
                 nodeGatePredictionRef.current.set(evt.op.id, lastGatePredictionRef.current);
@@ -2012,7 +2292,17 @@ export function useThinkingSession({
             const ckpt = evt.checkpoint;
             setActiveCkptId(ckpt.ckpt_id);
             setCheckpoints((prev) => {
-              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+              const filtered = prev
+                .filter((item) => item.ckpt_id !== ckpt.ckpt_id)
+                .map((item) =>
+                  ckpt.parent_ckpt_id === null && item.status === 'active'
+                    ? {
+                        ...item,
+                        status: 'archived' as const,
+                        archive_note: item.archive_note ?? '重置或重写前自动归档',
+                      }
+                    : item,
+                );
               return [...filtered, ckpt];
             });
             setTelemetry((prev) => ({
@@ -2335,6 +2625,7 @@ export function useThinkingSession({
       });
       graphRef.current = res.graph;
       setGraph(res.graph);
+      pruneWeighedSelectionsForAlive(new Set(res.graph.nodes.map((n) => n.id)));
       if (res.checkpoint) {
         const ckpt = res.checkpoint;
         setActiveCkptId(ckpt.ckpt_id);
@@ -2393,13 +2684,10 @@ export function useThinkingSession({
 
       // 记录反向差异与被删卡片的固定坐标，所有删除入口（× / 删除键 / 轮盘）统一可撤销
       const deletionPatch = diffGraphDeletion(graphRef.current, nextGraph);
-      const removedPins: PinnedPositionMap = {};
-      for (const [id, pos] of Object.entries(pinnedRef.current)) {
-        if (!aliveIds.has(id)) removedPins[id] = pos;
-      }
+      const removedPinsByLayout = extractRemovedPinsByLayout(pinnedByLayoutRef.current, aliveIds);
       deletionTokenRef.current += 1;
       const deletionToken = deletionTokenRef.current;
-      const deletionEntry = { token: deletionToken, patch: deletionPatch, pins: removedPins, saved: null as Promise<void> | null };
+      const deletionEntry = { token: deletionToken, patch: deletionPatch, pinsByLayout: removedPinsByLayout, saved: null as Promise<void> | null };
       lastDeletionRef.current = deletionEntry;
       setDeletionUndo({ token: deletionToken, label: targetNode.label, count: deletionPatch.removedNodes.length });
 
@@ -2420,16 +2708,9 @@ export function useThinkingSession({
         );
       }
 
-      const prevPins = pinnedRef.current;
-      let pinsChanged = false;
-      const nextPins: PinnedPositionMap = {};
-      for (const [id, pos] of Object.entries(prevPins)) {
-        if (aliveIds.has(id)) nextPins[id] = pos;
-        else pinsChanged = true;
-      }
-      if (pinsChanged) {
-        pinnedRef.current = nextPins;
-        setPinnedPositions(nextPins);
+      const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
+      if (nextByLayout !== pinnedByLayoutRef.current) {
+        commitPinnedByLayout(nextByLayout);
       }
 
       setCollapsedNodeIds((prev) => {
@@ -2450,6 +2731,7 @@ export function useThinkingSession({
       });
 
       setFocusedNodeId((prev) => (prev && !aliveIds.has(prev) ? null : prev));
+      pruneWeighedSelectionsForAlive(aliveIds);
       setSidecarHints((prev) =>
         prev.filter((h) => !h.target_node_id || aliveIds.has(h.target_node_id)),
       );
@@ -2567,10 +2849,12 @@ export function useThinkingSession({
       graphRef.current = restored;
       setGraph(restored);
       playUiSound('undo');
-      if (Object.keys(entry.pins).length > 0) {
-        const nextPins = { ...pinnedRef.current, ...entry.pins };
-        pinnedRef.current = nextPins;
-        setPinnedPositions(nextPins);
+      const mergedPins = mergePinnedPositionsByLayout(
+        pinnedByLayoutRef.current,
+        entry.pinsByLayout,
+      );
+      if (mergedPins !== pinnedByLayoutRef.current) {
+        commitPinnedByLayout(mergedPins);
       }
       for (const { node } of entry.patch.removedNodes) {
         retractMatchingNoisePrunes('manual_create', { nodeId: node.id });
@@ -2601,6 +2885,7 @@ export function useThinkingSession({
             },
           });
           setActiveCkptId(created.ckpt_id);
+          activeCkptRef.current = created.ckpt_id;
           setCheckpoints((prev) => {
             const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
             return [...filtered, created];
@@ -2708,6 +2993,7 @@ export function useThinkingSession({
       relation?: string;
       stage?: 'candidate' | 'committed';
       personalEligible?: boolean;
+      preferredNodeId?: string;
     }): Promise<string | null> => {
       const cleanLabel = options.label.trim();
       if (!cleanLabel) return null;
@@ -2715,7 +3001,11 @@ export function useThinkingSession({
       const kind: CardKind = options.kind ?? 'fact';
       const cleanLatex = options.latex?.trim() || undefined;
       const effectiveStage: 'candidate' | 'committed' = options.stage ?? 'committed';
-      const nodeId = `n_manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const preferredId = options.preferredNodeId?.trim();
+      const nodeId =
+        preferredId && !graphRef.current.nodes.some((n) => n.id === preferredId)
+          ? preferredId
+          : `n_manual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
       if (options.parentNodeId) {
         const pid = options.parentNodeId;
@@ -2804,6 +3094,7 @@ export function useThinkingSession({
             },
           });
           setActiveCkptId(created.ckpt_id);
+          activeCkptRef.current = created.ckpt_id;
           setCheckpoints((prev) => {
             const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
             return [...filtered, created];
@@ -2909,7 +3200,17 @@ export function useThinkingSession({
             activeCkptRef.current = ckpt.ckpt_id;
             setActiveCkptId(ckpt.ckpt_id);
             setCheckpoints((prev) => {
-              const filtered = prev.filter((item) => item.ckpt_id !== ckpt.ckpt_id);
+              const filtered = prev
+                .filter((item) => item.ckpt_id !== ckpt.ckpt_id)
+                .map((item) =>
+                  ckpt.parent_ckpt_id === null && item.status === 'active'
+                    ? {
+                        ...item,
+                        status: 'archived' as const,
+                        archive_note: item.archive_note ?? '重置或重写前自动归档',
+                      }
+                    : item,
+                );
               return [...filtered, ckpt];
             });
           }
@@ -3233,12 +3534,11 @@ export function useThinkingSession({
   );
 
   const applyExternalCheckpoint = useCallback((ckpt: CheckpointRecord) => {
-    const nextPins = extractPinnedPositions(ckpt.graph);
     const aliveIds = new Set(ckpt.graph.nodes.map((n) => n.id));
     graphRef.current = ckpt.graph;
     setGraph(ckpt.graph);
-    pinnedRef.current = nextPins;
-    setPinnedPositions(nextPins);
+    pruneWeighedSelectionsForAlive(aliveIds);
+    restorePinnedFromLoadedGraph(ckpt.graph, diaryIdRef.current);
     activeCkptRef.current = ckpt.ckpt_id;
     setActiveCkptId(ckpt.ckpt_id);
     setCheckpoints((prev) => {
@@ -3255,7 +3555,7 @@ export function useThinkingSession({
     });
     lastStreamedBodyRef.current = textRef.current;
     lastSyncedBodyRef.current = textRef.current;
-  }, []);
+  }, [pruneWeighedSelectionsForAlive, restorePinnedFromLoadedGraph]);
 
   return {
     graph,
@@ -3315,6 +3615,7 @@ export function useThinkingSession({
     runSyncNow,
     applyCellPruneLocal,
     shiftEvidenceForCellEditLocal,
+    reanchorEvidenceForFullTextLocal,
     archiveAndResetCanvas,
   };
 }

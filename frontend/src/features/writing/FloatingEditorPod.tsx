@@ -289,6 +289,8 @@ export interface FloatingEditorPodProps {
   isBoardMode?: boolean;
   /** 节点局部聚焦态：隐藏自由写草稿字数，并将低频停靠/高度控件收纳进轻量布局菜单。 */
   isNodeFocused?: boolean;
+  /** 右侧助手轨道（阅读器 / 卡片提问 / 导读）打开时，底置写作舱取消居中 translateX(-50%)。 */
+  rightRailActive?: boolean;
   onToggleExpanded: () => void;
   onSafeInsetsChange: (insets: ViewportSafeInsets) => void;
   onDockPresetChange?: () => void;
@@ -313,6 +315,7 @@ export function FloatingEditorPod({
   hasTimeline = false,
   isBoardMode = false,
   isNodeFocused = false,
+  rightRailActive = false,
   onToggleExpanded,
   onSafeInsetsChange,
   onDockPresetChange,
@@ -1219,7 +1222,7 @@ export function FloatingEditorPod({
     }
     if (dragDelta) {
       style.transform =
-        effectiveDock === 'bottom'
+        effectiveDock === 'bottom' && !rightRailActive
           ? `translate3d(calc(-50% + ${dragDelta.dx}px), ${dragDelta.dy}px, 0)`
           : `translate3d(${dragDelta.dx}px, ${dragDelta.dy}px, 0)`;
     }
@@ -1228,6 +1231,7 @@ export function FloatingEditorPod({
     expanded,
     isCompact,
     effectiveDock,
+    rightRailActive,
     leftWidth,
     stageSize.width,
     clampedFreePos,

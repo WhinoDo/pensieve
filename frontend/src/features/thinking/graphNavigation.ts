@@ -533,3 +533,94 @@ export function computeSpineFocusProjection(
     supportMutedEdgeIds,
   };
 }
+
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+
+export interface CanvasMaskStateInput {
+  graph: ThinkingGraphState;
+  previewDimmedNodeIds?: ReadonlySet<string>;
+  previewTargetNodeIds?: ReadonlySet<string>;
+  navHasFilter: boolean;
+  navMatches: ReadonlyArray<{ id: string }>;
+  lineageNodeIds?: ReadonlySet<string> | null;
+}
+
+export interface CanvasMaskState {
+  /** 仅检查点回滚预览使用的待归档遮罩节点（触发虚线边与「将归档」徽标） */
+  archiveDimmedIds: ReadonlySet<string>;
+  /** 检查点回滚预览保留的目标节点 */
+  archiveTargetIds: ReadonlySet<string>;
+  /** 检索筛选与因果聚光使用的独立淡化节点（绝不触发「将归档」徽标） */
+  filterDimmedIds: ReadonlySet<string>;
+  /** 检索筛选与因果聚光的命中高亮节点 */
+  filterTargetIds: ReadonlySet<string>;
+  /** 全景雷达高亮目标（优先回滚预览目标，否则取检索/聚光命中） */
+  radarHighlightedIds: ReadonlySet<string>;
+}
+
+/**
+ * 将检查点回滚归档预览遮罩与检索筛选/因果聚光淡化严格拆分为两组独立状态，
+ * 避免正常活跃卡片在寻卡检索或聚光态下被误标为「将归档」。
+ */
+export function computeCanvasMaskState(
+  input: CanvasMaskStateInput,
+): CanvasMaskState {
+  const archiveDimmed = input.previewDimmedNodeIds ?? EMPTY_ID_SET;
+  const archiveTarget = input.previewTargetNodeIds ?? EMPTY_ID_SET;
+  if (archiveDimmed.size > 0) {
+    return {
+      archiveDimmedIds: archiveDimmed,
+      archiveTargetIds: archiveTarget,
+      filterDimmedIds: EMPTY_ID_SET,
+      filterTargetIds: EMPTY_ID_SET,
+      radarHighlightedIds: archiveTarget,
+    };
+  }
+
+  const targetSet = new Set<string>();
+  let activeFilterMask = false;
+  if (input.navHasFilter) {
+    activeFilterMask = true;
+    for (const match of input.navMatches) {
+      targetSet.add(match.id);
+    }
+  }
+  if (input.lineageNodeIds) {
+    if (!activeFilterMask) {
+      activeFilterMask = true;
+      for (const id of input.lineageNodeIds) {
+        targetSet.add(id);
+      }
+    } else {
+      for (const id of Array.from(targetSet)) {
+        if (!input.lineageNodeIds.has(id)) {
+          targetSet.delete(id);
+        }
+      }
+    }
+  }
+
+  if (!activeFilterMask) {
+    return {
+      archiveDimmedIds: EMPTY_ID_SET,
+      archiveTargetIds: archiveTarget,
+      filterDimmedIds: EMPTY_ID_SET,
+      filterTargetIds: EMPTY_ID_SET,
+      radarHighlightedIds: archiveTarget,
+    };
+  }
+
+  const dimmed = new Set<string>();
+  for (const node of input.graph.nodes) {
+    if (!targetSet.has(node.id)) {
+      dimmed.add(node.id);
+    }
+  }
+  return {
+    archiveDimmedIds: EMPTY_ID_SET,
+    archiveTargetIds: EMPTY_ID_SET,
+    filterDimmedIds: dimmed,
+    filterTargetIds: targetSet,
+    radarHighlightedIds: targetSet,
+  };
+}

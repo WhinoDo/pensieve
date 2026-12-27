@@ -1,7 +1,9 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useLocation } from 'react-router-dom';
+import { acquireBodyScrollLock } from './bodyScrollLock';
 import { useEscapeLayer } from './escapeLayer';
+import { captureActiveTriggerElement, restoreFocusTarget } from './focusTrap';
 import { playUiSound } from './sound';
 
 export const EASE_OUT_EXPO = [0.22, 1, 0.36, 1] as const;
@@ -365,6 +367,7 @@ export function SideDrawer({
   subtitle,
   onClose,
   width = 480,
+  returnFocusRef,
   headerActions,
   children,
 }: {
@@ -373,6 +376,7 @@ export function SideDrawer({
   subtitle?: string;
   onClose: () => void;
   width?: number;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   headerActions?: ReactNode;
   children: ReactNode;
 }) {
@@ -391,31 +395,28 @@ export function SideDrawer({
     }
     if (openedPathRef.current === null) {
       openedPathRef.current = pathname;
-      previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      requestAnimationFrame(() => closeButtonRef.current?.focus());
+      previousFocusRef.current = returnFocusRef?.current ?? captureActiveTriggerElement();
+      const raf = requestAnimationFrame(() => closeButtonRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
     } else if (openedPathRef.current !== pathname) {
       openedPathRef.current = null;
       closeRef.current();
     }
-  }, [open, pathname]);
+  }, [open, pathname, returnFocusRef]);
 
   useEscapeLayer(open, () => closeRef.current());
 
   useEffect(() => {
     if (!open) return;
-    return () => {
-      const prev = previousFocusRef.current;
-      if (
-        prev &&
-        prev.isConnected &&
-        prev.getClientRects().length > 0 &&
-        !prev.closest('[hidden]') &&
-        getComputedStyle(prev).visibility !== 'hidden'
-      ) {
-        prev.focus();
-      }
-    };
+    return acquireBodyScrollLock();
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    return () => {
+      restoreFocusTarget(returnFocusRef?.current, previousFocusRef.current);
+    };
+  }, [open, returnFocusRef]);
 
   return (
     <AnimatePresence>

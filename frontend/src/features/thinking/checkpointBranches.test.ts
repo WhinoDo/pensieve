@@ -3,14 +3,18 @@ import test from 'node:test';
 import {
   buildArchivedBranchesModel,
   buildBranchGraphTopology,
+  computeArchiveSnapshotSignature,
   computeBodyTextDiff,
   computeCheckpointGraphDiff,
+  computeGraphSignature,
   resolveActiveChain,
+  shouldArchiveBeforeReset,
   summarizeCheckpointDelta,
 } from './checkpointBranches.ts';
 import {
   getCheckpointNodeCount,
   type CheckpointRecord,
+  type ThinkingGraphState,
   type ThinkingNode,
 } from './types.ts';
 
@@ -426,4 +430,236 @@ test('computeCheckpointGraphDiff classifies added, removed, modified, reparented
   const elapsedMs = performance.now() - t0;
   assert.ok(bigDiff.counts.totalDiffs > 30);
   assert.ok(elapsedMs < 15, `240-node graph diff took ${elapsedMs.toFixed(3)}ms`);
+});
+
+test('BUG-02d01b-R2-1: shouldArchiveBeforeReset detects unsynced body divergence even when graph signature is unchanged', () => {
+  const rootIssue = makeNode('n_root', 'issue', '本地知识库检索方案对比');
+  const optA = makeNode('n_opt_a', 'option', '混合向量检索', 'n_root');
+  const syncedGraph: ThinkingGraphState = {
+    nodes: [rootIssue, optA],
+    edges: [{ id: 'e1', from: 'n_root', to: 'n_opt_a', relation: '分支' }],
+  };
+  const syncedBody = '核心议题：本地知识库检索。\n\n---\n\n\n\n---\n\n未打点草稿：还需验证 12GB 显存下的索引构建耗时与内存峰值';
+  const activeCkpt = makeCkpt({
+    ckpt_id: 'ckpt-5',
+    diary_body_snapshot: syncedBody,
+    graph: syncedGraph,
+  });
+
+  // 正文与图谱完全未变时跳过冗余归档
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: syncedBody,
+      graph: syncedGraph,
+      activeCheckpoint: activeCkpt,
+    }),
+    false,
+  );
+
+  // 手动模式追加未同步正文但图谱签名未变：必须触发归档以防重置丢失草稿
+  const unsyncedBody = `${syncedBody}；追加未同步测试句：确认清空重置是否会保存未同步正文。`;
+  assert.equal(
+    computeGraphSignature(activeCkpt.graph),
+    computeGraphSignature(syncedGraph),
+  );
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: unsyncedBody,
+      graph: syncedGraph,
+      activeCheckpoint: activeCkpt,
+    }),
+    true,
+  );
+
+  // 即使先前按旧正文归档过同图谱，正文继续改写后归档去重签名必须区分新旧正文
+  const priorArchiveSig = computeArchiveSnapshotSignature(syncedBody, syncedGraph);
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: syncedBody,
+      graph: syncedGraph,
+      activeCheckpoint: null,
+      lastArchivedSignature: priorArchiveSig,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: unsyncedBody,
+      graph: syncedGraph,
+      activeCheckpoint: null,
+      lastArchivedSignature: priorArchiveSig,
+    }),
+    true,
+  );
+
+  // 尚无任何节点但存在未推演非空草稿时同样允许归档；完全空画布+空正文则返回 false
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: '未同步草稿正文',
+      graph: { nodes: [], edges: [] },
+      activeCheckpoint: null,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: '   \n  ',
+      graph: { nodes: [], edges: [] },
+      activeCheckpoint: null,
+    }),
+    false,
+  );
+
+  // summary_only 活跃快照未含完整正文/图谱时不得误判为未变更
+  const summaryOnlyCkpt = makeCkpt({
+    ckpt_id: 'ckpt-summary',
+    diary_body_snapshot: '',
+    graph: { nodes: [], edges: [] },
+    summary_only: true,
+  });
+  assert.equal(
+    shouldArchiveBeforeReset({
+      body: syncedBody,
+      graph: syncedGraph,
+      activeCheckpoint: summaryOnlyCkpt,
+    }),
+    true,
+  );
+});
+
+test('BUG-299cb0-R1-3: buildArchivedBranchesModel exposes legacy orphan active root chains not on activeChain', () => {
+  const r1 = makeCkpt({
+    ckpt_id: 'ckpt-root-1',
+    parent_ckpt_id: null,
+    status: 'active',
+    branch_name: 'main',
+    diary_body_snapshot: '旧会话第一版',
+    graph: { nodes: [makeNode('n1', 'issue', '旧会话第一版')], edges: [] },
+    created_at: '2026-12-26T10:00:00Z',
+  });
+  const r2 = makeCkpt({
+    ckpt_id: 'ckpt-root-2',
+    parent_ckpt_id: null,
+    status: 'active',
+    branch_name: 'main',
+    diary_body_snapshot: '旧会话第二版',
+    graph: { nodes: [makeNode('m1', 'issue', '旧会话第二版')], edges: [] },
+    created_at: '2026-12-26T10:05:00Z',
+  });
+  const r3 = makeCkpt({
+    ckpt_id: 'ckpt-root-3',
+    parent_ckpt_id: null,
+    status: 'active',
+    branch_name: 'main',
+    diary_body_snapshot: '当前 PostgreSQL 方案',
+    graph: { nodes: [makeNode('p1', 'issue', 'PostgreSQL 方案')], edges: [] },
+    created_at: '2026-12-26T10:10:00Z',
+  });
+  const r3Step2 = makeCkpt({
+    ckpt_id: 'ckpt-root-3-b',
+    parent_ckpt_id: 'ckpt-root-3',
+    status: 'active',
+    branch_name: 'main',
+    diary_body_snapshot: '当前 PostgreSQL 方案总结',
+    graph: {
+      nodes: [
+        makeNode('p1', 'issue', 'PostgreSQL 方案'),
+        makeNode('p2', 'conclusion', '直写方案', 'p1'),
+      ],
+      edges: [],
+    },
+    created_at: '2026-12-26T10:11:00Z',
+  });
+
+  const all = [r1, r2, r3, r3Step2];
+  const activeChain = resolveActiveChain(all, r3Step2.ckpt_id);
+  assert.deepEqual(
+    activeChain.map((c) => c.ckpt_id),
+    ['ckpt-root-3', 'ckpt-root-3-b'],
+  );
+
+  const model = buildArchivedBranchesModel(all, activeChain);
+  assert.equal(model.groups.length, 2);
+  const exposedIds = model.groups.flatMap((g) => g.items.map((i) => i.ckpt_id));
+  assert.deepEqual(new Set(exposedIds), new Set(['ckpt-root-1', 'ckpt-root-2']));
+});
+
+test('BUG-20a4e0-R1-7: timeline dot metrics match 24px CSS dots and auto-scroll keeps active dot visible', async () => {
+  const { readFileSync } = await import('node:fs');
+  const branchesMod = (await import('./checkpointBranches.ts')) as Record<string, unknown>;
+
+  assert.equal(branchesMod.TIMELINE_DOT_SIZE_PX, 24, 'DOT_SIZE_PX must match 24px CSS dot width');
+  assert.equal(branchesMod.TIMELINE_CONNECTOR_WIDTH_PX, 14);
+  assert.equal(branchesMod.TIMELINE_STEP_PITCH_PX, 38);
+  assert.equal(
+    typeof branchesMod.computeTimelineScrollLeft,
+    'function',
+    'missing computeTimelineScrollLeft helper',
+  );
+
+  const computeTimelineScrollLeft = branchesMod.computeTimelineScrollLeft as (params: {
+    scrollLeft: number;
+    clientWidth: number;
+    scrollWidth: number;
+    targetIndex: number;
+    dotSizePx?: number;
+    stepPitchPx?: number;
+    trackPadLeftPx?: number;
+    safeMarginPx?: number;
+  }) => number;
+
+  // 10 个 24px 圆点 + 9 条 14px 连线 = 366px，加左右各 8px padding = 382px
+  assert.equal(
+    computeTimelineScrollLeft({
+      scrollLeft: 0,
+      clientWidth: 358,
+      scrollWidth: 382,
+      targetIndex: 9,
+      trackPadLeftPx: 8,
+      safeMarginPx: 8,
+    }),
+    24,
+  );
+
+  // 未超出容器宽度时始终归零
+  assert.equal(
+    computeTimelineScrollLeft({
+      scrollLeft: 12,
+      clientWidth: 400,
+      scrollWidth: 382,
+      targetIndex: 9,
+    }),
+    0,
+  );
+
+  // 已在可视范围内时保持当前 scrollLeft，避免打断手动滚动
+  assert.equal(
+    computeTimelineScrollLeft({
+      scrollLeft: 24,
+      clientWidth: 358,
+      scrollWidth: 382,
+      targetIndex: 5,
+      trackPadLeftPx: 8,
+      safeMarginPx: 8,
+    }),
+    24,
+  );
+
+  // 目标在左侧被裁切时向左滚动露出
+  assert.equal(
+    computeTimelineScrollLeft({
+      scrollLeft: 120,
+      clientWidth: 220,
+      scrollWidth: 382,
+      targetIndex: 0,
+      trackPadLeftPx: 8,
+      safeMarginPx: 8,
+    }),
+    0,
+  );
+
+  const timelineTsx = readFileSync(new URL('./CheckpointTimeline.tsx', import.meta.url), 'utf8');
+  assert.match(timelineTsx, /TIMELINE_DOT_SIZE_PX/);
+  assert.match(timelineTsx, /computeTimelineScrollLeft/);
+  assert.match(timelineTsx, /ResizeObserver/);
 });

@@ -1,4 +1,4 @@
-import type { Point2D } from './types.ts';
+import { stripEmojiText, type Point2D } from './types.ts';
 
 // 宽心防误触双层披萨扇环几何参数（全角度 4 字+副标零溢出校验）：
 // - 中心取消圆盘视觉直径 68px（死区半径 36px，面积约原版 2.45 倍），退回取消更轻松；
@@ -334,20 +334,80 @@ export function computeTwoTierWheelHit(
   return { primaryIndex, subIndex: -1, ring2Locked: false };
 }
 
+export const WHEEL_INNER_CLAMP_MARGIN = 120;
+export const WHEEL_OUTER_CLAMP_MARGIN = 204;
+
+export interface WheelSafeBand {
+  effectStageTop: number;
+  pillClearBottom: number;
+  topInset: number;
+  flipEffectBottom: boolean;
+}
+
+/**
+ * 计算操作轮盘顶部效果提示胶囊与二级外环之间的安全避让带：
+ * - 顶栏下方预留 24px（容纳 3 层景深堆叠上浮 -20px 的旧胶囊而不压盖 .tg-header）；
+ * - topInset 同时计入胶囊底边与安全间隙，确保 clampWheelAnchor 后外环扇区完全落在胶囊下方；
+ * - 矮屏容器无法上下同时容纳时自动将效果胶囊翻转到底部停靠。
+ */
+export function computeWheelSafeBand(params: {
+  containerWidth: number;
+  containerHeight: number;
+  headerBottomInContainer: number;
+  hasOuterRing: boolean;
+  anchorY?: number;
+  pillHeight?: number;
+}): WheelSafeBand {
+  const headerBottom = Math.max(0, Math.ceil(params.headerBottomInContainer));
+  const effectStageTop = headerBottom > 0 ? Math.max(80, headerBottom + 24) : 80;
+  const defaultPillHeight = params.containerWidth <= 640 ? 52 : 38;
+  const pillHeight = Math.max(36, Math.ceil(params.pillHeight ?? defaultPillHeight));
+  const pillClearBottom = effectStageTop + pillHeight + 8;
+  const topInset = pillClearBottom + 8;
+  const outerPad = params.hasOuterRing ? WHEEL_OUTER_CLAMP_MARGIN : WHEEL_INNER_CLAMP_MARGIN;
+  const flipEffectBottom =
+    typeof params.anchorY === 'number' &&
+    params.anchorY - outerPad < pillClearBottom &&
+    params.containerHeight - (params.anchorY + outerPad) >= pillHeight + 24;
+  return { effectStageTop, pillClearBottom, topInset, flipEffectBottom };
+}
+
 export function clampWheelAnchor(
   rawX: number,
   rawY: number,
   containerWidth: number,
   containerHeight: number,
   hasOuterRing = false,
+  topInset = 0,
 ): Point2D {
   const w = Math.max(240, containerWidth);
   const h = Math.max(240, containerHeight);
   const targetMargin = hasOuterRing ? 196 : 120;
   const marginX = Math.min(targetMargin, w * 0.45);
   const marginY = Math.min(targetMargin, h * 0.45);
+  const safeTop = topInset > 0 ? Math.max(0, topInset) : 0;
+  const outerPadY = hasOuterRing ? WHEEL_OUTER_CLAMP_MARGIN : WHEEL_INNER_CLAMP_MARGIN;
+  const maxY = h - marginY;
+  const minY =
+    safeTop > 0
+      ? Math.min(Math.max(marginY, safeTop + outerPadY), maxY)
+      : marginY;
   return {
     x: Math.max(marginX, Math.min(w - marginX, rawX)),
-    y: Math.max(marginY, Math.min(h - marginY, rawY)),
+    y: Math.max(minY, Math.min(maxY, rawY)),
   };
+}
+
+const WHEEL_DECORATIVE_SYMBOL_RE = /[\u2600-\u27BF]+/gu;
+
+/**
+ * 生成无装饰性 Emoji 与符号前缀的轮盘菜单项无障碍标签（保留文字标题与可选副标题）。
+ */
+export function formatWheelMenuAriaLabel(label: string, caption?: string): string {
+  const combined = caption ? `${label} ${caption}` : label;
+  const cleaned = stripEmojiText(combined)
+    .replace(WHEEL_DECORATIVE_SYMBOL_RE, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return cleaned || combined.trim();
 }

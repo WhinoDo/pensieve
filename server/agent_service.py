@@ -19,6 +19,7 @@ from fastapi import Request
 
 from . import agent_runtime
 from .inbox import find_or_ingest_document
+from .questions import strip_thinking_tags
 from .memory.profile_kb import set_knowledge_document_mode
 from .memory.reference_store import list_node_references
 from .thinking_graph import (
@@ -574,13 +575,23 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     text = (raw_text or "").strip()
     if not text:
         return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    try:
+        direct = json.loads(text)
+        if isinstance(direct, dict):
+            return direct
+    except ValueError:
+        pass
+
+    cleaned = strip_thinking_tags(text)
+    if not cleaned:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     candidates = [fenced.group(1)] if fenced else []
-    candidates.append(text)
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
+    candidates.append(cleaned)
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
-        candidates.append(text[first_brace : last_brace + 1])
+        candidates.append(cleaned[first_brace : last_brace + 1])
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
@@ -711,7 +722,7 @@ def summarize_with_runtime(
                 {"role": "user", "content": f"标题参考：{source_title}\n\n正文：\n{clipped_text}"},
             ],
             "temperature": 0.2,
-            "max_tokens": 1200,
+            "max_tokens": 2400,
         }
         try:
             response = agent_runtime.complete(
@@ -755,7 +766,7 @@ def summarize_with_runtime(
 
         parsed = _extract_json_object(raw_content)
         if parsed is None:
-            fallback_summary = raw_content.strip() or source_text[:280]
+            fallback_summary = strip_thinking_tags(raw_content).strip() or source_text[:280]
             summary_data = {
                 "title": source_title,
                 "executive_summary": fallback_summary[:1500],

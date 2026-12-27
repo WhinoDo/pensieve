@@ -6,8 +6,10 @@ import copy
 import sqlite3
 
 import pytest
+from fastapi.testclient import TestClient
 
 from server import migrations
+from server.main import create_app
 from server.backup import (
     DERIVED_CACHE_TABLES,
     NODE_REFERENCE_TABLES,
@@ -252,3 +254,168 @@ def test_reference_retrieval_vector_cache_and_batch_undo_cascade(tmp_path):
             get_reference_document_detail(db, doc_a)
     finally:
         db.close()
+
+
+def _make_auth_client(tmp_path) -> TestClient:
+    app = create_app(db_path=tmp_path / "attach-ref-api.db", auth_password="pw")
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+    return client
+
+
+def _seed_doc_via_api(client: TestClient, title: str, content: str) -> str:
+    doc_id, _ = _ingest_doc(client.app.state.db, title, content)
+    return doc_id
+
+
+def test_attach_reference_with_node_id_and_attached_ref_preserves_target_binding(tmp_path):
+    """回归 BUG-oop3wb-R1-10-7e0882：传 node_id 与 role=attached_ref 且省略 create_source_node 时不得静默改绑到 src_*。"""
+    client = _make_auth_client(tmp_path)
+    diary_id = "diary-2026-12-27"
+    content = "# 缓存命中率\n\n树状前缀命中率满足 $$H_{prefix} = 1 - e^{-c}$$。"
+    doc_id = _seed_doc_via_api(client, "前缀缓存白皮书", content)
+    base_graph = {
+        "nodes": [
+            {
+                "id": "b1_issue",
+                "kind": "issue",
+                "label": "核心议题：控制 TTFT 抖动",
+                "parent_id": None,
+                "origin": "body",
+                "stage": "committed",
+            }
+        ],
+        "edges": [],
+    }
+
+    # 1) 复现场景：传 node_id + role=attached_ref，未显式传 create_source_node，auto_checkpoint=False
+    res = client.post(
+        "/api/thinking/references/attach",
+        json={
+            "diary_id": diary_id,
+            "node_id": "b1_issue",
+            "doc_id": doc_id,
+            "role": "attached_ref",
+            "auto_checkpoint": False,
+        },
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["ops"] == []
+    assert payload["reference"]["node_id"] == "b1_issue"
+    assert payload["reference"]["role"] == "attached_ref"
+
+    listed = client.get("/api/thinking/references", params={"diary_id": diary_id})
+    assert listed.status_code == 200, listed.text
+    refs = listed.json()["references"]
+    assert len(refs) == 1
+    assert refs[0]["node_id"] == "b1_issue"
+    assert refs[0]["role"] == "attached_ref"
+
+    # 2) 同等省略 create_source_node 但开启 auto_checkpoint 时，检查点图谱必须同步写入 b1_issue.ref_doc_ids 且不新增 src_* 节点
+    ckpt_res = client.post(
+        "/api/thinking/references/attach",
+        json={
+            "diary_id": diary_id,
+            "node_id": "b1_issue",
+            "parent_node_id": "b1_issue",
+            "doc_id": doc_id,
+            "role": "attached_ref",
+            "current_graph": base_graph,
+            "auto_checkpoint": True,
+        },
+    )
+    assert ckpt_res.status_code == 200, ckpt_res.text
+    ckpt_payload = ckpt_res.json()
+    assert ckpt_payload["ops"] == []
+    assert ckpt_payload["reference"]["node_id"] == "b1_issue"
+    assert ckpt_payload["checkpoint"] is not None
+    ckpt_nodes = ckpt_payload["checkpoint"]["graph"]["nodes"]
+    assert [n["id"] for n in ckpt_nodes] == ["b1_issue"]
+    assert doc_id in ckpt_nodes[0]["ref_doc_ids"]
+
+
+def test_attach_reference_rejects_conflicting_node_id_and_create_source_params(tmp_path):
+    """显式传入冲突参数组合时应返回 422，拒绝静默改写绑定归属。"""
+    client = _make_auth_client(tmp_path)
+    diary_id = "diary-2026-12-27"
+    doc_id = _seed_doc_via_api(client, "冲突校验文献", "# 小节\n\n测试正文。")
+
+    for extra in (
+        {"create_source_node": True},
+        {"spawn_card_kind": "source"},
+    ):
+        res = client.post(
+            "/api/thinking/references/attach",
+            json={
+                "diary_id": diary_id,
+                "node_id": "b1_issue",
+                "doc_id": doc_id,
+                "role": "attached_ref",
+                "auto_checkpoint": False,
+                **extra,
+            },
+        )
+        assert res.status_code == 422, f"{extra} -> {res.status_code}: {res.text}"
+
+    listed = client.get("/api/thinking/references", params={"diary_id": diary_id})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["references"] == []
+
+
+def test_attach_reference_preserves_source_spawn_and_study_card_flows(tmp_path):
+    """既有新建 source 节点与从文献选区提炼 formula 卡流程必须保持兼容。"""
+    client = _make_auth_client(tmp_path)
+    diary_id = "diary-2026-12-27"
+    quote = "H_{prefix} = 1 - e^{-c}"
+    doc_id = _seed_doc_via_api(client, "兼容回归文献", f"# 公式\n\n满足 $${quote}$$。")
+
+    # 1) WritePage 选区提炼 formula 卡：parent_node_id + role=attached_ref + create_source_node=True + spawn_card_kind=formula
+    formula_res = client.post(
+        "/api/thinking/references/attach",
+        json={
+            "diary_id": diary_id,
+            "parent_node_id": "b1_issue",
+            "doc_id": doc_id,
+            "role": "attached_ref",
+            "create_source_node": True,
+            "spawn_card_kind": "formula",
+            "anchor_quote": quote,
+        },
+    )
+    assert formula_res.status_code == 200, formula_res.text
+    formula_payload = formula_res.json()
+    assert formula_payload["reference"]["node_id"].startswith("study_")
+    assert formula_payload["reference"]["role"] == "attached_ref"
+    assert any(op["op"] == "upsert_node" and op["kind"] == "formula" for op in formula_payload["ops"])
+
+    # 2) 默认新建文献源节点：parent_node_id + 默认 role / create_source_node
+    src_res = client.post(
+        "/api/thinking/references/attach",
+        json={
+            "diary_id": diary_id,
+            "parent_node_id": "b1_issue",
+            "doc_id": doc_id,
+        },
+    )
+    assert src_res.status_code == 200, src_res.text
+    src_payload = src_res.json()
+    assert src_payload["reference"]["node_id"].startswith("src_")
+    assert src_payload["reference"]["role"] == "source_node"
+    assert any(op["op"] == "upsert_node" and op["kind"] == "source" for op in src_payload["ops"])
+
+    # 3) 显式 create_source_node=False 绑定已有节点
+    direct_res = client.post(
+        "/api/thinking/references/attach",
+        json={
+            "diary_id": diary_id,
+            "node_id": "b1_issue",
+            "doc_id": doc_id,
+            "role": "attached_ref",
+            "create_source_node": False,
+        },
+    )
+    assert direct_res.status_code == 200, direct_res.text
+    assert direct_res.json()["ops"] == []
+    assert direct_res.json()["reference"]["node_id"] == "b1_issue"
+    assert direct_res.json()["reference"]["role"] == "attached_ref"

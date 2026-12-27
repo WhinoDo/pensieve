@@ -16,6 +16,7 @@ import {
   type GhostInputSlot,
   type ThinkingNode,
 } from '../thinking/types';
+import { computeScrollEdgeState, computeScrollTopToRevealRect, type ScrollEdgeState } from './editorScroll';
 import {
   mapGlobalCpSpanToCellUtf16,
   type EditorSyncMode,
@@ -35,6 +36,30 @@ export interface CellScrollRequest {
   nonce: number;
 }
 
+export interface CellHoverRevealTarget {
+  nodeId: string;
+  cellId: string;
+  localUtf16Start: number;
+}
+
+function scrollTextareaToOffset(
+  el: HTMLTextAreaElement,
+  localUtf16Offset: number,
+  behavior: ScrollBehavior,
+): void {
+  if (el.scrollHeight <= el.clientHeight + 8) return;
+  const text = el.value;
+  let newlines = 0;
+  const limit = Math.min(text.length, Math.max(0, localUtf16Offset));
+  for (let i = 0; i < limit; i += 1) {
+    if (text.charCodeAt(i) === 10) newlines += 1;
+  }
+  el.scrollTo({
+    top: Math.max(0, newlines * 24 - el.clientHeight * 0.35),
+    behavior,
+  });
+}
+
 export interface ThinkingCellListProps {
   cells: readonly ThinkingCell[];
   cellSpans: readonly ThinkingCellSpan[];
@@ -46,6 +71,7 @@ export interface ThinkingCellListProps {
   syncedCellIds: ReadonlySet<string>;
   activeCellId: string | null;
   linkedCellId: string | null;
+  selectedNodeId?: string | null;
   isBoardMode: boolean;
   readOnly: boolean;
   composing: boolean;
@@ -54,6 +80,8 @@ export interface ThinkingCellListProps {
   displayedText: string;
   focusRequest: CellFocusRequest | null;
   scrollRequest?: CellScrollRequest | null;
+  hoverRevealTarget?: CellHoverRevealTarget | null;
+  reducedMotion?: boolean;
   primaryTextareaRef: RefObject<HTMLTextAreaElement | null>;
   onCellChange: (cellId: string, nextText: string, caretUtf16: number) => void;
   onCellFocus: (cellId: string, caretUtf16: number) => void;
@@ -179,6 +207,7 @@ interface ThinkingCellRowProps {
   syncMode: EditorSyncMode;
   primaryLabel: string;
   cardCount: number;
+  selectedCardIndex: number;
   cardIcons: string;
   cardTooltip: string;
   spotlightStart: number;
@@ -225,6 +254,7 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
   syncMode,
   primaryLabel,
   cardCount,
+  selectedCardIndex,
   cardIcons,
   cardTooltip,
   spotlightStart,
@@ -275,9 +305,9 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
   const isPrimary = index === 0;
   const placeholder = isPrimary
     ? isBoardMode
-      ? '写下你想拆解的议题，Shift+Enter 推进下一格…'
-      : '写下今天的想法或议题，Shift+Enter 推进下一格…'
-    : '继续下一段思考（Shift+Enter 运行并新增格）…';
+      ? '写下要拆解的议题，Shift+Enter 下一格…'
+      : '写下想法或议题，Shift+Enter 下一格…'
+    : '继续下一段思考，Shift+Enter 新增格…';
 
   return (
     <div
@@ -341,11 +371,22 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
             {cardCount > 0 ? (
               <button
                 type="button"
-                className="tg-cell-tag tg-cell-tag--cards tg-cell-tag--clickable"
-                title={`${cardTooltip} · 点击在画布循环聚焦关联卡片`}
+                className={`tg-cell-tag tg-cell-tag--cards tg-cell-tag--clickable${selectedCardIndex >= 0 ? ' is-selected' : ''}`}
+                title={
+                  selectedCardIndex >= 0
+                    ? `${cardTooltip} · 当前已定位第 ${selectedCardIndex + 1}/${cardCount} 张，点击切换下一张`
+                    : `${cardTooltip} · 点击在画布循环聚焦关联卡片`
+                }
+                aria-pressed={selectedCardIndex >= 0}
+                aria-label={
+                  selectedCardIndex >= 0
+                    ? `已定位第 ${selectedCardIndex + 1}/${cardCount} 张关联卡片${cardTooltip ? `（${cardTooltip}）` : ''}，点击切换下一张`
+                    : `查看本思考格关联的 ${cardCount} 张卡片${cardTooltip ? `（${cardTooltip}）` : ''}`
+                }
                 onClick={() => onLocateCellNodes?.(cellId)}
               >
-                {cardIcons} {cardCount} 卡
+                {cardIcons ? <span aria-hidden="true">{cardIcons} </span> : null}
+                <span>{selectedCardIndex >= 0 ? `${selectedCardIndex + 1}/${cardCount} 卡` : `${cardCount} 卡`}</span>
               </button>
             ) : null}
             {isDirty && !isRunning ? (
@@ -474,7 +515,7 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
             id={isPrimary ? 'diary-body' : `diary-cell-${cellId}`}
             ref={(el) => registerTextarea(cellId, index, el)}
             className="tg-cell-textarea"
-            aria-label={isPrimary ? primaryLabel : `思考格 ${index + 1}`}
+            aria-label={isPrimary ? `${primaryLabel}（思考格 1）` : `思考格 ${index + 1}`}
             value={cellText}
             readOnly={readOnly}
             data-scrub-preview={readOnly ? 'true' : undefined}
@@ -503,6 +544,7 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
               onCellSelect(cellId, e.currentTarget.selectionStart ?? 0);
             }}
             onCompositionStart={onCompositionStart}
+            onCompositionUpdate={onCompositionStart}
             onCompositionEnd={onCompositionEnd}
             onKeyDown={(e) => onRowKeyDown(e, cellId, cellText, index)}
           />
@@ -523,6 +565,7 @@ export function ThinkingCellList({
   syncedCellIds,
   activeCellId,
   linkedCellId,
+  selectedNodeId = null,
   isBoardMode,
   readOnly,
   composing,
@@ -531,6 +574,8 @@ export function ThinkingCellList({
   displayedText,
   focusRequest,
   scrollRequest,
+  hoverRevealTarget = null,
+  reducedMotion = false,
   primaryTextareaRef,
   onCellChange,
   onCellFocus,
@@ -556,8 +601,38 @@ export function ThinkingCellList({
   cellsRef.current = cells;
   const composingRef = useRef(composing);
   composingRef.current = composing;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   const [locatedPulseCellId, setLocatedPulseCellId] = useState<string | null>(null);
+  const [scrollEdges, setScrollEdges] = useState<ScrollEdgeState>({
+    hasTopOverflow: false,
+    hasBottomOverflow: false,
+  });
+
+  const syncScrollEdges = useCallback(() => {
+    const stack = stackRef.current;
+    if (!stack) return;
+    const next = computeScrollEdgeState(stack.scrollTop, stack.clientHeight, stack.scrollHeight);
+    setScrollEdges((prev) =>
+      prev.hasTopOverflow === next.hasTopOverflow &&
+      prev.hasBottomOverflow === next.hasBottomOverflow
+        ? prev
+        : next,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    syncScrollEdges();
+  }, [cells, displayedText, ghostSlots, syncScrollEdges]);
+
+  useEffect(() => {
+    const stack = stackRef.current;
+    if (!stack || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncScrollEdges);
+    ro.observe(stack);
+    return () => ro.disconnect();
+  }, [syncScrollEdges]);
 
   const registerRowEl = useCallback((cellId: string, el: HTMLDivElement | null) => {
     if (el) cellElMapRef.current.set(cellId, el);
@@ -631,17 +706,8 @@ export function ThinkingCellList({
         row.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
       const el = textareaMapRef.current.get(cellId);
-      if (el && typeof localUtf16Offset === 'number' && el.scrollHeight > el.clientHeight + 8) {
-        const text = el.value;
-        let newlines = 0;
-        const limit = Math.min(text.length, Math.max(0, localUtf16Offset));
-        for (let i = 0; i < limit; i += 1) {
-          if (text.charCodeAt(i) === 10) newlines += 1;
-        }
-        el.scrollTo({
-          top: Math.max(0, newlines * 24 - el.clientHeight * 0.35),
-          behavior: 'smooth',
-        });
+      if (el && typeof localUtf16Offset === 'number') {
+        scrollTextareaToOffset(el, localUtf16Offset, reducedMotion ? 'auto' : 'smooth');
       }
     });
 
@@ -661,7 +727,45 @@ export function ThinkingCellList({
         delete stack.dataset.locating;
       }
     };
-  }, [scrollRequest]);
+  }, [scrollRequest, reducedMotion]);
+
+  // 悬停带有效 evidence 的右侧卡片时，若目标思考格或高亮片段在视口外，平滑滚入可视区且不抢占焦点或触发脉冲
+  useEffect(() => {
+    if (!hoverRevealTarget || composing) return;
+    const { cellId, localUtf16Start } = hoverRevealTarget;
+    let raf = 0;
+    const timer = window.setTimeout(() => {
+      raf = window.requestAnimationFrame(() => {
+        const stack = stackRef.current;
+        const row = cellElMapRef.current.get(cellId);
+        if (!stack || !row) return;
+        const stackRect = stack.getBoundingClientRect();
+        const markEl = row.querySelector<HTMLElement>('.editor-spotlight-mark');
+        const targetRect = markEl ? markEl.getBoundingClientRect() : row.getBoundingClientRect();
+        const nextScrollTop = computeScrollTopToRevealRect({
+          containerTop: stackRect.top,
+          containerHeight: stackRect.height,
+          scrollTop: stack.scrollTop,
+          scrollHeight: stack.scrollHeight,
+          targetTop: targetRect.top,
+          targetHeight: targetRect.height,
+          padding: 28,
+        });
+        const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+        if (nextScrollTop !== null) {
+          stack.scrollTo({ top: nextScrollTop, behavior });
+        }
+        const el = textareaMapRef.current.get(cellId);
+        if (el) {
+          scrollTextareaToOffset(el, localUtf16Start, behavior);
+        }
+      });
+    }, 70);
+    return () => {
+      window.clearTimeout(timer);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [hoverRevealTarget, composing, reducedMotion]);
 
   // 仅当存在盲点输入槽时才同步空盲点槽的渐变下划线宽度（普通打字期 0 次 DOM 查询与强制回流）
   useLayoutEffect(() => {
@@ -694,24 +798,28 @@ export function ThinkingCellList({
 
       if (isMod && event.shiftKey && event.key === 'Enter') {
         event.preventDefault();
+        if (readOnlyRef.current) return;
         onSubmitAll();
         return;
       }
 
       if (isMod && !event.shiftKey && event.key === 'Enter') {
         event.preventDefault();
+        if (readOnlyRef.current) return;
         onRunCell(cellId, 'stay');
         return;
       }
 
       if (event.shiftKey && !isMod && !event.altKey && event.key === 'Enter') {
         event.preventDefault();
+        if (readOnlyRef.current) return;
         onRunCell(cellId, 'advance');
         return;
       }
 
       if (event.altKey && !isMod && !event.shiftKey && event.key === 'Enter') {
         event.preventDefault();
+        if (readOnlyRef.current) return;
         onRunCell(cellId, 'insert-below');
         return;
       }
@@ -725,6 +833,7 @@ export function ThinkingCellList({
         curCells.length > 1
       ) {
         event.preventDefault();
+        if (readOnlyRef.current) return;
         onDeleteCell(cellId);
         return;
       }
@@ -773,13 +882,17 @@ export function ThinkingCellList({
   const canDeleteCell = cells.length > 1;
 
   return (
-    <div
-      ref={stackRef}
-      className="tg-cell-stack"
-      data-sync-mode={syncMode}
-      data-cell-count={cells.length}
-      onMouseLeave={() => onCellHover(null)}
-    >
+    <div className="tg-cell-stack-shell">
+      <div
+        ref={stackRef}
+        className="tg-cell-stack"
+        data-sync-mode={syncMode}
+        data-cell-count={cells.length}
+        data-overflow-top={scrollEdges.hasTopOverflow ? 'true' : 'false'}
+        data-overflow-bottom={scrollEdges.hasBottomOverflow ? 'true' : 'false'}
+        onScroll={syncScrollEdges}
+        onMouseLeave={() => onCellHover(null)}
+      >
       {cells.map((cell, index) => {
         const span = cellSpans[index];
         const rawCellSlots = mapGhostSlotsToCell(span, ghostSlots);
@@ -800,6 +913,9 @@ export function ThinkingCellList({
         const spot = mapSpotlightToCell(span, activeSpotlight);
         const summary = cardSummariesByCellId.get(cell.id);
         const cardCount = summary?.count ?? 0;
+        const ownedIds = nodeIdsByCellId.get(cell.id);
+        const selectedCardIndex =
+          selectedNodeId && ownedIds ? ownedIds.indexOf(selectedNodeId) : -1;
 
         return (
           <ThinkingCellRow
@@ -819,6 +935,7 @@ export function ThinkingCellList({
             syncMode={syncMode}
             primaryLabel={primaryLabel}
             cardCount={cardCount}
+            selectedCardIndex={selectedCardIndex}
             cardIcons={summary?.icons ?? ''}
             cardTooltip={summary?.tooltip ?? ''}
             spotlightStart={spot ? spot.start : -1}
@@ -856,6 +973,12 @@ export function ThinkingCellList({
           <span>+ 添加思考格</span>
           <kbd>Shift+Enter</kbd>
         </button>
+      ) : null}
+      </div>
+      {scrollEdges.hasBottomOverflow ? (
+        <div className="tg-cell-stack-scroll-hint" aria-hidden="true">
+          ↓ 向下滚动
+        </div>
       ) : null}
     </div>
   );

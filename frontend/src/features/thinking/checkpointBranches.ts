@@ -409,7 +409,11 @@ export function buildArchivedBranchesModel(
   byId?: ReadonlyMap<string, CheckpointRecord>,
 ): ArchivedBranchesModel {
   const forkCountByActiveCkptId = new Map<string, number>();
-  const archivedList = checkpoints.filter((c) => c.status === 'archived');
+  const activeChainIds = new Set(activeChain.map((c) => c.ckpt_id));
+  // 兼容旧库中可能残留的孤儿 active 根链：所有不在当前活跃主链上的检查点均纳入可切换/对比的归档视图
+  const archivedList = checkpoints.filter(
+    (c) => c.status === 'archived' || !activeChainIds.has(c.ckpt_id),
+  );
   if (!archivedList.length) {
     return { groups: [], forkCountByActiveCkptId };
   }
@@ -1047,4 +1051,97 @@ export function computeCheckpointGraphDiff(
     orderedDiffNodeIds: diffCandidates.map((n) => n.id),
     counts,
   };
+}
+
+export const TIMELINE_DOT_SIZE_PX = 24;
+export const TIMELINE_CONNECTOR_WIDTH_PX = 14;
+export const TIMELINE_STEP_PITCH_PX = TIMELINE_DOT_SIZE_PX + TIMELINE_CONNECTOR_WIDTH_PX;
+
+/** 计算检查点时间轴轨道的最小滚动偏移，确保目标圆点及外环完整落在可视区内。 */
+export function computeTimelineScrollLeft(params: {
+  scrollLeft: number;
+  clientWidth: number;
+  scrollWidth: number;
+  targetIndex: number;
+  dotSizePx?: number;
+  stepPitchPx?: number;
+  trackPadLeftPx?: number;
+  safeMarginPx?: number;
+}): number {
+  const {
+    scrollLeft,
+    clientWidth,
+    scrollWidth,
+    targetIndex,
+    dotSizePx = TIMELINE_DOT_SIZE_PX,
+    stepPitchPx = TIMELINE_STEP_PITCH_PX,
+    trackPadLeftPx = 8,
+    safeMarginPx = 8,
+  } = params;
+  if (clientWidth <= 0 || scrollWidth <= clientWidth) {
+    return 0;
+  }
+  const maxScroll = scrollWidth - clientWidth;
+  const clampedScroll = Math.max(0, Math.min(maxScroll, scrollLeft));
+  const safeIdx = Math.max(0, targetIndex);
+  const dotLeft = trackPadLeftPx + safeIdx * stepPitchPx;
+  const dotRight = dotLeft + dotSizePx;
+  const desiredLeft = dotLeft - safeMarginPx;
+  const desiredRight = dotRight + safeMarginPx;
+
+  if (desiredLeft < clampedScroll) {
+    return Math.max(0, desiredLeft);
+  }
+  if (desiredRight > clampedScroll + clientWidth) {
+    return Math.min(maxScroll, desiredRight - clientWidth);
+  }
+  return clampedScroll;
+}
+
+/** 计算图谱结构与卡片文本签名，供归档前后比对图谱是否发生变化。 */
+export function computeGraphSignature(graph: ThinkingGraphState): string {
+  const nodeSigs = graph.nodes
+    .map(
+      (n) =>
+        `${n.id}|${n.kind}|${n.stage ?? 'committed'}|${n.origin ?? 'body'}|${n.tag ?? ''}|${n.icon ?? ''}|${n.label}|${n.latex ?? ''}|${n.note ?? ''}`,
+    )
+    .sort()
+    .join(';');
+  const edgeSigs = graph.edges
+    .map((e) => `${e.from}->${e.to}:${e.edge_kind ?? 'tree'}`)
+    .sort()
+    .join(';');
+  return `${nodeSigs}#${edgeSigs}`;
+}
+
+/** 计算包含正文的归档去重签名，防止正文改写但图谱未变时命中旧签名跳过归档。 */
+export function computeArchiveSnapshotSignature(
+  body: string,
+  graph: ThinkingGraphState,
+): string {
+  return `${computeGraphSignature(graph)}#BODY:${body.length}:${body}`;
+}
+
+/** 判断清空或整篇重写前是否需要补存归档检查点：图谱或正文任一相对活跃检查点分叉即需归档。 */
+export function shouldArchiveBeforeReset(params: {
+  body: string;
+  graph: ThinkingGraphState;
+  activeCheckpoint: CheckpointRecord | null | undefined;
+  lastArchivedSignature?: string;
+}): boolean {
+  const { body, graph, activeCheckpoint, lastArchivedSignature } = params;
+  if (graph.nodes.length === 0 && body.trim().length === 0) {
+    return false;
+  }
+  const nextSig = computeArchiveSnapshotSignature(body, graph);
+  if (lastArchivedSignature && nextSig === lastArchivedSignature) {
+    return false;
+  }
+  if (!activeCheckpoint || activeCheckpoint.summary_only) {
+    return true;
+  }
+  if (computeGraphSignature(activeCheckpoint.graph) !== computeGraphSignature(graph)) {
+    return true;
+  }
+  return activeCheckpoint.diary_body_snapshot !== body;
 }

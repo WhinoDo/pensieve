@@ -25,7 +25,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -125,7 +125,21 @@ _EXTENDED_REQUEST_FIELDS: tuple[str, ...] = (
     "presence_penalty",
     "reasoning_effort",
     "chat_template_kwargs",
+    "custom_params",
 )
+QWEN4_MAX_TOKENS_BY_EFFORT: dict[ReasoningEffort, int] = {
+    "off": 1536,
+    "low": 2560,
+    "high": 3584,
+    "xhigh": 4096,
+}
+QWEN4_THINKING_BUDGET_BY_EFFORT: dict[ReasoningEffort, int] = {
+    "low": 512,
+    "high": 1024,
+    "xhigh": 1536,
+}
+DEFAULT_STREAM_TIMEOUT = 45.0
+QWEN4_STREAM_TIMEOUT = 120.0
 
 THINKING_SYSTEM_PROMPT = (
     "你是 Pensieve 的实时语义推演助手。根据用户自由写作的思考内容，先判断本轮思维拓扑 topology、最贴切的父挂载锚点 anchor_parent_id、"
@@ -136,25 +150,31 @@ THINKING_SYSTEM_PROMPT = (
     "   - issue：某条独立思考主线的核心主题/目标/待解议题（根节点优先选真正的工作或思考主线，绝不把「今天还蛮不错的」这类心情评价或日期当根节点）。\n"
     "   - 允许并列多根节点（多主题森林）：当本轮新段落或新句子与画布已有 issue 根节点属于完全无关的新话题（通常空行分段或主体彻底切换，无直接从属关系）时，"
     "必须设 is_new_topic=true，并用全新未占用 id 新建一张 parent_id=null 的并列 issue 根节点，严禁把无关新话题硬挂到旧树下，也不必捏造「今日汇总」虚拟总根，更不可复用旧根 id 覆盖原树。\n"
+    "   - 日常随笔不静默丢弃：当本轮出现独立成段的日常随笔/生活记录（含具体生活场景、动作或状态变化，而非仅有两三个字的纯情绪寒暄如「今天还蛮不错的」）时，无论是否与技术/选型/公式段落并存，"
+    "都必须保留为柔和的独立 fact 节点（tag=\"日常随笔\"、icon=\"🌿\"、parent_id=null，不附 ai_review 或盲点追问），严禁把带轻微放松自省语气的纯生活随笔标为 issue 主干议题。\n"
     "   - 克制建根防碎片化：同一主题下的多项并行待办、同议题的多个方案/论据，仍须挂在同一个 issue 根节点下（常规随笔一般 1-3 个根）。\n"
     "   - 多级父子归属原则（严禁无故扁平平铺）：同一主题内出现「总括句 + 分项细节」「模块/子主题 + 机制性质」「上游定义/公式 + 推导步/算例」或「方案 + 优缺点」时，"
     "必须把下位节点挂载到对应的中间父节点（子 issue / 上位 fact / option）下形成 2-3 层树结构；严禁把所有下位细节越级平铺直挂在总根节点下。\n"
-    "   - conclusion：用户的个人判断、观点主张、对议题/盲点的回答结论或决策建议（如「我的判断是…」「我认为…」「结论是…」「我建议…」）；"
+    "   - conclusion：用户的个人判断、观点主张、对议题/盲点的回答结论或决策建议（如「我的判断是…」「我认为…」「结论是…」「结论建议…」「我建议…」「建议开启…」）；"
+    "纯约束条件/硬性前提/指标红线（如「收敛约束：…」「必须保证…」「不低于…」「控制在…内」）须归为 fact（tag=\"约束事实\"），严禁在无拍板/建议措辞时抢跑推断为 conclusion；"
+    "客观故障现象、中断时长/错误率等事故指标与事实性根因陈述（如「出现某时长写入黑洞」「从节点提升后未及时同步…」）须保持 fact（不附 ai_review），严禁在无个人判断/建议措辞时误标为 conclusion；"
+    "同一故障复盘段若同时包含多个量化现象/根因与多条「建议…」具体配置或治理措施，请逐条拆分提取，勿遗漏关键指标或显式配置建议；"
+    "跨格推进同一选型结论时应复用原结论卡 id 原位更新，严禁并排新建逐字同名 conclusion 卡；"
     "每张 conclusion 卡片必须同时输出 ai_review 字段（25-80 字客观犀利评价：先用半句点出该判断的合理内核，再一针见血指出潜在漏洞、隐含前提假设、边界失效风险或反例盲区，严禁空泛夸奖）；"
     "若当前画布已有 conclusion 卡片尚缺 ai_review，请复用该卡片原 id 输出 upsert_node 补齐 ai_review。\n"
     "   - formula：正文出现核心数学公式、方程、定义式、损失函数、概率表达式或推导步骤时使用；"
-    "label 仍提炼为 6-18 字短标题（如「缩放点积注意力公式」），必填纯 LaTeX 字段 latex（不含外层 $/$$/\\[ \\] 定界符，如 \\operatorname{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V），"
+    "label 仍提炼为 6-18 字短标题（如「核心定义公式」），必填单一纯 LaTeX 字段 latex（严禁保留 $ / $$ / \\[ \\] 定界符或夹杂中文散文，必须完整保留 \\frac/\\sqrt/\\cdot/\\le/\\alpha/\\lambda/\\mu/\\rho 等命令反斜杠与 \\text{ GB} 等单位包装，严禁将 \\frac{a}{b} 降级为斜杠 a/b；多公式拼接用 ; \\quad 分隔，严禁混入 when/where 等裸英文连接词；JSON 字符串中反斜杠双写为 \\\\，如 \\operatorname{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V），"
     "quote 仍必须逐字取自正文原文（严禁把转写后的 LaTeX 塞进 quote）。\n"
     "   - action：明确要做的具体计划、行动或待办项（如「打算跑通输入输出」「晚上学习 SGLang」）；同一句里的多项并行打算必须拆成多张同级 action 卡片，绝不可标为 option。\n"
-    "   - fact：纯客观背景、既有事实、日常状态心境或外部硬性约束（如当日状态、生活感悟、显存上限、核心定义、客观现状；勿把需要逻辑论证的主张建议标为 fact）。\n"
-    "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B、候选根因 A vs 候选根因 B）。\n"
-    "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。\n"
-    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton（以冒号结尾的干净引导前缀，勿附带 ______ 等下划线填空符），绝不替用户下结论；"
+    "   - fact：纯客观背景、既有事实、故障现象、事故指标、客观根因陈述、日常状态心境或外部硬性约束（如当日状态、生活感悟、显存上限、核心定义、客观现状；勿把需要逻辑论证的主张建议标为 fact）。\n"
+    "   - option：仅在存在多个竞争备选路径、需要比较或选择时使用（如方案 A vs 方案 B、候选根因 A vs 候选根因 B）。当原文以并列对比形式点出多个具名候选（如「A 还是 B」「A 或 B」）时，必须为每个具名备选各建一张同级 option 卡片，或在单张对比卡片标题中同时保留双方名称；严禁引用「A 还是 B」却在 label 中丢弃其中一方。\n"
+    "   - pro / con：仅提炼正文已经明确写出的优势理由或担忧风险；严禁为未提及的内容脑补实线 pro/con 卡。凡含转折词（如「但/不过/然而」）后的负面短板表述（如「偏慢/偏大/开销高/不支持/繁琐」）必须归为 con（如 tag=\"风险短板\"），严禁归为 pro 或标注「优势」类标签。当同一方案句同时含正向优势与「但/不过/然而」后的依赖、代价或短板时，必须同时保留 pro 与 con，且 con 的 quote 须为连续逐字原文切片（如仅摘转折分句），严禁跳过中间文字拼合「方案名 + 短板」。凡含「还没决定/尚未决定/还未决定/尚未确定/待定」等未决选型/待拍板语境下的要求或开放项（如延迟预算、灰度回滚方案等），必须归为 fact（tag=\"待决事项\"）或 ghost_question，严禁反转为绿色 pro 或捏造原文未提及的「强一致性支持」「性能优势」等正向词。凡含「需要评估/需要验证/重点关注/避免出现…」等尚未证实的风险或待验证句（以及紧随其后以「尤其是/特别是/此外」引出的补充句，或同句逗号后接「避免/防止…」的待防风险，如尾延迟表现、锁竞争、冷启动卡顿），必须归为 con（风险评估）或 fact（待验证项），严禁反转归类为 pro 或擅自补写「可控/稳定/优势」等正向结论词；且风险或验证卡必须挂在同段落所讨论的对应 option 分支下，严禁跨段落错挂到后文引入的另一竞争 option。\n"
+    "   - ghost_question：待思考盲点（全图最多 2 张），必须附带第一人称写作骨架 insert_skeleton（以冒号结尾的干净引导前缀，如「关于「…」，我的判断是：」，勿附带 ______ 等下划线填空符，严禁直接填不带冒号的疑问句如「如何…？」），绝不替用户下结论；"
     "严禁对正文中已有实质回答或画布已有同主题实线卡片的问题重复输出 ghost_question；当用户围绕某已有 issue 子议题补充判断或结论时，将新生成的实线卡片挂载在该议题 parent_id 下。\n"
     "2. 动态主题标签 tag 与自选图标 icon（紧贴当前文章语境，拒绝千篇一律）：\n"
     "   - 每张卡片除底层原型 kind（控制配色与交互机制）外，必须输出最贴合当前话题领域的短标签 tag（2–6 字，如故障排查用「故障现象/根因假设/日志佐证/止损补丁」，论文算法用「研究问题/核心定义/目标函数/收敛边界」，日常随笔用「今日主线/当下心境/核心计划」）与单个视觉图标 icon（1 个贴切 Emoji 或学科符号如 🩺/🧱/∑/🌿/⚡，严禁填英文字母或汉字）。\n"
     "   - tag 点明卡片在当前主题中的角色定位，严禁复读 label 标题本身，严禁在 tag 内重复夹带 Emoji；同一父节点下并列比较的同类项（如多个候选方案或多项并行行动）应保持统一的 tag 词系，并与画布已有节点的标签风格衔接一致。\n"
-    "3. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
+    "3. 短标题提炼与原文定位：label 应精炼为 6-18 字核心短语（不要机械照抄整长句），并严格忠实于本卡 quote 证据切片，严禁借用其他段落参数偷换概念（例如原文写「会增加部署体积」不得歪写为「显存占用高」）；实线卡 quote 必须逐字取自用户当前日记正文（绝不可引用背景知识库、个人画像或元信息标签）。\n"
     "4. 半句忽略与续写原位合并：忽略句末尚未写完的悬空半句（如「包括如何借助」）；若本轮新增文字是对画布已有卡片（看其 quote）同一分句的续写补全，"
     "必须复用原卡片 id 输出 upsert_node 更新 label 与完整 quote，禁止把同一分句拆成两张平行卡。\n"
     "5. 删减对账：仅当本轮附带「本轮删减内容」时，对不再被正文支撑的卡片输出 remove_node。\n"
@@ -205,6 +225,11 @@ THINKING_SYSTEM_PROMPT = (
 
 def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, Any]:
     """构造 SGLang XGrammar 强约束 JSON Schema（前置 intent/active_topic/is_new_topic 思维锚点 + ops 流式数组）。"""
+    # 常规生成轮强制非空 quote，防止小模型在复合 Emoji / 多格 / 方括号场景下懒填 null；
+    # 删减对账轮允许 null，避免更新无 quote 归纳卡时被迫伪造引用。
+    quote_schema: dict[str, Any] = (
+        {"type": ["string", "null"]} if allow_remove else {"type": "string", "minLength": 1}
+    )
     op_variants: list[dict[str, Any]] = [
         {
             "type": "object",
@@ -216,7 +241,7 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
-                "quote": {"type": ["string", "null"]},
+                "quote": quote_schema,
             },
             "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote"],
             "additionalProperties": False,
@@ -231,7 +256,7 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
-                "quote": {"type": ["string", "null"]},
+                "quote": quote_schema,
                 "ai_review": {"type": "string", "minLength": 1, "maxLength": 280},
             },
             "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote", "ai_review"],
@@ -247,7 +272,7 @@ def build_thinking_ops_json_schema(*, allow_remove: bool = False) -> dict[str, A
                 "icon": {"type": "string", "minLength": 1, "maxLength": MAX_ICON_CHARS},
                 "label": {"type": "string", "minLength": 1, "maxLength": 240},
                 "parent_id": {"type": ["string", "null"]},
-                "quote": {"type": ["string", "null"]},
+                "quote": quote_schema,
                 "latex": {"type": "string", "minLength": 1, "maxLength": MAX_LATEX_CHARS},
             },
             "required": ["op", "id", "kind", "tag", "icon", "label", "parent_id", "quote", "latex"],
@@ -419,10 +444,10 @@ TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
             "各分项 parent_id 必须指向该中间节点，严禁越级全部平铺挂在总根节点下；涉及多个编号子点时尽量展开成子节点而非压成单张总括卡。"
         ),
         micro_example=(
-            "【本轮 3 层拓扑微范例 · concept_hierarchy】"
-            "总根 n1(issue, 理解注意力机制, parent_id=null) → "
-            "中间子根 n2(issue, 前代模型三大瓶颈, parent_id=n1) → "
-            "分项 n3(fact, RNN 串行难并行, parent_id=n2)、n4(fact, LSTM 仍有容量瓶颈, parent_id=n2)、n5(fact, CNN 感受野受限, parent_id=n2)；"
+            "【本轮 3 层拓扑微范例 · concept_hierarchy】（仅示父子层级结构，严禁照抄占位词，label 与 quote 必须源自本轮正文）"
+            "总根 n1(issue, <本轮核心议题>, parent_id=null) → "
+            "中间子根 n2(issue, <总括子主题>, parent_id=n1) → "
+            "分项 n3(fact, <正文分项1>, parent_id=n2)、n4(fact, <正文分项2>, parent_id=n2)、n5(fact, <正文分项3>, parent_id=n2)；"
             "连线 relation 可填简短结构词如“组成部分”“前置概念”。"
         ),
         encourage_relation_label=False,
@@ -439,12 +464,12 @@ TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
             "请尽量在 upsert_edge 中填写 ≤12 字的简短推导关系 relation（如“方差齐次推出”“导致梯度饱和”“特例验证”）。"
         ),
         micro_example=(
-            "【本轮 3 层拓扑微范例 · causal_derivation】"
-            "总根 n1(issue, 缩放因子推导, parent_id=null) → "
-            "前提 n2(formula, 点积方差等于 d_k, parent_id=n1, latex=\"\\\\operatorname{Var}(q\\\\cdot k)=d_k\") → "
-            "推论 n3(conclusion, 除以√d_k稳定梯度, parent_id=n2, ai_review=...) → "
-            "算例 n4(fact, d_k=64未缩放梯度归零, parent_id=n3)；"
-            "对应边 relation 填“方差齐次推出”“特例验证”。"
+            "【本轮 3 层拓扑微范例 · causal_derivation】（仅示父子层级结构，严禁照抄占位词，label、quote 与 latex 必须源自本轮正文）"
+            "总根 n1(issue, <本轮推导主题>, parent_id=null) → "
+            "前提 n2(formula, <正文定义或前提公式>, parent_id=n1, latex=\"<对应纯 LaTeX>\") → "
+            "推论 n3(conclusion, <基于该前提的推论，无则改 fact>, parent_id=n2) → "
+            "算例 n4(fact, <正文特例或现象，无则略>, parent_id=n3)；"
+            "对应边 relation 可填简短推导词如“前提推出”“特例验证”。"
         ),
         encourage_relation_label=True,
     ),
@@ -454,15 +479,16 @@ TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
         entry_mode="decision",
         sibling_order="semantic_kind",
         guidance=(
-            "当前思维拓扑为【多方案权衡（tradeoff_decision）】：围绕对应议题 issue 拆出各竞争备选 option 分支，"
-            "仅对正文明确写出的优势或风险挂 pro/con 到对应 option 下，有拍板结论时标为 conclusion（必附客观犀利 ai_review），严禁脑补未提及的优缺点；"
+            "当前思维拓扑为【多方案权衡（tradeoff_decision）】：围绕对应议题 issue 拆出各竞争备选 option 分支（遇到「A 还是 B」并列备选时必须同时保留双方名称或拆成两张同级 option），"
+            "仅对正文明确写出的优势或风险挂 pro/con 到对应 option 下，尚处「还没决定/待定」的未决要求归为 fact（待决事项）或 ghost_question，严禁反转标为 pro；"
+            "有拍板结论时标为 conclusion（必附客观犀利 ai_review），严禁脑补未提及的优缺点；"
             "若本轮是与画布已有根无关的新选型议题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
         ),
         micro_example=(
-            "【本轮 3 层拓扑微范例 · tradeoff_decision】"
-            "总根 n1(issue, 注意力头数路线, parent_id=null) → "
-            "方案 n2(option, 单头注意力, parent_id=n1)、n3(option, 多头注意力, parent_id=n1) → "
-            "利弊 n4(con, 易信息稀释, parent_id=n2)、n5(pro, 多子空间并行, parent_id=n3)。"
+            "【本轮 3 层拓扑微范例 · tradeoff_decision】（仅示父子层级结构，严禁照抄占位词，label 与 quote 必须源自本轮正文）"
+            "总根 n1(issue, <本轮选型议题>, parent_id=null) → "
+            "方案 n2(option, <正文备选方案1>, parent_id=n1)、n3(option, <正文备选方案2>, parent_id=n1) → "
+            "利弊 n4(con, <方案1风险，无则略>, parent_id=n2)、n5(pro, <方案2优势，无则略>, parent_id=n3)。"
         ),
         encourage_relation_label=False,
     ),
@@ -479,12 +505,12 @@ TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
             "若本轮开启了与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
         ),
         micro_example=(
-            "【本轮 3 层拓扑微范例 · action_breakdown】"
-            "总根 n1(issue, 推进新模块重构, parent_id=null) → "
-            "状态 n2(fact, 今日状态不错, parent_id=n1)、"
-            "阶段 n3(issue, 今日任务, parent_id=n1) → "
-            "n4(action, 上午跑通加载与缓存, parent_id=n3)、n5(action, 下午补齐超时重试, parent_id=n3)、n6(action, 晚上整理基准表评审, parent_id=n3)、"
-            "阶段 n7(issue, 明日任务, parent_id=n1) → n8(action, 新指标接入 CI 回归, parent_id=n7)。"
+            "【本轮 3 层拓扑微范例 · action_breakdown】（仅示父子层级结构，严禁照抄占位词，label 与 quote 必须源自本轮正文）"
+            "总根 n1(issue, <本轮核心主线>, parent_id=null) → "
+            "状态 n2(fact, <正文背景或状态，无则略>, parent_id=n1)、"
+            "阶段 n3(issue, <阶段1>, parent_id=n1) → "
+            "n4(action, <正文行动1>, parent_id=n3)、n5(action, <正文行动2>, parent_id=n3)、"
+            "阶段 n6(issue, <阶段2，无跨阶段则略>, parent_id=n1) → n7(action, <正文行动3>, parent_id=n6)。"
         ),
         encourage_relation_label=False,
     ),
@@ -495,7 +521,7 @@ TOPOLOGY_POLICIES: dict[ThinkingTopology, TopologyPolicy] = {
         sibling_order="semantic_kind",
         guidance=(
             "当前思维拓扑为【复盘与梳理（free_reflection）】：提炼本轮核心主题建或续接 issue 节点，将用户的个人判断/观点/回答建议归为 conclusion（必附客观犀利的 ai_review），"
-            "纯客观背景归为 fact、具体行动归为 action、竞争备选路径归为 option，下位细节尽量挂在对应的上位子议题或机制节点下，未提及的延伸问题仅放虚线 ghost_question；"
+            "客观故障现象、事故指标、事实性根因陈述与纯背景归为 fact（不附 ai_review）、具体行动归为 action、竞争备选路径归为 option，下位细节尽量挂在对应的上位子议题或机制节点下，未提及的延伸问题仅放虚线 ghost_question；"
             "若本轮切入与画布已有根无关的新话题，请用新 id 创建 parent_id=null 的并列 issue 根节点。"
         ),
         micro_example="",
@@ -588,34 +614,179 @@ class SidecarHint:
         }
 
 
+def compute_edit_focus_range(prev_text: str, curr_text: str) -> tuple[int, int] | None:
+    """对比上轮与本轮正文，计算本轮新增或修改片段在 curr_text 中的 Unicode Code Point 半开区间。"""
+    if not prev_text or not curr_text or prev_text == curr_text:
+        return None
+    n_prev = len(prev_text)
+    n_curr = len(curr_text)
+    lcp = 0
+    min_len = min(n_prev, n_curr)
+    while lcp < min_len and prev_text[lcp] == curr_text[lcp]:
+        lcp += 1
+    lcs = 0
+    max_lcs = min(n_prev - lcp, n_curr - lcp)
+    while lcs < max_lcs and prev_text[n_prev - 1 - lcs] == curr_text[n_curr - 1 - lcs]:
+        lcs += 1
+    focus_start = lcp
+    focus_end = n_curr - lcs
+    while focus_start < focus_end and curr_text[focus_start].isspace():
+        focus_start += 1
+    if focus_start >= focus_end:
+        return None
+    return (focus_start, focus_end)
+
+
+_OUTER_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("「", "」"),
+    ("“", "”"),
+    ('"', '"'),
+    ("《", "》"),
+    ("'", "'"),
+)
+_BLANK_CELL_SEP_RE = re.compile(r"\n[ \t]*\n")
+
+
+def _strip_outer_quotes(text: str) -> str:
+    cur = text.strip()
+    if len(cur) >= 2:
+        for left, right in _OUTER_QUOTE_PAIRS:
+            if cur.startswith(left) and cur.endswith(right):
+                return cur[len(left) : len(cur) - len(right)].strip()
+    return cur
+
+
+def _collapse_ws_with_index_map(text: str) -> tuple[str, list[int]]:
+    """将连续空白折叠为单个空格，同时保留每个字符在原始字符串中的 Unicode Code Point 下标。"""
+    chars: list[str] = []
+    idx_map: list[int] = []
+    in_ws = False
+    for i, ch in enumerate(text):
+        if ch.isspace():
+            if chars and not in_ws:
+                chars.append(" ")
+                idx_map.append(i)
+                in_ws = True
+        else:
+            chars.append(ch)
+            idx_map.append(i)
+            in_ws = False
+    if chars and chars[-1] == " ":
+        chars.pop()
+        idx_map.pop()
+    return "".join(chars), idx_map
+
+
+def _find_exact_quote_span(
+    raw_text: str,
+    frag: str,
+    *,
+    hint_start: int | None = None,
+    prefer_range: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    best_idx = -1
+    best_tier = 2
+    best_dist = len(raw_text) + 1
+    anchor = hint_start if hint_start is not None else (prefer_range[0] if prefer_range is not None else None)
+    search_from = 0
+    frag_len = len(frag)
+    while search_from <= len(raw_text) - frag_len:
+        idx = raw_text.find(frag, search_from)
+        if idx < 0:
+            break
+        if anchor is None and prefer_range is None:
+            best_idx = idx
+            break
+        end_idx = idx + frag_len
+        in_prefer = (
+            prefer_range is not None
+            and max(idx, prefer_range[0]) < min(end_idx, max(prefer_range[0] + 1, prefer_range[1]))
+        )
+        tier = 0 if in_prefer else 1
+        dist = abs(idx - anchor) if anchor is not None else 0
+        if (tier, dist) < (best_tier, best_dist):
+            best_tier = tier
+            best_dist = dist
+            best_idx = idx
+        search_from = idx + (1 if (anchor is not None or prefer_range is not None) else max(1, frag_len))
+    if best_idx < 0:
+        return None
+    return {"start": best_idx, "end": best_idx + frag_len, "quote": frag}
+
+
+def _find_ws_collapsed_quote_span(
+    raw_text: str,
+    frag: str,
+    *,
+    hint_start: int | None = None,
+    prefer_range: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """在严格保持非空白字符顺序一致的前提下，容忍空白/换行折行差异并映射回逐字原文切片（拒绝跨空行拼合）。"""
+    norm_frag, _ = _collapse_ws_with_index_map(frag)
+    if not norm_frag:
+        return None
+    norm_raw, idx_map = _collapse_ws_with_index_map(raw_text)
+    if not norm_raw or len(norm_frag) > len(norm_raw):
+        return None
+    anchor = hint_start if hint_start is not None else (prefer_range[0] if prefer_range is not None else None)
+    best_span: tuple[int, int] | None = None
+    best_tier = 2
+    best_dist = len(raw_text) + 1
+    frag_len = len(norm_frag)
+    search_from = 0
+    while search_from <= len(norm_raw) - frag_len:
+        idx = norm_raw.find(norm_frag, search_from)
+        if idx < 0:
+            break
+        orig_start = idx_map[idx]
+        orig_end = idx_map[idx + frag_len - 1] + 1
+        raw_slice = raw_text[orig_start:orig_end]
+        if not _BLANK_CELL_SEP_RE.search(raw_slice):
+            in_prefer = (
+                prefer_range is not None
+                and max(orig_start, prefer_range[0]) < min(orig_end, max(prefer_range[0] + 1, prefer_range[1]))
+            )
+            tier = 0 if in_prefer else 1
+            dist = abs(orig_start - anchor) if anchor is not None else 0
+            if (tier, dist) < (best_tier, best_dist):
+                best_tier = tier
+                best_dist = dist
+                best_span = (orig_start, orig_end)
+            if anchor is None and prefer_range is None:
+                break
+        search_from = idx + 1
+    if best_span is None:
+        return None
+    s, e = best_span
+    return {"start": s, "end": e, "quote": raw_text[s:e]}
+
+
 def _locate_quote_slice(
     raw_text: str,
     quote: str,
     *,
     hint_start: int | None = None,
+    prefer_range: tuple[int, int] | None = None,
 ) -> dict[str, Any] | None:
-    """在正文中精确定位 quote 的 Unicode Code Point 切片；重复出现时就近对齐 hint_start。"""
+    """在正文中精确定位 quote 的 Unicode Code Point 切片；重复出现时优先命中 prefer_range 并就近对齐 hint_start。"""
     frag = (quote or "").strip()
     if not raw_text or not frag:
         return None
-    best_idx = -1
-    best_dist = len(raw_text) + 1
-    search_from = 0
-    while search_from <= len(raw_text) - len(frag):
-        idx = raw_text.find(frag, search_from)
-        if idx < 0:
-            break
-        if hint_start is None:
-            best_idx = idx
-            break
-        dist = abs(idx - hint_start)
-        if dist < best_dist:
-            best_dist = dist
-            best_idx = idx
-        search_from = idx + max(1, len(frag))
-    if best_idx < 0:
-        return None
-    return {"start": best_idx, "end": best_idx + len(frag), "quote": frag}
+    hit = _find_exact_quote_span(raw_text, frag, hint_start=hint_start, prefer_range=prefer_range)
+    if hit is not None:
+        return hit
+    stripped = _strip_outer_quotes(frag)
+    if stripped and stripped != frag:
+        hit = _find_exact_quote_span(raw_text, stripped, hint_start=hint_start, prefer_range=prefer_range)
+        if hit is not None:
+            return hit
+    candidate = stripped or frag
+    return _find_ws_collapsed_quote_span(
+        raw_text,
+        candidate,
+        hint_start=hint_start,
+        prefer_range=prefer_range,
+    )
 
 
 def validate_evidence(
@@ -623,6 +794,8 @@ def validate_evidence(
     evidence: Any,
     *,
     reference_docs: dict[str, str] | None = None,
+    default_hint_start: int | None = None,
+    prefer_evidence_range: tuple[int, int] | None = None,
 ) -> dict[str, Any] | None:
     """多源 Unicode Code Point 精确切片校验与自动定位；失配时降级为 None，永不中断图谱渲染。
 
@@ -635,7 +808,12 @@ def validate_evidence(
         if not frag:
             return None
         if raw_text:
-            body_hit = _locate_quote_slice(raw_text, frag)
+            body_hit = _locate_quote_slice(
+                raw_text,
+                frag,
+                hint_start=default_hint_start,
+                prefer_range=prefer_evidence_range,
+            )
             if body_hit is not None:
                 return body_hit
         if reference_docs:
@@ -656,6 +834,8 @@ def validate_evidence(
     start = evidence.get("start")
     end = evidence.get("end")
     hint = start if type(start) is int else None
+    body_hint = hint if hint is not None else default_hint_start
+    body_prefer = prefer_evidence_range if hint is None else None
 
     if source_type == "inbox_doc" and reference_docs:
         target_doc_id = str(source_id or "").strip()
@@ -703,7 +883,12 @@ def validate_evidence(
             if isinstance(source_id, str) and source_id.strip():
                 res["source_id"] = source_id.strip()
             return res
-        located = _locate_quote_slice(raw_text, quote, hint_start=hint)
+        located = _locate_quote_slice(
+            raw_text,
+            quote,
+            hint_start=body_hint,
+            prefer_range=body_prefer,
+        )
         if located is not None:
             if source_type in ("diary_body", "node_note"):
                 located["source_type"] = source_type
@@ -719,38 +904,3138 @@ def validate_evidence(
     return None
 
 
-def clean_latex_expression(raw: Any, *, max_len: int = MAX_LATEX_CHARS) -> str:
-    """清洗模型或用户输入生成的 LaTeX 表达式：剥离外层定界符并安全截断（保留环境换行）。"""
-    if not isinstance(raw, str):
-        return ""
-    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not text:
-        return ""
+_ASCII_SQRT_RE = re.compile(r"(?<!\\)\bsqrt\s*\(([^()]+)\)")
+_ASCII_MATH_OP_RE = re.compile(r"(?<!\\)\b(softmax|argmax|argmin)\s*\(")
+_LATEX_TEXT_SPAN_RE = re.compile(r"(\\(?:text|textrm|texttt|textbf|textit)\s*\{[^{}]*\})")
+_LATEX_PROTECTED_SPAN_RE = re.compile(
+    r"(\\(?:text|textrm|texttt|textbf|textit|operatorname)\s*\{[^{}]*\})"
+)
+_BARE_UNIT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z_])(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|TiB|PiB|GB/s|MB/s|KB/s|tok/s|GB|MB|KB|TB|PB|kHz|MHz|GHz|Hz|ms|us|ns|fps|QPS|TPS)(?![A-Za-z0-9_])"
+)
+_BARE_ENGLISH_CONNECTOR_RE = re.compile(
+    r"(?:\s*[,;]\s*(?:[Ww]hen|[Ww]here|otherwise|given|then|if|and)|\s+(?:when|where|otherwise|given|then|if|and))(?:\s*[,;]\s*|\s+)"
+)
+_SIMPLE_DENOM_ATOM_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?(?:\s*\\sqrt\{[^{}]+\})?|\\[A-Za-z]+(?:\{[^{}]*\}|_[A-Za-z0-9]+|_\{[^{}]*\})*|[A-Za-z](?:_[A-Za-z0-9]+|_\{[^{}]*\})?|\d+(?:\.\d+)?)(?:\^(?:\{[^{}]*\}|[A-Za-z0-9]+))?$"
+)
+_DAILY_NOTE_NON_FACT_CUE_RE = re.compile(
+    r"(?:打算|安排|待办|任务|清单|计划|目标|项目|工作|读研|跳槽|开发|上线|重构|学习|复习|备考|评审|开会|汇报|需求|排查|调试|测试|压测|决定|纠结|权衡|比较|对比|怎么选|如何选|应该选|是否要|是不是|该不该|要不要|或者|还是|bug|Bug)"
+)
+_NEGATED_PLAN_PHRASE_RE = re.compile(
+    r"(?:不想|不打算|不做|没有|没|无需|不必)[^。！？!?；;\n]{0,12}计划"
+)
+_TRAILING_PARTIAL_CMD_RE = re.compile(r"\\[A-Za-z]*$")
+_CTRL_LATEX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\x0c(?=[A-Za-z])"), r"\\f"),
+    (re.compile(r"\x08(?=[A-Za-z])"), r"\\b"),
+    (re.compile(r"\t(?=(?:ext|extrm|extbf|extit|exttt|imes|heta|au|an|o|riangle|ilde|frac)\b)"), r"\\t"),
+    (re.compile(r"\r(?=(?:ho|ight|ightarrow|angle|eal|m)\b)"), r"\\r"),
+    (re.compile(r"\n(?=(?:eq|e|abla|u|otin|eg|ewline|i)\b)"), r"\\n"),
+)
+_UNICODE_SUP_MAP: dict[str, str] = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_UNICODE_SUB_MAP: dict[str, str] = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+_UNICODE_SUP_RUN_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
+_UNICODE_SUB_RUN_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉]+")
+_UNICODE_MATH_TO_LATEX: dict[str, str] = {
+    "α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "δ": r"\delta",
+    "ε": r"\epsilon", "ϵ": r"\epsilon", "ζ": r"\zeta", "η": r"\eta",
+    "θ": r"\theta", "ϑ": r"\vartheta", "ι": r"\iota", "κ": r"\kappa",
+    "λ": r"\lambda", "μ": r"\mu", "ν": r"\nu", "ξ": r"\xi",
+    "π": r"\pi", "ϖ": r"\varpi", "ρ": r"\rho", "ϱ": r"\varrho",
+    "σ": r"\sigma", "ς": r"\varsigma", "τ": r"\tau", "υ": r"\upsilon",
+    "φ": r"\phi", "ϕ": r"\varphi", "χ": r"\chi", "ψ": r"\psi", "ω": r"\omega",
+    "Γ": r"\Gamma", "Δ": r"\Delta", "Θ": r"\Theta", "Λ": r"\Lambda",
+    "Ξ": r"\Xi", "Π": r"\Pi", "Σ": r"\Sigma", "Υ": r"\Upsilon",
+    "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega",
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∞": r"\infty",
+    "∂": r"\partial", "∇": r"\nabla", "∀": r"\forall", "∃": r"\exists",
+    "∈": r"\in", "∉": r"\notin", "⊆": r"\subseteq", "⊇": r"\supseteq",
+    "⊂": r"\subset", "⊃": r"\supset", "∪": r"\cup", "∩": r"\cap",
+    "→": r"\rightarrow", "←": r"\leftarrow", "⇒": r"\Rightarrow",
+    "⇐": r"\Leftarrow", "⇔": r"\Leftrightarrow", "↦": r"\mapsto",
+    "÷": r"\div", "−": "-", "⋅": r"\cdot", "⋯": r"\cdots", "…": r"\ldots",
+    "∼": r"\sim", "≃": r"\simeq", "≡": r"\equiv", "∝": r"\propto",
+    "⊥": r"\perp", "∥": r"\parallel", "⟨": r"\langle", "⟩": r"\rangle",
+}
+_UNICODE_MATH_CHAR_RE = re.compile(
+    "[" + "".join(re.escape(ch) for ch in _UNICODE_MATH_TO_LATEX) + "]"
+)
+_TEXT_BRACE_CMDS: frozenset[str] = frozenset(
+    {"text", "textrm", "textbf", "textit", "texttt", "textsf", "textup", "textsl", "textnormal", "operatorname"}
+)
+_KNOWN_LATEX_COMMANDS: frozenset[str] = frozenset(
+    {
+        # Greek lowercase/uppercase & variants
+        "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta",
+        "theta", "vartheta", "iota", "kappa", "varkappa", "lambda", "mu", "nu", "xi",
+        "omicron", "pi", "varpi", "rho", "varrho", "sigma", "varsigma", "tau", "upsilon",
+        "phi", "varphi", "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda",
+        "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega", "digamma",
+        "varGamma", "varDelta", "varTheta", "varLambda", "varXi", "varPi", "varSigma",
+        "varUpsilon", "varPhi", "varPsi", "varOmega",
+        # Structure, fractions, roots, binomials, environments
+        "frac", "dfrac", "tfrac", "cfrac", "sqrt", "binom", "dbinom", "tbinom", "choose",
+        "atop", "over", "begin", "end", "left", "right", "middle", "big", "Big", "bigg",
+        "Bigg", "bigl", "bigr", "bigm", "Bigr", "Bigl", "Bigm", "biggl", "biggr", "biggm",
+        "Biggl", "Biggr", "Biggm", "newline", "cr", "hline", "substack", "boxed",
+        # Text, fonts, operators
+        "text", "textrm", "textbf", "textit", "texttt", "textsf", "textup", "textsl",
+        "textmd", "textnormal", "emph", "mathrm", "mathbf", "mathcal", "mathbb", "mathfrak",
+        "mathsf", "mathtt", "mathit", "mathnormal", "boldsymbol", "bm", "pmb", "rm", "bf",
+        "it", "sf", "tt", "cal", "operatorname", "operatornamewithlimits", "limits",
+        "nolimits", "displaylimits", "displaystyle", "textstyle", "scriptstyle",
+        "scriptscriptstyle", "color", "textcolor", "cancel", "bcancel", "xcancel",
+        # Large operators & functions
+        "sum", "prod", "coprod", "int", "iint", "iiint", "oint", "bigcup", "bigcap",
+        "bigoplus", "bigotimes", "bigvee", "bigwedge", "bigsqcup", "bigodot", "biguplus",
+        "lim", "liminf", "limsup", "log", "ln", "lg", "exp", "sin", "cos", "tan", "cot",
+        "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "coth",
+        "max", "min", "sup", "inf", "arg", "det", "dim", "deg", "gcd", "hom", "ker",
+        "Pr", "mod", "bmod", "pmod", "pod", "erf", "erfc",
+        # Relations & logic
+        "le", "leq", "leqslant", "leqq", "ge", "geq", "geqslant", "geqq", "ne", "neq",
+        "approx", "equiv", "sim", "simeq", "cong", "propto", "doteq", "triangleq",
+        "asymp", "prec", "succ", "preceq", "succeq", "ll", "gg", "lesssim", "gtrsim",
+        "in", "notin", "ni", "subset", "subseteq", "subsetneq", "supset", "supseteq",
+        "supsetneq", "sqsubset", "sqsubseteq", "sqsupset", "sqsupseteq", "cup", "cap",
+        "setminus", "smallsetminus", "uplus", "sqcup", "sqcap", "emptyset", "varnothing",
+        "forall", "exists", "nexists", "not", "neg", "lnot", "land", "lor", "wedge", "vee",
+        "mid", "nmid", "perp", "parallel", "models", "vdash", "dashv",
+        # Binary ops & symbols
+        "cdot", "cdots", "ldots", "vdots", "ddots", "dots", "dotsb", "dotsc", "dotsi",
+        "dotsm", "dotso", "times", "div", "pm", "mp", "oplus", "otimes", "odot", "circ",
+        "bullet", "star", "dagger", "ddagger", "diamond", "bigcirc", "nabla", "partial",
+        "infty", "ell", "hbar", "hslash", "Re", "Im", "aleph", "wp", "prime", "imath",
+        "jmath", "top", "bot", "surd", "angle", "triangle", "triangledown", "triangleleft",
+        "triangleright", "square", "blacksquare", "Box", "Diamond", "lozenge", "checkmark",
+        "flat", "natural", "sharp", "degree", "bowtie", "frown", "smile", "wr", "colon",
+        # Arrows
+        "to", "mapsto", "longmapsto", "rightarrow", "leftarrow", "leftrightarrow",
+        "Rightarrow", "Leftarrow", "Leftrightarrow", "implies", "iff", "impliedby",
+        "longleftarrow", "longrightarrow", "longleftrightarrow", "Longleftarrow",
+        "Longrightarrow", "Longleftrightarrow", "uparrow", "downarrow", "updownarrow",
+        "Uparrow", "Downarrow", "Updownarrow", "hookrightarrow", "hookleftarrow",
+        "xrightarrow", "xleftarrow", "nearrow", "searrow", "swarrow", "nwarrow",
+        # Delimiters & accents
+        "lfloor", "rfloor", "lceil", "rceil", "langle", "rangle", "lvert", "rvert",
+        "lVert", "rVert", "vert", "Vert", "backslash", "overline", "underline",
+        "overbrace", "underbrace", "overset", "underset", "stackrel", "hat", "widehat",
+        "tilde", "widetilde", "bar", "vec", "dot", "ddot", "dddot", "check", "acute",
+        "grave", "breve", "mathring", "overrightarrow", "overleftarrow",
+        "underrightarrow", "underleftarrow",
+        # Spacing & sizing
+        "quad", "qquad", "enspace", "thinspace", "medspace", "thickspace", "negthinspace",
+        "hspace", "vspace", "kern", "mkern", "phantom", "hphantom", "vphantom", "tag",
+        "tiny", "scriptsize", "footnotesize", "small", "normalsize", "large", "Large",
+        "LARGE", "huge", "Huge", "mathclap", "mathllap", "mathrlap", "llap", "rlap", "clap",
+    }
+)
+_BARE_BRACE_CMD_RE = re.compile(
+    r"(?<![\\A-Za-z])"
+    r"(text|textrm|textbf|textit|texttt|mathrm|mathbf|mathcal|mathbb|operatorname|frac|dfrac|tfrac|sqrt|overline|underline|widehat|hat|bar|tilde|vec)"
+    r"\s*\{"
+)
+_BARE_LATEX_COMMANDS: tuple[str, ...] = (
+    "subseteq", "supseteq", "subset", "supset",
+    "rightarrow", "leftarrow", "Rightarrow", "Leftarrow", "implies", "iff", "mapsto",
+    "varepsilon", "vartheta", "varpi", "varrho", "varsigma", "varphi",
+    "epsilon", "lambda", "partial", "approx", "propto", "forall", "exists",
+    "cdots", "ldots", "nabla", "infty", "equiv", "simeq", "times", "notin",
+    "qquad", "quad", "cdot", "dots", "leq", "geq", "neq", "pm", "mp",
+    "Gamma", "Delta", "Theta", "Lambda", "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+    "alpha", "gamma", "delta", "theta", "kappa", "sigma", "omega",
+    "beta", "zeta", "iota", "upsilon", "eta", "rho", "tau", "phi", "chi", "psi", "mu", "nu", "xi", "pi",
+)
+_BARE_LATEX_CMD_RE = re.compile(
+    r"(?<![\\A-Za-z])(" + "|".join(_BARE_LATEX_COMMANDS) + r")(?![A-Za-z])"
+)
+_INLINE_DELIMITED_MATH_RE = re.compile(
+    r"\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)(?<!\$)\$([^$\n]{1,600}?)(?<!\\)\$(?!\$)"
+)
+_MATH_LIKE_CONTENT_RE = re.compile(r"[=<>+\-*/^_\\]|(?<![A-Za-z])[A-Za-z](?![A-Za-z])")
+_PURE_MATH_GAP_RE = re.compile(r"^[=+\-*/<>≤≥≠≈→⇒↔]+$")
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_TRIVIAL_SYMBOL_LATEX_RE = re.compile(
+    r"^(?:\\[A-Za-z]+|[A-Za-z])(?:_(?:\{[A-Za-z0-9,\s]+\}|[A-Za-z0-9])|\^(?:\{[A-Za-z0-9,\s]+\}|[A-Za-z0-9]))*$"
+)
+_MALFORMED_FORMULA_LABEL_HINTS: tuple[str, ...] = (
+    "空公式", "缺失", "未闭合", "异常", "损坏", "非法", "报错", "错误", "残缺", "截断", "未知宏", "无效宏",
+)
+_EMPTY_MATH_DELIM_RE = re.compile(
+    r"\$\$\s*\$\$|\\\[\s*\\\]|\\\(\s*\\\)|(?<!\\)(?<!\$)\$(?!\$)\s*(?<!\\)(?<!\$)\$(?!\$)"
+)
+_BLOCK_REVIEW_MATH_RE = re.compile(r"(?<!\\)\$\$([\s\S]{0,240}?)(?<!\\)\$\$")
+_INLINE_REVIEW_MATH_UNWRAP_RE = re.compile(
+    r"(?<!\\)(?<!\$)\$(?!\$)([^$\n\u4e00-\u9fff]{0,120}?)(?<!\\)(?<!\$)\$(?!\$)"
+)
+_INLINE_REVIEW_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$([^$\n]{1,120}?)(?<!\\)\$(?!\$)")
+_PURE_CURRENCY_RE = re.compile(r"^\d+(?:[.,]\d+)?$")
+_PURE_NUMERIC_CONST_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_FRAC_CMD_RE = re.compile(r"\\(?:frac|dfrac|tfrac)(?![A-Za-z])")
+_SQRT_CMD_RE = re.compile(r"\\sqrt(?![A-Za-z])")
+_REL_OP_AFTER_SYMBOL_RE = re.compile(
+    r"^(?:=|\\le(?:q)?(?![A-Za-z])|\\ge(?:q)?(?![A-Za-z])|\\approx(?![A-Za-z])|\\ne(?:q)?(?![A-Za-z])|<|>|\\equiv(?![A-Za-z])|\\propto(?![A-Za-z]))"
+)
+_FORMULA_GENUINE_OP_RE = re.compile(
+    r"(?:=|\\le(?:q)?(?![A-Za-z])|\\ge(?:q)?(?![A-Za-z])|\\approx(?![A-Za-z])|\\ne(?:q)?(?![A-Za-z])|<|>|"
+    r"\\frac|\\dfrac|\\tfrac|\\sqrt|\\sum|\\prod|\\int|\\cdot|\\times)"
+)
+_LEADING_FORMULA_FILLER_RE = re.compile(
+    r"^(?:另外(?:检验|验证|检查)?|以及|并且|且|当|若|如果|其中|满足|还有|同时|再如|例如|比如|已知|假设|令|设|求|推导)+"
+)
+_DOMAIN_GENERIC_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "今天", "今日", "当前", "进行", "一个", "相关", "内容", "主要", "情况", "方面", "问题",
+        "可以", "需要", "建议", "原因", "方案", "分析", "通过", "出现", "导致", "满足", "计算",
+        "上限", "推导", "时间", "系统", "环境", "模型", "参数", "结果", "影响", "约束", "条件",
+        "生产", "设计", "工程", "复盘", "梳理", "觉得", "感觉", "时候", "比较", "非常", "有点",
+        "一下", "自己", "整个人", "整个",
+    }
+)
+_CROSS_PARA_CONTINUATION_RE = re.compile(
+    r"^(?:因此|所以|综上|基于此|上述|结合上文|对应上面|由此|接着|其次|此外|同时|另外)"
+)
+_EXTENDED_TECH_HINTS: tuple[str, ...] = (
+    "故障", "共识", "租约", "集群", "数据库", "内核", "网关", "节点", "主从", "双主",
+    "心跳", "选举", "时钟", "脏读", "停顿", "机房", "链路", "部署", "索引",
+)
+_ASCII_REL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("<=", r" \le "),
+    (">=", r" \ge "),
+    ("!=", r" \ne "),
+    ("≤", r" \le "),
+    ("≥", r" \ge "),
+    ("≠", r" \ne "),
+    ("≈", r" \approx "),
+    ("·", r" \cdot "),
+    ("×", r" \times "),
+    ("±", r" \pm "),
+)
+_FORMULA_LABEL_SUFFIX_RE = re.compile(
+    r"(?:核心|主要|平均|系统|数学|关键)?(?:公式|方程|不等式|表达式|关系式|关系|条件|约束|定义|推导|模型|计算式|计算)+$"
+)
+_FORMULA_GENERIC_TERMS: frozenset[str] = frozenset(
+    {"公式", "方程", "不等式", "表达式", "条件", "约束", "关系", "定义", "推导", "模型", "计算", "满足", "保证", "核心", "系统", "数学", "主要"}
+)
+_CLAUSE_BOUNDARY_CHARS: frozenset[str] = frozenset("\n。！？!?；;，,")
+_DAILY_NOTE_SCENE_HINTS: tuple[str, ...] = (
+    "冰美式", "咖啡", "奶茶", "散步", "遛弯", "慢走", "小雨", "下雨", "阳光", "微风", "天气",
+    "路面", "湿漉漉", "早上", "清晨", "傍晚", "早餐", "午饭", "午餐", "晚饭", "晚餐",
+    "出门", "回家", "公园", "河边", "路边", "晒太阳", "缓过来", "买了一杯", "发呆", "放空", "松弛", "舒缓",
+    "桂花", "打盹",
+)
+_TECH_OR_DECISION_HINTS: tuple[str, ...] = (
+    "选型", "架构", "方案", "LRU", "LFU", "Redis", "Raft", "Kafka", "SQL", "HTTP", "API",
+    "KV", "Cache", "缓存", "淘汰", "事务", "分片", "算法", "推导", "公式", "方程", "不等式",
+    "延迟", "吞吐", "报错", "崩溃", "故障", "并发", "内存", "显存", "字节", "排队论",
+)
+
+
+def _restore_json_escaped_latex(raw: str) -> str:
+    text = raw
+    for pat, repl in _CTRL_LATEX_PATTERNS:
+        text = pat.sub(repl, text)
+    text = text.replace("\x0c", " ").replace("\x08", "")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _is_unescaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    k = pos - 1
+    while k >= 0 and text[k] == "\\":
+        backslashes += 1
+        k -= 1
+    return (backslashes % 2) == 0
+
+
+def _strip_latex_text_spans(expr: str) -> str:
+    return _LATEX_TEXT_SPAN_RE.sub(" ", expr)
+
+
+def _has_balanced_braces(expr: str) -> bool:
+    depth = 0
+    for i, ch in enumerate(expr):
+        if not _is_unescaped(expr, i):
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _consume_brace_group(text: str, start: int) -> tuple[str, int] | None:
+    n = len(text)
+    pos = start
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n or text[pos] != "{":
+        return None
+    depth = 1
+    scan = pos + 1
+    while scan < n and depth > 0:
+        ch = text[scan]
+        if _is_unescaped(text, scan):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        scan += 1
+    if depth != 0:
+        return None
+    return text[pos + 1 : scan - 1], scan
+
+
+def _has_empty_required_math_arg(expr: str) -> bool:
+    for m in _FRAC_CMD_RE.finditer(expr):
+        first = _consume_brace_group(expr, m.end())
+        if first is None:
+            continue
+        if not first[0].strip():
+            return True
+        second = _consume_brace_group(expr, first[1])
+        if second is not None and not second[0].strip():
+            return True
+    for m in _SQRT_CMD_RE.finditer(expr):
+        pos = m.end()
+        while pos < len(expr) and expr[pos].isspace():
+            pos += 1
+        if pos < len(expr) and expr[pos] == "[":
+            close_b = expr.find("]", pos + 1)
+            if close_b >= 0:
+                pos = close_b + 1
+        radicand = _consume_brace_group(expr, pos)
+        if radicand is not None and not radicand[0].strip():
+            return True
+    return False
+
+
+def _has_unknown_latex_command(expr: str) -> bool:
+    """扫描数学表达式中的控制序列，拒绝未知/截断宏（如 \\fr、\\sq、\\al）与悬空单反斜杠。"""
+    n = len(expr)
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if ch != "\\":
+            i += 1
+            continue
+        if i + 1 >= n:
+            return True
+        nxt = expr[i + 1]
+        if nxt == "\\":
+            i += 2
+            continue
+        if nxt.isalpha():
+            j = i + 2
+            while j < n and expr[j].isalpha():
+                j += 1
+            cmd = expr[i + 1 : j]
+            if cmd not in _KNOWN_LATEX_COMMANDS:
+                return True
+            if cmd in _TEXT_BRACE_CMDS:
+                group = _consume_brace_group(expr, j)
+                if group is not None:
+                    i = group[1]
+                    continue
+            i = j
+            continue
+        i += 2
+    return False
+
+
+def _extract_raw_delimited_math_inners(text: str) -> list[str]:
+    """扫描原始定界符内的数学切片（不过滤非法宏），用于识别模型吞反斜杠的截断宏。"""
+    inners: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text.startswith("$$", i) and _is_unescaped(text, i):
+            close_idx = text.find("$$", i + 2)
+            while close_idx >= 0 and not _is_unescaped(text, close_idx):
+                close_idx = text.find("$$", close_idx + 2)
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if inner and not _HAS_CJK_RE.search(_strip_latex_text_spans(inner)):
+                inners.append(inner)
+            i = close_idx + 2
+            continue
+        if text.startswith("\\[", i) and _is_unescaped(text, i):
+            close_idx = text.find("\\]", i + 2)
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if inner:
+                inners.append(inner)
+            i = close_idx + 2
+            continue
+        if text.startswith("\\(", i) and _is_unescaped(text, i):
+            close_idx = text.find("\\)", i + 2)
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if inner:
+                inners.append(inner)
+            i = close_idx + 2
+            continue
+        if text[i] == "$" and _is_unescaped(text, i) and not (i + 1 < n and text[i + 1] == "$"):
+            j = i + 1
+            close_idx = -1
+            while j < min(n, i + 1 + MAX_LATEX_CHARS + 1):
+                if text[j] == "\n":
+                    break
+                if text[j] == "$" and _is_unescaped(text, j):
+                    if j + 1 < n and text[j + 1] == "$":
+                        break
+                    close_idx = j
+                    break
+                j += 1
+            if close_idx < 0:
+                i += 1
+                continue
+            inner = text[i + 1 : close_idx].strip()
+            if inner and not _HAS_CJK_RE.search(_strip_latex_text_spans(inner)):
+                inners.append(inner)
+            i = close_idx + 1
+            continue
+        i += 1
+    return inners
+
+
+def _matches_stripped_invalid_macro_in_quote(
+    raw_latex: str,
+    quote_texts: list[str],
+    *,
+    raw_text: str = "",
+) -> bool:
+    """若 quote（或正文且无同名合法公式）中的原始定界符公式含截断/未知宏（如 $E = \\fr$），拦截模型静默吞反斜杠后的 E = fr。"""
+    norm_latex = re.sub(r"[\\\s]+", "", raw_latex or "")
+    if not norm_latex:
+        return False
+    compact_latex = re.sub(r"\s+", "", raw_latex or "")
+
+    def _scan_texts(texts: list[str]) -> bool:
+        for q in texts:
+            if not q or "\\" not in q:
+                continue
+            for inner in _extract_raw_delimited_math_inners(q):
+                if "\\" not in inner or not _has_unknown_latex_command(inner):
+                    continue
+                if re.sub(r"\s+", "", inner) == compact_latex:
+                    return True
+                if re.sub(r"[\\\s]+", "", inner) == norm_latex:
+                    return True
+        return False
+
+    if _scan_texts(quote_texts):
+        return True
+    if raw_text and "\\" in raw_text:
+        has_valid_match = any(
+            not _has_unknown_latex_command(inner)
+            and re.sub(r"[\\\s]+", "", inner) == norm_latex
+            for inner in _extract_raw_delimited_math_inners(raw_text)
+        )
+        if not has_valid_match and _scan_texts([raw_text]):
+            return True
+    return False
+
+
+def _is_valid_formula_latex(expr: str, *, allow_unbalanced: bool = False) -> bool:
+    """校验表达式是否为合法纯 LaTeX 数学式（拒绝纯中文/裸中文混排、未知或截断宏、空宏参数与失衡花括号）。"""
+    cleaned = (expr or "").strip()
+    if not cleaned:
+        return False
+    outside = _strip_latex_text_spans(cleaned)
+    if _HAS_CJK_RE.search(outside):
+        return False
+    if not _MATH_LIKE_CONTENT_RE.search(outside) and not _PURE_NUMERIC_CONST_RE.fullmatch(outside.strip()):
+        return False
+    if _has_unknown_latex_command(cleaned):
+        return False
+    if _has_empty_required_math_arg(cleaned):
+        return False
+    if not allow_unbalanced and not _has_balanced_braces(cleaned):
+        return False
+    return True
+
+
+def _is_trivial_symbol_latex(latex: str) -> bool:
+    """判定 LaTeX 是否仅为孤立变量/单符号（如 d_k、T_{p99}、\\gamma），不含算符或关系式。"""
+    cleaned = (latex or "").strip()
+    if not cleaned or len(cleaned) > 24:
+        return False
+    return bool(_TRIVIAL_SYMBOL_LATEX_RE.fullmatch(cleaned))
+
+
+def _extract_explicit_math_spans(text: str) -> list[tuple[int, int, str]]:
+    """确定性扫描显式数学定界符：消费空 $ $ 防跨段错配，失衡/含裸中文的未闭合 $ 不吞掉后续合法公式。"""
+    spans: list[tuple[int, int, str]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text.startswith("$$", i) and _is_unescaped(text, i):
+            j = i + 2
+            close_idx = -1
+            while j < n - 1:
+                if text.startswith("$$", j) and _is_unescaped(text, j):
+                    close_idx = j
+                    break
+                j += 1
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if not inner:
+                i = close_idx + 2
+                continue
+            if _HAS_CJK_RE.search(_strip_latex_text_spans(inner)) or not _has_balanced_braces(inner):
+                i += 2
+                continue
+            if _is_valid_formula_latex(inner):
+                spans.append((i, close_idx + 2, inner))
+            i = close_idx + 2
+            continue
+
+        if text.startswith("\\[", i) and _is_unescaped(text, i):
+            close_idx = -1
+            j = i + 2
+            while j < n - 1:
+                if text.startswith("\\]", j) and _is_unescaped(text, j):
+                    close_idx = j
+                    break
+                j += 1
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if inner and _is_valid_formula_latex(inner):
+                spans.append((i, close_idx + 2, inner))
+            i = close_idx + 2
+            continue
+
+        if text.startswith("\\(", i) and _is_unescaped(text, i):
+            close_idx = -1
+            j = i + 2
+            while j < n - 1:
+                if text.startswith("\\)", j) and _is_unescaped(text, j):
+                    close_idx = j
+                    break
+                j += 1
+            if close_idx < 0:
+                i += 2
+                continue
+            inner = text[i + 2 : close_idx].strip()
+            if inner and _is_valid_formula_latex(inner):
+                spans.append((i, close_idx + 2, inner))
+            i = close_idx + 2
+            continue
+
+        if text[i] == "$" and _is_unescaped(text, i) and not (i + 1 < n and text[i + 1] == "$"):
+            max_end = min(n, i + 1 + MAX_LATEX_CHARS + 1)
+            j = i + 1
+            close_idx = -1
+            while j < max_end:
+                ch = text[j]
+                if ch == "\n":
+                    break
+                if ch == "$" and _is_unescaped(text, j):
+                    if j + 1 < n and text[j + 1] == "$":
+                        break
+                    close_idx = j
+                    break
+                j += 1
+            if close_idx < 0:
+                i += 1
+                continue
+            raw_inner = text[i + 1 : close_idx]
+            inner = raw_inner.strip()
+            if not inner:
+                # 消费空公式 $ $ 的成对定界符，防止右 $ 与下一段公式左 $ 跨段错配
+                i = close_idx + 1
+                continue
+            if _HAS_CJK_RE.search(_strip_latex_text_spans(inner)) or not _has_balanced_braces(inner):
+                # 视为前一个未闭合 $ 撞上下一段公式的左 $，仅跳过左 $ 保留右 $ 给后续合法公式
+                i += 1
+                continue
+            if _is_valid_formula_latex(inner):
+                spans.append((i, close_idx + 1, inner))
+            i = close_idx + 1
+            continue
+
+        i += 1
+    return spans
+
+
+def _strip_outer_latex_delimiters(text: str) -> str:
+    cur = text.strip()
     for _ in range(2):
-        if len(text) >= 4 and text.startswith("$$") and text.endswith("$$"):
-            text = text[2:-2].strip()
-        elif len(text) >= 4 and text.startswith("\\[") and text.endswith("\\]"):
-            text = text[2:-2].strip()
-        elif len(text) >= 4 and text.startswith("\\(") and text.endswith("\\)"):
-            text = text[2:-2].strip()
+        if len(cur) >= 4 and cur.startswith("$$") and cur.endswith("$$"):
+            cur = cur[2:-2].strip()
+        elif len(cur) >= 4 and cur.startswith("\\[") and cur.endswith("\\]"):
+            cur = cur[2:-2].strip()
+        elif len(cur) >= 4 and cur.startswith("\\(") and cur.endswith("\\)"):
+            cur = cur[2:-2].strip()
         elif (
-            len(text) >= 2
-            and text.startswith("$")
-            and text.endswith("$")
-            and "\n" not in text
-            and text[1:-1].count("$") == 0
+            len(cur) >= 2
+            and cur.startswith("$")
+            and cur.endswith("$")
+            and "\n" not in cur
+            and cur[1:-1].count("$") == 0
         ):
-            text = text[1:-1].strip()
+            cur = cur[1:-1].strip()
         else:
             break
+    return cur
+
+
+def _strip_mixed_latex_delimiters(text: str) -> str:
+    outer = _strip_outer_latex_delimiters(text)
+    if not outer:
+        return ""
+    has_unescaped_dollar = bool(re.search(r"(?<!\\)\$", outer))
+    has_delim = has_unescaped_dollar or any(tok in outer for tok in ("\\[", "\\(", "\\]", "\\)"))
+    if not has_delim:
+        return outer
+    spans = _extract_explicit_math_spans(outer)
+    if len(spans) == 1:
+        s_idx, e_idx, inner = spans[0]
+        outside = (outer[:s_idx] + outer[e_idx:]).strip()
+        if not outside or _HAS_CJK_RE.search(outside) or all(ch in "。！？!?；;，,:.： " for ch in outside):
+            return inner
+    if len(spans) >= 2:
+        pieces: list[str] = []
+        prev_end: int | None = None
+        for s_idx, e_idx, inner in spans:
+            if prev_end is not None:
+                gap = outer[prev_end:s_idx].strip()
+                if gap and not _HAS_CJK_RE.search(gap) and _PURE_MATH_GAP_RE.fullmatch(gap):
+                    pieces.append(f" {gap} ")
+                else:
+                    pieces.append(r" \quad ")
+            pieces.append(inner)
+            prev_end = e_idx
+        return "".join(pieces).strip()
+    fallback = re.sub(r"(?<!\\)\$", "", outer).strip()
+    if fallback and _is_valid_formula_latex(fallback):
+        return fallback
+    return ""
+
+
+def _convert_nested_ascii_sqrt(seg: str) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(seg)
+    pat = re.compile(r"(?<![\\A-Za-z])sqrt\s*\(")
+    while pos < n:
+        match = pat.search(seg, pos)
+        if not match:
+            out.append(seg[pos:])
+            break
+        out.append(seg[pos : match.start()])
+        depth = 1
+        scan = match.end()
+        while scan < n and depth > 0:
+            ch = seg[scan]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            scan += 1
+        if depth == 0:
+            inner = _convert_nested_ascii_sqrt(seg[match.end() : scan - 1])
+            out.append(f"\\sqrt{{{inner}}}")
+            pos = scan
+        else:
+            out.append(seg[match.start() : match.end()])
+            pos = match.end()
+    return "".join(out)
+
+
+def _replace_bare_english_connector(match: re.Match[str]) -> str:
+    token = match.group(0)
+    return r"; \quad " if ("," in token or ";" in token) else r" \quad "
+
+
+def _replace_unicode_math_chars(seg: str) -> str:
+    def _sup_repl(match: re.Match[str]) -> str:
+        converted = match.group(0).translate(_UNICODE_SUP_MAP)
+        return f"^{converted}" if len(converted) == 1 else f"^{{{converted}}}"
+
+    def _sub_repl(match: re.Match[str]) -> str:
+        converted = match.group(0).translate(_UNICODE_SUB_MAP)
+        return f"_{converted}" if len(converted) == 1 else f"_{{{converted}}}"
+
+    def _sym_repl(match: re.Match[str]) -> str:
+        cmd = _UNICODE_MATH_TO_LATEX[match.group(0)]
+        end_pos = match.end()
+        if cmd.startswith("\\") and end_pos < len(seg) and seg[end_pos].isalpha():
+            return f"{cmd} "
+        return cmd
+
+    cur = _UNICODE_SUP_RUN_RE.sub(_sup_repl, seg)
+    cur = _UNICODE_SUB_RUN_RE.sub(_sub_repl, cur)
+    return _UNICODE_MATH_CHAR_RE.sub(_sym_repl, cur)
+
+
+def _convert_unicode_sqrt(seg: str) -> str:
+    if "√" not in seg:
+        return seg
+    out: list[str] = []
+    pos = 0
+    n = len(seg)
+    while pos < n:
+        idx = seg.find("√", pos)
+        if idx < 0:
+            out.append(seg[pos:])
+            break
+        out.append(seg[pos:idx])
+        scan = idx + 1
+        while scan < n and seg[scan].isspace():
+            scan += 1
+        if scan < n and seg[scan] == "(":
+            depth = 1
+            j = scan + 1
+            while j < n and depth > 0:
+                if seg[j] == "(":
+                    depth += 1
+                elif seg[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                inner = _convert_unicode_sqrt(seg[scan + 1 : j - 1])
+                out.append(f"\\sqrt{{{inner}}}")
+                pos = j
+                continue
+        if scan < n and seg[scan] == "{":
+            group = _consume_brace_group(seg, scan)
+            if group is not None:
+                inner = _convert_unicode_sqrt(group[0])
+                out.append(f"\\sqrt{{{inner}}}")
+                pos = group[1]
+                continue
+        atom_m = re.match(
+            r"(\\[A-Za-z]+|[A-Za-z0-9]+)(?:(_(?:\{[^{}]*\}|[A-Za-z0-9])|\^(?:\{[^{}]*\}|[A-Za-z0-9])))*",
+            seg[scan:],
+        )
+        if atom_m:
+            out.append(f"\\sqrt{{{atom_m.group(0)}}}")
+            pos = scan + atom_m.end()
+            continue
+        out.append("√")
+        pos = idx + 1
+    return "".join(out)
+
+
+def _normalize_ascii_math_outside_text(expr: str) -> str:
+    with_braces = _BARE_BRACE_CMD_RE.sub(r"\\\1{", expr)
+    parts = _LATEX_PROTECTED_SPAN_RE.split(with_braces)
+    out: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1 or not seg:
+            out.append(seg)
+            continue
+        cur = _replace_unicode_math_chars(seg)
+        cur = _convert_unicode_sqrt(cur)
+        cur = _convert_nested_ascii_sqrt(cur)
+        cur = _ASCII_MATH_OP_RE.sub(r"\\operatorname{\1}(", cur)
+        for src, dst in _ASCII_REL_REPLACEMENTS:
+            cur = cur.replace(src, dst)
+        cur = _BARE_ENGLISH_CONNECTOR_RE.sub(_replace_bare_english_connector, cur)
+        cur = _BARE_LATEX_CMD_RE.sub(r"\\\1", cur)
+        cur = _BARE_UNIT_TOKEN_RE.sub(r"\1\\text{ \2}", cur)
+        out.append(cur)
+    return "".join(out)
+
+
+def clean_latex_expression(raw: Any, *, max_len: int = MAX_LATEX_CHARS) -> str:
+    """清洗模型或用户输入生成的 LaTeX 表达式：还原控制转义、剥离单/多段定界符、补全缺失反斜杠命令并安全截断。"""
+    if not isinstance(raw, str):
+        return ""
+    text = _restore_json_escaped_latex(raw).strip()
     if not text:
         return ""
+    text = _strip_mixed_latex_delimiters(text)
+    if not text:
+        return ""
+    text = _normalize_ascii_math_outside_text(text)
     if "\\begin{" in text:
         lines = [line.rstrip() for line in text.split("\n")]
         text = "\n".join(lines).strip()
     else:
         text = re.sub(r"\s+", " ", text).strip()
+    if not _is_valid_formula_latex(text):
+        return ""
+    if len(text) <= max_len:
+        return text
+    clipped = text[:max_len]
+    if text[max_len].isalpha() or clipped.endswith("\\"):
+        clipped = _TRAILING_PARTIAL_CMD_RE.sub("", clipped).rstrip()
+    return clipped
+
+
+def clean_ai_review_text(raw: Any, *, max_len: int = 280) -> str:
+    """清洗 conclusion.ai_review：移除破损/空公式 $ $ 与多余连词，解包简单数学定界符并保留合法金额（如 $100）。"""
+    if not isinstance(raw, str):
+        return ""
+    text = _restore_json_escaped_latex(raw).replace("\x00", "")
+    text = re.sub(r"\s+", " ", text.strip())
+    if not text:
+        return ""
+    sentinel = "\x00"
+
+    def _unwrap_math(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if not inner:
+            return sentinel
+        if _PURE_CURRENCY_RE.fullmatch(inner):
+            return match.group(0)
+        if _HAS_CJK_RE.search(_strip_latex_text_spans(inner)):
+            # 不跨中文散文把合法金额 $100 与后续数学定界符错配成一段
+            return match.group(0)
+        if _MATH_LIKE_CONTENT_RE.search(inner):
+            return inner
+        return match.group(0)
+
+    # 先单遍解包成对块级 $$...$$ 与不含裸中文的独立内联 $...$，避免相邻公式定界符错配为空公式
+    text = _BLOCK_REVIEW_MATH_RE.sub(_unwrap_math, text)
+    text = _INLINE_REVIEW_MATH_UNWRAP_RE.sub(_unwrap_math, text)
+    text = _EMPTY_MATH_DELIM_RE.sub(sentinel, text)
+    if sentinel in text:
+        text = re.sub(rf"\s*(?:与|和|及|或|、)\s*{sentinel}", "", text)
+        text = re.sub(rf"{sentinel}\s*(?:与|和|及|或|、)\s*", "", text)
+        text = text.replace(sentinel, "")
+    # 清除孤立未闭合的 $（保留 \$ 与紧跟数字的合法货币金额如 $100）
+    text = re.sub(r"(?<!\\)\$(?!\d)", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[的，。！？；：、])", "", text)
+    text = re.sub(r"\s+([，。！？；：、])", r"\1", text)
     return text[:max_len]
+
+
+def extract_explicit_formula_candidates(raw_text: str) -> list[dict[str, Any]]:
+    """提取正文中所有显式定界符数学公式及其所在分句的 Unicode Code Point 区间。"""
+    if not raw_text:
+        return []
+    spans = _extract_explicit_math_spans(raw_text)
+    if not spans:
+        return []
+
+    def _inside_any_math(pos: int) -> bool:
+        return any(s <= pos < e for s, e, _ in spans)
+
+    _local_boundaries = frozenset(_CLAUSE_BOUNDARY_CHARS) | frozenset("：:")
+    candidates: list[dict[str, Any]] = []
+    n = len(raw_text)
+    for idx, (f_start, f_end, inner) in enumerate(spans):
+        latex = clean_latex_expression(inner)
+        if not latex:
+            continue
+        prev_math_end = spans[idx - 1][1] if idx > 0 else 0
+        next_math_start = spans[idx + 1][0] if idx + 1 < len(spans) else n
+        c_start = f_start
+        while c_start > prev_math_end:
+            prev_idx = c_start - 1
+            if not _inside_any_math(prev_idx) and raw_text[prev_idx] in _local_boundaries:
+                break
+            c_start -= 1
+        c_end = f_end
+        while c_end < next_math_start:
+            if not _inside_any_math(c_end) and raw_text[c_end] in _local_boundaries:
+                break
+            c_end += 1
+        while c_start < c_end and raw_text[c_start].isspace():
+            c_start += 1
+        while c_end > c_start and raw_text[c_end - 1].isspace():
+            c_end -= 1
+        clause_text = raw_text[c_start:c_end]
+        p_start = raw_text.rfind("\n\n", 0, f_start)
+        p_start = 0 if p_start < 0 else p_start + 2
+        p_end = raw_text.find("\n\n", f_end)
+        p_end = n if p_end < 0 else p_end
+        candidates.append(
+            {
+                "span": (f_start, f_end),
+                "latex": latex,
+                "clause_start": c_start,
+                "clause_end": c_end,
+                "clause_text": clause_text,
+                "para_text": raw_text[p_start:p_end],
+            }
+        )
+    return candidates
+
+
+def _formula_label_core(label: str) -> str:
+    clean = re.sub(r"[\s：:，,。！？!?（）()\[\]「」『』]+", "", label or "")
+    stripped = _FORMULA_LABEL_SUFFIX_RE.sub("", clean).strip()
+    return stripped or clean
+
+
+_FORMULA_TAG_HINT_TOKENS: tuple[str, ...] = ("公式", "推导", "不等式", "方程", "表达式")
+_FORMULA_LABEL_PROMOTION_TOKENS: tuple[str, ...] = ("公式", "不等式", "方程", "表达式")
+_PLAIN_TEXT_FORMULA_CUE_RE = re.compile(
+    r"(?:公式|方程|表达式|计算式|评分函数|损失函数|目标函数)\s*(?:记为|定义为|写作|如下|为|是|[:：])"
+)
+_PLAIN_FORMULA_EQ_RE = re.compile(r"(?:=|\\approx|\\le|\\ge)")
+_PLAIN_FORMULA_RHS_OP_RE = re.compile(
+    r"(?:[+\-*/·×÷√^]|\\frac|\\sqrt|\\sum|\\prod|\\cdot|\\times|\\operatorname)"
+)
+
+
+def _has_formula_semantic_hint(label: str) -> bool:
+    return any(tok in (label or "") for tok in ("公式", "方程", "不等式", "表达式", "条件", "关系", "定义", "推导"))
+
+
+def _has_plain_text_formula_equation(
+    ev_quote: str,
+    *,
+    tag: str,
+    label: str,
+) -> bool:
+    if not ev_quote:
+        return False
+    has_cue = (
+        bool(_PLAIN_TEXT_FORMULA_CUE_RE.search(ev_quote))
+        or any(tok in tag for tok in _FORMULA_LABEL_PROMOTION_TOKENS)
+        or any(tok in label for tok in _FORMULA_LABEL_PROMOTION_TOKENS)
+    )
+    if not has_cue:
+        return False
+    cand_latex = _extract_mock_latex(ev_quote)
+    if not cand_latex or _is_trivial_symbol_latex(cand_latex):
+        return False
+    return bool(_PLAIN_FORMULA_EQ_RE.search(cand_latex) and _PLAIN_FORMULA_RHS_OP_RE.search(cand_latex))
+
+
+def should_attempt_fact_formula_promotion(
+    *,
+    kind: Any,
+    origin: Any,
+    tag: Any,
+    icon: Any,
+    label: Any,
+    latex: Any,
+    evidence: Any,
+) -> bool:
+    """判定被小模型降格为 fact 的卡片是否携带明确公式线索、值得尝试从正文恢复公式。"""
+    if kind != "fact" or origin not in (None, "body"):
+        return False
+    if isinstance(latex, str) and latex.strip():
+        return False
+    if isinstance(evidence, dict) and evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return False
+    tag_s = tag if isinstance(tag, str) else ""
+    icon_s = icon if isinstance(icon, str) else ""
+    label_s = label if isinstance(label, str) else ""
+    ev_quote = evidence.get("quote") if isinstance(evidence, dict) else None
+    has_math_in_ev = isinstance(ev_quote, str) and (
+        bool(_extract_explicit_math_spans(ev_quote))
+        or _has_plain_text_formula_equation(ev_quote, tag=tag_s, label=label_s)
+    )
+    if evidence is not None and not has_math_in_ev:
+        return False
+    return (
+        icon_s == "∑"
+        or any(tok in tag_s for tok in _FORMULA_TAG_HINT_TOKENS)
+        or any(tok in label_s for tok in _FORMULA_LABEL_PROMOTION_TOKENS)
+        or has_math_in_ev
+    )
+
+
+def recover_formula_fields_from_body(
+    label: str,
+    raw_text: str,
+    *,
+    evidence: dict[str, Any] | None = None,
+    raw_evidence: Any = None,
+    claimed_spans: set[tuple[int, int]] | None = None,
+    reference_docs: dict[str, str] | None = None,
+    allow_single_fallback: bool = False,
+    symbol_hint: str = "",
+) -> tuple[str, dict[str, Any] | None, tuple[int, int] | None]:
+    """当 formula 节点缺少 latex 或仅含孤立单符号（如 d_k / T_{p99}）时，从证据或正文显式公式池中精确恢复完整公式。"""
+    clean_hint = symbol_hint.strip()
+    sym_compact = re.sub(r"\s+", "", clean_hint) if clean_hint else ""
+    sym_rel_pat = (
+        re.compile(rf"^{re.escape(sym_compact)}")
+        if sym_compact
+        else None
+    )
+
+    def _matches_non_trivial_hint(candidate_latex: str) -> bool:
+        if not candidate_latex or _is_trivial_symbol_latex(candidate_latex):
+            return False
+        if not sym_compact:
+            return True
+        cand_compact = re.sub(r"\s+", "", candidate_latex)
+        if not sym_rel_pat or not sym_rel_pat.match(cand_compact):
+            return False
+        rest = cand_compact[len(sym_compact) :]
+        return bool(_REL_OP_AFTER_SYMBOL_RE.match(rest))
+
+    if evidence and isinstance(evidence.get("quote"), str):
+        from_ev = _extract_mock_latex(evidence["quote"])
+        if from_ev and (not sym_compact or _matches_non_trivial_hint(from_ev)):
+            span = (
+                (int(evidence["start"]), int(evidence["end"]))
+                if type(evidence.get("start")) is int and type(evidence.get("end")) is int
+                else None
+            )
+            return (from_ev, evidence, span)
+
+    raw_quote = (
+        raw_evidence.get("quote")
+        if isinstance(raw_evidence, dict)
+        else (raw_evidence if isinstance(raw_evidence, str) else "")
+    )
+    if isinstance(raw_quote, str) and raw_quote.strip():
+        restored_q = _restore_json_escaped_latex(raw_quote).strip()
+        from_raw_q = _extract_mock_latex(restored_q)
+        revalidated = validate_evidence(raw_text, restored_q, reference_docs=reference_docs)
+        if from_raw_q and (not sym_compact or _matches_non_trivial_hint(from_raw_q)):
+            span = (
+                (int(revalidated["start"]), int(revalidated["end"]))
+                if revalidated and type(revalidated.get("start")) is int and type(revalidated.get("end")) is int
+                else None
+            )
+            return (from_raw_q, revalidated or evidence, span)
+
+    candidates = extract_explicit_formula_candidates(raw_text)
+    if not candidates:
+        return ("", evidence, None)
+    used = claimed_spans if claimed_spans is not None else set()
+    available = [c for c in candidates if c["span"] not in used]
+    if not available:
+        return ("", evidence, None)
+
+    core = _formula_label_core(label)
+    is_malformed_desc = any(tok in (label or "") for tok in _MALFORMED_FORMULA_LABEL_HINTS)
+    if is_malformed_desc and not sym_compact:
+        return ("", evidence, None)
+    para_formula_counts: Counter[str] = Counter(c["para_text"] for c in candidates)
+    bigrams = {
+        core[i : i + 2]
+        for i in range(len(core) - 1)
+        if core[i : i + 2] not in _FORMULA_GENERIC_TERMS
+    }
+    best_cand: dict[str, Any] | None = None
+    best_score = 0
+    for cand in available:
+        cand_latex = cand["latex"]
+        if sym_compact:
+            if _is_trivial_symbol_latex(cand_latex):
+                continue
+            cand_compact = re.sub(r"\s+", "", cand_latex)
+            score = 0
+            if _matches_non_trivial_hint(cand_latex):
+                score = 200
+            elif re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym_compact)}(?![A-Za-z0-9_{{])", cand_compact):
+                score = 60
+            else:
+                continue
+            clause = cand["clause_text"]
+            if len(core) >= 2 and core in clause:
+                score += 40
+            else:
+                score += sum(1 for bg in bigrams if bg in clause) * 6
+            if isinstance(evidence, dict) and type(evidence.get("start")) is int and type(evidence.get("end")) is int:
+                if max(evidence["start"], cand["clause_start"]) < min(evidence["end"], cand["clause_end"]):
+                    score += 30
+            if score > best_score:
+                best_score = score
+                best_cand = cand
+            continue
+
+        clause = cand["clause_text"]
+        para = cand["para_text"]
+        ev_overlaps_clause = (
+            evidence is None
+            or (
+                isinstance(evidence, dict)
+                and type(evidence.get("start")) is int
+                and type(evidence.get("end")) is int
+                and max(evidence["start"], cand["clause_start"]) < min(evidence["end"], cand["clause_end"])
+            )
+        )
+        allow_para_fallback = ev_overlaps_clause and para_formula_counts[para] <= 1
+        score = 0
+        if len(core) >= 2 and core in clause:
+            score = 100 + len(core)
+        else:
+            bg_hits = sum(1 for bg in bigrams if bg in clause)
+            if bg_hits > 0:
+                score = bg_hits * 12
+            elif allow_para_fallback and len(core) >= 2 and core in para:
+                score = 6
+            elif allow_para_fallback:
+                para_hits = sum(1 for bg in bigrams if bg in para)
+                if para_hits > 0:
+                    score = para_hits * 4
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+
+    ev_overlaps_single = (
+        evidence is None
+        or (
+            isinstance(evidence, dict)
+            and type(evidence.get("start")) is int
+            and type(evidence.get("end")) is int
+            and max(evidence["start"], available[0]["clause_start"]) < min(evidence["end"], available[0]["clause_end"])
+        )
+    )
+    if (
+        best_cand is None
+        and not sym_compact
+        and not is_malformed_desc
+        and len(available) == 1
+        and ev_overlaps_single
+        and (allow_single_fallback or _has_formula_semantic_hint(label))
+    ):
+        best_cand = available[0]
+        best_score = 1
+    if best_cand is None or best_score <= 0:
+        return ("", evidence, None)
+
+    if claimed_spans is not None:
+        claimed_spans.add(best_cand["span"])
+    recovered_ev = evidence
+    if recovered_ev is None and best_cand["clause_text"]:
+        recovered_ev = {
+            "start": best_cand["clause_start"],
+            "end": best_cand["clause_end"],
+            "quote": best_cand["clause_text"],
+        }
+    return (best_cand["latex"], recovered_ev, best_cand["span"])
+
+
+def _normalize_for_frac_match(expr: str) -> str:
+    cur = re.sub(r"\\(?:left|right)(?![A-Za-z])", "", expr or "")
+    cur = re.sub(r"\\(?:text|textrm|texttt|textbf|textit)\s*\{([^{}]*)\}", r"\1", cur)
+    cur = re.sub(r"\\(?:dfrac|tfrac)(?![A-Za-z])", r"\\frac", cur)
+    cur = re.sub(r"\\leq(?![A-Za-z])", r"\\le", cur)
+    cur = re.sub(r"\\geq(?![A-Za-z])", r"\\ge", cur)
+    cur = re.sub(r"\\neq(?![A-Za-z])", r"\\ne", cur)
+    cur = re.sub(r"\\varepsilon(?![A-Za-z])", r"\\epsilon", cur)
+    cur = re.sub(r"\\varphi(?![A-Za-z])", r"\\phi", cur)
+    cur = re.sub(r"\\varrho(?![A-Za-z])", r"\\rho", cur)
+    cur = re.sub(r"\\vartheta(?![A-Za-z])", r"\\theta", cur)
+    cur = re.sub(r"([\^_])\{([A-Za-z0-9])\}", r"\1\2", cur)
+    return re.sub(r"\s+", "", cur)
+
+
+def _has_top_level_add_sub(expr: str) -> bool:
+    brace_d = 0
+    paren_d = 0
+    for i, ch in enumerate(expr):
+        if ch == "{" and _is_unescaped(expr, i):
+            brace_d += 1
+        elif ch == "}" and _is_unescaped(expr, i):
+            brace_d = max(0, brace_d - 1)
+        elif ch == "(":
+            paren_d += 1
+        elif ch == ")":
+            paren_d = max(0, paren_d - 1)
+        elif brace_d == 0 and paren_d == 0 and ch in "+-":
+            if i == 0 and ch == "-":
+                continue
+            return True
+    return False
+
+
+def _is_simple_denom_expr(expr: str) -> bool:
+    if _SIMPLE_DENOM_ATOM_RE.fullmatch(expr):
+        return True
+    if expr.startswith(r"\sqrt{") and expr.endswith("}"):
+        inner = _consume_brace_group(expr, 5)
+        return inner is not None and inner[1] == len(expr)
+    return False
+
+
+def _parse_frac_nodes(expr: str, *, depth: int = 0) -> list[tuple[Any, ...]] | None:
+    if depth > 6:
+        return None
+    nodes: list[tuple[Any, ...]] = []
+    lit_start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr.startswith(r"\frac", i) and (i + 5 >= n or not expr[i + 5].isalpha()):
+            first = _consume_brace_group(expr, i + 5)
+            second = _consume_brace_group(expr, first[1]) if first is not None else None
+            if first is not None and second is not None:
+                if i > lit_start:
+                    nodes.append(("lit", expr[lit_start:i]))
+                num_nodes = _parse_frac_nodes(first[0], depth=depth + 1)
+                den_nodes = _parse_frac_nodes(second[0], depth=depth + 1)
+                if num_nodes is None or den_nodes is None:
+                    return None
+                nodes.append(("frac", first[0], second[0], num_nodes, den_nodes))
+                i = second[1]
+                lit_start = i
+                continue
+        i += 1
+    if lit_start < n:
+        nodes.append(("lit", expr[lit_start:]))
+    return nodes
+
+
+def _consume_frac_nodes(
+    nodes: list[tuple[Any, ...]],
+    target: str,
+    pos: int,
+    *,
+    budget: list[int],
+) -> frozenset[int]:
+    positions: set[int] = {pos}
+    for node in nodes:
+        if not positions:
+            break
+        next_positions: set[int] = set()
+        if node[0] == "lit":
+            lit: str = node[1]
+            for cur in positions:
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    return frozenset()
+                if target.startswith(lit, cur):
+                    next_positions.add(cur + len(lit))
+        else:
+            _, n_raw, d_raw, n_nodes, d_nodes = node
+            allow_bare_num = not _has_top_level_add_sub(n_raw)
+            allow_bare_den = _is_simple_denom_expr(d_raw)
+            for cur in positions:
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    return frozenset()
+                # 1) 保留原始 \frac{N}{D}
+                if target.startswith(r"\frac{", cur):
+                    for p1 in _consume_frac_nodes(n_nodes, target, cur + 6, budget=budget):
+                        if target.startswith("}{", p1):
+                            for p2 in _consume_frac_nodes(d_nodes, target, p1 + 2, budget=budget):
+                                if target.startswith("}", p2):
+                                    next_positions.add(p2 + 1)
+                # 2) 退化斜杠形式 N/D 或 (N)/(D)，对含顶层加减号的分子强制要求括号防止歧义误配
+                num_ends: set[int] = set()
+                if target.startswith("(", cur):
+                    for p1 in _consume_frac_nodes(n_nodes, target, cur + 1, budget=budget):
+                        if target.startswith(")", p1):
+                            num_ends.add(p1 + 1)
+                if allow_bare_num:
+                    num_ends.update(_consume_frac_nodes(n_nodes, target, cur, budget=budget))
+                for p_num in num_ends:
+                    if not target.startswith("/", p_num):
+                        continue
+                    d_start = p_num + 1
+                    if target.startswith("(", d_start):
+                        for p2 in _consume_frac_nodes(d_nodes, target, d_start + 1, budget=budget):
+                            if target.startswith(")", p2):
+                                next_positions.add(p2 + 1)
+                    if allow_bare_den:
+                        next_positions.update(_consume_frac_nodes(d_nodes, target, d_start, budget=budget))
+        positions = next_positions
+    return frozenset(positions)
+
+
+def _formula_matches_degraded_variant(body_latex: str, raw_seg: str) -> bool:
+    norm_body = _normalize_for_frac_match(body_latex)
+    norm_seg = _normalize_for_frac_match(raw_seg)
+    if not norm_body or not norm_seg:
+        return False
+    if norm_body == norm_seg:
+        return True
+    if r"\frac" not in norm_body:
+        return False
+    parsed_nodes = _parse_frac_nodes(norm_body)
+    if not parsed_nodes:
+        return False
+    budget = [2000]
+    ends = _consume_frac_nodes(parsed_nodes, norm_seg, 0, budget=budget)
+    return len(norm_seg) in ends
+
+
+def _split_top_level_formula_segments(expr: str) -> list[str]:
+    segments: list[str] = []
+    start = 0
+    brace_d = 0
+    paren_d = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "{" and _is_unescaped(expr, i):
+            brace_d += 1
+        elif ch == "}" and _is_unescaped(expr, i):
+            brace_d = max(0, brace_d - 1)
+        elif ch == "(":
+            paren_d += 1
+        elif ch == ")":
+            paren_d = max(0, paren_d - 1)
+        elif brace_d == 0 and paren_d == 0:
+            if ch in ",;":
+                seg = expr[start:i].strip()
+                if seg:
+                    segments.append(seg)
+                start = i + 1
+                i += 1
+                continue
+            for sep in (r"\qquad", r"\quad"):
+                if expr.startswith(sep, i) and (i + len(sep) >= n or not expr[i + len(sep)].isalpha()):
+                    seg = expr[start:i].strip()
+                    if seg:
+                        segments.append(seg)
+                    i += len(sep)
+                    start = i
+                    break
+            else:
+                i += 1
+                continue
+            continue
+        i += 1
+    tail = expr[start:].strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def restore_degraded_formula_latex_from_body(
+    raw_latex: str,
+    raw_text: str,
+    *,
+    evidence: dict[str, Any] | None = None,
+    claimed_spans: set[tuple[int, int]] | None = None,
+    matched_cands_out: list[dict[str, Any]] | None = None,
+) -> str:
+    """当模型把正文中的显式 $...$ 公式降级为斜杠分式或丢失 \\text{} 单位时，精确还原原文 LaTeX 并回传命中候选。"""
+    if not raw_latex or not raw_text:
+        return raw_latex
+    if isinstance(evidence, dict) and evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return raw_latex
+    candidates = extract_explicit_formula_candidates(raw_text)
+    if not candidates:
+        return raw_latex
+    segments = _split_top_level_formula_segments(raw_latex)
+    if not segments:
+        return raw_latex
+
+    para_cands: list[dict[str, Any]] = candidates
+    if isinstance(evidence, dict) and type(evidence.get("start")) is int and type(evidence.get("end")) is int:
+        ev_s, ev_e = evidence["start"], evidence["end"]
+        for ps, pe, _ in _iter_trimmed_paragraphs(raw_text):
+            if max(ev_s, ps) < min(ev_e, pe):
+                scoped = [c for c in candidates if ps <= c["span"][0] and c["span"][1] <= pe]
+                if scoped:
+                    para_cands = scoped
+                break
+
+    matched: list[dict[str, Any]] = []
+    used_indices: set[int] = set()
+    for seg in segments:
+        hit_idx = -1
+        for idx, cand in enumerate(para_cands):
+            if idx in used_indices:
+                continue
+            if _formula_matches_degraded_variant(cand["latex"], seg):
+                hit_idx = idx
+                break
+        if hit_idx < 0:
+            return raw_latex
+        used_indices.add(hit_idx)
+        matched.append(para_cands[hit_idx])
+
+    if matched_cands_out is not None:
+        matched_cands_out.extend(matched)
+    if claimed_spans is not None:
+        for cand in matched:
+            claimed_spans.add(cand["span"])
+
+    restored = r"; \quad ".join(c["latex"] for c in matched) if len(matched) > 1 else matched[0]["latex"]
+    if len(restored) > MAX_LATEX_CHARS:
+        return raw_latex
+    if re.sub(r"\s+", "", restored) == re.sub(r"\s+", "", raw_latex):
+        return raw_latex
+    return restored
+
+
+def _repair_malformed_json_escapes(raw: str) -> str:
+    """在 json.loads 失败时仅对字符串内部的非法单反斜杠 LaTeX 转义（如 \\sqrt/\\cdot/\\lambda）双写转义。"""
+    out: list[str] = []
+    in_str = False
+    i = 0
+    n = len(raw)
+    hex_chars = frozenset("0123456789abcdefABCDEF")
+    while i < n:
+        ch = raw[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in ('"', "\\", "/", "b", "f", "n", "r", "t"):
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < n and all(c in hex_chars for c in raw[i + 2 : i + 6]):
+                out.append(raw[i : i + 6])
+                i += 6
+                continue
+            out.append("\\\\")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _derive_daily_note_label(seg: str) -> str:
+    first_clause = re.split(r"[，,。！？!?；;\n]", seg.strip(), maxsplit=1)[0].strip()
+    candidate = first_clause or seg.strip().rstrip("。！？!?；;，,")
+    if len(candidate) > 18:
+        candidate = candidate[:18].rstrip()
+    return candidate
+
+
+def _has_lexical_overlap(label: str, text: str) -> bool:
+    clean_label = re.sub(r"[\s，,。！？!?；;：:（）()]+", "", label or "")
+    if len(clean_label) < 2:
+        return False
+    hits = 0
+    seen: set[str] = set()
+    for i in range(len(clean_label) - 1):
+        bg = clean_label[i : i + 2]
+        if bg in seen or bg in _FORMULA_GENERIC_TERMS:
+            continue
+        seen.add(bg)
+        if bg in text:
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
+_PROMPT_EXAMPLE_LABELS: frozenset[str] = frozenset(
+    {
+        "推进新模块重构",
+        "今日状态不错",
+        "今日任务",
+        "今日任务规划",
+        "明日任务",
+        "上午跑通加载与缓存",
+        "下午补齐超时重试",
+        "晚上整理基准表评审",
+        "新指标接入ci回归",
+        "开发pensievedemo第1天",
+        "跑通输入输出链路",
+        "晚上学习sglang用法",
+        "本地推理模型选型",
+        "方案a4b直出",
+        "方案b35b思考",
+        "对比antigravity与codexclaude",
+        "fde促进产品数据回流与迭代",
+        "缩放点积注意力推导",
+        "缩放点积注意力公式",
+        "缩放点积注意力",
+        "理解注意力机制",
+        "注意力定义",
+        "前代模型三大瓶颈",
+        "rnn串行难并行",
+        "lstm仍有容量瓶颈",
+        "cnn感受野受限",
+        "缩放因子推导",
+        "点积方差等于dk",
+        "点积方差随dk线性增长",
+        "除以dk稳定梯度",
+        "dk64未缩放梯度归零",
+        "注意力头数路线",
+        "注意力头数路线选型",
+        "单头注意力",
+        "多头注意力",
+        "易信息稀释",
+        "多子空间并行",
+    }
+)
+_PROMPT_EXAMPLE_BLENDED_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"理解注意力机制"), ("注意力",)),
+    (re.compile(r"缩放点积注意力(?:公式|推导)?"), ("注意力",)),
+    (re.compile(r"注意力头数(?:路线(?:选型)?)?"), ("注意力",)),
+    (re.compile(r"(?:单头|多头)注意力"), ("注意力",)),
+    (re.compile(r"注意力机制"), ("注意力",)),
+    (re.compile(r"注意力定义"), ("注意力",)),
+    (re.compile(r"前代模型三大瓶颈"), ("前代模型",)),
+    (re.compile(r"缩放因子推导"), ("缩放因子",)),
+    (re.compile(r"点积方差(?:等于\s*d_?k|随\s*d_?k\s*线性增长)?", re.IGNORECASE), ("点积方差",)),
+    (re.compile(r"d_?k\s*=\s*64\s*未缩放梯度归零", re.IGNORECASE), ("梯度归零", "未缩放")),
+    (re.compile(r"RNN\s*串行难并行", re.IGNORECASE), ("rnn",)),
+    (re.compile(r"LSTM\s*仍有容量瓶颈", re.IGNORECASE), ("lstm",)),
+    (re.compile(r"CNN\s*感受野受限", re.IGNORECASE), ("cnn",)),
+)
+_LABEL_GENERIC_FILLER_BIGRAMS: frozenset[str] = frozenset(
+    {"今天", "今日", "当前", "进行", "一个", "相关", "内容", "主要", "情况", "方面", "问题"}
+)
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_CLAUSE_SPLIT_RE = re.compile(r"[\n。！？!?；;]+")
+_LEADING_EMOJI_PREFIX_RE = re.compile(r"^[^\w\[\u4e00-\u9fff]+(?=\s)")
+
+
+def _iter_bracket_safe_sub_clauses(raw_text: str, seg_s: int, seg_e: int) -> list[tuple[int, int]]:
+    """按逗号切分子句时跳过 [...] 与 (...) 内部逗号，避免把 [0, 1] 等区间前缀拦腰截断。"""
+    spans: list[tuple[int, int]] = []
+    bracket_depth = 0
+    paren_depth = 0
+    cur_start = seg_s
+    for idx in range(seg_s, seg_e):
+        ch = raw_text[idx]
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch in ("，", ",") and bracket_depth == 0 and paren_depth == 0:
+            spans.append((cur_start, idx))
+            cur_start = idx + 1
+    spans.append((cur_start, seg_e))
+    return spans
+
+
+def _extract_label_match_tokens(text: str) -> tuple[list[str], int]:
+    """提取用于标题与原文对齐的实质词元（ASCII 词 >=2 与中文 2-gram）及有效字符数。"""
+    lowered = (text or "").lower()
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for tok in _ASCII_TOKEN_RE.findall(lowered):
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) == 1:
+            continue
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg in _LABEL_GENERIC_FILLER_BIGRAMS or bg in _FORMULA_GENERIC_TERMS or bg in seen:
+                continue
+            seen.add(bg)
+            tokens.append(bg)
+    compact_len = len(re.sub(r"[\s\W_]+", "", lowered))
+    return tokens, compact_len
+
+
+def _score_label_against_segment(label: str, segment: str) -> tuple[int, float, bool]:
+    norm_label = _normalize_for_quote_match(label)
+    if not norm_label or not segment:
+        return (0, 0.0, False)
+    norm_seg = _normalize_for_quote_match(segment)
+    if not norm_seg:
+        return (0, 0.0, False)
+    if len(norm_label) >= 4 and norm_label in norm_seg:
+        return (max(2, len(norm_label) // 2), 1.0, True)
+
+    tokens, compact_len = _extract_label_match_tokens(label)
+    if not tokens or compact_len <= 0:
+        return (0, 0.0, False)
+    seg_lower = segment.lower()
+    norm_label_lower = re.sub(r"\s+", "", label.lower())
+    matched_mask = [False] * len(norm_label_lower)
+    hits = 0
+    for tok in tokens:
+        if tok in seg_lower or tok in norm_seg:
+            hits += 1
+            pos = norm_label_lower.find(tok)
+            while pos >= 0:
+                for k in range(pos, min(len(matched_mask), pos + len(tok))):
+                    matched_mask[k] = True
+                pos = norm_label_lower.find(tok, pos + 1)
+    covered = sum(
+        1 for idx, ch in enumerate(norm_label_lower) if matched_mask[idx] and (ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    )
+    coverage = covered / compact_len
+    return (hits, coverage, False)
+
+
+def _is_example_label_grounded_in_text(label: str, raw_text: str) -> bool:
+    if not raw_text or not label:
+        return False
+    norm_label = _normalize_for_quote_match(label)
+    norm_raw = _normalize_for_quote_match(raw_text)
+    if len(norm_label) >= 2 and norm_label in norm_raw:
+        return True
+    tokens, _ = _extract_label_match_tokens(label)
+    raw_lower = raw_text.lower()
+    hits = sum(1 for tok in tokens if tok in raw_lower or tok in norm_raw)
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        return hits == 1
+    return hits >= 2
+
+
+def _matches_ungrounded_blended_example(text: str, raw_text: str) -> bool:
+    """检查标题或标签是否夹杂 Prompt 范例专属术语且在正文中无对应词元支撑。"""
+    if not text:
+        return False
+    norm_raw = _normalize_for_quote_match(raw_text)
+    for pattern, grounding_tokens in _PROMPT_EXAMPLE_BLENDED_PATTERNS:
+        if pattern.search(text) and not any(tok in norm_raw for tok in grounding_tokens):
+            return True
+    return False
+
+
+def _strip_ungrounded_blended_example_terms(label: str, raw_text: str) -> str:
+    """剥离标题中未获正文支撑的 Prompt 范例专属术语片段，保留与正文相关的其余部分。"""
+    cleaned = label or ""
+    norm_raw = _normalize_for_quote_match(raw_text)
+    for pattern, grounding_tokens in _PROMPT_EXAMPLE_BLENDED_PATTERNS:
+        if not any(tok in norm_raw for tok in grounding_tokens):
+            cleaned = pattern.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip("：:·—-、，,；;（）() ")
+
+
+def is_hallucinated_prompt_example_node(node: dict[str, Any], raw_text: str) -> bool:
+    """识别模型复读或混合 Prompt/micro_example 术语且在正文中毫无词法支撑的幻觉正文卡。"""
+    if node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+        return False
+    label = str(node.get("label") or "").strip()
+    if not label:
+        return False
+    norm_label = _normalize_for_quote_match(label)
+    if norm_label in _PROMPT_EXAMPLE_LABELS:
+        return not _is_example_label_grounded_in_text(label, raw_text)
+    return _matches_ungrounded_blended_example(label, raw_text)
+
+
+def sanitize_hallucinated_prompt_example_label(label: str, raw_text: str, quote: str) -> str:
+    """清洗混入范例术语的正文卡标题；剩余文本仍与正文有词法交集则保留，否则回退至 quote 提炼。"""
+    stripped = _strip_ungrounded_blended_example_terms(label, raw_text)
+    if len(stripped) >= 4 and _has_lexical_overlap(stripped, raw_text):
+        return stripped
+    return derive_grounded_label_from_quote(quote)
+
+
+def derive_grounded_label_from_quote(quote: str, *, max_len: int = 22) -> str:
+    """当节点标题为未获正文支撑的范例复读但携带真实原文 quote 时，从 quote 提炼安全标题。"""
+    clean = re.sub(r"\s+", " ", (quote or "").strip()).strip("。！？!?；;，,：:")
+    if not clean:
+        return "正文核心要点"
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip("，,；;、 ") + "…"
+
+
+def is_body_label_grounded_in_text(label: str, raw_text: str) -> bool:
+    """判断正文卡标题是否与当前正文具备明确词法支撑（用于拦截整组无依据幻觉）。"""
+    if not label or not raw_text:
+        return False
+    hits, coverage, exact_sub = _score_label_against_segment(label, raw_text)
+    if exact_sub:
+        return True
+    norm_label = _normalize_for_quote_match(label)
+    if len(norm_label) >= 2 and norm_label in _normalize_for_quote_match(raw_text):
+        return True
+    return hits >= 2 and coverage >= 0.40
+
+
+def _trim_recovered_segment(raw_text: str, start: int, end: int, *, label_starts_with_emoji: bool) -> tuple[int, int]:
+    while start < end and raw_text[start].isspace():
+        start += 1
+    while end > start and (raw_text[end - 1].isspace() or raw_text[end - 1] in "。！？!?；;，,"):
+        end -= 1
+    if not label_starts_with_emoji and start < end:
+        seg = raw_text[start:end]
+        m = _LEADING_EMOJI_PREFIX_RE.match(seg)
+        if m:
+            candidate_start = start + m.end()
+            while candidate_start < end and raw_text[candidate_start].isspace():
+                candidate_start += 1
+            if candidate_start < end:
+                start = candidate_start
+    return start, end
+
+
+def recover_body_evidence_from_label(
+    label: str,
+    raw_text: str,
+    *,
+    prefer_range: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """当正文卡缺少 quote（如小模型在复合 Emoji / 多格 / 方括号场景填 null）时，按高置信词法覆盖恢复精确原文切片。"""
+    clean_label = (label or "").strip()
+    if not clean_label or not (raw_text or "").strip():
+        return None
+    label_starts_with_emoji = bool(clean_label and ord(clean_label[0]) > 0x2000 and not ("\u4e00" <= clean_label[0] <= "\u9fff"))
+
+    candidates: list[tuple[int, int]] = []
+    pos = 0
+    for match in _CLAUSE_SPLIT_RE.finditer(raw_text):
+        seg_s, seg_e = _trim_recovered_segment(
+            raw_text, pos, match.start(), label_starts_with_emoji=label_starts_with_emoji
+        )
+        if seg_e > seg_s:
+            candidates.append((seg_s, seg_e))
+            if seg_e - seg_s > 24:
+                for raw_sub_s, raw_sub_e in _iter_bracket_safe_sub_clauses(raw_text, seg_s, seg_e):
+                    sub_s, sub_e = _trim_recovered_segment(
+                        raw_text, raw_sub_s, raw_sub_e, label_starts_with_emoji=label_starts_with_emoji
+                    )
+                    if sub_e - sub_s >= 4:
+                        candidates.append((sub_s, sub_e))
+        pos = match.end()
+    if pos < len(raw_text):
+        seg_s, seg_e = _trim_recovered_segment(
+            raw_text, pos, len(raw_text), label_starts_with_emoji=label_starts_with_emoji
+        )
+        if seg_e > seg_s:
+            candidates.append((seg_s, seg_e))
+
+    best_key: tuple[int, int, int, int, int] | None = None
+    best_span: tuple[int, int] | None = None
+    seen_spans: set[tuple[int, int]] = set()
+    for s, e in candidates:
+        if (s, e) in seen_spans:
+            continue
+        seen_spans.add((s, e))
+        seg_text = raw_text[s:e]
+        hits, coverage, exact_sub = _score_label_against_segment(clean_label, seg_text)
+        if not exact_sub and (hits < 2 or coverage < 0.40):
+            continue
+        in_prefer = (
+            1
+            if (
+                prefer_range is not None
+                and max(s, prefer_range[0]) < min(e, max(prefer_range[0] + 1, prefer_range[1]))
+            )
+            else 0
+        )
+        key = (1 if exact_sub else 0, hits, int(round(coverage * 1000)), in_prefer, -(e - s))
+        if best_key is None or key > best_key:
+            best_key = key
+            best_span = (s, e)
+
+    if best_span is None:
+        return None
+    s, e = best_span
+    return {"start": s, "end": e, "quote": raw_text[s:e]}
+
+
+_TRAILING_CONTRAST_BEFORE_TAIL_RE = re.compile(r"(?:但是|然而|不过|但|却)\s*$")
+
+
+def _normalize_alnum_with_index_map(text: str) -> tuple[str, list[int]]:
+    """提取小写字母数字/CJK 字符序列，并保留每个归一化字符对应的原字符串 Unicode Code Point 下标。"""
+    chars: list[str] = []
+    idx_map: list[int] = []
+    for idx, ch in enumerate(text):
+        for low_ch in ch.lower():
+            if low_ch.isalnum():
+                chars.append(low_ch)
+                idx_map.append(idx)
+    return "".join(chars), idx_map
+
+
+def _match_ordered_elided_tail(
+    norm_q: str,
+    norm_seg: str,
+    *,
+    max_parts: int = 3,
+) -> tuple[int, int] | None:
+    """将 norm_q 切分为 2..max_parts 个长度 >=2 的连续段并在 norm_seg 中严格按序全量命中，返回末段区间。"""
+    q_len = len(norm_q)
+    if q_len < 4 or q_len > 120 or not norm_seg:
+        return None
+    for split_idx in range(q_len - 2, 1, -1):
+        prefix = norm_q[:split_idx]
+        tail = norm_q[split_idx:]
+        p_pos = norm_seg.find(prefix)
+        if p_pos < 0:
+            continue
+        p_end = p_pos + len(prefix)
+        t_pos = norm_seg.find(tail, p_end)
+        if t_pos >= 0:
+            return (t_pos, t_pos + len(tail))
+        if max_parts > 2 and len(tail) >= 4:
+            nested = _match_ordered_elided_tail(tail, norm_seg[p_end:], max_parts=max_parts - 1)
+            if nested is not None:
+                return (p_end + nested[0], p_end + nested[1])
+    return None
+
+
+def recover_elided_polarity_evidence(
+    label: str,
+    raw_quote: str,
+    raw_text: str,
+    *,
+    default_hint_start: int | None = None,
+    prefer_range: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """恢复同一分句内跳过中间文字的 pro/con 连续性引文（如「方案A 依赖时钟同步」→「依赖时钟同步」）。
+
+    严格要求 raw_quote 全部归一化字符按序命中同一句段且恢复切片与 label 存在词法重合，严禁跨方案拼合或放行幻觉。
+    """
+    if not label or not raw_quote or not raw_text:
+        return None
+    norm_q, _ = _normalize_alnum_with_index_map(raw_quote)
+    if len(norm_q) < 4 or len(norm_q) > 120:
+        return None
+
+    anchor = default_hint_start if default_hint_start is not None else (prefer_range[0] if prefer_range is not None else None)
+    best_rank: tuple[int, int, int] | None = None
+    best_span: tuple[int, int] | None = None
+    seg_start = 0
+    raw_len = len(raw_text)
+
+    for match in list(_CLAUSE_SPLIT_RE.finditer(raw_text)) + [None]:
+        seg_end = match.start() if match is not None else raw_len
+        if seg_end > seg_start:
+            seg = raw_text[seg_start:seg_end]
+            norm_seg, idx_map = _normalize_alnum_with_index_map(seg)
+            tail_range = _match_ordered_elided_tail(norm_q, norm_seg)
+            if tail_range is not None:
+                orig_s = seg_start + idx_map[tail_range[0]]
+                orig_e = seg_start + idx_map[tail_range[1] - 1] + 1
+                tail_slice = raw_text[orig_s:orig_e]
+                if _non_ws_len(tail_slice) < 4:
+                    cm = _TRAILING_CONTRAST_BEFORE_TAIL_RE.search(raw_text[seg_start:orig_s])
+                    if cm is not None:
+                        orig_s = seg_start + cm.start()
+                        tail_slice = raw_text[orig_s:orig_e]
+                if _has_label_quote_overlap(label, tail_slice):
+                    in_prefer = (
+                        prefer_range is not None
+                        and max(orig_s, prefer_range[0]) < min(orig_e, max(prefer_range[0] + 1, prefer_range[1]))
+                    )
+                    tier = 0 if in_prefer else 1
+                    dist = abs(orig_s - anchor) if anchor is not None else 0
+                    rank = (tier, dist, orig_s)
+                    if best_rank is None or rank < best_rank:
+                        best_rank = rank
+                        best_span = (orig_s, orig_e)
+        if match is not None:
+            seg_start = match.end()
+
+    if best_span is None:
+        return None
+    s, e = best_span
+    return {"start": s, "end": e, "quote": raw_text[s:e]}
+
+
+def build_missing_daily_note_fallback_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+    *,
+    focus_delta: str = "",
+) -> list[dict[str, Any]]:
+    """当单轮多段混合粘贴（含 \\n\\n）已产出其它卡片却彻底漏掉日常随笔段落时，补出柔和独立 fact 节点。"""
+    if not raw_body or "\n\n" not in (focus_delta or ""):
+        return []
+    nodes = working_graph.get("nodes") or []
+    solid_nodes = [n for n in nodes if isinstance(n, dict) and n.get("kind") != "ghost_question"]
+    if not solid_nodes:
+        return []
+
+    existing_ids = {str(n.get("id")) for n in nodes if n.get("id")}
+    ops: list[dict[str, Any]] = []
+    seq = 0
+    for match in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", raw_body):
+        raw_para = match.group(0)
+        lead_ws = len(raw_para) - len(raw_para.lstrip())
+        trail_ws = len(raw_para) - len(raw_para.rstrip())
+        p_start = match.start() + lead_ws
+        p_end = match.end() - trail_ws
+        if p_end <= p_start:
+            continue
+        seg = raw_body[p_start:p_end]
+        if len(seg) < 12 or seg[-1] not in "。！？!?":
+            continue
+        if seg not in focus_delta:
+            continue
+        if _extract_explicit_math_spans(seg):
+            continue
+        if any(tok in seg for tok in _TECH_OR_DECISION_HINTS):
+            continue
+        if not any(tok in seg for tok in _DAILY_NOTE_SCENE_HINTS):
+            continue
+        if is_incomplete_clause_text(seg):
+            continue
+
+        covered = False
+        for node in solid_nodes:
+            ev = node.get("evidence")
+            if isinstance(ev, dict) and type(ev.get("start")) is int and type(ev.get("end")) is int:
+                if max(p_start, ev["start"]) < min(p_end, ev["end"]):
+                    covered = True
+                    break
+            if _has_lexical_overlap(str(node.get("label") or ""), seg):
+                covered = True
+                break
+        if covered:
+            continue
+
+        label = _derive_daily_note_label(seg)
+        if not label:
+            continue
+        while True:
+            seq += 1
+            cid = f"f_daily_{seq}"
+            if cid not in existing_ids:
+                existing_ids.add(cid)
+                break
+        ops.append(
+            {
+                "op": "upsert_node",
+                "id": cid,
+                "kind": "fact",
+                "tag": "日常随笔",
+                "icon": "🌿",
+                "label": label,
+                "parent_id": None,
+                "origin": "body",
+                "evidence": {"start": p_start, "end": p_end, "quote": seg},
+            }
+        )
+    return ops
+
+
+def _derive_formula_fallback_label(raw_text: str, f_start: int, c_start: int) -> str:
+    prefix = raw_text[c_start:f_start].strip("：:，,；;。 \t\n")
+    prefix = _LEADING_FORMULA_FILLER_RE.sub("", prefix).strip("：:，,；;。 \t\n")
+    if len(prefix) >= 2:
+        return prefix[:18].rstrip("，,；;、 ")
+    return "核心公式"
+
+
+def _iter_trimmed_paragraphs(raw_text: str) -> list[tuple[int, int, str]]:
+    if not raw_text:
+        return []
+    result: list[tuple[int, int, str]] = []
+    for match in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", raw_text):
+        raw_para = match.group(0)
+        lead_ws = len(raw_para) - len(raw_para.lstrip())
+        trail_ws = len(raw_para) - len(raw_para.rstrip())
+        p_start = match.start() + lead_ws
+        p_end = match.end() - trail_ws
+        if p_end > p_start:
+            result.append((p_start, p_end, raw_text[p_start:p_end]))
+    return result
+
+
+def _is_daily_note_paragraph(seg: str) -> bool:
+    clean = (seg or "").strip()
+    if len(clean) < 12:
+        return False
+    if _extract_explicit_math_spans(clean):
+        return False
+    if any(tok in clean for tok in _TECH_OR_DECISION_HINTS) or any(tok in clean for tok in _EXTENDED_TECH_HINTS):
+        return False
+    return any(tok in clean for tok in _DAILY_NOTE_SCENE_HINTS)
+
+
+def _classify_paragraph_domain(seg: str) -> Literal["daily", "formula", "tech", "other"]:
+    if _is_daily_note_paragraph(seg):
+        return "daily"
+    if _extract_explicit_math_spans(seg):
+        return "formula"
+    if any(tok in seg for tok in _TECH_OR_DECISION_HINTS) or any(tok in seg for tok in _EXTENDED_TECH_HINTS):
+        return "tech"
+    return "other"
+
+
+def _extract_domain_tokens(text: str) -> set[str]:
+    lowered = (text or "").lower()
+    tokens: set[str] = set()
+    for tok in _ASCII_TOKEN_RE.findall(lowered):
+        if tok not in ("http", "https", "www", "the", "and", "for", "with"):
+            tokens.add(tok)
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) < 2:
+            continue
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in _DOMAIN_GENERIC_BIGRAMS and bg not in _FORMULA_GENERIC_TERMS:
+                tokens.add(bg)
+    return tokens
+
+
+_MATH_ISSUE_TAG_HINTS: tuple[str, ...] = ("数学", "推导", "公式", "方程", "定理", "不等式")
+
+
+def _collect_formula_dedup_segments(nodes: list[dict[str, Any]]) -> list[str]:
+    segments: list[str] = []
+    seen: set[str] = set()
+    for node in nodes:
+        if node.get("kind") != "formula":
+            continue
+        raw_lx = str(node.get("latex") or "").strip()
+        if not raw_lx:
+            continue
+        cleaned_lx = clean_latex_expression(raw_lx) or raw_lx
+        parts = [cleaned_lx, *_split_top_level_formula_segments(cleaned_lx)]
+        for part in parts:
+            norm_p = _normalize_for_frac_match(part)
+            if norm_p and norm_p not in seen:
+                seen.add(norm_p)
+                segments.append(part)
+    return segments
+
+
+def _is_formula_covered_by_segments(cand_latex: str, existing_segments: list[str]) -> bool:
+    norm_cand = _normalize_for_frac_match(cand_latex)
+    if not norm_cand:
+        return True
+    for ex_seg in existing_segments:
+        norm_ex = _normalize_for_frac_match(ex_seg)
+        if not norm_ex:
+            continue
+        if norm_cand == norm_ex:
+            return True
+        shorter_len = min(len(norm_cand), len(norm_ex))
+        if shorter_len >= 6 and (norm_cand in norm_ex or norm_ex in norm_cand):
+            return True
+        if _formula_matches_degraded_variant(cand_latex, ex_seg):
+            return True
+        if _formula_matches_degraded_variant(ex_seg, cand_latex):
+            return True
+    return False
+
+
+def _resolve_formula_fallback_parent_id(
+    solid_nodes: list[dict[str, Any]],
+    *,
+    cand_para: int | None,
+    para_spans: list[tuple[int, int, str]],
+    para_domains: list[str],
+    para_index_of: Any,
+) -> str | None:
+    if cand_para is None:
+        return None
+    # 优先级 1：同段落、非日常随笔且带精确 evidence 的 issue 节点
+    for node in solid_nodes:
+        if node.get("kind") != "issue" or node.get("tag") == "日常随笔":
+            continue
+        ev = node.get("evidence")
+        if isinstance(ev, dict) and type(ev.get("start")) is int:
+            if para_index_of(ev["start"]) == cand_para:
+                return str(node["id"])
+    # 优先级 2：缺失 evidence 的非日常 issue 节点，按标题/标签与当前公式段落的领域词元重合度匹配
+    para_text = para_spans[cand_para][2]
+    para_tokens = _extract_domain_tokens(para_text)
+    formula_para_count = sum(1 for dom in para_domains if dom == "formula")
+    unanchored_math_issues: list[str] = []
+    best_id: str | None = None
+    best_score: tuple[int, int] = (0, 0)
+    for node in solid_nodes:
+        if node.get("kind") != "issue" or node.get("tag") == "日常随笔":
+            continue
+        ev = node.get("evidence")
+        if isinstance(ev, dict) and type(ev.get("start")) is int:
+            continue
+        nid = str(node.get("id") or "")
+        if not nid:
+            continue
+        tag_s = str(node.get("tag") or "")
+        label_s = str(node.get("label") or "")
+        if any(tok in tag_s for tok in _MATH_ISSUE_TAG_HINTS):
+            unanchored_math_issues.append(nid)
+        node_tokens = _extract_domain_tokens(f"{label_s} {tag_s}")
+        shared_count = len(node_tokens & para_tokens)
+        ratio_pct = int(round((shared_count / max(1, len(node_tokens))) * 100))
+        if shared_count >= 2 or (shared_count >= 1 and ratio_pct >= 40):
+            score = (shared_count, ratio_pct)
+            if score > best_score:
+                best_score = score
+                best_id = nid
+    if best_id is not None:
+        return best_id
+    if formula_para_count == 1 and len(unanchored_math_issues) == 1:
+        return unanchored_math_issues[0]
+    return None
+
+
+def build_missing_formula_fallback_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+    *,
+    focus_delta: str = "",
+) -> list[dict[str, Any]]:
+    """当本轮正文中包含合法显式数学公式（含操作符/关系式）但流式推演遗漏时，补出独立或同段挂接的 formula 节点。"""
+    if not raw_body:
+        return []
+    candidates = extract_explicit_formula_candidates(raw_body)
+    if not candidates:
+        return []
+    nodes = working_graph.get("nodes") or []
+    solid_nodes = [n for n in nodes if isinstance(n, dict) and n.get("kind") != "ghost_question"]
+    if not solid_nodes:
+        return []
+
+    existing_ids = {str(n.get("id")) for n in nodes if n.get("id")}
+    existing_formula_segments = _collect_formula_dedup_segments(solid_nodes)
+    para_spans = _iter_trimmed_paragraphs(raw_body)
+    para_domains = [_classify_paragraph_domain(p[2]) for p in para_spans]
+
+    def _para_index_of(pos: int) -> int | None:
+        for idx, (ps, pe, _) in enumerate(para_spans):
+            if ps <= pos < pe:
+                return idx
+        return None
+
+    ops: list[dict[str, Any]] = []
+    seq = 0
+    for cand in candidates:
+        f_start, f_end = cand["span"]
+        latex = cand["latex"]
+        if _is_trivial_symbol_latex(latex) or not _FORMULA_GENUINE_OP_RE.search(latex):
+            continue
+        formula_raw = raw_body[f_start:f_end]
+        if focus_delta and formula_raw not in focus_delta and cand["clause_text"] not in focus_delta:
+            continue
+        if _is_formula_covered_by_segments(latex, existing_formula_segments):
+            continue
+        covered = False
+        for node in solid_nodes:
+            if node.get("kind") != "formula":
+                continue
+            ev = node.get("evidence")
+            if isinstance(ev, dict) and type(ev.get("start")) is int and type(ev.get("end")) is int:
+                if max(f_start, ev["start"]) < min(f_end, ev["end"]):
+                    covered = True
+                    break
+        if covered:
+            continue
+
+        cand_para = _para_index_of(f_start)
+        parent_id = _resolve_formula_fallback_parent_id(
+            solid_nodes,
+            cand_para=cand_para,
+            para_spans=para_spans,
+            para_domains=para_domains,
+            para_index_of=_para_index_of,
+        )
+
+        while True:
+            seq += 1
+            fid = f"f_formula_{seq}"
+            if fid not in existing_ids:
+                existing_ids.add(fid)
+                break
+        existing_formula_segments.append(latex)
+        label = _derive_formula_fallback_label(raw_body, f_start, cand["clause_start"])
+        ops.append(
+            {
+                "op": "upsert_node",
+                "id": fid,
+                "kind": "formula",
+                "tag": "核心公式",
+                "icon": "∑",
+                "label": label,
+                "parent_id": parent_id,
+                "origin": "body",
+                "latex": latex,
+                "evidence": {
+                    "start": cand["clause_start"],
+                    "end": cand["clause_end"],
+                    "quote": cand["clause_text"],
+                },
+            }
+        )
+    return ops
+
+
+_EXPLICIT_JUDGMENT_CELL_RE = re.compile(
+    r"(?:^|[。！？!?\n])\s*(?:我的判断(?:是)?|我的结论(?:是)?|结论(?:是|建议)|最终(?:决定|拍板|结论|改判)(?:是)?|拍板结论|正式拍板|最终判断)\s*[:：]\s*"
+)
+_REJECTED_OPTION_VERB_RE = re.compile(
+    r"(?:彻底放弃|坚决放弃|决定放弃|直接放弃|明确放弃|放弃|"
+    r"彻底推翻|坚决推翻|推翻|彻底否定|否定并放弃|"
+    r"坚决排除|直接排除|排除|舍弃|弃用|摒弃|不再考虑|不再引入|不再采用|不再使用)"
+)
+_REJECTED_OPTION_PREFIX_RE = re.compile(
+    r"(?P<verb>彻底放弃|坚决放弃|决定放弃|直接放弃|明确放弃|放弃|"
+    r"彻底推翻|坚决推翻|推翻|彻底否定|否定并放弃|"
+    r"坚决排除|直接排除|排除|舍弃|弃用|摒弃|不再考虑|不再引入|不再采用|不再使用)"
+    r"(?:了|此前|之前|先前|原有|原|任何|引入|采用|使用|选用|选择|部署|叠加|考虑){0,4}$"
+)
+_REJECTED_OPTION_HYPOTHETICAL_OR_NEG_RE = re.compile(
+    r"(?:如果|假如|要是|倘若|若|是否|能否|还没决定|尚未决定|还未决定|尚未确定|待定|"
+    r"不能|不要|不应|不宜|不可|没打算|不打算|并未|并没有|不会|未|不)$"
+)
+_REJECTED_OPTION_PIVOT_RE = re.compile(
+    r"(?:改为|改用|转而|而是|改成|切换为|切换到|切换至|保留|但是|不过|然而|却|，|,|；|;)"
+)
+_REJECTED_OPTION_QUOTE_START_RE = re.compile(
+    r"^(?:(?:我们|我|本期|本次|最终)?(?:彻底放弃|坚决放弃|决定放弃|直接放弃|明确放弃|放弃|"
+    r"彻底推翻|坚决推翻|推翻|彻底否定|否定并放弃|"
+    r"坚决排除|直接排除|排除|舍弃|弃用|摒弃|不再考虑|不再引入|不再采用|不再使用))"
+)
+_UNPUNCTUATED_CONTRAST_RE = re.compile(r"(?<!不)(?:但是|然而|不过|但|却|可惜|缺点是|短板是)")
+_LEADING_CONTRAST_PREFIX_RE = re.compile(r"^(?:但是|然而|不过|但|却|可惜|缺点是|短板是)")
+_DANGLING_CONTRAST_SUFFIX_RE = re.compile(r"(?:但是|然而|不过|但|却|可惜|缺点是|短板是)$")
+
+
+_ADOPTED_OPTION_CUE_RE = re.compile(
+    r"(?:改为保留|改为采用|改为使用|改为选用|改为选择|改用|转而采用|转而保留|转而使用|转而选择|"
+    r"坚持留在|坚决留在|留在|保留|继续使用|继续采用|切换为|切换到|切换至)"
+)
+_CAUSAL_JUSTIFICATION_RE = re.compile(r"(?:因为|由于|鉴于|毕竟)")
+_CAUSAL_CONTRAST_BREAK_RE = re.compile(
+    r"(?:但是|然而|不过|可是|只是|却|但|缺点是|缺点在于|短板是|短板在于|代价是|代价在于|"
+    r"风险是|风险在于|局限是|隐患是|问题是|问题在于)"
+)
+_COUNTER_EXPECTATION_DEFECT_RE = re.compile(
+    r"(?:反而|更糟|拖垮|拖累|压垮|冗余|多余|过重|浪费|适得其反)"
+)
+_COMPARATIVE_AGAINST_RE = re.compile(r"(?:相比|比起|不如|弱于|落后于|逊于|差于)")
+_GENERIC_CON_RISK_TAG_RE = re.compile(r"(?:风险|短板|缺陷|劣势|痛点|隐患|瓶颈|问题)")
+_NAMED_OPTION_MARKER_RE = re.compile(
+    r"(?P<prefix>备选方案|候选方案|可选方案|方案|路线|路径)\s*(?P<id>[A-Za-z0-9一二三四五六七八九十甲乙丙丁]+)"
+)
+_OPTION_ASCII_TOKEN_RE = re.compile(r"[a-z][a-z0-9_+-]{1,}")
+_OPTION_GENERIC_CJK_RE = re.compile(
+    r"(?:方案|备选|候选|路线|架构|集群|迁移|保留|采用|优先|策略|模式|设计|优化|替换|升级|改用|引入|继续|折中|本地|核心|到|和|与|加|及|或|的|在|为|对|把|将)"
+)
+_REJECTION_NOISE_CJK_RE = re.compile(
+    r"(?:彻底|坚决|明确|直接|推翻|放弃|否定|排除|舍弃|弃用|摒弃|此前|之前|先前|原有|原|错误|正确|数据库|中间件|组件|系统|问题|风险|代价|原因)"
+)
+_OPTION_LEAD_SEPS = "，,、；;：:。！？!? \t\r\n"
+_OPTION_TRAIL_SEPS = "，,、；;：: \t\r\n"
+_OPTION_LEADING_CONN_RE = re.compile(r"(?:而|但|不过|另外|同时|相比之下|另一方面|再如|至于|以及|或者|或|则)\s*$")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n")
+
+
+def locate_paragraph_index(raw_body: str, start: int, end: int) -> int | None:
+    """定位精确原文区间所属的空行分隔段落序号（跨空行时返回 None）。"""
+    if not raw_body or not (0 <= start < end <= len(raw_body)):
+        return None
+    if _PARAGRAPH_SPLIT_RE.search(raw_body[start:end]):
+        return None
+    return len(_PARAGRAPH_SPLIT_RE.findall(raw_body[:start]))
+
+
+def extract_distinctive_option_tokens(
+    target_label: str,
+    other_label: str,
+    *,
+    strip_rejection_noise: bool = False,
+) -> tuple[set[str], set[str]]:
+    """提取目标 option 标签/引文中区别于对比方的英文专有名词与中文实词片段。"""
+    target_ascii = {tok for tok in _OPTION_ASCII_TOKEN_RE.findall((target_label or "").lower())}
+    other_ascii = {tok for tok in _OPTION_ASCII_TOKEN_RE.findall((other_label or "").lower())}
+    unique_ascii = target_ascii - other_ascii
+
+    def _cjk_chunks(text: str) -> set[str]:
+        cleaned = _OPTION_ASCII_TOKEN_RE.sub(" ", (text or "").lower())
+        cleaned = _OPTION_GENERIC_CJK_RE.sub(" ", cleaned)
+        if strip_rejection_noise:
+            cleaned = _REJECTION_NOISE_CJK_RE.sub(" ", cleaned)
+        return {
+            part.strip()
+            for part in re.split(r"[\s，。！？、；：（）()【】\[\]·\-—/]+", cleaned)
+            if len(part.strip()) >= 2 and any("\u4e00" <= ch <= "\u9fff" for ch in part)
+        }
+
+    unique_cjk = _cjk_chunks(target_label) - _cjk_chunks(other_label)
+    return unique_ascii, unique_cjk
+
+
+def node_has_distinctive_option_mention(
+    op: dict[str, Any],
+    quote: str,
+    unique_ascii: set[str],
+    unique_cjk: set[str],
+) -> bool:
+    haystack = f"{op.get('label') or ''} {quote}".lower()
+    for tok in unique_ascii:
+        if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", haystack):
+            return True
+    return any(chunk in haystack for chunk in unique_cjk)
+
+
+def _extract_option_marker_keys(text: str) -> list[tuple[int, int, str]]:
+    """提取文本中的具名方案标记并归一化键（如「候选方案 B」->「方案b」）。"""
+    keys: list[tuple[int, int, str]] = []
+    for m in _NAMED_OPTION_MARKER_RE.finditer(text or ""):
+        prefix = m.group("prefix")
+        canon_prefix = "方案" if "方案" in prefix else prefix
+        keys.append((m.start(), m.end(), f"{canon_prefix}{m.group('id').lower()}"))
+    return keys
+
+
+def _find_paragraph_bounds(raw_body: str, start: int, end: int) -> tuple[int, int]:
+    para_start = 0
+    for m in _PARAGRAPH_SPLIT_RE.finditer(raw_body):
+        if m.end() <= start:
+            para_start = m.end()
+        elif m.start() >= end:
+            return para_start, m.start()
+    return para_start, len(raw_body)
+
+
+def _find_sentence_bounds(raw_body: str, start: int, end: int, para_start: int, para_end: int) -> tuple[int, int]:
+    sent_start = max(para_start, start)
+    while sent_start > para_start and raw_body[sent_start - 1] not in _SENTENCE_BOUNDARY_CHARS:
+        sent_start -= 1
+    sent_end = min(para_end, end)
+    while sent_end < para_end and raw_body[sent_end] not in _SENTENCE_BOUNDARY_CHARS:
+        sent_end += 1
+    return sent_start, sent_end
+
+
+def _extract_rejected_clauses_in_paragraph(raw_body: str, para_start: int, para_end: int) -> list[str]:
+    """提取同一段落中非假设/非否定的推翻或放弃子句文本。"""
+    para_text = raw_body[para_start:para_end]
+    rejected_parts: list[str] = []
+    for seg_m in re.finditer(r"[^。！？!?；;\n]+", para_text):
+        seg = seg_m.group(0).strip()
+        if not seg:
+            continue
+        rej_match = None
+        for m in _REJECTED_OPTION_VERB_RE.finditer(seg):
+            if not _REJECTED_OPTION_HYPOTHETICAL_OR_NEG_RE.search(seg[: m.start()].rstrip()):
+                rej_match = m
+                break
+        if rej_match is None:
+            continue
+        adopt_after = _ADOPTED_OPTION_CUE_RE.search(seg[rej_match.end() :])
+        if adopt_after is not None:
+            cut_pos = rej_match.end() + adopt_after.start()
+            part = seg[:cut_pos].strip(" ，,、；;")
+            if part:
+                rejected_parts.append(part)
+        else:
+            rejected_parts.append(seg)
+    return rejected_parts
+
+
+def _is_retained_option_in_paragraph(
+    raw_body: str,
+    opt_node: dict[str, Any],
+    opt_span: tuple[int, int, str],
+    para_start: int,
+    para_end: int,
+) -> bool:
+    if str(opt_node.get("tag") or "").strip() == "已否决":
+        return False
+    opt_s, opt_e, opt_quote = opt_span
+    if _REJECTED_OPTION_QUOTE_START_RE.match(opt_quote.strip()) and not _ADOPTED_OPTION_CUE_RE.search(opt_quote):
+        return False
+    sent_s, _sent_e = _find_sentence_bounds(raw_body, opt_s, opt_e, para_start, para_end)
+    context_before_end = raw_body[sent_s:opt_e]
+    for m in _ADOPTED_OPTION_CUE_RE.finditer(context_before_end):
+        if not _REJECTED_OPTION_HYPOTHETICAL_OR_NEG_RE.search(context_before_end[: m.start()].rstrip()):
+            return True
+    return False
+
+
+def _is_rejected_option_sibling(
+    opt_node: dict[str, Any],
+    opt_span: tuple[int, int, str],
+    rejected_text: str,
+    retained_context: str,
+) -> bool:
+    if str(opt_node.get("tag") or "").strip() == "已否决":
+        return True
+    if _REJECTED_OPTION_QUOTE_START_RE.match(opt_span[2].strip()) and not _ADOPTED_OPTION_CUE_RE.search(opt_span[2]):
+        return True
+    rej_ascii, rej_cjk = extract_distinctive_option_tokens(
+        rejected_text, retained_context, strip_rejection_noise=True
+    )
+    ret_ascii, ret_cjk = extract_distinctive_option_tokens(
+        retained_context, rejected_text, strip_rejection_noise=True
+    )
+    has_rej = node_has_distinctive_option_mention(opt_node, opt_span[2], rej_ascii, rej_cjk)
+    has_ret = node_has_distinctive_option_mention(opt_node, opt_span[2], ret_ascii, ret_cjk)
+    return has_rej and not has_ret
+
+
+def resolve_overturned_option_con_reparent(
+    con_node: dict[str, Any],
+    working_graph: dict[str, Any],
+    raw_body: str,
+) -> tuple[str, bool] | None:
+    """判定挂在保留/采纳方案 option 下的 con 是否实为已推翻旧方案的缺陷原因。
+
+    返回 ``(target_parent_id, moved_to_parent_issue)``；无需改挂时返回 ``None``。
+    """
+    if con_node.get("kind") != "con" or is_non_body_origin_node(con_node):
+        return None
+    raw_parent = con_node.get("parent_id")
+    if not isinstance(raw_parent, str) or not raw_parent.strip():
+        return None
+    parent_id = raw_parent.strip()
+    nodes = working_graph.get("nodes") or []
+    parent_node = next((n for n in nodes if str(n.get("id") or "") == parent_id), None)
+    if parent_node is None or parent_node.get("kind") != "option" or is_non_body_origin_node(parent_node):
+        return None
+    child_span = _valid_body_node_span(raw_body, con_node)
+    parent_span = _valid_body_node_span(raw_body, parent_node)
+    if child_span is None or parent_span is None:
+        return None
+    child_para = locate_paragraph_index(raw_body, child_span[0], child_span[1])
+    parent_para = locate_paragraph_index(raw_body, parent_span[0], parent_span[1])
+    if child_para is None or parent_para is None or child_para != parent_para:
+        return None
+
+    para_start, para_end = _find_paragraph_bounds(raw_body, parent_span[0], parent_span[1])
+    rejected_parts = _extract_rejected_clauses_in_paragraph(raw_body, para_start, para_end)
+    if not rejected_parts:
+        return None
+    if not _is_retained_option_in_paragraph(raw_body, parent_node, parent_span, para_start, para_end):
+        return None
+
+    rejected_text = "；".join(rejected_parts)
+    retained_context = f"{parent_node.get('label') or ''} {parent_span[2]}"
+    rej_ascii, rej_cjk = extract_distinctive_option_tokens(
+        rejected_text, retained_context, strip_rejection_noise=True
+    )
+    ret_ascii, ret_cjk = extract_distinctive_option_tokens(
+        retained_context, rejected_text, strip_rejection_noise=True
+    )
+    c_quote = child_span[2]
+    if _COMPARATIVE_AGAINST_RE.search(c_quote):
+        return None
+    if node_has_distinctive_option_mention(con_node, c_quote, ret_ascii, ret_cjk):
+        return None
+
+    mentions_rejected = node_has_distinctive_option_mention(con_node, c_quote, rej_ascii, rej_cjk)
+    c_sent_s, _c_sent_e = _find_sentence_bounds(raw_body, child_span[0], child_span[1], para_start, para_end)
+    p_sent_s, p_sent_e = _find_sentence_bounds(raw_body, parent_span[0], parent_span[1], para_start, para_end)
+    same_sentence = c_sent_s == p_sent_s and child_span[0] >= parent_span[0]
+    in_causal_reason_clause = False
+    if same_sentence:
+        between = raw_body[p_sent_s : child_span[0]]
+        causal_matches = list(_CAUSAL_JUSTIFICATION_RE.finditer(between))
+        if causal_matches:
+            after_causal = between[causal_matches[-1].end() :]
+            if (
+                not _CAUSAL_CONTRAST_BREAK_RE.search(after_causal)
+                and not _CAUSAL_CONTRAST_BREAK_RE.search(c_quote)
+            ):
+                in_causal_reason_clause = True
+    has_counter_defect = bool(_COUNTER_EXPECTATION_DEFECT_RE.search(c_quote))
+    if not mentions_rejected and not (in_causal_reason_clause and (has_counter_defect or child_span[0] >= parent_span[1])):
+        return None
+
+    grandparent_id = parent_node.get("parent_id")
+    rejected_siblings: list[str] = []
+    for cand in nodes:
+        cid = str(cand.get("id") or "")
+        if (
+            not cid
+            or cid == parent_id
+            or cand.get("kind") != "option"
+            or is_non_body_origin_node(cand)
+            or cand.get("parent_id") != grandparent_id
+        ):
+            continue
+        c_span = _valid_body_node_span(raw_body, cand)
+        if c_span is None or locate_paragraph_index(raw_body, c_span[0], c_span[1]) != child_para:
+            continue
+        if _is_rejected_option_sibling(cand, c_span, rejected_text, retained_context):
+            rejected_siblings.append(cid)
+    if len(rejected_siblings) == 1:
+        return (rejected_siblings[0], False)
+    if isinstance(grandparent_id, str) and grandparent_id.strip():
+        return (grandparent_id.strip(), True)
+    return None
+
+
+def build_overturned_option_con_reparent_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """幂等修复同段推翻改写中错挂在保留方案 option 下的已否决方案缺陷 con 卡。"""
+    if not raw_body:
+        return []
+    nodes = working_graph.get("nodes") or []
+    ops: list[dict[str, Any]] = []
+    for node in nodes:
+        nid = str(node.get("id") or "")
+        if not nid:
+            continue
+        resolved = resolve_overturned_option_con_reparent(node, working_graph, raw_body)
+        if resolved is None:
+            continue
+        target_parent_id, moved_to_issue = resolved
+        overrides: dict[str, Any] = {"parent_id": target_parent_id}
+        if moved_to_issue:
+            cur_tag = str(node.get("tag") or "").strip()
+            if not cur_tag or _GENERIC_CON_RISK_TAG_RE.search(cur_tag):
+                overrides["tag"] = "推翻原因"
+                overrides["icon"] = "↩️"
+        ops.append(_copy_node_upsert_op(node, **overrides))
+        ops.append(
+            {
+                "op": "upsert_edge",
+                "id": f"e_{target_parent_id}_{nid}"[:MAX_EDGE_ID_CHARS],
+                "from": target_parent_id,
+                "to": nid,
+                "relation": "推翻原因" if moved_to_issue else "",
+                "edge_kind": "tree",
+            }
+        )
+    return ops
+
+
+def _trim_shared_option_intro_span(
+    raw_body: str,
+    node: dict[str, Any],
+    span: tuple[int, int],
+    other_labels_text: str,
+) -> tuple[int, int] | None:
+    s, e = span
+    quote = raw_body[s:e]
+    col_pos = -1
+    for idx, ch in enumerate(quote):
+        if ch in ("：", ":"):
+            col_pos = idx
+            break
+    if col_pos <= 0 or col_pos >= len(quote) - 4:
+        return None
+    prefix = quote[:col_pos].strip()
+    if not prefix or _REJECTED_OPTION_VERB_RE.search(prefix) or _NAMED_OPTION_MARKER_RE.search(prefix):
+        return None
+    raw_suffix = quote[col_pos + 1 :]
+    lead_ws = len(raw_suffix) - len(raw_suffix.lstrip())
+    suffix_start = s + col_pos + 1 + lead_ws
+    suffix = raw_body[suffix_start:e]
+    if _non_ws_len(suffix) < 4:
+        return None
+    suffix_match = _NAMED_OPTION_MARKER_RE.match(suffix)
+    if suffix_match is None:
+        return None
+    node_label = str(node.get("label") or "")
+    label_keys = {k for _ms, _me, k in _extract_option_marker_keys(node_label)}
+    suf_key = (
+        f"{'方案' if '方案' in suffix_match.group('prefix') else suffix_match.group('prefix')}"
+        f"{suffix_match.group('id').lower()}"
+    )
+    if label_keys and suf_key not in label_keys:
+        return None
+    if not label_keys and not is_body_label_grounded_in_text(node_label, suffix):
+        return None
+    own_ascii, own_cjk = extract_distinctive_option_tokens(node_label, other_labels_text)
+    if node_has_distinctive_option_mention({"label": ""}, prefix, own_ascii, own_cjk):
+        return None
+    return (suffix_start, e)
+
+
+def _advance_past_seps(raw_body: str, pos: int, limit: int, seps: str) -> int:
+    while pos < limit and raw_body[pos] in seps:
+        pos += 1
+    return pos
+
+
+def _step_back_past_seps(raw_body: str, pos: int, floor: int, seps: str) -> int:
+    while pos > floor and raw_body[pos - 1] in seps:
+        pos -= 1
+    return pos
+
+
+def _try_trim_sibling_option_pair(
+    raw_body: str,
+    prev_node: dict[str, Any],
+    prev_span: tuple[int, int],
+    curr_node: dict[str, Any],
+    curr_span: tuple[int, int],
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    """裁剪兄弟 option 间的前缀吞并重叠，返回 ``(new_prev_span, new_curr_span)``（无需修改则对应项为 None）。"""
+    p_s, p_e = prev_span
+    c_s, c_e = curr_span
+    if c_s >= p_e or p_s >= c_e:
+        return None, None
+    if p_s == c_s and p_e == c_e and _extract_binary_alternative_pair(raw_body[p_s:p_e]) is not None:
+        return None, None
+
+    prev_label = str(prev_node.get("label") or "")
+    curr_label = str(curr_node.get("label") or "")
+    norm_prev = _normalize_for_quote_match(prev_label)
+    norm_curr = _normalize_for_quote_match(curr_label)
+    if norm_prev and norm_curr and (norm_prev in norm_curr or norm_curr in norm_prev):
+        return None, None
+
+    prev_keys = {k for _ms, _me, k in _extract_option_marker_keys(prev_label)}
+    curr_keys = {k for _ms, _me, k in _extract_option_marker_keys(curr_label)}
+    disjoint_named_keys = bool(curr_keys) and not (curr_keys & prev_keys)
+
+    # 场景 1：curr 吞并了 prev 的前缀并向右延伸至自身独立句段（p_e < c_e）
+    if c_s < p_e < c_e:
+        cand_s = _advance_past_seps(raw_body, p_e, c_e, _OPTION_LEAD_SEPS)
+        if cand_s < c_e and _non_ws_len(raw_body[cand_s:c_e]) >= 4:
+            tail = raw_body[cand_s:c_e]
+            prefix_lead = raw_body[c_s:cand_s]
+            preserve_reject = (
+                str(curr_node.get("tag") or "").strip() == "已否决"
+                and bool(_REJECTED_OPTION_QUOTE_START_RE.match(prefix_lead.strip()))
+                and not _REJECTED_OPTION_QUOTE_START_RE.match(tail.strip())
+            )
+            if not preserve_reject:
+                if disjoint_named_keys:
+                    tail_keys = {k for _ms, _me, k in _extract_option_marker_keys(tail)}
+                    if curr_keys & tail_keys and not (prev_keys & {k for _ms, _me, k in _extract_option_marker_keys(tail[:12])}):
+                        return None, (cand_s, c_e)
+                else:
+                    gap = raw_body[p_e:cand_s]
+                    has_sep_or_conn = bool(gap) or bool(_OPTION_LEADING_CONN_RE.search(tail[:4]))
+                    curr_ascii, curr_cjk = extract_distinctive_option_tokens(curr_label, prev_label)
+                    if has_sep_or_conn and (
+                        node_has_distinctive_option_mention(curr_node, tail, curr_ascii, curr_cjk)
+                        or is_body_label_grounded_in_text(curr_label, tail)
+                    ):
+                        return None, (cand_s, c_e)
+
+    # 场景 2：完全同区间或 prev 自身也越界吞入了 curr 的具名方案标记
+    if disjoint_named_keys:
+        search_slice = raw_body[c_s:c_e]
+        prev_marker_end = 0
+        if prev_keys:
+            for ms, me, k in _extract_option_marker_keys(search_slice):
+                if k in prev_keys:
+                    prev_marker_end = max(prev_marker_end, me)
+        curr_hit = next(
+            (
+                (ms, me)
+                for ms, me, k in _extract_option_marker_keys(search_slice)
+                if k in curr_keys and ms > max(0, prev_marker_end)
+            ),
+            None,
+        )
+        if curr_hit is not None:
+            split_s = c_s + curr_hit[0]
+            before_marker = raw_body[c_s:split_s]
+            conn_match = _OPTION_LEADING_CONN_RE.search(before_marker)
+            if conn_match is not None and conn_match.start() > 0:
+                prev_char = before_marker[conn_match.start() - 1]
+                if prev_char in _OPTION_LEAD_SEPS:
+                    split_s = c_s + conn_match.start()
+            new_prev_e = _step_back_past_seps(raw_body, min(p_e, split_s), p_s, _OPTION_TRAIL_SEPS)
+            if _non_ws_len(raw_body[split_s:c_e]) >= 4 and _non_ws_len(raw_body[p_s:new_prev_e]) >= 4:
+                next_prev = (p_s, new_prev_e) if new_prev_e < p_e else None
+                next_curr = (split_s, c_e) if split_s > c_s else None
+                return next_prev, next_curr
+
+    return None, None
+
+
+def trim_sibling_option_evidence_against_existing(
+    op: dict[str, Any],
+    working_graph: dict[str, Any],
+    raw_body: str,
+) -> dict[str, Any]:
+    """流式到达时对新建/更新的并行 option 卡即时裁剪吞并的兄弟前缀或共享导语。"""
+    if op.get("op") != "upsert_node" or op.get("kind") != "option" or is_non_body_origin_node(op):
+        return op
+    span_info = _valid_body_node_span(raw_body, op)
+    if span_info is None:
+        return op
+    node_id = str(op.get("id") or "")
+    parent_id = op.get("parent_id")
+    para_idx = locate_paragraph_index(raw_body, span_info[0], span_info[1])
+    if para_idx is None:
+        return op
+    siblings: list[tuple[dict[str, Any], tuple[int, int]]] = []
+    for cand in working_graph.get("nodes") or []:
+        cid = str(cand.get("id") or "")
+        if (
+            not cid
+            or cid == node_id
+            or cand.get("kind") != "option"
+            or is_non_body_origin_node(cand)
+            or cand.get("parent_id") != parent_id
+        ):
+            continue
+        c_span = _valid_body_node_span(raw_body, cand)
+        if c_span is not None and locate_paragraph_index(raw_body, c_span[0], c_span[1]) == para_idx:
+            siblings.append((cand, (c_span[0], c_span[1])))
+    if not siblings:
+        return op
+
+    cur_span = (span_info[0], span_info[1])
+    other_labels = " ".join(str(s[0].get("label") or "") for s in siblings)
+    intro_trimmed = _trim_shared_option_intro_span(raw_body, op, cur_span, other_labels)
+    if intro_trimmed is not None:
+        cur_span = intro_trimmed
+    siblings.sort(key=lambda item: (item[1][1], item[1][0], str(item[0].get("id") or "")))
+    for sib_node, sib_span in siblings:
+        _next_prev, next_curr = _try_trim_sibling_option_pair(raw_body, sib_node, sib_span, op, cur_span)
+        if next_curr is not None:
+            cur_span = next_curr
+    if cur_span == (span_info[0], span_info[1]):
+        return op
+    return {
+        **op,
+        "evidence": {"start": cur_span[0], "end": cur_span[1], "quote": raw_body[cur_span[0] : cur_span[1]]},
+    }
+
+
+def build_sibling_option_evidence_trim_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """幂等裁剪同父同段并行 option 卡间的吞并前缀与共享导语，保持 Unicode 切片恒等。"""
+    if not raw_body:
+        return []
+    groups: dict[tuple[Any, int], list[tuple[dict[str, Any], tuple[int, int]]]] = {}
+    for node in working_graph.get("nodes") or []:
+        if node.get("kind") != "option" or is_non_body_origin_node(node) or not node.get("id"):
+            continue
+        span = _valid_body_node_span(raw_body, node)
+        if span is None:
+            continue
+        para_idx = locate_paragraph_index(raw_body, span[0], span[1])
+        if para_idx is None:
+            continue
+        groups.setdefault((node.get("parent_id"), para_idx), []).append((node, (span[0], span[1])))
+
+    ops: list[dict[str, Any]] = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        orig_spans = {str(n["id"]): sp for n, sp in members}
+        cur_spans = dict(orig_spans)
+        by_id = {str(n["id"]): n for n, _sp in members}
+
+        for node, _sp in members:
+            nid = str(node["id"])
+            other_labels = " ".join(str(m.get("label") or "") for m, _m_sp in members if str(m["id"]) != nid)
+            trimmed = _trim_shared_option_intro_span(raw_body, node, cur_spans[nid], other_labels)
+            if trimmed is not None:
+                cur_spans[nid] = trimmed
+
+        ordered_ids = sorted(by_id.keys(), key=lambda oid: (cur_spans[oid][1], cur_spans[oid][0], oid))
+        for j in range(1, len(ordered_ids)):
+            curr_id = ordered_ids[j]
+            for i in range(j):
+                prev_id = ordered_ids[i]
+                next_prev, next_curr = _try_trim_sibling_option_pair(
+                    raw_body,
+                    by_id[prev_id],
+                    cur_spans[prev_id],
+                    by_id[curr_id],
+                    cur_spans[curr_id],
+                )
+                if next_prev is not None:
+                    cur_spans[prev_id] = next_prev
+                if next_curr is not None:
+                    cur_spans[curr_id] = next_curr
+
+        for nid in ordered_ids:
+            new_s, new_e = cur_spans[nid]
+            if (new_s, new_e) != orig_spans[nid]:
+                ops.append(
+                    _copy_node_upsert_op(
+                        by_id[nid],
+                        evidence={"start": new_s, "end": new_e, "quote": raw_body[new_s:new_e]},
+                    )
+                )
+    return ops
+
+
+def _guard_rejected_option_node(
+    *,
+    kind: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """保留被明确否决/放弃方案的否定语境：回扩前导放弃动词并纠正中性「候选路线」标签为「已否决」。"""
+    if kind != "option" or origin not in (None, "body") or not isinstance(evidence, dict):
+        return tag, icon, evidence
+    if evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return tag, icon, evidence
+    start = evidence.get("start")
+    end = evidence.get("end")
+    quote = evidence.get("quote")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not isinstance(quote, str)
+        or not quote.strip()
+        or not (0 <= start < end <= len(raw_text))
+        or raw_text[start:end] != quote
+    ):
+        return tag, icon, evidence
+
+    next_evidence = evidence
+    rejected = False
+
+    if _REJECTED_OPTION_QUOTE_START_RE.match(quote) and not _REJECTED_OPTION_PIVOT_RE.search(quote):
+        rejected = True
+    else:
+        sent_start = start
+        while sent_start > 0 and raw_text[sent_start - 1] not in _SENTENCE_BOUNDARY_CHARS:
+            sent_start -= 1
+        raw_prefix = raw_text[sent_start:start]
+        trimmed_prefix = raw_prefix.rstrip()
+        match = _REJECTED_OPTION_PREFIX_RE.search(trimmed_prefix)
+        if match and (start - (sent_start + match.start())) <= 18:
+            before_verb = trimmed_prefix[: match.start()].rstrip()
+            after_verb = trimmed_prefix[match.end() :]
+            if (
+                not _REJECTED_OPTION_HYPOTHETICAL_OR_NEG_RE.search(before_verb)
+                and not _REJECTED_OPTION_PIVOT_RE.search(after_verb)
+            ):
+                rejected = True
+                new_start = sent_start + match.start()
+                if 0 <= new_start < start:
+                    next_evidence = {
+                        **evidence,
+                        "start": new_start,
+                        "end": end,
+                        "quote": raw_text[new_start:end],
+                    }
+
+    if not rejected:
+        return tag, icon, evidence
+    next_tag = tag
+    next_icon = icon
+    if not next_tag or _OPTION_GENERIC_TAG_RE.search(next_tag):
+        next_tag = "已否决"
+        next_icon = "🚫"
+    return next_tag, next_icon, next_evidence
+
+
+def build_missing_conclusion_fallback_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+    *,
+    focus_delta: str = "",
+    answered_ghost_spans: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """当正文包含明确判断/结论思考格（如「我的判断是：…」）但流式推演完全遗漏时，补出 conclusion 卡片与 ai_review。"""
+    if not raw_body:
+        return []
+    nodes = working_graph.get("nodes") or []
+    solid_nodes = [n for n in nodes if isinstance(n, dict) and n.get("kind") != "ghost_question"]
+    if not solid_nodes:
+        return []
+
+    existing_ids = {str(n.get("id")) for n in nodes if n.get("id")}
+    top_issues = [
+        n
+        for n in solid_nodes
+        if n.get("kind") == "issue"
+        and not n.get("parent_id")
+        and not is_non_body_origin_node(n)
+        and str(n.get("tag") or "") != "日常随笔"
+    ]
+    ghost_ranges = [
+        (int(span.line_start), int(span.line_end))
+        for span in (answered_ghost_spans or {}).values()
+        if hasattr(span, "line_start") and hasattr(span, "line_end")
+    ]
+
+    ops: list[dict[str, Any]] = []
+    seq = 0
+    for c_start, c_end in _split_cell_spans(raw_body):
+        cell_text = raw_body[c_start:c_end]
+        if not cell_text.strip():
+            continue
+        if _CONSTRAINT_CELL_PREFIX_RE.search(cell_text) or is_unanswered_skeleton_only_text(cell_text, working_graph):
+            continue
+        match = _EXPLICIT_JUDGMENT_CELL_RE.search(cell_text)
+        if not match:
+            continue
+        ans_start = c_start + match.end()
+        ans_end = c_end
+        while ans_end > ans_start and raw_body[ans_end - 1].isspace():
+            ans_end -= 1
+        while ans_start < ans_end and raw_body[ans_start].isspace():
+            ans_start += 1
+        if ans_end <= ans_start:
+            continue
+        ans_text = raw_body[ans_start:ans_end]
+        if ans_text.endswith(("？", "?")) or _OPEN_SELECTION_QUESTION_RE.search(ans_text):
+            continue
+        ans_core = ans_text.rstrip("。！？!?")
+        if len(re.sub(r"\s+", "", ans_core)) < 6 or is_incomplete_clause_text(ans_core):
+            continue
+        if focus_delta and ans_text not in focus_delta and cell_text.strip() not in focus_delta:
+            continue
+        if any(max(ans_start, gs) < min(ans_end, ge) for gs, ge in ghost_ranges):
+            continue
+
+        covered = False
+        for node in solid_nodes:
+            ev = node.get("evidence")
+            if not isinstance(ev, dict) or type(ev.get("start")) is not int or type(ev.get("end")) is not int:
+                continue
+            ev_s, ev_e = ev["start"], ev["end"]
+            if node.get("kind") == "conclusion" and max(c_start, ev_s) < min(c_end, ev_e):
+                covered = True
+                break
+            if max(ans_start, ev_s) < min(ans_end, ev_e):
+                covered = True
+                break
+        if covered:
+            continue
+
+        parent_id: str | None = None
+        parent_label = ""
+        if len(top_issues) == 1:
+            parent_id = str(top_issues[0]["id"])
+            parent_label = str(top_issues[0].get("label") or "")
+        elif len(top_issues) > 1:
+            ans_tokens = _extract_domain_tokens(ans_text)
+            scored = [
+                (len(ans_tokens & _extract_domain_tokens(str(iss.get("label") or ""))), iss)
+                for iss in top_issues
+            ]
+            scored.sort(key=lambda item: item[0], reverse=True)
+            if scored and scored[0][0] > 0 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+                parent_id = str(scored[0][1]["id"])
+                parent_label = str(scored[0][1].get("label") or "")
+
+        while True:
+            seq += 1
+            cid = f"c_auto_{seq}"
+            if cid not in existing_ids:
+                existing_ids.add(cid)
+                break
+        label = derive_grounded_label_from_quote(ans_core, max_len=22)
+        ops.append(
+            {
+                "op": "upsert_node",
+                "id": cid,
+                "kind": "conclusion",
+                "tag": "判断结论",
+                "icon": "💡",
+                "label": label,
+                "parent_id": parent_id,
+                "origin": "body",
+                "stage": "committed",
+                "evidence": {"start": ans_start, "end": ans_end, "quote": ans_text},
+                "ai_review": build_fallback_conclusion_ai_review(
+                    label,
+                    answer_quote=ans_text,
+                    topic_label=parent_label,
+                ),
+            }
+        )
+        if parent_id:
+            ops.append(
+                {
+                    "op": "upsert_edge",
+                    "id": f"e_{parent_id}_{cid}"[:MAX_EDGE_ID_CHARS],
+                    "from": parent_id,
+                    "to": cid,
+                    "relation": "判断结论",
+                    "edge_kind": "tree",
+                }
+            )
+    return ops
+
+
+def build_heterogeneous_forest_split_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+    *,
+    split_non_daily_domains: bool = False,
+) -> list[dict[str, Any]]:
+    """解耦被错误合并到单一根节点下的异构段落子树：
+    1) 始终将混挂在非日常根节点下的「日常随笔」节点独立为 parent_id=None；
+    2) 在首轮全量推演（split_non_daily_domains=True）中，将彼此零词法重叠且域类型不同的
+       多段落子树（如 Raft 故障 vs KV Cache 显存公式）拆分为并列多根森林。
+    """
+    para_spans = _iter_trimmed_paragraphs(raw_body)
+    if len(para_spans) < 2:
+        return []
+    nodes = working_graph.get("nodes") or []
+    if not nodes:
+        return []
+
+    para_texts = [p[2] for p in para_spans]
+    para_domains = [_classify_paragraph_domain(t) for t in para_texts]
+    para_tokens = [_extract_domain_tokens(t) for t in para_texts]
+
+    def _node_para_index(node: dict[str, Any]) -> int | None:
+        ev = node.get("evidence")
+        if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+            return None
+        s = ev.get("start")
+        e = ev.get("end")
+        if type(s) is not int or type(e) is not int or not (0 <= s < e <= len(raw_body)):
+            return None
+        for idx, (ps, pe, _) in enumerate(para_spans):
+            if max(s, ps) < min(e, pe):
+                return idx
+        return None
+
+    def _is_heterogeneous_pair(idx_a: int, idx_b: int) -> bool:
+        if idx_a == idx_b:
+            return False
+        if _CROSS_PARA_CONTINUATION_RE.search(para_texts[idx_b].strip()):
+            return False
+        if _CROSS_PARA_CONTINUATION_RE.search(para_texts[idx_a].strip()) and idx_a > idx_b:
+            return False
+        dom_a = para_domains[idx_a]
+        dom_b = para_domains[idx_b]
+        shared = para_tokens[idx_a] & para_tokens[idx_b]
+        min_tok_count = max(1, min(len(para_tokens[idx_a]), len(para_tokens[idx_b])))
+        overlap_ratio = len(shared) / min_tok_count
+        if (dom_a == "daily") != (dom_b == "daily"):
+            return len(shared) < 2 and overlap_ratio < 0.15
+        if split_non_daily_domains and dom_a != dom_b and dom_a in ("tech", "formula") and dom_b in ("tech", "formula"):
+            return len(shared) < 2 and overlap_ratio < 0.15
+        return False
+
+    by_id = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
+    ops: list[dict[str, Any]] = []
+    detached_ids: set[str] = set()
+
+    # 1) 优先解绑误挂在非日常父节点下的「日常随笔」节点
+    def _is_daily_card(node: dict[str, Any], n_para: int | None) -> bool:
+        return node.get("tag") == "日常随笔" or (
+            node.get("kind") in ("fact", "issue") and n_para is not None and para_domains[n_para] == "daily"
+        )
+
+    for node in nodes:
+        if node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+            continue
+        pid = node.get("parent_id")
+        if not isinstance(pid, str) or pid not in by_id:
+            continue
+        n_para = _node_para_index(node)
+        if not _is_daily_card(node, n_para):
+            continue
+        parent = by_id[pid]
+        p_para = _node_para_index(parent)
+        if p_para is not None and n_para is not None and p_para == n_para:
+            continue
+        if p_para is None and parent.get("tag") == "日常随笔":
+            continue
+        nid = str(node.get("id") or "")
+        if nid:
+            detached_ids.add(nid)
+            ops.append(_copy_node_upsert_op(node, parent_id=None))
+
+    # 1b) 无论是否首轮：纯生活随笔节点（fact/issue）严禁作为技术选型、方案对比、结论或公式节点的父节点
+    _PROMOTE_RANK = {"issue": 0, "formula": 1, "conclusion": 2, "option": 3, "fact": 4, "action": 5, "pro": 6, "con": 7}
+    for parent in nodes:
+        if parent.get("kind") == "ghost_question" or is_non_body_origin_node(parent):
+            continue
+        parent_id = str(parent.get("id") or "")
+        if not parent_id:
+            continue
+        p_para = _node_para_index(parent)
+        if not _is_daily_card(parent, p_para):
+            continue
+        alien_groups: dict[tuple[int | None, str], list[dict[str, Any]]] = {}
+        for child in nodes:
+            cid = str(child.get("id") or "")
+            if (
+                not cid
+                or cid in detached_ids
+                or child.get("parent_id") != parent_id
+                or child.get("kind") == "ghost_question"
+                or is_non_body_origin_node(child)
+            ):
+                continue
+            c_para = _node_para_index(child)
+            if _is_daily_card(child, c_para) and (c_para is None or p_para is None or c_para == p_para):
+                continue
+            c_kind = str(child.get("kind") or "fact")
+            is_foreign_para = c_para is not None and c_para != p_para and para_domains[c_para] != "daily"
+            is_foreign_kind = c_kind in ("formula", "option", "conclusion", "action", "issue")
+            if not is_foreign_para and not is_foreign_kind:
+                continue
+            group_key = (c_para, "para") if c_para is not None else (None, c_kind)
+            alien_groups.setdefault(group_key, []).append(child)
+
+        for group in alien_groups.values():
+            has_issue = any(item.get("kind") == "issue" for item in group)
+            if has_issue:
+                ranked = sorted(group, key=lambda n: _PROMOTE_RANK.get(str(n.get("kind") or "fact"), 9))
+                promoted = ranked[0]
+                promoted_id = str(promoted["id"])
+                detached_ids.add(promoted_id)
+                ops.append(_copy_node_upsert_op(promoted, parent_id=None))
+                for sibling in ranked[1:]:
+                    sid = str(sibling["id"])
+                    detached_ids.add(sid)
+                    ops.append(_copy_node_upsert_op(sibling, parent_id=promoted_id))
+                continue
+            # 无 issue 的并列 option/action/formula 组全部独立成根，避免方案 B 误挂在方案 A 下
+            for item in group:
+                sid = str(item["id"])
+                detached_ids.add(sid)
+                ops.append(_copy_node_upsert_op(item, parent_id=None))
+
+    if not split_non_daily_domains:
+        return ops
+
+    # 2) 首轮全量推演：拆分挂在同一个合成总根下的无关异构领域段落子树
+    for root in nodes:
+        if root.get("parent_id") is not None or root.get("kind") != "issue" or is_non_body_origin_node(root):
+            continue
+        root_id = str(root.get("id") or "")
+        if not root_id:
+            continue
+        children_by_para: dict[int, list[dict[str, Any]]] = {}
+        for child in nodes:
+            cid = str(child.get("id") or "")
+            if (
+                not cid
+                or cid in detached_ids
+                or child.get("parent_id") != root_id
+                or child.get("kind") == "ghost_question"
+                or is_non_body_origin_node(child)
+            ):
+                continue
+            c_para = _node_para_index(child)
+            if c_para is not None:
+                children_by_para.setdefault(c_para, []).append(child)
+        if len(children_by_para) < 2:
+            continue
+
+        root_para = _node_para_index(root)
+        if root_para is not None and para_domains[root_para] != "daily":
+            home_para = root_para
+        else:
+            root_tokens = _extract_domain_tokens(str(root.get("label") or ""))
+            non_daily_candidates = [p for p in children_by_para if para_domains[p] != "daily"]
+            pool = non_daily_candidates or list(children_by_para.keys())
+            home_para = max(
+                pool,
+                key=lambda p: (len(root_tokens & para_tokens[p]), len(children_by_para[p]), -p),
+            )
+
+        for p_idx, group in children_by_para.items():
+            if p_idx == home_para or not _is_heterogeneous_pair(home_para, p_idx):
+                continue
+            if para_domains[p_idx] == "daily":
+                for item in group:
+                    cid = str(item["id"])
+                    detached_ids.add(cid)
+                    ops.append(_copy_node_upsert_op(item, parent_id=None))
+                continue
+            ranked = sorted(group, key=lambda n: _PROMOTE_RANK.get(str(n.get("kind") or "fact"), 9))
+            promoted = ranked[0]
+            promoted_id = str(promoted["id"])
+            detached_ids.add(promoted_id)
+            ops.append(_copy_node_upsert_op(promoted, parent_id=None))
+            for sibling in ranked[1:]:
+                sid = str(sibling["id"])
+                detached_ids.add(sid)
+                ops.append(_copy_node_upsert_op(sibling, parent_id=promoted_id))
+    return ops
 
 
 def _clean_text(value: Any, *, max_len: int = 240) -> str:
@@ -886,6 +4171,1271 @@ _GRAPH_OP_ALIASES: dict[str, str] = {
 }
 
 
+_PENDING_EVAL_RE = re.compile(
+    r"(?:需要评估|需评估|待评估|需要验证|需验证|待验证|需要关注|重点关注|亟待评估|亟待验证|是否可控|表现如何)"
+)
+_HARD_CONSTRAINT_SLA_RE = re.compile(
+    r"(?:不得(?:超过|高于|低于|少于)|不能(?:超过|高于|低于|少于)|"
+    r"必须(?:在.{1,20}(?:内|以内|完成)|保证|满足|达到|低于|高于|不超过|不低于)|"
+    r"须在.{1,20}(?:内|以内|完成)|严禁|禁止|绝不能|绝对不能|不允许|"
+    r"硬性(?:约束|要求|前提)|硬约束|强制(?:前提|约束|要求)|红线)"
+)
+_UNRESOLVED_DECISION_PREFIX_RE = re.compile(
+    r"(?:还没(?:有)?(?:决定|确定|定下来|定好|想好|想清楚|拍板)|"
+    r"尚未(?:决定|确定|明确|定下来|拍板)|"
+    r"还未(?:决定|确定|明确|拍板)|"
+    r"没(?:有)?(?:决定|确定|定下来|拍板)|"
+    r"未(?:决定|确定|明确|拍板)|"
+    r"待(?:决定|确定|明确|确认|拍板|定)|不确定|尚无定论)"
+)
+_BINARY_ALT_SEP_RE = re.compile(r"\s*(?:还是|或者|\bvs\.?\b|\bversus\b)\s*", re.IGNORECASE)
+_BINARY_ALT_INVALID_PUNCT_RE = re.compile(r"[，,。！？!?；;\n：:]")
+_UNRESOLVED_POSITIVE_CONTRAST_RE = re.compile(r"(?:但是|然而|不过|但|却|好在|优点是|优势是|好处是)")
+_RISK_METRIC_RE = re.compile(
+    r"(?:尾延迟|长尾延迟|锁竞争|持久化抖动|抖动|卡顿|冷启动|瓶颈|隐患|风险|开销大|代价|阻塞|死锁|雪崩|超时|丢数据|数据丢失|崩溃|OOM|泄漏|故障|失效|退化|冲突|突发写入|翻倍)"
+)
+_CONTINUATION_CLAUSE_RE = re.compile(
+    r"^(?:尤其是|特别是|尤其|特别|甚至|并且|以及|同时|另外|此外|包括|加上|还有|而且)"
+)
+_AVOID_PREVENT_CLAUSE_RE = re.compile(r"^(?:避免|防止|预防|规避|谨防|杜绝|严防|以免|以防)")
+_ACHIEVED_BENEFIT_PREV_RE = re.compile(r"(?:已(?:经)?|成功|有效|彻底|既能|能够|可以|从而|进而|显著|大幅|顺利)$")
+_EXPLICIT_POSITIVE_CLAIM_RE = re.compile(
+    r"(?:降低|减少|缩短|消除|免去|省去|节省|提升|提高|加快|加速|更快|更低|更少|更稳|很稳|依然稳|优化|改善|解决|缓解|克服|可控|优势|好处|收益|亮点|零重算|零拷贝|零开销|低延迟|高吞吐|高可用|命中率高|丝滑|无需|不用|显著下降|明显下降|大幅下降|保持稳定|运行稳定|已验证通过|验证通过)"
+)
+_NEGATIVE_DRAWBACK_RE = re.compile(
+    r"(?:偏慢|较慢|很慢|太慢|过慢|变慢|更慢|"
+    r"偏高|较高|过高|飙升|暴涨|"
+    r"偏大|较大|过大|偏低|较低|过低|变低|更差|更重|更脆弱|"
+    r"容易漏|容易出错|容易崩溃|容易超时|容易卡顿|容易丢|容易冲突|容易阻塞|容易退化|"
+    r"易漏|易出错|易崩溃|易超时|易卡顿|易退化|"
+    r"性能差|效率低|效率差|吞吐低|吞吐偏低|并发差|扩展性差|可维护性差|兼容性差|"
+    r"稳定性差|可靠性差|安全性差|可用性差|精度差|精度低|命中率低|"
+    r"延迟高|延迟偏高|耗时长|耗时高|开销大|开销高|开销偏大|"
+    r"代价大|代价高|成本高|成本偏高|占用高|占用偏高|内存大|内存偏大|"
+    r"不支持|不兼容|不稳定|不可靠|不安全|不适合|不成熟|不够稳|不够快|"
+    r"难以维护|难维护|难扩展|难调试|难部署|难上手|"
+    r"部署复杂|配置繁琐|维护繁琐|维护困难|繁琐|"
+    r"短板|缺陷|局限|弊端|劣势|痛点|隐患|风险偏高|严重不足|明显不足|功能不足)"
+)
+_DRAWBACK_NEGATION_PREFIX_RE = re.compile(
+    r"(?:没有|不再|不会|并未|并不|不是|无需|避免|防止|预防|消除|解决|克服|修复|缓解|降低|减少|压低|杜绝|不|没|无|未|非)$"
+)
+_DRAWBACK_CLAUSE_REMEDY_RE = re.compile(
+    r"(?:解决|消除|克服|修复|缓解|避免|防止|预防|杜绝|不再|不会|并未|并不|没有)"
+)
+_CONTRAST_CLAUSE_SPLIT_RE = re.compile(r"(?:但是|然而|不过|但|却|可惜|缺点是|短板是)")
+_LEADING_CONTRAST_RE = re.compile(r"^(?:但是|然而|不过|但|却|可惜)\s*")
+_POSITIVE_TAG_RE = re.compile(
+    r"(?:优势|收益|亮点|长处|强项|稳定(?:性高)?|可控|可靠(?:性高)?|安全(?:性高)?|高可用|低延迟|优异|优秀|出色|良好|保障|正向)"
+)
+_UNGROUNDED_POSITIVE_LABEL_RE = re.compile(
+    r"(?:可控|无忧|稳健|稳定|优异|优秀|出色|强大|优势|亮点|收益|显著提升|大幅提升|已保障|有保障|完美)"
+)
+_SENTENCE_BOUNDARY_CHARS = "。！？!?；;\n"
+_CLAUSE_BOUNDARY_CHARS = "，,、"
+
+
+def _extract_previous_sentence(raw_text: str, start: int) -> str:
+    """提取证据起始偏移之前的紧邻上一句，用于判定「尤其是/特别是」风险延续语境。"""
+    if not raw_text or start <= 0:
+        return ""
+    pos = min(len(raw_text), start)
+    while pos > 0 and (raw_text[pos - 1].isspace() or raw_text[pos - 1] in _SENTENCE_BOUNDARY_CHARS):
+        pos -= 1
+    if pos <= 0:
+        return ""
+    end = pos
+    while pos > 0 and raw_text[pos - 1] not in _SENTENCE_BOUNDARY_CHARS:
+        pos -= 1
+    return raw_text[pos:end].strip()
+
+
+def _extract_previous_clause(raw_text: str, start: int) -> str:
+    """提取同一句内紧邻逗号之前的上一分句，用于判定「需要验证…，避免…冷启动卡顿」类风险延续语境。"""
+    if not raw_text or start <= 0:
+        return ""
+    pos = min(len(raw_text), start)
+    while pos > 0 and raw_text[pos - 1].isspace():
+        pos -= 1
+    if pos <= 0 or raw_text[pos - 1] not in _CLAUSE_BOUNDARY_CHARS:
+        return ""
+    while pos > 0 and (raw_text[pos - 1].isspace() or raw_text[pos - 1] in _CLAUSE_BOUNDARY_CHARS):
+        pos -= 1
+    if pos <= 0 or raw_text[pos - 1] in _SENTENCE_BOUNDARY_CHARS:
+        return ""
+    end = pos
+    while pos > 0 and raw_text[pos - 1] not in _SENTENCE_BOUNDARY_CHARS:
+        pos -= 1
+    return raw_text[pos:end].strip()
+
+
+_CONCESSION_COST_PREFIX_RE = re.compile(
+    r"(?:只能|被迫|不得不|暂且|暂时|甘愿|愿意)?(?:接受|容忍|承受|忍受|承担|牺牲|舍弃|妥协|让步|付出|换取)"
+)
+_CONCESSION_TRADEOFF_OBJ_RE = re.compile(
+    r"(?:最终一致|弱一致|短暂.{0,4}不一致|异步滞后|秒级.{0,6}一致|分钟级.{0,6}一致|"
+    r"延迟(?:上升|飙升|增加|偏高|变高|变慢)|吞吐(?:下降|降低|偏低|变低)|"
+    r"内存.{0,4}(?:增加|开销|上升|偏高)|额外.{0,4}(?:开销|成本|延迟|复杂)|"
+    r"开销|代价|成本|滞后|误差|精度损失|冷启动|卡顿|抖动|短板|缺陷|局限)"
+)
+_CONCESSION_TAG_RE = re.compile(r"(?:接受|让步|妥协)")
+_DECISION_DIRECTIVE_QUOTE_RE = re.compile(
+    r"(?:全面改用|彻底改用|正式改用|决定改用|确定改用|最终改判|改判(?:相反)?(?:结论|为|成)|"
+    r"最终拍板|最终决定|正式拍板|决定采用|确定采用)"
+)
+_DECISION_DIRECTIVE_PREFIX_RE = re.compile(
+    r"(?<!怎么)(?<!如何)(?<!怎样)(?<!是否)(?<!待)"
+    r"(?:最终改判|改判(?:相反)?结论|最终拍板|最终决定|拍板结论)(?:[^。！？!?；;\n:：]{0,10}[:：])"
+)
+_CANDIDATE_OPTION_MARKER_RE = re.compile(
+    r"(?:候选方案|备选方案|可选方案|候选路线|备选路线|方案\s*[A-Za-z0-9一二三四五]\s*[:：]|还是|或者)"
+)
+_REVERSAL_CUE_RE = re.compile(r"(?:改判|推翻|相反|彻底否定|放弃)")
+_OPTION_GENERIC_TAG_RE = re.compile(r"(?:候选|备选|可选|路线|方案|选项)")
+_AFFIRMATIVE_DECISION_MARKER_RE = re.compile(
+    r"(?<!怎么)(?<!如何)(?<!怎样)(?<!是否)(?<!待)(?<!要)(?<!该)(?<!先)"
+    r"(?:最终拍板|最终决定|最终改判|拍板结论|拍板|改判|定稿|定案|"
+    r"决定(?:采用|使用|选择|选用|选定|走|切|改用|放弃)?|"
+    r"明确选择|确定采用|确定选用|默认主方案|全面改用|彻底改用|正式改用|"
+    r"彻底否定|彻底放弃|推翻(?:之前|先前|前面|原|上述)?|"
+    r"我的判断(?:是)?|我认为|结论是|结论建议|我建议|建议(?:先|优先|上线|采用|选用|使用|走|切)|总结来说|综上|"
+    r"(?:我|我们|最终|直接|正式)(?:选择|选用|采用))"
+)
+_OPEN_SELECTION_QUESTION_RE = re.compile(
+    r"(?:怎么选型|如何选型|怎么拍板|如何拍板|怎样选型|选型[？?]|怎么选|如何选|如何取舍|怎么取舍)"
+)
+_DECISION_TAG_RE = re.compile(r"(?:选型决策|最终决策|最终拍板|拍板结论|架构决策|决策结论|改判决策)")
+_CANDIDATE_SENTENCE_PREFIX_RE = re.compile(
+    r"^\s*(?:候选方案|备选方案|可选方案|候选路线|备选路线|方案\s*[A-Za-z0-9一二三四五])\s*[:：]"
+)
+_REVERSAL_CELL_RE = re.compile(
+    r"(?:推翻(?:了)?(?:之前|先前|前面|原|上述)?(?:的)?(?:结论|方案|决定|拍板)|"
+    r"彻底否定|否定并放弃|放弃(?:之前|原|上述)?(?:的)?(?:结论|方案|决定)|"
+    r"改判(?:相反)?(?:结论|为|成)?|推翻原判|撤回(?:之前|原)?(?:结论|决定))"
+)
+_REFUTE_STRONG_RE = re.compile(r"(?:推翻|彻底否定|否定并放弃|撤回)")
+_CONCLUSION_LABEL_TAG_RE = re.compile(r"(?:结论|方案)\s*([A-Za-z0-9一二三四五])")
+_AFFIRMATIVE_CONCLUSION_TAG_RE = re.compile(
+    r"(?:最终决策|最终拍板|拍板结论|选型决策|已定稿|定稿|架构决策|决策结论)"
+)
+_OVERTURNED_ASCII_STOP: frozenset[str] = frozenset({"the", "and", "for", "with"})
+_OVERTURNED_CJK_STOP: frozenset[str] = frozenset(
+    {
+        "结论", "方案", "架构", "系统", "采用", "作为", "默认", "主方案", "确保",
+        "之前", "先前", "彻底", "否定", "放弃", "推翻", "最终", "拍板", "决定",
+        "改判", "相反", "问题", "硬约束", "核心", "议题", "实测", "导致", "并且",
+    }
+)
+
+
+def _extract_same_sentence_prefix(raw_text: str, start: int) -> str:
+    """提取证据起始偏移所在句中位于证据之前的同句前缀。"""
+    if not raw_text or start <= 0:
+        return ""
+    pos = min(len(raw_text), start)
+    while pos > 0 and raw_text[pos - 1] not in _SENTENCE_BOUNDARY_CHARS:
+        pos -= 1
+    return raw_text[pos:start].strip()
+
+
+def _is_concession_cost_quote(quote: str) -> bool:
+    """识别明确表达权衡妥协/让步代价的引文（如「接受秒级最终一致性」「牺牲吞吐」）。"""
+    clean = (quote or "").strip()
+    if not clean or _EXPLICIT_POSITIVE_CLAIM_RE.search(clean):
+        return False
+    return bool(
+        _CONCESSION_COST_PREFIX_RE.search(clean)
+        and _CONCESSION_TRADEOFF_OBJ_RE.search(clean)
+    )
+
+
+def _has_explicit_negative_drawback(text: str) -> bool:
+    """识别显式负面短板/劣势表述，并排除同分句内已被否定或解决的正向表述。"""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    for match in _NEGATIVE_DRAWBACK_RE.finditer(clean):
+        prefix = clean[: match.start()]
+        # 仅在当前分句（最后一次标点/转折词之后）内判定否定或修复语义
+        seg_start = 0
+        for delim in _CLAUSE_BOUNDARY_CHARS + _SENTENCE_BOUNDARY_CHARS:
+            pos = prefix.rfind(delim)
+            if pos >= seg_start:
+                seg_start = pos + 1
+        for contrast_match in _CONTRAST_CLAUSE_SPLIT_RE.finditer(prefix):
+            if contrast_match.end() > seg_start:
+                seg_start = contrast_match.end()
+        local_prefix = prefix[seg_start:]
+        if _DRAWBACK_NEGATION_PREFIX_RE.search(local_prefix):
+            continue
+        if _DRAWBACK_CLAUSE_REMEDY_RE.search(local_prefix):
+            continue
+        return True
+    return False
+
+
+def _is_pure_negative_drawback_quote(quote: str) -> bool:
+    """判定引文是否整体聚焦负面短板（排除「部署简单，但前缀检索偏慢」类正负混合整句）。"""
+    clean = (quote or "").strip()
+    if not clean:
+        return False
+    contrast_match = _CONTRAST_CLAUSE_SPLIT_RE.search(clean)
+    if contrast_match:
+        before = clean[: contrast_match.start()].strip(" ，,、；;")
+        after = clean[contrast_match.end() :].strip(" ，,、；;")
+        if before and not _has_explicit_negative_drawback(before):
+            return False
+        return _has_explicit_negative_drawback(after)
+    return _has_explicit_negative_drawback(clean)
+
+
+def _guard_inverted_risk_pro_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str]:
+    """纠正小模型将显式负面短板、待评估/待验证风险句（及其续句）与让步代价句反转标为正向 pro 的幻觉极性。"""
+    if kind != "pro" or origin not in (None, "body") or not isinstance(evidence, dict):
+        return kind, label, tag, icon
+    if evidence.get("source_type") == "inbox_doc":
+        return kind, label, tag, icon
+    quote = str(evidence.get("quote") or "").strip()
+    if not quote:
+        return kind, label, tag, icon
+    is_negative_label = _has_explicit_negative_drawback(label)
+    if is_negative_label:
+        next_tag = "风险短板" if (not tag or _POSITIVE_TAG_RE.search(tag)) else tag
+        next_icon = "⚠️" if (not tag or _POSITIVE_TAG_RE.search(tag)) else icon
+        return "con", label, next_tag, next_icon
+    if _EXPLICIT_POSITIVE_CLAIM_RE.search(quote):
+        return kind, label, tag, icon
+    is_negative_drawback_quote = _is_pure_negative_drawback_quote(quote)
+    ev_start = evidence.get("start")
+    prev_sentence = (
+        _extract_previous_sentence(raw_text, ev_start)
+        if type(ev_start) is int
+        else ""
+    )
+    prev_clause = (
+        _extract_previous_clause(raw_text, ev_start)
+        if type(ev_start) is int
+        else ""
+    )
+    quote_pending = bool(_PENDING_EVAL_RE.search(quote))
+    quote_risk = bool(_RISK_METRIC_RE.search(quote))
+    is_risk_continuation = bool(
+        _CONTINUATION_CLAUSE_RE.search(quote)
+        and prev_sentence
+        and (_PENDING_EVAL_RE.search(prev_sentence) or _RISK_METRIC_RE.search(prev_sentence))
+        and quote_risk
+    )
+    is_same_sentence_pending_risk = bool(
+        prev_clause
+        and _PENDING_EVAL_RE.search(prev_clause)
+        and not _ACHIEVED_BENEFIT_PREV_RE.search(prev_clause)
+        and (_AVOID_PREVENT_CLAUSE_RE.search(quote) or quote_risk)
+    )
+    is_concession_cost = _is_concession_cost_quote(quote)
+    same_sent_prefix = _extract_same_sentence_prefix(raw_text, ev_start) if type(ev_start) is int else ""
+    is_hard_constraint_item = bool(
+        not _LEADING_CONTRAST_RE.search(quote)
+        and not _ACHIEVED_BENEFIT_PREV_RE.search(prev_clause)
+        and (
+            _HARD_CONSTRAINT_SLA_RE.search(quote)
+            or _CONSTRAINT_CELL_PREFIX_RE.search(same_sent_prefix)
+            or _CONSTRAINT_CELL_PREFIX_RE.search(quote)
+        )
+    )
+    unresolved_matches = list(_UNRESOLVED_DECISION_PREFIX_RE.finditer(same_sent_prefix))
+    is_unresolved_decision_item = bool(
+        not _LEADING_CONTRAST_RE.search(quote)
+        and (
+            _UNRESOLVED_DECISION_PREFIX_RE.search(quote)
+            or (
+                unresolved_matches
+                and not _UNRESOLVED_POSITIVE_CONTRAST_RE.search(same_sent_prefix[unresolved_matches[-1].end() :])
+            )
+        )
+    )
+    if (
+        not is_negative_drawback_quote
+        and not quote_pending
+        and not is_risk_continuation
+        and not is_same_sentence_pending_risk
+        and not is_concession_cost
+        and not is_hard_constraint_item
+        and not is_unresolved_decision_item
+    ):
+        return kind, label, tag, icon
+
+    next_kind = (
+        "con"
+        if (
+            is_negative_drawback_quote
+            or is_concession_cost
+            or is_risk_continuation
+            or (quote_risk and not is_hard_constraint_item)
+        )
+        else "fact"
+    )
+    next_label = label
+    positive_match = _UNGROUNDED_POSITIVE_LABEL_RE.search(label)
+    label_ungrounded = (
+        (is_unresolved_decision_item and not is_body_label_grounded_in_text(label, raw_text))
+        or (is_hard_constraint_item and not is_body_label_grounded_in_text(label, quote))
+    )
+    if label_ungrounded or (positive_match and positive_match.group(0) not in quote):
+        label_source = _LEADING_CONTRAST_RE.sub("", quote) if is_negative_drawback_quote else quote
+        next_label = derive_grounded_label_from_quote(label_source)
+    next_tag = tag
+    next_icon = icon
+    if is_concession_cost:
+        if not next_tag or _POSITIVE_TAG_RE.search(next_tag) or _CONCESSION_TAG_RE.search(next_tag):
+            next_tag = "代价让步"
+            next_icon = "⚖️"
+    elif not next_tag or _POSITIVE_TAG_RE.search(next_tag):
+        if is_negative_drawback_quote:
+            next_tag = "风险短板"
+            next_icon = "⚠️"
+        elif next_kind == "con":
+            next_tag = "风险评估"
+            next_icon = "⚠️"
+        elif is_unresolved_decision_item:
+            next_tag = "待决事项"
+            next_icon = "📌"
+        elif is_hard_constraint_item:
+            next_tag = "约束事实"
+            next_icon = "📌"
+        else:
+            next_tag = "待验证项"
+            next_icon = "🧪"
+    return next_kind, next_label, next_tag, next_icon
+
+
+def _extract_binary_alternative_pair(quote: str) -> tuple[str, str] | None:
+    """从「TiDB 还是 CockroachDB」类精简二元对比引文中提取并列双方名称。"""
+    clean = _strip_outer_quotes(quote).strip("（）()[]【】 ")
+    if not clean or len(clean) > 64 or _BINARY_ALT_INVALID_PUNCT_RE.search(clean):
+        return None
+    parts = [p.strip("（）()[]【】 ") for p in _BINARY_ALT_SEP_RE.split(clean)]
+    if len(parts) != 2:
+        return None
+    left, right = parts[0], parts[1]
+    if not (2 <= len(left) <= 28 and 2 <= len(right) <= 28):
+        return None
+    if left.lower() == right.lower():
+        return None
+    if not any(ch.isalnum() for ch in left) or not any(ch.isalnum() for ch in right):
+        return None
+    return (left, right)
+
+
+def _label_mentions_alternative(label: str, alt: str) -> bool:
+    norm_label = _normalize_for_quote_match(label)
+    norm_alt = _normalize_for_quote_match(alt)
+    return bool(norm_alt) and norm_alt in norm_label
+
+
+def build_dropped_alternative_option_ops(working_graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """当 option 节点引用「A 还是 B」二元对比引文却仅保留单一候选且无兄弟节点补齐另一方时，幂等补全双方对比标题。"""
+    nodes = working_graph.get("nodes") or []
+    option_nodes = [
+        n for n in nodes
+        if isinstance(n, dict) and n.get("kind") == "option" and not is_non_body_origin_node(n)
+    ]
+    if not option_nodes:
+        return []
+
+    ops: list[dict[str, Any]] = []
+    for node in option_nodes:
+        ev = node.get("evidence")
+        if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+            continue
+        quote = str(ev.get("quote") or "").strip()
+        pair = _extract_binary_alternative_pair(quote)
+        if pair is None:
+            continue
+        alt_a, alt_b = pair
+        label = str(node.get("label") or "").strip()
+        has_a = _label_mentions_alternative(label, alt_a)
+        has_b = _label_mentions_alternative(label, alt_b)
+        if has_a == has_b:
+            continue
+        missing_alt = alt_b if has_a else alt_a
+        node_id = str(node.get("id") or "")
+        parent_id = node.get("parent_id")
+        covered_by_sibling = any(
+            str(other.get("id") or "") != node_id
+            and (
+                other.get("parent_id") == parent_id
+                or (
+                    isinstance(other.get("evidence"), dict)
+                    and str(other["evidence"].get("quote") or "").strip() == quote
+                )
+            )
+            and _label_mentions_alternative(str(other.get("label") or ""), missing_alt)
+            for other in option_nodes
+        )
+        if covered_by_sibling:
+            continue
+        merged_label = f"{alt_a} / {alt_b}"
+        if len(merged_label) > 60:
+            merged_label = derive_grounded_label_from_quote(quote, max_len=36)
+        ops.append(_copy_node_upsert_op(node, label=merged_label))
+    return ops
+
+
+def _guard_downgraded_conclusion_option_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str]:
+    """将带有明确最终拍板或反转改判指令却被误标为 option 的正文卡片升格为 conclusion。"""
+    if kind != "option" or origin not in (None, "body") or not isinstance(evidence, dict):
+        return kind, label, tag, icon
+    if evidence.get("source_type") == "inbox_doc":
+        return kind, label, tag, icon
+    quote = str(evidence.get("quote") or "").strip()
+    if not quote or quote.endswith(("？", "?")) or _CANDIDATE_OPTION_MARKER_RE.search(quote):
+        return kind, label, tag, icon
+    ev_start = evidence.get("start")
+    same_sent_prefix = _extract_same_sentence_prefix(raw_text, ev_start) if type(ev_start) is int else ""
+    if "？" in same_sent_prefix or "?" in same_sent_prefix or _CANDIDATE_OPTION_MARKER_RE.search(same_sent_prefix):
+        return kind, label, tag, icon
+    if not (
+        _DECISION_DIRECTIVE_QUOTE_RE.search(quote)
+        or _DECISION_DIRECTIVE_PREFIX_RE.search(same_sent_prefix)
+    ):
+        return kind, label, tag, icon
+    is_reversal = bool(_REVERSAL_CUE_RE.search(same_sent_prefix) or _REVERSAL_CUE_RE.search(quote))
+    next_tag = tag
+    next_icon = icon
+    if not next_tag or _OPTION_GENERIC_TAG_RE.search(next_tag):
+        next_tag = "改判决策" if is_reversal else "最终决策"
+        next_icon = "💡"
+    return "conclusion", label, next_tag, next_icon
+
+
+_FABRICATED_OPTION_PREFIX_RE = re.compile(
+    r"^(?:备选方案|候选方案|方案|备选|候选|路线)\s*[A-Za-z0-9一二三四五]\s*[:：]\s*"
+)
+_TRADEOFF_OPTION_TEXT_MARKER_RE = re.compile(r"(?:方案|备选|候选|路线(?!图))")
+_FABRICATED_TRADEOFF_ISSUE_SUFFIX_RE = re.compile(
+    r"(?:方案选型|架构选型|路线选型|方案对比|方案权衡|路线对比|路线权衡)$"
+)
+_EXTRA_CON_RISK_CUE_RE = re.compile(
+    r"(?:缺点|缺陷|漏洞|隐患|风险|短板|瓶颈|代价|牺牲|损耗|成本|开销|崩溃|超时|失败|报错|异常|卡顿|阻塞|冲突|污染|退化|溢出|泄漏|丢失|不够|不足|不支持|无法|难以|太慢|太高|太贵|过大|过高|偏慢|偏高|偏大|偏弱|繁琐|复杂|昂贵|"
+    r"增加.{0,6}(?:体积|开销|成本|延迟|耗时|内存|显存|依赖|复杂)|体积.{0,4}(?:变大|增大|膨胀|增加|偏大|过大))"
+)
+_CONSTRAINT_QUOTE_CUE_RE = re.compile(r"(?:约束|必须|仅允许|只允许|严禁|禁止|不得|红线|硬性)")
+_CONSTRAINT_CELL_PREFIX_RE = re.compile(
+    r"(?:^\s*|[。！？!?；;\n]\s*)(?:收敛约束|硬性约束|硬约束|强制约束|核心约束|前提约束|约束条件|边界约束|技术约束|性能约束|资源约束|约束|硬性前提|强制前提|核心前提|硬性要求|强制要求|前提条件|验收指标|红线)\s*[:：]"
+)
+_CONSTRAINT_METRIC_RE = re.compile(
+    r"(?:必须(?:保证|满足|控制|达到|压在|在.{1,20}(?:内|以内|完成))|须在.{1,20}(?:内|以内|完成)|优先保障|不低于|不超过|不得(?:超过|高于|低于|少于)|不能(?:超过|高于|低于|少于)|控制在.{1,20}(?:内|以内)|硬性(?:约束|要求|前提)|硬约束|强制(?:前提|约束|要求)|红线)"
+)
+_RESOURCE_DIM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("显存", "vram"),
+    ("内存", "ram"),
+    ("磁盘", "硬盘", "存储空间", "disk"),
+    ("体积", "包大小", "安装包大小", "部署包", "bundle"),
+    ("带宽", "流量", "bandwidth"),
+    ("吞吐", "qps", "tps", "throughput"),
+    ("延迟", "延时", "耗时", "latency"),
+    ("cpu",),
+    ("gpu",),
+    ("npu",),
+    ("功耗", "电量", "能耗", "耗电"),
+    ("冷启动",),
+    ("锁竞争", "死锁"),
+    ("脑裂",),
+    ("丢数据", "数据丢失"),
+)
+_LEADING_CON_MODAL_RE = re.compile(
+    r"^会(?=(?:增加|导致|造成|降低|拖慢|占用|带来|增大|提高|上升|变慢|变大|变高|变差|引发|引入|产生|加重|加剧|消耗))"
+)
+_LABEL_QUOTE_STOP_CHARS: frozenset[str] = frozenset(
+    "的了会在是有和与及或但而且更很太较偏高低大小多少长短快慢强弱着过也还都就"
+)
+
+
+def _has_label_quote_overlap(label: str, quote: str) -> bool:
+    clean_label = "".join(
+        ch for ch in _normalize_for_quote_match(label) if ch not in _LABEL_QUOTE_STOP_CHARS
+    )
+    clean_quote = "".join(
+        ch for ch in _normalize_for_quote_match(quote) if ch not in _LABEL_QUOTE_STOP_CHARS
+    )
+    if len(clean_label) < 2 or len(clean_quote) < 2:
+        return True
+    for i in range(len(clean_label) - 1):
+        if clean_label[i : i + 2] in clean_quote:
+            return True
+    return False
+
+
+def _derive_grounded_polarity_label(quote: str, *, kind: str) -> str:
+    clean = (quote or "").strip()
+    if kind == "con":
+        matches = list(_CONTRAST_CLAUSE_SPLIT_RE.finditer(clean))
+        if matches:
+            tail = clean[matches[-1].end() :].strip(" ，,。！？!?；;")
+            if len(tail) >= 3:
+                clean = tail
+        clean = _LEADING_CONTRAST_RE.sub("", clean).strip()
+        clean = _LEADING_CON_MODAL_RE.sub("", clean).strip()
+    return derive_grounded_label_from_quote(clean)
+
+
+def _guard_distorted_polarity_label_node(
+    *,
+    kind: str,
+    label: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+) -> str:
+    """拦截 pro/con 正文卡脱离自身 quote 偷换具体硬件/性能/部署维度词（如将「部署体积」歪写为「显存占用高」）。"""
+    if kind not in ("pro", "con") or origin not in (None, "body") or not isinstance(evidence, dict):
+        return label
+    if evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return label
+    quote = str(evidence.get("quote") or "").strip()
+    if len(quote) < 4:
+        return label
+    label_lower = label.lower()
+    quote_lower = quote.lower()
+    label_groups = {
+        idx for idx, grp in enumerate(_RESOURCE_DIM_GROUPS) if any(tok in label_lower for tok in grp)
+    }
+    if not label_groups:
+        return label
+    quote_groups = {
+        idx for idx, grp in enumerate(_RESOURCE_DIM_GROUPS) if any(tok in quote_lower for tok in grp)
+    }
+    has_unmentioned_dim = bool(label_groups - quote_groups)
+    if not has_unmentioned_dim:
+        return label
+    has_shared_dim = bool(label_groups & quote_groups)
+    no_overlap = not _has_label_quote_overlap(label, quote)
+    mutually_exclusive_dim = bool(quote_groups) and not has_shared_dim
+    if no_overlap or mutually_exclusive_dim:
+        return _derive_grounded_polarity_label(quote, kind=kind)
+    return label
+
+
+def _guard_ungrounded_constraint_conclusion_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    ai_review: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str, str]:
+    """将纯约束条件/指标红线格中无拍板措辞却抢跑生成的 conclusion 降级为忠实于原文的 fact 约束卡。"""
+    if kind != "conclusion" or origin not in (None, "body") or not isinstance(evidence, dict):
+        return kind, label, tag, icon, ai_review
+    if evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return kind, label, tag, icon, ai_review
+    start = evidence.get("start")
+    end = evidence.get("end")
+    quote = evidence.get("quote")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not isinstance(quote, str)
+        or not quote.strip()
+        or not (0 <= start < end <= len(raw_text))
+        or raw_text[start:end] != quote
+    ):
+        return kind, label, tag, icon, ai_review
+    cell_spans = _split_cell_spans(raw_text)
+    covering = _find_cell_span_covering(cell_spans, start, end)
+    cell_text = raw_text[covering[0] : covering[1]] if covering is not None else raw_text
+    if _AFFIRMATIVE_DECISION_MARKER_RE.search(cell_text):
+        return kind, label, tag, icon, ai_review
+    same_sent_prefix = _extract_same_sentence_prefix(raw_text, start)
+    is_constraint_prefixed = bool(
+        _CONSTRAINT_CELL_PREFIX_RE.search(cell_text)
+        or _CONSTRAINT_CELL_PREFIX_RE.search(same_sent_prefix)
+        or _CONSTRAINT_CELL_PREFIX_RE.search(quote)
+    )
+    label_grounded_in_cell = is_body_label_grounded_in_text(label, cell_text)
+    is_metric_with_borrowed_label = bool(
+        _CONSTRAINT_METRIC_RE.search(quote) and not label_grounded_in_cell
+    )
+    if not is_constraint_prefixed and not is_metric_with_borrowed_label:
+        return kind, label, tag, icon, ai_review
+    next_label = label if label_grounded_in_cell else derive_grounded_label_from_quote(quote)
+    return "fact", next_label, "约束事实", "📌", ""
+
+
+_INCIDENT_REVIEW_PROMPT_RE = re.compile(
+    r"(?:故障|事故|复盘|Failover|OOM|雪崩|写入黑洞|根因|宕机|崩溃)"
+)
+_INCIDENT_FACT_TAG_RE = re.compile(
+    r"^(?:故障(?:现象|根因|原因|记录|表现|症状|事实|细节|过程)|"
+    r"事故(?:现象|根因|原因|记录|事实)|"
+    r"根因(?:事实|分析|定位|假设|判断|原因)?|"
+    r"异常(?:现象|原因|表现|记录)|"
+    r"问题(?:现象|根因|原因)|"
+    r"报错(?:现象|原因|信息)|"
+    r"现象(?:描述|记录|事实)?|"
+    r"触发原因|直接原因|根本原因|直接诱因|客观事实)$"
+)
+_INCIDENT_FACT_CUE_RE = re.compile(
+    r"(?:故障|事故|崩溃|宕机|\bOOM\b|\bFailover\b|写入黑洞|雪崩|死锁|脑裂|丢包|丢数据|数据丢失|"
+    r"主从切换|从节点提升|未及时同步|未同步|同步延迟|分片槽位|连接池.{0,8}重试|"
+    r"服务不可用|接口超时|请求超时|连接超时|内存溢出|磁盘打满|端口耗尽|进程退出|失联)",
+    re.IGNORECASE,
+)
+_SUBJECTIVE_CONCLUSION_CUE_RE = re.compile(
+    r"(?<!按)(?<!照)(?:建议(?:\s*[:：]|先|优先|立刻|立即|开启|关闭|调整|收紧|放宽|增加|降低|迁移|升级|回滚|改为|改成|使用|采用|引入|移除|配置|限制|上线|优化|补充|添加|设置|保留|禁用|启用|我|我们|尽快|后续|将|把)?|"
+    r"我认为|我觉得|我们认为|我的判断|我的结论|我的观点|个人判断|个人认为|"
+    r"(?:复盘|最终|核心|优化)?(?:结论|判断|主张|观点|决策|拍板|定论|提议)\s*[:：]|"
+    r"结论是|结论建议|应当|应该|推荐|主张|认定|推断|决定|拍板|改判|定稿|定案|"
+    r"必须(?:保证|改造|修复|上线|开启|关闭|收紧|回滚|迁移|升级))"
+)
+
+
+def _guard_objective_incident_conclusion_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    ai_review: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str, str]:
+    """将无主观判断/建议措辞的客观故障现象与根因陈述从 conclusion 降级为 fact 并清空 ai_review。"""
+    if kind != "conclusion" or origin not in (None, "body") or not isinstance(evidence, dict):
+        return kind, label, tag, icon, ai_review
+    if evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return kind, label, tag, icon, ai_review
+    if tag and "推翻" in tag:
+        return kind, label, tag, icon, ai_review
+    quote = str(evidence.get("quote") or "").strip()
+    if not quote:
+        return kind, label, tag, icon, ai_review
+    start = evidence.get("start")
+    same_sent_prefix = _extract_same_sentence_prefix(raw_text, start) if type(start) is int else ""
+    for span_text in (same_sent_prefix, quote, label):
+        if span_text and (
+            _AFFIRMATIVE_DECISION_MARKER_RE.search(span_text)
+            or _SUBJECTIVE_CONCLUSION_CUE_RE.search(span_text)
+        ):
+            return kind, label, tag, icon, ai_review
+    has_incident_tag = bool(tag and _INCIDENT_FACT_TAG_RE.match(tag))
+    combined = f"{same_sent_prefix} {quote} {label}"
+    has_incident_cue = bool(_INCIDENT_FACT_CUE_RE.search(combined))
+    if not has_incident_tag and not has_incident_cue:
+        return kind, label, tag, icon, ai_review
+    next_tag = tag if has_incident_tag else "故障事实"
+    next_icon = icon if (icon and icon != "💡") else "🩺"
+    return "fact", label, next_tag, next_icon, ""
+
+
+_TRADEOFF_ISSUE_TAG_RE = re.compile(r"(?:选型|对比|权衡|方案)")
+
+
+def _is_symbol_only_text(text: str) -> bool:
+    """判断文本是否仅由 Emoji / 复合 ZWJ / 标点符号 / 空白组成（不含任何字母、数字或汉字）。"""
+    clean = (text or "").strip()
+    return bool(clean) and not any(ch.isalnum() for ch in clean)
+
+
+def _has_con_or_risk_signal(quote: str) -> bool:
+    clean = (quote or "").strip()
+    if not clean:
+        return False
+    return bool(
+        _has_explicit_negative_drawback(clean)
+        or _is_concession_cost_quote(clean)
+        or _PENDING_EVAL_RE.search(clean)
+        or _RISK_METRIC_RE.search(clean)
+        or _AVOID_PREVENT_CLAUSE_RE.search(clean)
+        or _NEGATIVE_DRAWBACK_RE.search(clean)
+        or _EXTRA_CON_RISK_CUE_RE.search(clean)
+    )
+
+
+def _guard_ungrounded_tradeoff_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+    had_symbol_only_evidence: bool = False,
+) -> tuple[str, str, str, str] | None:
+    """拦截无方案对比依据时模型强套 tradeoff_decision 编造的方案 A/B、无风险语义的 con 幻觉及纯符号引文触发的选型议题标题。"""
+    if origin not in (None, "body"):
+        return kind, label, tag, icon
+    if isinstance(evidence, dict) and evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return kind, label, tag, icon
+    if kind not in ("issue", "option", "con"):
+        return kind, label, tag, icon
+
+    quote = str(evidence.get("quote") or "").strip() if isinstance(evidence, dict) else ""
+    has_tradeoff = has_tradeoff_decision_signal(raw_text)
+
+    if kind == "issue":
+        if not has_tradeoff and _FABRICATED_TRADEOFF_ISSUE_SUFFIX_RE.search(label):
+            if quote:
+                next_label = derive_grounded_label_from_quote(quote)
+            elif had_symbol_only_evidence:
+                next_label = _FABRICATED_TRADEOFF_ISSUE_SUFFIX_RE.sub("", label).strip(" -·：:、") or "核心议题"
+            else:
+                return kind, label, tag, icon
+            next_tag = "核心议题" if (not tag or _TRADEOFF_ISSUE_TAG_RE.search(tag)) else tag
+            next_icon = "📌" if (not tag or _TRADEOFF_ISSUE_TAG_RE.search(tag)) else icon
+            return kind, next_label, next_tag, next_icon
+        return kind, label, tag, icon
+
+    if kind == "option":
+        if has_tradeoff:
+            return kind, label, tag, icon
+        has_fab_prefix = bool(_FABRICATED_OPTION_PREFIX_RE.match(label)) and not _TRADEOFF_OPTION_TEXT_MARKER_RE.search(raw_text)
+        label_ungrounded = not is_body_label_grounded_in_text(label, raw_text)
+        if not has_fab_prefix and not label_ungrounded:
+            return kind, label, tag, icon
+        if not quote:
+            return None if (has_fab_prefix and label_ungrounded) else (kind, label, tag, icon)
+        next_label = _FABRICATED_OPTION_PREFIX_RE.sub("", label).strip() if has_fab_prefix else label
+        if not next_label or not is_body_label_grounded_in_text(next_label, raw_text):
+            next_label = derive_grounded_label_from_quote(quote)
+        replace_tag = not tag or bool(_OPTION_GENERIC_TAG_RE.search(tag))
+        next_tag = ("约束事实" if _CONSTRAINT_QUOTE_CUE_RE.search(quote) else "客观事实") if replace_tag else tag
+        next_icon = "📌" if replace_tag else icon
+        return "fact", next_label, next_tag, next_icon
+
+    # kind == "con"
+    if quote and not is_body_label_grounded_in_text(label, raw_text) and not _has_con_or_risk_signal(quote):
+        next_label = derive_grounded_label_from_quote(quote)
+        next_tag = "约束事实" if _CONSTRAINT_QUOTE_CUE_RE.search(quote) else "客观事实"
+        return "fact", next_label, next_tag, "📌"
+    return kind, label, tag, icon
+
+
+_EXPLICIT_NAMED_OPTION_PREFIX_RE = re.compile(
+    r"^(?:备选方案|候选方案|可选方案|方案|备选|候选|路线|路径)\s*[A-Za-z0-9一二三四五甲乙丙丁]\s*[:：]"
+)
+_GENERIC_ISSUE_TAG_RE = re.compile(r"^(?:核心议题|核心问题|核心主线|议题|问题)$")
+_EXPLICIT_PRO_QUOTE_PREFIX_RE = re.compile(
+    r"^(?:优点|优势|好处|长处|亮点)\s*(?:是|在于|包括|有|[:：])"
+)
+_EXPLICIT_CON_QUOTE_PREFIX_RE = re.compile(
+    r"^(?:缺点|劣势|短板|不足|局限|隐患|风险|痛点|弊端)\s*(?:是|在于|包括|有|[:：])"
+)
+_CON_NEGATED_VALUE_RE = re.compile(
+    r"^(?:缺点|劣势|短板|不足|局限|隐患|风险|痛点|弊端)\s*(?:是|在于|包括|有|[:：])\s*(?:没有|不存在|为零|极低|几乎没有|已消除|已解决|可控|可忽略)"
+)
+_GENERIC_FACT_TAG_RE = re.compile(r"^(?:客观事实|事实约束|约束事实|背景脉络|背景事实|事实)$")
+_POSITIVE_CONTRAST_SPLIT_RE = re.compile(r"(?:但是|然而|不过|但|却|好在|优点是|优势是|好处是)")
+
+
+def _guard_downgraded_option_issue_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    parent_id: str | None,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str]:
+    """将多方案权衡语境下明确以「方案A：/方案B：」开头的子议题节点纠偏回 option（绝不改写根节点）。"""
+    if (
+        kind != "issue"
+        or parent_id is None
+        or origin not in (None, "body")
+        or not isinstance(evidence, dict)
+        or evidence.get("source_type") in ("inbox_doc", "node_note")
+    ):
+        return kind, label, tag, icon
+    if not has_tradeoff_decision_signal(raw_text):
+        return kind, label, tag, icon
+    quote = str(evidence.get("quote") or "").strip()
+    if not (
+        _EXPLICIT_NAMED_OPTION_PREFIX_RE.match(label.strip())
+        or _EXPLICIT_NAMED_OPTION_PREFIX_RE.match(quote)
+    ):
+        return kind, label, tag, icon
+    if (
+        _AFFIRMATIVE_DECISION_MARKER_RE.search(label)
+        or _OPEN_SELECTION_QUESTION_RE.search(label)
+        or label.endswith(("？", "?"))
+    ):
+        return kind, label, tag, icon
+    next_tag = "候选方案" if (not tag or _GENERIC_ISSUE_TAG_RE.match(tag)) else tag
+    next_icon = "⚡" if (not icon or icon in ("🎯", "📌")) else icon
+    return "option", label, next_tag, next_icon
+
+
+def _guard_downgraded_pro_con_fact_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str]:
+    """将多方案权衡语境下明确以「优点是/缺点是」起句且单极性纯净的 fact 节点纠偏回 pro / con。"""
+    if (
+        kind != "fact"
+        or origin not in (None, "body")
+        or not isinstance(evidence, dict)
+        or evidence.get("source_type") in ("inbox_doc", "node_note")
+    ):
+        return kind, label, tag, icon
+    if not has_tradeoff_decision_signal(raw_text):
+        return kind, label, tag, icon
+    quote = str(evidence.get("quote") or "").strip()
+    if not quote:
+        return kind, label, tag, icon
+    if _EXPLICIT_PRO_QUOTE_PREFIX_RE.match(quote):
+        if (
+            _CONTRAST_CLAUSE_SPLIT_RE.search(quote)
+            or _has_explicit_negative_drawback(quote)
+            or _PENDING_EVAL_RE.search(quote)
+        ):
+            return kind, label, tag, icon
+        next_tag = "方案优势" if (not tag or _GENERIC_FACT_TAG_RE.match(tag)) else tag
+        next_icon = "✅" if (not icon or icon == "📌") else icon
+        return "pro", label, next_tag, next_icon
+    if _EXPLICIT_CON_QUOTE_PREFIX_RE.match(quote):
+        if _CON_NEGATED_VALUE_RE.match(quote) or _POSITIVE_CONTRAST_SPLIT_RE.search(quote):
+            return kind, label, tag, icon
+        next_tag = "方案风险" if (not tag or _GENERIC_FACT_TAG_RE.match(tag)) else tag
+        next_icon = "⚠️" if (not icon or icon == "📌") else icon
+        return "con", label, next_tag, next_icon
+    return kind, label, tag, icon
+
+
+def _guard_daily_note_issue_node(
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    icon: str,
+    evidence: dict[str, Any] | None,
+    origin: NodeOrigin | None,
+    raw_text: str,
+) -> tuple[str, str, str, str]:
+    """防止带轻微放松自省语气的纯生活随笔段落被误标为紫色 issue 主干议题，统一保留为柔和 fact 卡片。"""
+    if kind != "issue" or origin not in (None, "body"):
+        return kind, label, tag, icon
+    if isinstance(evidence, dict) and evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return kind, label, tag, icon
+    para_text = ""
+    if isinstance(evidence, dict) and type(evidence.get("start")) is int and type(evidence.get("end")) is int:
+        ev_s, ev_e = evidence["start"], evidence["end"]
+        for ps, pe, p_seg in _iter_trimmed_paragraphs(raw_text):
+            if max(ev_s, ps) < min(ev_e, pe):
+                para_text = p_seg
+                break
+    if not para_text and isinstance(evidence, dict) and isinstance(evidence.get("quote"), str):
+        para_text = evidence["quote"].strip()
+    if not para_text:
+        return kind, label, tag, icon
+    if _extract_explicit_math_spans(para_text):
+        return kind, label, tag, icon
+    if any(tok in para_text for tok in _TECH_OR_DECISION_HINTS) or any(tok in para_text for tok in _EXTENDED_TECH_HINTS):
+        return kind, label, tag, icon
+    cleaned_for_cues = _NEGATED_PLAN_PHRASE_RE.sub("", para_text)
+    if _DAILY_NOTE_NON_FACT_CUE_RE.search(cleaned_for_cues):
+        return kind, label, tag, icon
+    if tag != "日常随笔" and not _is_daily_note_paragraph(para_text):
+        return kind, label, tag, icon
+    return "fact", label, "日常随笔", "🌿"
+
+
+def _normalize_cell_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def find_verbatim_duplicate_source_cell(
+    prev_body: str,
+    curr_body: str,
+    graph: dict[str, Any],
+) -> tuple[int, int] | None:
+    """识别仅新增了一个或多个与既有已建卡思考格逐字完全相同（忽略空白折行）的思考格。
+
+    使用思考格多重集差值（而非纯字符 LCP/LCS），确保共享前缀（如均为「核心议题：」开头）
+    的中间插入、尾部追加或顶部前置均能准确识别，且绝不误伤单句重复或含修改的编辑轮次。
+    """
+    if not prev_body or not curr_body or prev_body == curr_body:
+        return None
+    prev_cells = [
+        norm
+        for s, e in _split_cell_spans(prev_body)
+        if (norm := _normalize_cell_text(prev_body[s:e]))
+    ]
+    curr_entries = [
+        (s, e, norm)
+        for s, e in _split_cell_spans(curr_body)
+        if (norm := _normalize_cell_text(curr_body[s:e]))
+    ]
+    if len(curr_entries) <= len(prev_cells):
+        return None
+    prev_counts = Counter(prev_cells)
+    curr_counts = Counter(norm for _s, _e, norm in curr_entries)
+    # 只要有任意既有思考格被删改，立即交由正常流/对账处理
+    for text, count in prev_counts.items():
+        if curr_counts.get(text, 0) < count:
+            return None
+    added_texts = [text for text, count in curr_counts.items() if count > prev_counts.get(text, 0)]
+    if not added_texts:
+        return None
+    nodes = graph.get("nodes") or []
+    first_matched_span: tuple[int, int] | None = None
+    for added in added_texts:
+        if prev_counts.get(added, 0) < 1 or len(added) < 8:
+            return None
+        matching_spans = [(s, e) for s, e, norm in curr_entries if norm == added]
+        backed_span: tuple[int, int] | None = None
+        for ms, me in matching_spans:
+            for node in nodes:
+                if node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+                    continue
+                ev = node.get("evidence")
+                if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+                    continue
+                es, ee = ev.get("start"), ev.get("end")
+                eq = ev.get("quote")
+                if (
+                    type(es) is int
+                    and type(ee) is int
+                    and isinstance(eq, str)
+                    and eq.strip()
+                    and 0 <= es < ee <= len(curr_body)
+                    and curr_body[es:ee] == eq
+                    and min(ee, me) > max(es, ms)
+                ):
+                    backed_span = (ms, me)
+                    break
+            if backed_span is not None:
+                break
+        if backed_span is None:
+            return None
+        if first_matched_span is None:
+            first_matched_span = backed_span
+    return first_matched_span
+
+
+def is_ungrounded_candidate_conclusion(
+    op: dict[str, Any],
+    raw_text: str,
+    existing_nodes: list[dict[str, Any]],
+) -> bool:
+    """拦截开放选型/候选方案语境下缺乏任何拍板决定措辞却强行捏造的 conclusion 卡片。"""
+    if op.get("op") != "upsert_node" or op.get("kind") != "conclusion" or is_non_body_origin_node(op):
+        return False
+    ev = op.get("evidence")
+    if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+        return False
+    start = ev.get("start")
+    end = ev.get("end")
+    quote = ev.get("quote")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not isinstance(quote, str)
+        or not quote.strip()
+        or not (0 <= start < end <= len(raw_text))
+        or raw_text[start:end] != quote
+    ):
+        return False
+    cell_spans = _split_cell_spans(raw_text)
+    covering = _find_cell_span_covering(cell_spans, start, end)
+    cell_text = raw_text[covering[0] : covering[1]] if covering is not None else raw_text
+    if _AFFIRMATIVE_DECISION_MARKER_RE.search(cell_text):
+        return False
+    same_sent_prefix = _extract_same_sentence_prefix(raw_text, start)
+    enclosing_sentence = f"{same_sent_prefix}{quote}"
+    is_candidate_framed = bool(
+        _CANDIDATE_SENTENCE_PREFIX_RE.search(enclosing_sentence)
+        or _CANDIDATE_SENTENCE_PREFIX_RE.search(quote)
+    )
+    has_open_q = bool(_OPEN_SELECTION_QUESTION_RE.search(cell_text))
+    has_decision_tag = bool(_DECISION_TAG_RE.search(str(op.get("tag") or "")))
+    norm_q = _normalize_for_quote_match(quote)
+    matches_existing_option = bool(norm_q) and any(
+        n.get("kind") == "option"
+        and not is_non_body_origin_node(n)
+        and isinstance(n.get("evidence"), dict)
+        and _normalize_for_quote_match(str(n["evidence"].get("quote") or "")) == norm_q
+        for n in existing_nodes
+    )
+    return is_candidate_framed or (has_open_q and (has_decision_tag or matches_existing_option))
+
+
+def _valid_body_node_span(raw_body: str, node: dict[str, Any]) -> tuple[int, int, str] | None:
+    ev = node.get("evidence")
+    if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+        return None
+    start, end, quote = ev.get("start"), ev.get("end"), ev.get("quote")
+    if (
+        type(start) is int
+        and type(end) is int
+        and isinstance(quote, str)
+        and bool(quote.strip())
+        and 0 <= start < end <= len(raw_body)
+        and raw_body[start:end] == quote
+    ):
+        return (start, end, quote)
+    return None
+
+
+def _extract_reversal_entity_tokens(text: str) -> tuple[set[str], set[str]]:
+    ascii_tokens = {
+        tok
+        for tok in re.findall(r"[a-z][a-z0-9_+-]{1,}", (text or "").lower())
+        if tok not in _OVERTURNED_ASCII_STOP
+    }
+    cleaned = re.sub(r"[a-z0-9_+-]+", " ", (text or "").lower())
+    cjk_bigrams: set[str] = set()
+    for part in re.split(r"[\s，。！？、；：（）()【】\[\]·\-—/]+", cleaned):
+        if len(part) < 2 or part in _OVERTURNED_CJK_STOP:
+            continue
+        if not any("\u4e00" <= ch <= "\u9fff" for ch in part):
+            continue
+        stripped = part
+        for stop in _OVERTURNED_CJK_STOP:
+            stripped = stripped.replace(stop, " ")
+        for seg in stripped.split():
+            if len(seg) >= 2:
+                for i in range(len(seg) - 1):
+                    cjk_bigrams.add(seg[i : i + 2])
+    return ascii_tokens, cjk_bigrams
+
+
+def _copy_node_upsert_op(node: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    op: dict[str, Any] = {
+        "op": "upsert_node",
+        "id": str(node["id"]),
+        "kind": node["kind"],
+        "label": str(node.get("label") or ""),
+        "parent_id": node.get("parent_id"),
+    }
+    for key in (
+        "tag", "icon", "evidence", "insert_skeleton", "pinned", "x", "y",
+        "origin", "stage", "dev_status", "collapsed", "note", "ai_review",
+        "latex", "ref_doc_ids", "personal_eligible",
+    ):
+        if key in node and node[key] is not None:
+            op[key] = node[key]
+    op.update(overrides)
+    return op
+
+
+def _match_overturned_conclusion(
+    raw_body: str,
+    rc_start: int,
+    rc_text: str,
+    prior_conclusions: list[dict[str, Any]],
+    new_conclusions: list[dict[str, Any]],
+    cell_spans: list[tuple[int, int]],
+) -> dict[str, Any] | None:
+    if not prior_conclusions:
+        return None
+    if len(prior_conclusions) == 1:
+        return prior_conclusions[0]
+    rev_tags = set(_CONCLUSION_LABEL_TAG_RE.findall(rc_text))
+    if rev_tags:
+        tag_hits: list[dict[str, Any]] = []
+        for cand in prior_conclusions:
+            span = _valid_body_node_span(raw_body, cand)
+            if span is None:
+                continue
+            cov = _find_cell_span_covering(cell_spans, span[0], span[1])
+            cand_ctx = raw_body[cov[0] : span[1]] if cov is not None else span[2]
+            if rev_tags & set(_CONCLUSION_LABEL_TAG_RE.findall(cand_ctx)):
+                tag_hits.append(cand)
+        if len(tag_hits) == 1:
+            return tag_hits[0]
+    neg_sentences = " ".join(
+        s for s in re.split(r"[。！？!?；;\n]+", rc_text)
+        if _REVERSAL_CELL_RE.search(s) or any(k in s for k in ("否定", "放弃", "推翻", "导致"))
+    ) or rc_text
+    neg_ascii, neg_cjk = _extract_reversal_entity_tokens(neg_sentences)
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for cand in prior_conclusions:
+        span = _valid_body_node_span(raw_body, cand)
+        cand_ascii, cand_cjk = _extract_reversal_entity_tokens(f"{cand.get('label') or ''} {span[2] if span else ''}")
+        score = len(cand_ascii & neg_ascii) * 2 + len(cand_cjk & neg_cjk)
+        if score > 0:
+            scored.append((score, cand))
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        top_score = scored[0][0]
+        top_cands = [cand for sc, cand in scored if sc == top_score]
+        if len(top_cands) == 1:
+            return top_cands[0]
+    new_parents = {nc.get("parent_id") for nc in new_conclusions}
+    same_parent = [c for c in prior_conclusions if c.get("parent_id") in new_parents]
+    if len(same_parent) == 1:
+        return same_parent[0]
+    return None
+
+
+def build_conclusion_reversal_ops(
+    raw_body: str,
+    working_graph: dict[str, Any],
+    *,
+    prev_node_ids: set[str],
+) -> list[dict[str, Any]]:
+    """当后序思考格明确推翻前序结论并改判新结论时，幂等补齐反驳归属、替代跨边与「已被推翻」状态标签。"""
+    cell_spans = _split_cell_spans(raw_body)
+    if len(cell_spans) < 2:
+        return []
+    nodes = working_graph.get("nodes") or []
+    edges = working_graph.get("edges") or []
+    body_conclusions = [
+        n
+        for n in nodes
+        if n.get("kind") == "conclusion"
+        and not is_non_body_origin_node(n)
+        and _valid_body_node_span(raw_body, n) is not None
+    ]
+    if not body_conclusions:
+        return []
+
+    ops: list[dict[str, Any]] = []
+    for rc_start, rc_end in cell_spans:
+        rc_text = raw_body[rc_start:rc_end]
+        if not _REVERSAL_CELL_RE.search(rc_text):
+            continue
+        prior_all = [
+            c
+            for c in body_conclusions
+            if (span := _valid_body_node_span(raw_body, c)) is not None and span[1] <= rc_start
+        ]
+        prior_prev = [c for c in prior_all if str(c.get("id") or "") in prev_node_ids]
+        prior_pool = prior_prev if prior_prev else prior_all
+        new_conclusions = [
+            c
+            for c in body_conclusions
+            if (span := _valid_body_node_span(raw_body, c)) is not None
+            and rc_start <= span[0]
+            and span[1] <= rc_end
+        ]
+        old_c = _match_overturned_conclusion(raw_body, rc_start, rc_text, prior_pool, new_conclusions, cell_spans)
+        if old_c is None:
+            continue
+        old_id = str(old_c["id"])
+        old_parent = old_c.get("parent_id")
+        new_conclusions = [c for c in new_conclusions if str(c.get("id") or "") != old_id]
+
+        # 1) 将挂在共同父议题下的反驳论据 con 挂到被推翻结论 A 下，并标注推翻/反驳关系
+        for node in nodes:
+            if node.get("kind") != "con" or is_non_body_origin_node(node):
+                continue
+            nid = str(node.get("id") or "")
+            if not nid or nid == old_id or nid in prev_node_ids:
+                continue
+            span = _valid_body_node_span(raw_body, node)
+            if span is None or not (rc_start <= span[0] and span[1] <= rc_end):
+                continue
+            if _is_concession_cost_quote(span[2]):
+                continue
+            rel = "推翻" if _REFUTE_STRONG_RE.search(span[2]) else "反驳"
+            if node.get("parent_id") == old_parent:
+                ops.append(_copy_node_upsert_op(node, parent_id=old_id))
+                ops.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_{old_id}_{nid}"[:MAX_EDGE_ID_CHARS],
+                        "from": old_id,
+                        "to": nid,
+                        "relation": rel,
+                        "edge_kind": "tree",
+                    }
+                )
+            elif node.get("parent_id") == old_id:
+                existing_tree_edge = next(
+                    (
+                        e
+                        for e in edges
+                        if e.get("from") == old_id
+                        and e.get("to") == nid
+                        and e.get("edge_kind") != "reference_link"
+                    ),
+                    None,
+                )
+                if existing_tree_edge is None or not str(existing_tree_edge.get("relation") or "").strip():
+                    ops.append(
+                        {
+                            "op": "upsert_edge",
+                            "id": str(existing_tree_edge.get("id") or f"e_{old_id}_{nid}")[:MAX_EDGE_ID_CHARS]
+                            if existing_tree_edge
+                            else f"e_{old_id}_{nid}"[:MAX_EDGE_ID_CHARS],
+                            "from": old_id,
+                            "to": nid,
+                            "relation": rel,
+                            "edge_kind": "tree",
+                        }
+                    )
+
+        # 2) 新结论 B 与旧结论 A 建立 reference_link 替代边，并将旧结论 A 标签更新为「已被推翻」
+        if new_conclusions:
+            new_id = str(new_conclusions[0]["id"])
+            has_ref_link = any(
+                e.get("edge_kind") == "reference_link"
+                and {str(e.get("from") or ""), str(e.get("to") or "")} == {new_id, old_id}
+                for e in edges
+            )
+            if not has_ref_link:
+                ops.append(
+                    {
+                        "op": "upsert_edge",
+                        "id": f"e_ref_{new_id}_{old_id}"[:MAX_EDGE_ID_CHARS],
+                        "from": new_id,
+                        "to": old_id,
+                        "relation": "推翻并替代",
+                        "edge_kind": "reference_link",
+                    }
+                )
+            old_tag = str(old_c.get("tag") or "").strip()
+            old_review = str(old_c.get("ai_review") or "").strip()
+            needs_overturn_tag = old_tag != "已被推翻" and (
+                not old_tag or bool(_AFFIRMATIVE_CONCLUSION_TAG_RE.search(old_tag))
+            )
+            needs_overturn_review = (
+                (needs_overturn_tag or old_tag == "已被推翻")
+                and old_review != _OVERTURNED_CONCLUSION_AI_REVIEW
+            )
+            if needs_overturn_tag or needs_overturn_review:
+                ops.append(
+                    _copy_node_upsert_op(
+                        old_c,
+                        tag="已被推翻" if needs_overturn_tag else old_tag,
+                        ai_review=_OVERTURNED_CONCLUSION_AI_REVIEW,
+                    )
+                )
+
+    return ops
+
+
 def parse_and_validate_graph_op(
     line: str,
     raw_text: str,
@@ -894,6 +5444,10 @@ def parse_and_validate_graph_op(
     reference_docs: dict[str, str] | None = None,
     default_origin: NodeOrigin | None = None,
     default_stage: NodeStage | None = None,
+    default_hint_start: int | None = None,
+    prefer_evidence_range: tuple[int, int] | None = None,
+    claimed_formula_spans: set[tuple[int, int]] | None = None,
+    rewritten_example_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """解析并校验单条 Graph Op JSON 对象；非法行安全忽略，返回规范化 op 字典或 None。"""
     stripped = (line or "").strip()
@@ -904,14 +5458,18 @@ def parse_and_validate_graph_op(
     try:
         payload = json.loads(stripped)
     except (TypeError, ValueError):
-        # 兼容非 XGrammar 场景下小模型把 "end":32 漏引号写成 "end:32" 的笔误
+        # 兼容非 XGrammar 场景下小模型把 "end":32 漏引号写成 "end:32" 及未双写反斜杠的 LaTeX 命令（如 \sqrt/\lambda）
         repaired = _MALFORMED_OFFSET_KEY_RE.sub(r'"\1":\2', stripped)
-        if repaired == stripped:
-            return None
         try:
             payload = json.loads(repaired)
         except (TypeError, ValueError):
-            return None
+            esc_repaired = _repair_malformed_json_escapes(repaired)
+            if esc_repaired == repaired:
+                return None
+            try:
+                payload = json.loads(esc_repaired)
+            except (TypeError, ValueError):
+                return None
     if not isinstance(payload, dict):
         return None
 
@@ -936,8 +5494,9 @@ def parse_and_validate_graph_op(
         stage: NodeStage | None = (
             raw_stage if isinstance(raw_stage, str) and raw_stage in VALID_NODE_STAGES else default_stage
         )  # type: ignore[assignment]
+        orig_kind = kind
         raw_note = _clean_text(payload.get("note"), max_len=360)
-        raw_ai_review = _clean_text(payload.get("ai_review"), max_len=280)
+        raw_ai_review = clean_ai_review_text(payload.get("ai_review"), max_len=280)
         raw_latex = clean_latex_expression(payload.get("latex"))
         raw_tag = clean_card_tag(payload.get("tag"))
         raw_icon = clean_card_icon(payload.get("icon"))
@@ -980,8 +5539,17 @@ def parse_and_validate_graph_op(
         # 若某节点从 ghost_question 转为实线卡片，释放盲点名额
         existing_ghost_ids.discard(node_id)
         if kind == "formula" and not raw_latex:
-            kind = "fact"
+            for alt_key in ("formula", "expression", "equation"):
+                alt_latex = clean_latex_expression(payload.get(alt_key))
+                if alt_latex:
+                    raw_latex = alt_latex
+                    break
         raw_evidence = payload.get("evidence") if payload.get("evidence") is not None else payload.get("quote")
+        raw_evidence_is_empty = (
+            raw_evidence is None
+            or (isinstance(raw_evidence, str) and not raw_evidence.strip())
+            or (isinstance(raw_evidence, dict) and not str(raw_evidence.get("quote") or "").strip())
+        )
         if (
             isinstance(raw_evidence, str)
             and payload.get("source_doc_id")
@@ -992,9 +5560,288 @@ def parse_and_validate_graph_op(
                 "source_type": "inbox_doc",
                 "source_id": str(payload["source_doc_id"]).strip(),
             }
-        evidence = validate_evidence(raw_text, raw_evidence, reference_docs=reference_docs)
+        evidence = validate_evidence(
+            raw_text,
+            raw_evidence,
+            reference_docs=reference_docs,
+            default_hint_start=default_hint_start,
+            prefer_evidence_range=prefer_evidence_range,
+        )
+        # 拒绝将纯 Emoji / 符号串作为含文字标题的正文证据引文
+        had_symbol_only_evidence = False
+        if (
+            origin in (None, "body")
+            and isinstance(evidence, dict)
+            and evidence.get("source_type") not in ("inbox_doc", "node_note")
+            and _is_symbol_only_text(str(evidence.get("quote") or ""))
+            and not _is_symbol_only_text(label)
+        ):
+            evidence = None
+            had_symbol_only_evidence = True
+        raw_quote_candidate = (
+            raw_evidence.get("quote") if isinstance(raw_evidence, dict) else raw_evidence
+        )
+        quote_texts_for_macro_check = [
+            q
+            for q in (
+                evidence.get("quote") if isinstance(evidence, dict) else None,
+                raw_quote_candidate,
+            )
+            if isinstance(q, str) and q.strip()
+        ]
+        stripped_invalid_macro = (
+            kind == "formula"
+            and bool(raw_latex)
+            and origin in (None, "body")
+            and _matches_stripped_invalid_macro_in_quote(
+                raw_latex,
+                quote_texts_for_macro_check,
+                raw_text=raw_text,
+            )
+        )
+        if stripped_invalid_macro:
+            raw_latex = ""
+
+        if kind == "formula" and raw_latex and _is_trivial_symbol_latex(raw_latex):
+            upgraded_latex, upgraded_ev, _span = recover_formula_fields_from_body(
+                label,
+                raw_text,
+                evidence=evidence,
+                raw_evidence=raw_evidence,
+                claimed_spans=claimed_formula_spans,
+                reference_docs=reference_docs,
+                symbol_hint=raw_latex,
+            )
+            if upgraded_latex:
+                raw_latex = upgraded_latex
+                if evidence is None and upgraded_ev is not None:
+                    evidence = upgraded_ev
+        elif kind == "formula" and not raw_latex and not stripped_invalid_macro:
+            recovered_latex, recovered_ev, _span = recover_formula_fields_from_body(
+                label,
+                raw_text,
+                evidence=evidence,
+                raw_evidence=raw_evidence,
+                claimed_spans=claimed_formula_spans,
+                reference_docs=reference_docs,
+                allow_single_fallback=(raw_icon == "∑" or any(tok in raw_tag for tok in _FORMULA_TAG_HINT_TOKENS)),
+            )
+            if recovered_latex:
+                raw_latex = recovered_latex
+                if evidence is None and recovered_ev is not None:
+                    evidence = recovered_ev
+        elif should_attempt_fact_formula_promotion(
+            kind=kind,
+            origin=origin,
+            tag=raw_tag,
+            icon=raw_icon,
+            label=label,
+            latex=raw_latex,
+            evidence=evidence,
+        ):
+            recovered_latex, recovered_ev, _span = recover_formula_fields_from_body(
+                label,
+                raw_text,
+                evidence=evidence,
+                raw_evidence=raw_evidence,
+                claimed_spans=claimed_formula_spans,
+                reference_docs=reference_docs,
+                allow_single_fallback=(raw_icon == "∑" or any(tok in raw_tag for tok in _FORMULA_TAG_HINT_TOKENS)),
+            )
+            if recovered_latex:
+                kind = "formula"
+                raw_latex = recovered_latex
+                if evidence is None and recovered_ev is not None:
+                    evidence = recovered_ev
+        elif (
+            kind == "formula"
+            and raw_latex
+            and claimed_formula_spans is not None
+            and isinstance(evidence, dict)
+            and type(evidence.get("start")) is int
+            and type(evidence.get("end")) is int
+        ):
+            ev_s, ev_e = evidence["start"], evidence["end"]
+            for cand in extract_explicit_formula_candidates(raw_text):
+                cs, ce = cand["span"]
+                if max(ev_s, cs) < min(ev_e, ce):
+                    claimed_formula_spans.add(cand["span"])
+        if kind == "formula" and raw_latex and origin in (None, "body") and not _is_trivial_symbol_latex(raw_latex):
+            matched_formula_cands: list[dict[str, Any]] = []
+            raw_latex = restore_degraded_formula_latex_from_body(
+                raw_latex,
+                raw_text,
+                evidence=evidence,
+                claimed_spans=claimed_formula_spans,
+                matched_cands_out=matched_formula_cands,
+            )
+            if evidence is None and matched_formula_cands:
+                min_s = min(c["clause_start"] for c in matched_formula_cands)
+                max_e = max(c["clause_end"] for c in matched_formula_cands)
+                if (
+                    0 <= min_s < max_e <= len(raw_text)
+                    and max_e - min_s <= 320
+                    and not _PARAGRAPH_SPLIT_RE.search(raw_text[min_s:max_e])
+                ):
+                    evidence = {"start": min_s, "end": max_e, "quote": raw_text[min_s:max_e]}
+                else:
+                    first_cand = matched_formula_cands[0]
+                    evidence = {
+                        "start": first_cand["clause_start"],
+                        "end": first_cand["clause_end"],
+                        "quote": first_cand["clause_text"],
+                    }
+        if kind == "formula" and not raw_latex:
+            kind = "fact"
+        allow_paraphrased_decision_recovery = (
+            kind in ("option", "conclusion")
+            and not (isinstance(raw_evidence, dict) and raw_evidence.get("source_type") == "inbox_doc")
+            and isinstance(raw_quote_candidate, str)
+            and is_body_label_grounded_in_text(raw_quote_candidate, raw_text)
+        )
+        is_non_inbox_body_polarity = (
+            kind in ("pro", "con")
+            and origin in (None, "body")
+            and not (isinstance(raw_evidence, dict) and raw_evidence.get("source_type") == "inbox_doc")
+            and isinstance(raw_quote_candidate, str)
+            and bool(raw_quote_candidate.strip())
+        )
+        if (
+            origin in (None, "body")
+            and kind != "ghost_question"
+            and raw_tag
+            and _matches_ungrounded_blended_example(raw_tag, raw_text)
+        ):
+            raw_tag = "核心公式" if kind == "formula" else "核心要点"
+        if origin in (None, "body") and is_hallucinated_prompt_example_node(
+            {"kind": kind, "origin": origin, "label": label, "evidence": evidence},
+            raw_text,
+        ):
+            if evidence is None:
+                return None
+            label = sanitize_hallucinated_prompt_example_label(
+                label,
+                raw_text,
+                str(evidence.get("quote") or ""),
+            )
+            if rewritten_example_ids is not None:
+                rewritten_example_ids.add(node_id)
+        elif (
+            evidence is None
+            and (raw_evidence_is_empty or allow_paraphrased_decision_recovery or had_symbol_only_evidence)
+            and origin in (None, "body")
+            and kind != "source"
+        ):
+            evidence = recover_body_evidence_from_label(
+                label,
+                raw_text,
+                prefer_range=prefer_evidence_range,
+            )
+        elif evidence is None and is_non_inbox_body_polarity:
+            evidence = recover_elided_polarity_evidence(
+                label,
+                raw_quote_candidate,
+                raw_text,
+                default_hint_start=default_hint_start,
+                prefer_range=prefer_evidence_range,
+            )
+        if orig_kind == "formula" and not raw_latex and evidence is None and not raw_note:
+            return None
         if evidence and evidence.get("source_type") == "inbox_doc" and origin in (None, "ai_diverged"):
             origin = "reference"
+        label = _guard_distorted_polarity_label_node(
+            kind=kind,
+            label=label,
+            evidence=evidence,
+            origin=origin,
+        )
+        kind, label, raw_tag, raw_icon = _guard_inverted_risk_pro_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon = _guard_downgraded_conclusion_option_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon = _guard_daily_note_issue_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon = _guard_downgraded_option_issue_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            parent_id=parent_id,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon = _guard_downgraded_pro_con_fact_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        guarded_tradeoff = _guard_ungrounded_tradeoff_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+            had_symbol_only_evidence=had_symbol_only_evidence,
+        )
+        if guarded_tradeoff is None:
+            return None
+        kind, label, raw_tag, raw_icon = guarded_tradeoff
+        raw_tag, raw_icon, evidence = _guard_rejected_option_node(
+            kind=kind,
+            tag=raw_tag,
+            icon=raw_icon,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon, raw_ai_review = _guard_ungrounded_constraint_conclusion_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            ai_review=raw_ai_review,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
+        kind, label, raw_tag, raw_icon, raw_ai_review = _guard_objective_incident_conclusion_node(
+            kind=kind,
+            label=label,
+            tag=raw_tag,
+            icon=raw_icon,
+            ai_review=raw_ai_review,
+            evidence=evidence,
+            origin=origin,
+            raw_text=raw_text,
+        )
         result = {
             "op": "upsert_node",
             "id": node_id,
@@ -1169,15 +6016,21 @@ class NdjsonGraphOpParser:
         reference_docs: dict[str, str] | None = None,
         default_origin: NodeOrigin | None = None,
         default_stage: NodeStage | None = None,
+        default_hint_start: int | None = None,
+        prefer_evidence_range: tuple[int, int] | None = None,
     ) -> None:
         self._raw_text = raw_text
         self._reference_docs = reference_docs
         self._default_origin = default_origin
         self._default_stage = default_stage
+        self._default_hint_start = default_hint_start
+        self._prefer_evidence_range = prefer_evidence_range
         self._buffer = ""
         self._in_think = False
         self._tag_carry = ""
         self._ghost_ids: set[str] = set(initial_ghost_ids or set())
+        self._claimed_formula_spans: set[tuple[int, int]] = set()
+        self.last_op_rewritten_flags: list[bool] = []
         self._mode: Literal["auto", "ops_array", "ndjson"] = "auto"
         self.active_topic: str | None = None
         # ops_array 模式下的增量对象扫描状态
@@ -1186,6 +6039,24 @@ class NdjsonGraphOpParser:
         self._in_string = False
         self._escape = False
         self._obj_chars: list[str] = []
+
+    def _parse_op(self, raw_line: str) -> dict[str, Any] | None:
+        rewritten_ids: set[str] = set()
+        op = parse_and_validate_graph_op(
+            raw_line,
+            self._raw_text,
+            existing_ghost_ids=self._ghost_ids,
+            reference_docs=self._reference_docs,
+            default_origin=self._default_origin,
+            default_stage=self._default_stage,
+            default_hint_start=self._default_hint_start,
+            prefer_evidence_range=self._prefer_evidence_range,
+            claimed_formula_spans=self._claimed_formula_spans,
+            rewritten_example_ids=rewritten_ids,
+        )
+        if op is not None:
+            self.last_op_rewritten_flags.append(str(op.get("id") or "") in rewritten_ids)
+        return op
 
     @staticmethod
     def _trailing_tag_prefix_len(text: str, tag: str) -> int:
@@ -1260,14 +6131,7 @@ class NdjsonGraphOpParser:
                     if self._obj_depth == 0:
                         raw_obj = "".join(self._obj_chars)
                         self._obj_chars = []
-                        op = parse_and_validate_graph_op(
-                            raw_obj,
-                            self._raw_text,
-                            existing_ghost_ids=self._ghost_ids,
-                            reference_docs=self._reference_docs,
-                            default_origin=self._default_origin,
-                            default_stage=self._default_stage,
-                        )
+                        op = self._parse_op(raw_obj)
                         if op is not None:
                             ops.append(op)
         return ops
@@ -1276,14 +6140,7 @@ class NdjsonGraphOpParser:
         ops: list[dict[str, Any]] = []
         while "\n" in self._buffer:
             line, self._buffer = self._buffer.split("\n", 1)
-            op = parse_and_validate_graph_op(
-                line,
-                self._raw_text,
-                existing_ghost_ids=self._ghost_ids,
-                reference_docs=self._reference_docs,
-                default_origin=self._default_origin,
-                default_stage=self._default_stage,
-            )
+            op = self._parse_op(line)
             if op is not None:
                 ops.append(op)
         return ops
@@ -1305,6 +6162,7 @@ class NdjsonGraphOpParser:
         return self._consume_ndjson_buffer()
 
     def feed(self, chunk: str) -> list[dict[str, Any]]:
+        self.last_op_rewritten_flags = []
         if not chunk:
             return []
         cleaned = self._strip_think_segments(chunk)
@@ -1318,6 +6176,7 @@ class NdjsonGraphOpParser:
         return self._consume_ndjson_buffer()
 
     def flush(self) -> list[dict[str, Any]]:
+        self.last_op_rewritten_flags = []
         if self._in_think:
             self._tag_carry = ""
             self._buffer = ""
@@ -1356,27 +6215,13 @@ class NdjsonGraphOpParser:
                     collected: list[dict[str, Any]] = list(ops_from_carry)
                     for item in parsed["ops"]:
                         if isinstance(item, dict):
-                            op = parse_and_validate_graph_op(
-                                json.dumps(item, ensure_ascii=False),
-                                self._raw_text,
-                                existing_ghost_ids=self._ghost_ids,
-                                reference_docs=self._reference_docs,
-                                default_origin=self._default_origin,
-                                default_stage=self._default_stage,
-                            )
+                            op = self._parse_op(json.dumps(item, ensure_ascii=False))
                             if op is not None:
                                 collected.append(op)
                     return collected
             except (TypeError, ValueError):
                 pass
-        op = parse_and_validate_graph_op(
-            tail,
-            self._raw_text,
-            existing_ghost_ids=self._ghost_ids,
-            reference_docs=self._reference_docs,
-            default_origin=self._default_origin,
-            default_stage=self._default_stage,
-        )
+        op = self._parse_op(tail)
         return ops_from_carry + ([op] if op is not None else [])
 
 
@@ -1480,7 +6325,11 @@ def _normalize_node_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
 
     if "ai_review" in node and node["ai_review"] is not None:
         review_str = node["ai_review"] if isinstance(node["ai_review"], str) else str(node["ai_review"])
-        node["ai_review"] = review_str[:MAX_AI_REVIEW_CHARS]
+        cleaned_review = clean_ai_review_text(review_str, max_len=MAX_AI_REVIEW_CHARS)
+        if cleaned_review:
+            node["ai_review"] = cleaned_review
+        else:
+            node.pop("ai_review", None)
 
     if "latex" in node and node["latex"] is not None:
         latex_str = node["latex"] if isinstance(node["latex"], str) else str(node["latex"])
@@ -1597,7 +6446,24 @@ def apply_graph_ops_batch(
     for op in ops:
         if not isinstance(op, dict):
             continue
-        kind = op.get("op")
+        raw_op = str(op.get("op") or "").strip()
+        if raw_op in ("upsert_node", "add_node", "create_node", "update_node"):
+            kind: str | None = "upsert_node"
+        elif raw_op in ("upsert_edge", "add_edge", "create_edge", "update_edge"):
+            kind = "upsert_edge"
+        elif raw_op in ("remove_node", "delete_node"):
+            kind = "remove_node"
+        elif not raw_op:
+            if op.get("from") and op.get("to"):
+                kind = "upsert_edge"
+            elif op.get("id") and any(
+                k in op for k in ("label", "kind", "latex", "note", "dev_status", "tag")
+            ):
+                kind = "upsert_node"
+            else:
+                kind = None
+        else:
+            kind = raw_op
         if kind == "upsert_node":
             raw_node_id = op.get("id")
             node_id = (raw_node_id if isinstance(raw_node_id, str) else str(raw_node_id or "")).strip()[:MAX_NODE_ID_CHARS]
@@ -1681,7 +6547,9 @@ def apply_graph_ops_batch(
                         explicitly_cleared_note = True
             if "ai_review" in op and op["ai_review"] is not None:
                 review_val = op["ai_review"] if isinstance(op["ai_review"], str) else str(op["ai_review"])
-                next_node["ai_review"] = review_val[:MAX_AI_REVIEW_CHARS]
+                cleaned_review = clean_ai_review_text(review_val, max_len=MAX_AI_REVIEW_CHARS)
+                if cleaned_review:
+                    next_node["ai_review"] = cleaned_review
             explicitly_cleared_latex = False
             if "latex" in op:
                 if op["latex"] is None:
@@ -1963,16 +6831,20 @@ def _is_body_quote_supported(
         return True
     if quote in raw_text:
         return True
+    # 纯 Emoji / 复合 ZWJ（U+200D）/ 符号引文不含字母或数字，优先按去空白精确匹配核验，避免纯 Emoji 正文或删减表情时误判。
+    if not any(ch.isalnum() for ch in quote):
+        quote_no_ws = re.sub(r"\s+", "", quote)
+        if not quote_no_ws:
+            return False
+        return quote_no_ws in re.sub(r"\s+", "", raw_text)
     norm_text = (
         precomputed_norm_text
         if precomputed_norm_text is not None
         else _normalize_for_quote_match(raw_text)
     )
     norm_quote = _normalize_for_quote_match(quote)
-    if not norm_text:
+    if not norm_text or not norm_quote:
         return False
-    if not norm_quote:
-        return True
     if norm_quote in norm_text:
         return True
     q_len = len(norm_quote)
@@ -1984,14 +6856,136 @@ def _is_body_quote_supported(
     return False
 
 
+def _is_edge_emoji_decorator(ch: str) -> bool:
+    if ch.isspace():
+        return True
+    cp = ord(ch)
+    if cp in (0x200D, 0xFE0E, 0xFE0F, 0x20E3):
+        return True
+    if 0x1F1E6 <= cp <= 0x1F1FF or 0x1F3FB <= cp <= 0x1F3FF or 0xE0020 <= cp <= 0xE007F:
+        return True
+    return cp >= 0x2190 and unicodedata.category(ch) == "So"
+
+
+_KEYCAP_EMOJI_RE = re.compile(r"[0-9#*]\uFE0F?\u20E3")
+
+
+def strip_emoji_and_whitespace(text: str) -> str:
+    """剥离空白与装饰性 Emoji（含 ZWJ 复合序列、旗帜、肤色修饰、变体选择符与键帽 Emoji），保留实际文字、数字与标点。"""
+    if not text:
+        return ""
+    without_keycaps = _KEYCAP_EMOJI_RE.sub("", text)
+    return "".join(ch for ch in without_keycaps if not _is_edge_emoji_decorator(ch))
+
+
+def _strip_edge_emoji_decorators(quote: str) -> str:
+    """剥离引文首尾的装饰性 Emoji / ZWJ / 变体选择符与空白（保留方括号、标点与文字），供前导表情被删时安全重锚。"""
+    if not quote:
+        return ""
+    start = 0
+    end = len(quote)
+    while start < end and _is_edge_emoji_decorator(quote[start]):
+        start += 1
+    while end > start and _is_edge_emoji_decorator(quote[end - 1]):
+        end -= 1
+    if start == 0 and end == len(quote):
+        return ""
+    core = quote[start:end]
+    if len(core) < 4 or not any(ch.isalnum() for ch in core):
+        return ""
+    return core
+
+
+def realign_graph_evidence_offsets(
+    graph: dict[str, Any],
+    raw_text: str,
+) -> dict[str, Any]:
+    """维护正文证据切片恒等不变量：精确命中则保留，漂移则重锚（含跨空白/折行与首尾装饰 Emoji 剥离），彻底失配则清除过期 evidence。"""
+    nodes = graph.get("nodes")
+    if not raw_text or not isinstance(nodes, list) or not nodes:
+        return graph
+    raw_len = len(raw_text)
+    changed = False
+    next_nodes: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict) or is_non_body_origin_node(node) or node.get("kind") == "ghost_question":
+            next_nodes.append(node)
+            continue
+        ev = node.get("evidence")
+        if not isinstance(ev, dict):
+            next_nodes.append(node)
+            continue
+        if ev.get("source_type") in ("inbox_doc", "node_note"):
+            next_nodes.append(node)
+            continue
+        quote = ev.get("quote")
+        if not isinstance(quote, str) or not quote:
+            changed = True
+            next_nodes.append({k: v for k, v in node.items() if k != "evidence"})
+            continue
+        start = ev.get("start")
+        end = ev.get("end")
+        if (
+            type(start) is int
+            and type(end) is int
+            and 0 <= start < end <= raw_len
+            and raw_text[start:end] == quote
+        ):
+            next_nodes.append(node)
+            continue
+        hint = start if type(start) is int else None
+        located = _find_exact_quote_span(raw_text, quote, hint_start=hint)
+        if located is None:
+            located = _find_ws_collapsed_quote_span(raw_text, quote, hint_start=hint)
+        if located is None:
+            core = _strip_edge_emoji_decorators(quote)
+            if core:
+                located = _find_exact_quote_span(raw_text, core, hint_start=hint)
+                if located is None:
+                    located = _find_ws_collapsed_quote_span(raw_text, core, hint_start=hint)
+        if located is None:
+            # 原文已被句中插入或改写破坏且无法精确重锚，清除过期 evidence 以守住 raw[start:end] == quote
+            changed = True
+            next_nodes.append({k: v for k, v in node.items() if k != "evidence"})
+            continue
+        changed = True
+        updated_ev = {**ev, "start": located["start"], "end": located["end"], "quote": located["quote"]}
+        next_nodes.append({**node, "evidence": updated_ev})
+    if not changed:
+        return graph
+    return {"nodes": next_nodes, "edges": graph.get("edges") or []}
+
+
 def collect_reconcile_candidate_nodes(
     graph: dict[str, Any],
     current_body: str,
+    *,
+    deleted_text: str = "",
 ) -> list[dict[str, Any]]:
-    """筛出正文删改后仍需语义对账的 body 节点（排除非正文节点、盲点卡与仍被原文强支撑的带引用卡）。"""
+    """筛出正文删改后仍需语义对账的 body 节点（排除非正文节点、盲点卡、仍被原文强支撑的带引用卡及未改动段无引用卡）。"""
     state = normalize_graph_state(graph)
+    nodes_by_id = {str(n["id"]): n for n in state["nodes"] if n.get("id")}
     candidates: list[dict[str, Any]] = []
     cached_norm_body: str | None = None
+    cached_norm_del: str | None = (
+        _normalize_for_quote_match(deleted_text) if (deleted_text or "").strip() else None
+    )
+
+    def _has_intact_parent_evidence(node: dict[str, Any]) -> bool:
+        pid = node.get("parent_id")
+        seen: set[str] = set()
+        while isinstance(pid, str) and pid and pid not in seen:
+            seen.add(pid)
+            parent = nodes_by_id.get(pid)
+            if not parent:
+                return False
+            p_ev = parent.get("evidence")
+            p_quote = str(p_ev.get("quote") or "").strip() if isinstance(p_ev, dict) else ""
+            if p_quote and p_quote in current_body:
+                return True
+            pid = parent.get("parent_id")
+        return False
+
     for node in state["nodes"]:
         if is_non_body_origin_node(node):
             continue
@@ -2010,6 +7004,20 @@ def collect_reconcile_candidate_nodes(
                 precomputed_norm_text=cached_norm_body,
             ):
                 continue
+        elif cached_norm_del is not None:
+            norm_label = _normalize_for_quote_match(str(node.get("label") or ""))
+            if norm_label:
+                if cached_norm_body is None:
+                    cached_norm_body = _normalize_for_quote_match(current_body)
+                grams = [norm_label[i : i + 2] for i in range(max(1, len(norm_label) - 1))]
+                raw_ratio = sum(1 for g in grams if g in cached_norm_body) / len(grams)
+                del_ratio = sum(1 for g in grams if g in cached_norm_del) / len(grams)
+                if (
+                    (len(norm_label) >= 4 and norm_label in cached_norm_body and del_ratio < 0.25)
+                    or (raw_ratio >= 0.70 and del_ratio < 0.25)
+                    or (_has_intact_parent_evidence(node) and raw_ratio >= 0.50 and del_ratio < 0.20)
+                ):
+                    continue
         candidates.append(node)
     return candidates
 
@@ -2146,11 +7154,42 @@ _OPEN_TRAIL_PHRASES: tuple[str, ...] = (
     "如果", "假如", "要是", "虽然", "尽管", "因为", "由于", "所以", "因此",
     "但是", "然而", "不过", "比如", "例如", "像是", "是否", "能否",
     "准备", "打算", "正在", "需要", "想要", "希望", "以便", "为了", "从而", "进而", "导致", "使得",
+    "来自", "成为", "直至", "乃至", "甚至",
 )
 _OPEN_TRAIL_SINGLE_CHARS: frozenset[str] = frozenset("把将与和及对向从在被让由或且的地得")
+_OPEN_TRAIL_VERB_COMP_RE = re.compile(
+    r"(?:"
+    r"(?:迁移|切换|转移|回退|回滚|降级|升级|扩展|缩放|路由|映射|写入|同步|推送|发布|部署|加载|"
+    r"绑定|挂载|关联|整合|合并|接入|收敛|下沉|提取|抽离|持久化|落盘|转换|转化|调整|变更|替换|"
+    r"归属|分配|划分|定位|锚定|拉|推|引|加|并|合|拆|分|调|配|升|降|搬|挪|"
+    r"切|迁|移|转|改|换|放|连|接|导|存|写|传|退|回|落|沉)[到至]"
+    r"|"
+    r"(?:改|换|变|转|设|定|视|列|选|升级|降级|替换|切换|重构|拆分|合并|定义|配置|修改|调整|"
+    r"设置|指定|归类|划分|转换|转化|抽象|封装|演变|演进|退化|优化|重写|改写|简化)[为成]"
+    r"|"
+    r"(?<![有无所])作为"
+    r"|"
+    r"(?:发|传|交|留|转|还|分|配|提供|分配|推送|发送|返回|暴露|委托|授权|下发|同步|转发|透传|移交)给"
+    r"|"
+    r"(?:用|属|源|位|处|关|对|基|限|归|倾向|等同|相当|优|劣|大|小|等|高|低|来自|借助|依赖|受限|归因|立足|着眼|致力)于"
+    r")$"
+)
+_COMPLETE_TRAILING_WORDS_ON_SINGLE_CHAR: tuple[str, ...] = (
+    "落地", "本地", "场地", "基地", "目的地", "实地", "原地", "土地", "当地", "各地", "异地", "余地",
+    "目的", "标的", "存在", "饱和", "总和", "理由", "自由", "方向", "倾向", "导向", "走向",
+    "反对", "应对", "核对", "比对", "校对", "配对", "参与", "普及", "心得", "所得",
+)
 _OPEN_BRACKETS: frozenset[str] = frozenset("（([【「『《“\"")
 _LEAD_IN_PREFIX_RE = re.compile(
     r"^(?:包括|还有|另外|以及|或者|并且|而且|但是|然而|不过|如果|虽然|因为|所以|关于|对于|比如|例如|如何|怎么|怎样|借助|通过|利用|使用|采用|是否|能否)+\s*"
+)
+_FRAMING_CLAUSE_PREFIX_RE = re.compile(
+    r"^(?:此外|另外|同时|而且|并且|不过|但是|然而|虽然|尽管|即使|哪怕|如果|假如|要是|倘若|只要|只有|除非|"
+    r"因为|由于|既然|为了|以便|关于|对于|至于|针对|围绕|基于|按照|根据|依据|随着|除了|鉴于|考虑到|结合|相比|对比|面向|从|在|当|据|按|就|论)"
+)
+_FRAMING_CLAUSE_SUFFIX_RE = re.compile(
+    r"(?:环境下|情况下|条件下|背景下|前提下|场景下|模式下|架构下|方案下|角度下|基础上|"
+    r"过程中|过程里|期间|之时|的时候|来说|来看|而言|来讲|方面|的话|之下|之中|之上|之内|之后|之前|里|中|下|上|时|后|前)$"
 )
 
 
@@ -2187,7 +7226,11 @@ def is_incomplete_clause_text(fragment: str) -> bool:
     non_ws = re.sub(r"\s+", "", clean)
     if len(non_ws) < 4:
         return True
-    if non_ws[-1] in _OPEN_BRACKETS or non_ws[-1] in _OPEN_TRAIL_SINGLE_CHARS:
+    if non_ws[-1] in _OPEN_BRACKETS:
+        return True
+    if non_ws[-1] in _OPEN_TRAIL_SINGLE_CHARS and not non_ws.endswith(_COMPLETE_TRAILING_WORDS_ON_SINGLE_CHAR):
+        return True
+    if _OPEN_TRAIL_VERB_COMP_RE.search(non_ws):
         return True
     for phrase in _OPEN_TRAIL_PHRASES:
         if non_ws.endswith(phrase):
@@ -2198,11 +7241,57 @@ def is_incomplete_clause_text(fragment: str) -> bool:
     return False
 
 
-def is_incomplete_trailing_clause(prev_body: str, body: str) -> bool:
-    """判断本轮纯尾部追字是否仅新增了一个尚未闭合的悬空半句（如「包括如何借助」）。
+def _is_substantive_delta_prefix_clause(seg: str) -> bool:
+    """判断未闭合句中逗号前的分句是否为独立实质陈述，而非引导/条件/介词框架短语。"""
+    clean = (seg or "").strip()
+    if not clean or is_incomplete_clause_text(clean):
+        return False
+    non_ws = re.sub(r"\s+", "", clean)
+    if len(non_ws) < 12:
+        return False
+    if _FRAMING_CLAUSE_PREFIX_RE.match(non_ws) or _FRAMING_CLAUSE_SUFFIX_RE.search(non_ws):
+        return False
+    return True
 
-    若新增增量内部已包含至少一个较完整的前置分句（>= 6 非空白字），则放行，
-    交给主模型处理前置完整分句并忽略句末残片。
+
+def is_incomplete_stream_node_evidence(raw_text: str, evidence: Any) -> bool:
+    """判断流式新增卡片的正文 evidence.quote 是否仅为悬空未闭合半句残片（如「包括如何借助」）。"""
+    if not isinstance(evidence, dict):
+        return False
+    if evidence.get("source_type") in ("inbox_doc", "node_note"):
+        return False
+    quote = evidence.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        return False
+    clean_quote = quote.strip()
+    if is_incomplete_clause_text(clean_quote):
+        return True
+    if not _SENTENCE_BOUNDARY_RE.search(clean_quote):
+        tail_clause = extract_active_clause(clean_quote)
+        if tail_clause and is_incomplete_clause_text(tail_clause):
+            return True
+        stripped_raw = (raw_text or "").rstrip()
+        if stripped_raw and stripped_raw[-1] not in _SENTENCE_END_CHARS:
+            trailing_active = extract_active_clause(stripped_raw)
+            if trailing_active and is_incomplete_clause_text(trailing_active):
+                ev_end = evidence.get("end")
+                active_sentence = extract_active_sentence(stripped_raw)
+                if (
+                    type(ev_end) is int
+                    and active_sentence
+                    and ev_end >= len(stripped_raw) - len(active_sentence)
+                    and not _is_substantive_delta_prefix_clause(clean_quote)
+                ):
+                    return True
+    return False
+
+
+def is_incomplete_trailing_clause(prev_body: str, body: str) -> bool:
+    """判断本轮纯尾部追字是否仅新增了一个尚未闭合的悬空半句（如「包括如何借助」或「此外在弱网环境下，包括如何借助」）。
+
+    仅当新增增量跨过句末标点且前面已有 >= 6 非空白字完整句，
+    或在未跨句末标点时逗号前已有独立实质陈述分句（非短语/介词/条件引导框架）时才放行；
+    否则若末尾活跃分句仍属未闭合半句，一律拦截本轮更新。
     """
     curr = (body or "").rstrip()
     if not curr:
@@ -2215,14 +7304,71 @@ def is_incomplete_trailing_clause(prev_body: str, body: str) -> bool:
     delta = compute_text_delta(prev_body, body).strip()
     if not delta:
         return False
-    # 若本轮新增文本跨过了至少一个标点且前面已有 >= 6 字实质内容，不阻断整轮更新
-    delta_parts = [p.strip() for p in _CLAUSE_BOUNDARY_RE.split(delta)]
-    if len(delta_parts) > 1 and any(_non_ws_len(seg) >= 6 for seg in delta_parts[:-1]):
-        return False
+    trailing_comma = curr[-1] in (",", "，", "、")
     active_clause = extract_active_clause(curr)
-    if not active_clause:
+    if not trailing_comma and (not active_clause or not is_incomplete_clause_text(active_clause)):
         return False
-    return is_incomplete_clause_text(active_clause)
+    # 1) 若本轮新增文本跨过了至少一个句末标点（。！？!?；;\n）且前面已有 >= 6 字完整句，放行主模型处理前置完整句
+    sentence_parts = [p.strip() for p in _SENTENCE_BOUNDARY_RE.split(delta)]
+    if len(sentence_parts) > 1 and any(_non_ws_len(seg) >= 6 for seg in sentence_parts[:-1]):
+        return False
+    # 2) 未跨句末标点时，仅当已有足够多独立实质陈述分句（>= 2 个，排除单句前置逗号 + 悬空半句）才放行
+    delta_parts = [p.strip() for p in _CLAUSE_BOUNDARY_RE.split(delta)]
+    if len(delta_parts) > 2 and sum(1 for seg in delta_parts[:-1] if _is_substantive_delta_prefix_clause(seg)) >= 2:
+        return False
+    return True
+
+
+def heal_incomplete_node_evidence_ops(raw_body: str, graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """当既有正文卡片仍引用未闭合悬空半句且所在句子已在正文中闭合时，原位补全其 evidence 区间。"""
+    if not raw_body:
+        return []
+    ops: list[dict[str, Any]] = []
+    for node in graph.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        node_id = str(node.get("id") or "").strip()
+        if not node_id or node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+            continue
+        ev = node.get("evidence")
+        if not isinstance(ev, dict):
+            continue
+        p_start = ev.get("start")
+        p_end = ev.get("end")
+        p_quote = ev.get("quote")
+        if (
+            type(p_start) is not int
+            or type(p_end) is not int
+            or not isinstance(p_quote, str)
+            or not (0 <= p_start < p_end < len(raw_body))
+            or raw_body[p_start:p_end] != p_quote
+        ):
+            continue
+        if _non_ws_len(p_quote) < 4 or not is_incomplete_clause_text(p_quote):
+            continue
+        sent_match = _SENTENCE_BOUNDARY_RE.search(raw_body, pos=p_end)
+        if sent_match is None:
+            continue
+        raw_sent_end = sent_match.start()
+        trimmed_quote = raw_body[p_start:raw_sent_end].rstrip()
+        trimmed_end = p_start + len(trimmed_quote)
+        if trimmed_end <= p_end or is_incomplete_clause_text(trimmed_quote):
+            continue
+        ops.append(
+            {
+                "op": "upsert_node",
+                "id": node_id,
+                "kind": str(node.get("kind") or "fact"),
+                "label": str(node.get("label") or "未命名节点"),
+                "parent_id": node.get("parent_id"),
+                "evidence": {
+                    "start": p_start,
+                    "end": trimmed_end,
+                    "quote": trimmed_quote,
+                },
+            }
+        )
+    return ops
 
 
 def should_auto_checkpoint(
@@ -2232,23 +7378,338 @@ def should_auto_checkpoint(
     force_deletion_reconcile: bool,
     has_existing_checkpoints: bool,
 ) -> bool:
-    """仅在句末闭合或足够大的稳定里程碑时自动落 Checkpoint，避免半句检查点切碎后续增量。"""
+    """仅在句末闭合、换行换格闭合或足够大的稳定里程碑时自动落 Checkpoint，避免半句检查点切碎后续增量。"""
     if force_deletion_reconcile:
         return True
-    stripped = (body or "").rstrip()
+    raw_body = body or ""
+    stripped = raw_body.rstrip()
     if not stripped:
         return False
+    has_trailing_newline_boundary = raw_body.rstrip(" \t\r").endswith("\n")
     if stripped[-1] in _SENTENCE_END_CHARS:
         return True
     active_clause = extract_active_clause(stripped)
     if active_clause and is_incomplete_clause_text(active_clause):
         return False
-    if is_incomplete_trailing_clause(prev_snapshot, body):
+    if is_incomplete_trailing_clause(prev_snapshot, stripped if has_trailing_newline_boundary else body):
         return False
     delta_len = _non_ws_len(compute_text_delta(prev_snapshot, body))
+    if has_trailing_newline_boundary and delta_len >= 6:
+        return True
     if not has_existing_checkpoints and _non_ws_len(stripped) >= 12:
         return True
     return delta_len >= 24
+
+
+_DISJOINT_SENTENCE_SEP_RE = re.compile(r"[\n。！？!?；;]")
+_CELL_SEPARATOR_RE = re.compile(r"\n[ \t\r]*\n")
+
+
+def _split_cell_spans(raw_text: str) -> list[tuple[int, int]]:
+    """按思考格空行分隔符（\\n\\n）将全文切分为 Unicode Code Point 区间列表。"""
+    if not raw_text:
+        return []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for match in _CELL_SEPARATOR_RE.finditer(raw_text):
+        spans.append((cursor, match.start()))
+        cursor = match.end()
+    spans.append((cursor, len(raw_text)))
+    return spans
+
+
+def _find_cell_span_covering(spans: list[tuple[int, int]], start: int, end: int) -> tuple[int, int] | None:
+    best_span: tuple[int, int] | None = None
+    best_overlap = 0
+    for c_start, c_end in spans:
+        if c_start <= start and end <= c_end:
+            return (c_start, c_end)
+        overlap = min(end, c_end) - max(start, c_start)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_span = (c_start, c_end)
+    return best_span
+
+
+class DisjointNodeCollisionGuard:
+    """跨段落/跨思考格节点 ID 冲突防覆写守卫与新增节点编辑区间就近重锚。
+
+    解决两类真实流式边界问题：
+    1. 前序思考格原句完好未删（如首格随笔已建 ``n1``），后方思考格开启新话题时小模型复用 ``id="n1"``：
+       自动分配全新不冲突节点 ID，并在本轮流内同步重写其子卡 ``parent_id`` 与连线端点，绝不覆盖首格卡片；
+    2. 后方思考格输入与前序格逐字相同的句子并产出新卡片时，将新卡片 ``evidence`` 优先锚定至本轮编辑区间 ``edit_focus_range``，
+       保证新卡归属新思考格、删格时零残留。
+    """
+
+    def __init__(
+        self,
+        raw_text: str,
+        *,
+        edit_focus_range: tuple[int, int] | None = None,
+    ) -> None:
+        self._raw_text = raw_text
+        self._edit_focus_range = edit_focus_range
+        self._collision_remap: dict[str, str] = {}
+        self._allocated_ids: set[str] = set()
+        self._remapped_children: set[str] = set()
+        self._last_effective_id: dict[str, str] = {}
+        self._seq = 0
+
+    def _is_disjoint_from_focus(self, start: int, end: int) -> bool:
+        focus = self._edit_focus_range
+        if focus is None:
+            return False
+        f_start, f_end = focus
+        if not (end <= f_start or start >= f_end):
+            return False
+        gap_lo = min(end, f_end)
+        gap_hi = max(start, f_start)
+        return bool(_CELL_SEPARATOR_RE.search(self._raw_text[gap_lo:gap_hi]))
+
+    def _is_same_node_refinement_without_evidence(
+        self,
+        prev: dict[str, Any],
+        op: dict[str, Any],
+        prev_start: int,
+        prev_end: int,
+        prev_quote: str,
+    ) -> bool:
+        """判定缺失/无效 evidence 的同 ID 更新是否确为对原节点的标题微调或评价补齐（而非跨格覆写/缝合根）。"""
+        prev_label = str(prev.get("label") or "")
+        curr_label = str(op.get("label") or "")
+        norm_prev = _normalize_for_quote_match(prev_label)
+        norm_curr = _normalize_for_quote_match(curr_label)
+        if not norm_prev or not norm_curr:
+            return False
+        if norm_prev == norm_curr or norm_curr in norm_prev:
+            return True
+        if norm_prev in norm_curr and len(norm_prev) * 2 >= len(norm_curr):
+            return True
+        if is_body_label_grounded_in_text(curr_label, prev_quote):
+            return True
+        if self._is_disjoint_from_focus(prev_start, prev_end):
+            return False
+        hits_l, cov_l, _ = _score_label_against_segment(curr_label, prev_label)
+        return hits_l >= 2 and cov_l >= 0.40
+
+    def _alloc_fresh_id(self, base_id: str, existing_ids: set[str]) -> str:
+        clean_base = re.sub(r"_t\d+$", "", base_id or "n")[:48] or "n"
+        while True:
+            self._seq += 1
+            cand = f"{clean_base}_t{self._seq}"[:MAX_NODE_ID_CHARS]
+            if cand not in existing_ids and cand not in self._allocated_ids:
+                self._allocated_ids.add(cand)
+                return cand
+
+    @staticmethod
+    def _is_intact_body_evidence(raw_text: str, ev: Any) -> tuple[bool, int, int, str]:
+        if not isinstance(ev, dict) or ev.get("source_type") in ("inbox_doc", "node_note"):
+            return (False, 0, 0, "")
+        start = ev.get("start")
+        end = ev.get("end")
+        quote = ev.get("quote")
+        if (
+            type(start) is int
+            and type(end) is int
+            and isinstance(quote, str)
+            and bool(quote.strip())
+            and 0 <= start < end <= len(raw_text)
+            and raw_text[start:end] == quote
+        ):
+            return (True, start, end, quote)
+        return (False, 0, 0, "")
+
+    def _is_cross_cell_borrowed_evidence(
+        self,
+        reanchored: dict[str, Any],
+        existing_nodes: list[dict[str, Any]],
+    ) -> bool:
+        """判定新建 body 节点的定位结果是否跨思考格借用了其他已同步格的原句。"""
+        focus = self._edit_focus_range
+        if focus is None:
+            return False
+        r_start = int(reanchored["start"])
+        r_end = int(reanchored["end"])
+        f_start, f_end = focus
+        if not (r_end <= f_start or r_start >= f_end):
+            return False
+        gap_lo = min(r_end, f_end)
+        gap_hi = max(r_start, f_start)
+        if not _CELL_SEPARATOR_RE.search(self._raw_text[gap_lo:gap_hi]):
+            return False
+        cell_spans = _split_cell_spans(self._raw_text)
+        target_span = _find_cell_span_covering(cell_spans, r_start, r_end)
+        if target_span is None:
+            return False
+        t_start, t_end = target_span
+        for node in existing_nodes:
+            if node.get("kind") == "ghost_question" or is_non_body_origin_node(node):
+                continue
+            ok, n_start, n_end, _ = self._is_intact_body_evidence(self._raw_text, node.get("evidence"))
+            if ok and min(n_end, t_end) > max(n_start, t_start):
+                return True
+        return False
+
+    def process(self, op: dict[str, Any], working_graph: dict[str, Any]) -> dict[str, Any] | None:
+        kind = op.get("op")
+        nodes = working_graph.get("nodes") or []
+        existing_by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
+
+        if kind == "upsert_edge":
+            raw_src = str(op.get("from") or "")
+            raw_dst = str(op.get("to") or "")
+            dst = self._last_effective_id.get(raw_dst, self._collision_remap.get(raw_dst, raw_dst))
+            dst_node = existing_by_id.get(raw_dst)
+            preserve_orig_edge = (
+                raw_src in self._collision_remap
+                and dst == raw_dst
+                and dst_node is not None
+                and raw_dst not in self._allocated_ids
+                and raw_dst not in self._remapped_children
+                and dst_node.get("parent_id") == raw_src
+            )
+            src = raw_src if preserve_orig_edge else self._collision_remap.get(raw_src, raw_src)
+            if not src or not dst or src == dst:
+                return None
+            if src != raw_src or dst != raw_dst:
+                return {
+                    **op,
+                    "id": f"e_{src}_{dst}"[:MAX_EDGE_ID_CHARS],
+                    "from": src,
+                    "to": dst,
+                }
+            return op
+
+        if kind != "upsert_node":
+            return op
+
+        out = dict(op)
+        raw_node_id = str(out.get("id") or "")
+        raw_parent = out.get("parent_id")
+
+        if out.get("kind") == "ghost_question":
+            if isinstance(raw_parent, str) and raw_parent in self._collision_remap:
+                existing_self = existing_by_id.get(raw_node_id)
+                keep_orig_parent = (
+                    existing_self is not None
+                    and raw_node_id not in self._collision_remap
+                    and existing_self.get("parent_id") == raw_parent
+                )
+                if not keep_orig_parent:
+                    out["parent_id"] = self._collision_remap[raw_parent]
+            if out.get("parent_id") == raw_node_id:
+                out["parent_id"] = None
+            if out.get("parent_id") in self._allocated_ids and raw_node_id:
+                self._remapped_children.add(raw_node_id)
+            if raw_node_id:
+                self._last_effective_id[raw_node_id] = raw_node_id
+            return out
+
+        node_id = raw_node_id
+        if node_id in self._collision_remap:
+            orig_prev = existing_by_id.get(node_id)
+            orig_ok, o_start, o_end, o_quote = (
+                self._is_intact_body_evidence(self._raw_text, orig_prev.get("evidence"))
+                if isinstance(orig_prev, dict)
+                else (False, 0, 0, "")
+            )
+            cur_ok, c_start, c_end, _ = self._is_intact_body_evidence(self._raw_text, out.get("evidence"))
+            matches_orig = (
+                orig_ok
+                and (
+                    (cur_ok and max(o_start, c_start) < min(o_end, c_end))
+                    or (
+                        not cur_ok
+                        and isinstance(orig_prev, dict)
+                        and self._is_same_node_refinement_without_evidence(orig_prev, out, o_start, o_end, o_quote)
+                    )
+                )
+            )
+            if not matches_orig:
+                node_id = self._collision_remap[node_id]
+                out["id"] = node_id
+
+        ev = out.get("evidence")
+        if (
+            self._edit_focus_range is not None
+            and isinstance(ev, dict)
+            and ev.get("source_type") not in ("inbox_doc", "node_note")
+        ):
+            quote = ev.get("quote")
+            if isinstance(quote, str) and quote.strip():
+                if node_id not in existing_by_id:
+                    reanchored = _locate_quote_slice(
+                        self._raw_text,
+                        quote,
+                        hint_start=self._edit_focus_range[0],
+                        prefer_range=self._edit_focus_range,
+                    )
+                    if reanchored is not None:
+                        if self._is_cross_cell_borrowed_evidence(reanchored, nodes):
+                            out.pop("evidence", None)
+                            ev = None
+                        else:
+                            ev = {
+                                **ev,
+                                "start": reanchored["start"],
+                                "end": reanchored["end"],
+                                "quote": reanchored["quote"],
+                            }
+                            out["evidence"] = ev
+
+        if node_id in existing_by_id:
+            prev = existing_by_id[node_id]
+            if prev.get("kind") != "ghost_question" and not is_non_body_origin_node(prev):
+                prev_ok, p_start, p_end, p_quote = self._is_intact_body_evidence(
+                    self._raw_text, prev.get("evidence")
+                )
+                curr_ok, n_start, n_end, n_quote = self._is_intact_body_evidence(self._raw_text, ev)
+                if prev_ok and curr_ok:
+                    norm_p = _normalize_for_quote_match(p_quote)
+                    norm_n = _normalize_for_quote_match(n_quote)
+                    if norm_p and norm_p == norm_n and (p_start != n_start or p_end != n_end):
+                        out["evidence"] = dict(prev["evidence"])
+                    elif (
+                        (n_end <= p_start or n_start >= p_end)
+                        and norm_p
+                        and norm_n
+                        and norm_p != norm_n
+                        and norm_p not in norm_n
+                        and norm_n not in norm_p
+                    ):
+                        gap_lo = min(p_end, n_end)
+                        gap_hi = max(p_start, n_start)
+                        if _DISJOINT_SENTENCE_SEP_RE.search(self._raw_text[gap_lo:gap_hi]):
+                            fresh_id = self._alloc_fresh_id(raw_node_id or node_id, set(existing_by_id.keys()))
+                            self._collision_remap[raw_node_id or node_id] = fresh_id
+                            out["id"] = fresh_id
+                elif prev_ok and not curr_ok:
+                    if self._is_same_node_refinement_without_evidence(prev, out, p_start, p_end, p_quote):
+                        out["evidence"] = dict(prev["evidence"])
+                    else:
+                        fresh_id = self._alloc_fresh_id(raw_node_id or node_id, set(existing_by_id.keys()))
+                        self._collision_remap[raw_node_id or node_id] = fresh_id
+                        out["id"] = fresh_id
+
+        final_id = str(out.get("id") or "")
+        is_remapped = final_id != raw_node_id or final_id in self._allocated_ids
+        if isinstance(raw_parent, str) and raw_parent in self._collision_remap:
+            existing_self = existing_by_id.get(raw_node_id)
+            keep_orig_parent = (
+                not is_remapped
+                and existing_self is not None
+                and existing_self.get("parent_id") == raw_parent
+            )
+            if not keep_orig_parent:
+                out["parent_id"] = self._collision_remap[raw_parent]
+        if out.get("parent_id") == final_id:
+            out["parent_id"] = None
+        if out.get("parent_id") in self._allocated_ids and final_id:
+            self._remapped_children.add(final_id)
+        if raw_node_id and final_id:
+            self._last_effective_id[raw_node_id] = final_id
+
+        return out
 
 
 class ClauseContinuationCoalescer:
@@ -2261,6 +7722,7 @@ class ClauseContinuationCoalescer:
     def __init__(self, raw_text: str, *, protected_node_ids: set[str] | None = None) -> None:
         self._raw_text = raw_text
         self._id_remap: dict[str, str] = {}
+        self._noop_suppressed_ids: set[str] = set()
         self._protected_ids: set[str] = set(protected_node_ids or set())
 
     def _remap(self, node_id: str | None) -> str | None:
@@ -2276,13 +7738,33 @@ class ClauseContinuationCoalescer:
     def process(self, op: dict[str, Any], working_graph: dict[str, Any]) -> dict[str, Any] | None:
         kind = op.get("op")
         if kind == "upsert_edge":
-            src = self._remap(str(op.get("from") or "")) or ""
-            dst = self._remap(str(op.get("to") or "")) or ""
+            raw_src = str(op.get("from") or "")
+            raw_dst = str(op.get("to") or "")
+            src = self._remap(raw_src) or ""
+            dst = self._remap(raw_dst) or ""
             if not src or not dst or src == dst:
                 return None
             edge_id = str(op.get("id") or "")
-            if src != op.get("from") or dst != op.get("to"):
-                edge_id = f"e_{src}_{dst}"
+            if src != raw_src or dst != raw_dst:
+                rel = str(op.get("relation") or "")
+                ek = op.get("edge_kind")
+                existing_edge = next(
+                    (
+                        e
+                        for e in (working_graph.get("edges") or [])
+                        if e.get("from") == src
+                        and e.get("to") == dst
+                        and str(e.get("relation") or "") == rel
+                        and (e.get("edge_kind") or None) == (ek or None)
+                    ),
+                    None,
+                )
+                if existing_edge is not None:
+                    if raw_src in self._noop_suppressed_ids or raw_dst in self._noop_suppressed_ids:
+                        return None
+                    edge_id = str(existing_edge.get("id") or f"e_{src}_{dst}")
+                else:
+                    edge_id = f"e_{src}_{dst}"
             return {**op, "id": edge_id, "from": src, "to": dst}
 
         if kind == "remove_node":
@@ -2322,13 +7804,17 @@ class ClauseContinuationCoalescer:
                 solid_children_count[pid] = solid_children_count.get(pid, 0) + 1
 
         candidate: dict[str, Any] | None = None
+        narrowed_evidence: dict[str, Any] | None = None
+        out_parent = out.get("parent_id")
+        out_kind = out.get("kind")
+        out_norm_label = _normalize_topic_key(str(out.get("label") or ""))
         for prev in reversed(nodes):
             prev_id = str(prev.get("id") or "")
+            prev_kind = prev.get("kind")
             if (
                 not prev_id
                 or prev_id in self._protected_ids
-                or prev.get("kind") == "ghost_question"
-                or (prev.get("kind") == "issue" and solid_children_count.get(prev_id, 0) > 0)
+                or prev_kind == "ghost_question"
                 or is_non_body_origin_node(prev)
             ):
                 continue
@@ -2346,10 +7832,79 @@ class ClauseContinuationCoalescer:
             ):
                 continue
 
-            # 判定是否位于同一无标点分句内的直接紧邻续写或重叠扩展
+            same_parent = prev.get("parent_id") == out_parent
+            formula_mismatch = (prev_kind == "formula") != (out_kind == "formula")
+            polarity_conflict = (
+                (prev_kind == "pro" and out_kind == "con")
+                or (prev_kind == "con" and out_kind == "pro")
+            )
+            if polarity_conflict:
+                # 极性冲突（pro vs con）严禁原位吞并；若后发卡把已落卡的前/后缀一并框进无标点转折句，仅做干净切片裁剪。
+                if narrowed_evidence is None and same_parent:
+                    merged_span_check = self._raw_text[min(p_start, start) : max(p_end, end)]
+                    if not _CLAUSE_BOUNDARY_RE.search(merged_span_check):
+                        if p_start == start < p_end < end:
+                            raw_tail = self._raw_text[p_end:end]
+                            lead_ws = len(raw_tail) - len(raw_tail.lstrip())
+                            tail = raw_tail.lstrip()
+                            tail_start = p_end + lead_ws
+                            if (
+                                _LEADING_CONTRAST_PREFIX_RE.match(tail)
+                                and _non_ws_len(tail) >= 4
+                                and not is_incomplete_clause_text(tail)
+                            ):
+                                narrowed_evidence = {
+                                    "start": tail_start,
+                                    "end": end,
+                                    "quote": self._raw_text[tail_start:end],
+                                }
+                        elif start < p_start < end == p_end:
+                            raw_head = self._raw_text[start:p_start]
+                            trail_ws = len(raw_head) - len(raw_head.rstrip())
+                            head = raw_head.rstrip()
+                            head_end = p_start - trail_ws
+                            if (
+                                _LEADING_CONTRAST_PREFIX_RE.match(self._raw_text[p_start:p_end].lstrip())
+                                and _non_ws_len(head) >= 4
+                                and not is_incomplete_clause_text(head)
+                            ):
+                                narrowed_evidence = {
+                                    "start": start,
+                                    "end": head_end,
+                                    "quote": self._raw_text[start:head_end],
+                                }
+                continue
+
+            # 1) 同父节点下引用完全相同原文区间的重复建卡（含带逗号整句重放）：原位归并复用旧卡 id
+            if (
+                same_parent
+                and start == p_start
+                and end == p_end
+                and not formula_mismatch
+                and (
+                    solid_children_count.get(prev_id, 0) == 0
+                    or prev_kind == out_kind
+                    or (bool(out_norm_label) and _normalize_topic_key(str(prev.get("label") or "")) == out_norm_label)
+                )
+            ):
+                candidate = prev
+                break
+
+            if prev_kind == "issue" and solid_children_count.get(prev_id, 0) > 0:
+                continue
+
+            # 2) 同一无标点分句内的直接紧邻续写、前后重叠扩展或同父同分句重复子切片
             adjacent_continuation = p_end <= start <= p_end + 2
-            overlapping_extension = p_start <= start < p_end < end
-            if not (adjacent_continuation or overlapping_extension):
+            overlapping_extension = (
+                p_start <= start < p_end < end
+                or start < p_start < end <= p_end
+            )
+            same_clause_contained = (
+                same_parent
+                and not formula_mismatch
+                and max(p_start, start) < min(p_end, end)
+            )
+            if not (adjacent_continuation or overlapping_extension or same_clause_contained):
                 continue
 
             merged_start = min(p_start, start)
@@ -2358,16 +7913,41 @@ class ClauseContinuationCoalescer:
             if _CLAUSE_BOUNDARY_RE.search(merged_span):
                 continue
 
+            out_quote_str = str(ev.get("quote") or "")
+            if end > p_end and not _DANGLING_CONTRAST_SUFFIX_RE.search(p_quote.strip()):
+                if _UNPUNCTUATED_CONTRAST_RE.search(self._raw_text[p_end:end]):
+                    continue
+            if start < p_start and not _DANGLING_CONTRAST_SUFFIX_RE.search(out_quote_str.strip()):
+                if _UNPUNCTUATED_CONTRAST_RE.search(self._raw_text[start:p_start]):
+                    continue
+
             prev_is_short_fragment = _non_ws_len(p_quote) < 10 or is_incomplete_clause_text(p_quote)
+            if (
+                out_parent == prev_id
+                and prev_kind == "issue"
+                and out_kind != "issue"
+                and not prev_is_short_fragment
+            ):
+                continue
+
             same_parent_leaf = (
-                prev.get("parent_id") == out.get("parent_id")
+                same_parent
                 and solid_children_count.get(prev_id, 0) == 0
             )
-            if prev_is_short_fragment or overlapping_extension or same_parent_leaf:
+            same_parent_same_kind_dup = (
+                same_clause_contained
+                and (
+                    prev_kind == out_kind
+                    or (bool(out_norm_label) and _normalize_topic_key(str(prev.get("label") or "")) == out_norm_label)
+                )
+            )
+            if prev_is_short_fragment or overlapping_extension or same_parent_leaf or same_parent_same_kind_dup:
                 candidate = prev
                 break
 
         if candidate is None:
+            if narrowed_evidence is not None:
+                out["evidence"] = narrowed_evidence
             return out
 
         target_id = str(candidate["id"])
@@ -2383,6 +7963,20 @@ class ClauseContinuationCoalescer:
             "end": merged_end,
             "quote": self._raw_text[merged_start:merged_end],
         }
+        if (
+            out.get("kind") == candidate.get("kind")
+            and out.get("label") == candidate.get("label")
+            and out.get("parent_id") == candidate.get("parent_id")
+            and merged_start == int(c_ev["start"])
+            and merged_end == int(c_ev["end"])
+            and (not out.get("tag") or out.get("tag") == candidate.get("tag"))
+            and (not out.get("icon") or out.get("icon") == candidate.get("icon"))
+            and (not out.get("ai_review") or out.get("ai_review") == candidate.get("ai_review"))
+            and (not out.get("latex") or out.get("latex") == candidate.get("latex"))
+        ):
+            if node_id:
+                self._noop_suppressed_ids.add(node_id)
+            return None
         return out
 
 
@@ -2427,19 +8021,35 @@ def _extract_topic_bigrams(topic: str) -> set[str]:
     return {core[i : i + 2] for i in range(len(core) - 1)}
 
 
-def extract_ghost_skeleton_prefix(ghost_node: dict[str, Any]) -> str:
-    """提取盲点卡片对应的干净引导前缀（自动剥离末尾 ______ 填空占位符）。"""
-    topic = clean_ghost_topic(str(ghost_node.get("label") or ""))
+_FIRST_PERSON_SKELETON_PREFIX_RE = re.compile(
+    r"^(?:关于|针对|对于|围绕|如果|假如|我认为|我的|我打算|我准备|我觉得)"
+)
+
+
+def _strip_raw_ghost_skeleton(ghost_node: dict[str, Any]) -> str:
     raw_skel = str(ghost_node.get("insert_skeleton") or "").strip()
-    if raw_skel:
-        blank_match = re.search(r"[_＿]{2,}", raw_skel)
-        if blank_match and blank_match.start() > 0:
-            candidate = raw_skel[: blank_match.start()].rstrip()
-            if candidate:
-                return candidate
-        stripped = re.sub(r"[_＿\s…]+$", "", raw_skel)
-        if stripped:
+    if not raw_skel:
+        return ""
+    blank_match = re.search(r"[_＿]{2,}", raw_skel)
+    if blank_match and blank_match.start() > 0:
+        candidate = raw_skel[: blank_match.start()].rstrip()
+        if candidate:
+            return candidate
+    return re.sub(r"[_＿\s…]+$", "", raw_skel)
+
+
+def extract_ghost_skeleton_prefix(ghost_node: dict[str, Any]) -> str:
+    """提取盲点卡片对应的干净引导前缀（自动剥离末尾 ______ 占位符，并归一化为冒号结尾的第一人称引导句）。"""
+    topic = clean_ghost_topic(str(ghost_node.get("label") or ""))
+    stripped = _strip_raw_ghost_skeleton(ghost_node)
+    if stripped:
+        if stripped.endswith(("：", ":")):
             return stripped
+        if _FIRST_PERSON_SKELETON_PREFIX_RE.match(stripped) and not stripped.endswith(("？", "?")):
+            return f"{stripped}："
+        clean_q = stripped.rstrip("？?。!！；; ").strip()
+        if clean_q:
+            return f"关于「{clean_q}」，我的判断是："
     return f"关于「{topic}」，我的判断是：" if topic else ""
 
 
@@ -2454,21 +8064,27 @@ _GENERIC_GHOST_SKELETON_LINE_RE = re.compile(
 
 
 def is_unanswered_skeleton_only_text(text: str, graph: dict[str, Any] | None = None) -> bool:
-    """判断文本片段是否仅由尚未填写答案的盲点引导骨架行组成（冒号后无实质内容）。"""
+    """判断文本片段是否仅由尚未填写答案的盲点引导骨架行组成（兼容存量无冒号疑问骨架）。"""
     if not text or not text.strip():
         return False
     known_prefixes: set[str] = set()
+    raw_known_skeletons: set[str] = set()
     if isinstance(graph, dict):
         for n in graph.get("nodes") or []:
             if isinstance(n, dict) and n.get("kind") == "ghost_question":
                 pfx = extract_ghost_skeleton_prefix(n)
                 if pfx:
                     known_prefixes.add(pfx)
+                raw_pfx = _strip_raw_ghost_skeleton(n)
+                if raw_pfx:
+                    raw_known_skeletons.add(raw_pfx)
     non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not non_empty_lines:
         return False
     for ln in non_empty_lines:
         cleaned = re.sub(r"[_＿\s…]+$", "", ln)
+        if cleaned in raw_known_skeletons:
+            continue
         if not cleaned.endswith(("：", ":")):
             return False
         if cleaned not in known_prefixes and not _GENERIC_GHOST_SKELETON_LINE_RE.match(cleaned):
@@ -2483,6 +8099,9 @@ def _candidate_ghost_prefixes(ghost_node: dict[str, Any]) -> list[str]:
     primary = extract_ghost_skeleton_prefix(ghost_node)
     if primary:
         prefixes.append(primary)
+    raw_stripped = _strip_raw_ghost_skeleton(ghost_node)
+    if raw_stripped and raw_stripped not in prefixes:
+        prefixes.append(raw_stripped)
     for t in (topic, topic_no_q):
         if not t:
             continue
@@ -2552,6 +8171,7 @@ def detect_ghost_answer_span(raw_text: str, ghost_node: dict[str, Any]) -> Ghost
         return None
 
     prefixes = _candidate_ghost_prefixes(ghost_node)
+    raw_stripped_skel = _strip_raw_ghost_skeleton(ghost_node)
     lines = _iter_lines_with_spans(raw_text)
     has_unanswered_skeleton_line = False
 
@@ -2566,12 +8186,17 @@ def detect_ghost_answer_span(raw_text: str, ghost_node: dict[str, Any]) -> Ghost
                 continue
             prefix_abs_start = line_start + rel_idx
             prefix_abs_end = prefix_abs_start + len(prefix)
-            # 若匹配的是短前缀 ``关于「topic」``，继续跨过紧随其后的 ``，我的判断是：`` 等冒号引导词
+            # 若匹配的是短前缀 ``关于「topic」``，继续跨过紧随其后的冒号引导词；
+            # 若匹配的是存量裸疑问句 ``insert_skeleton``（句尾为 ？/?），允许直接读取问号后的实质回答。
             if not prefix.endswith(("：", ":")):
-                colon_match = re.match(r"^[^。\n]{0,16}[：:]", raw_text[prefix_abs_end:line_end])
-                if not colon_match:
-                    continue
-                prefix_abs_end += colon_match.end()
+                is_legacy_raw_question = bool(
+                    raw_stripped_skel and prefix == raw_stripped_skel and prefix.endswith(("？", "?"))
+                )
+                if not is_legacy_raw_question:
+                    colon_match = re.match(r"^[^。\n]{0,16}[：:]", raw_text[prefix_abs_end:line_end])
+                    if not colon_match:
+                        continue
+                    prefix_abs_end += colon_match.end()
 
             same_line_ans = _validate_substantive_answer_slice(raw_text, prefix_abs_end, line_end)
             if same_line_ans is not None:
@@ -2764,18 +8389,60 @@ _JUDGMENT_ANSWER_CUE_RE = re.compile(
 )
 
 
+_OVERTURNED_CONCLUSION_AI_REVIEW = (
+    "该结论已被后续推演推翻，原前提假设在当前约束下不再成立；建议保留作对照复盘，并以改判后的新结论为准。"
+)
+_FALLBACK_AI_REVIEW_COLLAB_KEYWORDS: tuple[str, ...] = (
+    "数据回流",
+    "前线",
+    "驻场",
+    "定制需求",
+    "标准产品",
+    "产品团队",
+    "迭代优化",
+    "职责边界",
+    "职责分工",
+    "跨团队协同",
+)
+_FALLBACK_AI_REVIEW_TECH_KEYWORDS: tuple[str, ...] = (
+    "本地",
+    "离线",
+    "部署",
+    "显存",
+    "模型",
+    "延迟",
+    "架构",
+    "接口",
+    "数据库",
+    "分布式",
+    "一致性",
+    "吞吐",
+    "租约",
+)
+_FALLBACK_AI_REVIEW_PRIORITY_KEYWORDS: tuple[str, ...] = (
+    "优先",
+    "聚焦",
+    "切入",
+    "收敛",
+    "放弃",
+)
+
+
 def build_fallback_conclusion_ai_review(
     label: str,
     answer_quote: str = "",
     topic_label: str = "",
+    tag: str = "",
 ) -> str:
     """在离线、Mock 或模型漏填 ai_review 时，为个人判断结论卡片生成建设性边界审视提示。"""
+    if (tag or "").strip() == "已被推翻":
+        return _OVERTURNED_CONCLUSION_AI_REVIEW
     combined = f"{topic_label} {label} {answer_quote}"
-    if any(k in combined for k in ("数据", "回流", "迭代", "产品", "边界", "协同", "分工")):
+    if any(k in combined for k in _FALLBACK_AI_REVIEW_COLLAB_KEYWORDS):
         return "点出了前线经验反哺迭代的正向价值，但建议进一步界定定制需求与标准产品的准入边界，防止在交付压力下模糊职责。"
-    if any(k in combined for k in ("本地", "离线", "部署", "显存", "模型", "延迟", "架构", "接口")):
+    if any(k in combined for k in _FALLBACK_AI_REVIEW_TECH_KEYWORDS):
         return "明确了技术主路径，建议同步核验峰值资源约束、极端弱网回退与长期维护耦合度等隐含前提。"
-    if any(k in combined for k in ("优先", "先", "聚焦", "切入", "收敛", "放弃")):
+    if any(k in combined for k in _FALLBACK_AI_REVIEW_PRIORITY_KEYWORDS):
         return "给出了清晰的取舍优先级，但需明确触发方向切换的量化阈值，避免阶段性权宜策略固化为长期路径依赖。"
     return "该判断明确了核心主张，建议补充这一结论成立的前置假设与潜在反例边界，确保后续验证有据可依。"
 
@@ -3077,6 +8744,7 @@ def build_missing_conclusion_review_ops(working_graph: dict[str, Any]) -> list[d
                 str(node.get("label") or ""),
                 answer_quote=ev_quote,
                 topic_label=topic_lbl,
+                tag=str(node.get("tag") or ""),
             ),
         }
         for keep in ("evidence", "origin", "stage", "note", "ref_doc_ids"):
@@ -3315,13 +8983,14 @@ def _score_topology_structural(text: str) -> dict[ThinkingTopology, float]:
     scores["concept_hierarchy"] += min(5.0, concept_kw_hits * 0.85)
 
     # 3. 多方案权衡（tradeoff_decision）
+    clean_lower = clean.lower()
     decision_hits = sum(
         1
         for k in (
-            "方案", "备选", "对比", "权衡", "选型", "二选一", "利弊",
-            "缺点", "代价", "优缺点", "还是", "或者", "vs", "versus", "两条路线", "优势", "折中",
+            "方案", "备选", "候选", "对比", "权衡", "选型", "二选一", "利弊", "取舍", "抉择",
+            "缺点", "代价", "优缺点", "还是", "或者", "vs", "versus", "两条路线", "两条路径", "多种路径", "优势", "折中",
         )
-        if k in clean
+        if k in clean_lower
     )
     if decision_hits >= 2 or (
         "方案" in clean and any(k in clean for k in ("缺点", "风险", "优势", "代价", "对比", "或者"))
@@ -3352,6 +9021,11 @@ def _score_topology_structural(text: str) -> dict[ThinkingTopology, float]:
         scores["free_reflection"] += 1.6
 
     return scores
+
+
+def has_tradeoff_decision_signal(text: str) -> bool:
+    """判断文本是否包含明确的多方案对比、备选路径或利弊权衡信号。"""
+    return _score_topology_structural(text)["tradeoff_decision"] > 0.0
 
 
 def _infer_topology_heuristic(text: str) -> ThinkingTopology:
@@ -3495,6 +9169,7 @@ def build_prefix_aligned_messages(
     *,
     current_body: str,
     current_graph: dict[str, Any],
+    prev_body: str = "",
     thinking_move: ThinkingMove = "framing",
     entry_mode: EntryMode = "reflection",
     topology: ThinkingTopology | None = None,
@@ -3652,16 +9327,76 @@ def build_prefix_aligned_messages(
             "{\"op\":\"remove_node\",\"id\":\"...\"}；仍被正文支撑的卡片保持不变，严禁移除标记为非正文来源（origin 为 node_input/reference/ai_diverged 或 kind=source）的卡片。"
             "若同时有新增或改写后的实质思考内容，可一并增量输出 upsert_node / upsert_edge；若无需任何变更则输出空 ops。"
         )
+        if _REJECTED_OPTION_VERB_RE.search(current_body):
+            live_lines.append(
+                "推翻归属提示：若同一段落推翻/放弃旧方案并改为保留新方案，解释为何推翻旧方案的缺陷或原因"
+                "严禁作为 con 挂到被保留/采纳的新方案 option 下；应挂在对应的已否决旧方案 option 下或父 issue 下（tag=\"推翻原因\"）。"
+            )
         live_prompt = "\n".join(live_lines)
     else:
-        tail_delta = compute_text_delta(prev_snapshot, current_body)
+        sanitized_prev_snap, _ = sanitize_thinking_input(prev_snapshot)
+        baseline_snap = sanitized_prev_snap if current_body.startswith(sanitized_prev_snap) else prev_snapshot
+        tail_delta = compute_text_delta(baseline_snap, current_body)
+        uncheckpointed_seg = ""
+        turn_delta = tail_delta
+        if (
+            prev_body
+            and current_body.startswith(prev_body)
+            and current_body != prev_body
+            and (not baseline_snap or prev_body.startswith(baseline_snap))
+        ):
+            cand_unckpt = compute_text_delta(baseline_snap, prev_body)
+            cand_turn = compute_text_delta(prev_body, current_body)
+            if cand_unckpt.strip() and cand_turn.strip():
+                ckpt_node_ids = (
+                    {
+                        str(n.get("id"))
+                        for n in ((checkpoint_chain[-1].get("graph") or {}).get("nodes") or [])
+                        if isinstance(n, dict) and n.get("id")
+                    }
+                    if checkpoint_chain
+                    else set()
+                )
+                solid_body_nodes = [
+                    n
+                    for n in (current_graph.get("nodes") or [])
+                    if isinstance(n, dict)
+                    and n.get("kind") != "ghost_question"
+                    and not is_non_body_origin_node(n)
+                ]
+                has_uncheckpointed_cards = any(
+                    str(n.get("id") or "") not in ckpt_node_ids
+                    or (
+                        isinstance(n.get("evidence"), dict)
+                        and isinstance(n["evidence"].get("quote"), str)
+                        and n["evidence"]["quote"].strip()
+                        and n["evidence"]["quote"].strip() in cand_unckpt
+                    )
+                    for n in solid_body_nodes
+                )
+                if has_uncheckpointed_cards:
+                    uncheckpointed_seg = cand_unckpt
+                    turn_delta = cand_turn
+
         active_sentence = extract_active_sentence(current_body)
-        clean_delta_core = tail_delta.strip().rstrip("。！？!?；;\n ")
+        focus_delta = turn_delta if uncheckpointed_seg else tail_delta
+        clean_delta_core = focus_delta.strip().rstrip("。！？!?；;\n ")
         live_lines = [
             f"[LIVE_TURN move={thinking_move} scene={effective_mode} topology={policy.topology}]",
-            "当前最新正文增量：",
-            tail_delta,
         ]
+        if uncheckpointed_seg:
+            live_lines.extend(
+                [
+                    "检查点后已出图前文（对应卡片已在当前画布状态中，严禁换新 id 重复建卡；仅在续写补全未完半句时复用原 id 更新）：",
+                    uncheckpointed_seg,
+                ]
+            )
+        live_lines.extend(
+            [
+                "当前最新正文增量：",
+                focus_delta,
+            ]
+        )
         if (
             active_sentence
             and clean_delta_core
@@ -3693,12 +9428,66 @@ def build_prefix_aligned_messages(
         live_lines.append(policy.guidance)
         if policy.micro_example:
             live_lines.append(policy.micro_example)
+            live_lines.append(
+                "（以上微范例仅示父子层级结构，严禁照抄范例示例标题；每张实线卡必须填写逐字取自本轮正文的非空 quote，遇到多格、复合 Emoji 或方括号前缀时也不可填 null。）"
+            )
+        if "\n\n" in focus_delta and len([p for p in focus_delta.split("\n\n") if p.strip()]) >= 2:
+            live_lines.append(
+                "多段混合覆盖提示：本轮增量含空行分隔的多个独立段落，请逐段覆盖形成多根异构森林；"
+                "严禁捏造「复盘与梳理 A 与 B」类合成总根强行合并无关领域，严禁将日常随笔挂到技术故障/选型/公式根节点下，"
+                "也严禁将日常随笔（tag=\"日常随笔\"）作为父节点挂载任何技术选型、方案对比、故障或数学公式子节点；"
+                "日常随笔段落须保留为柔和独立 fact 节点（tag=\"日常随笔\"、parent_id=null，不附 ai_review），"
+                "含显式 $...$ 的数学公式段落须产出 formula 节点，完整保留 \\frac/\\sqrt 与希腊字母宏、严禁降级为 Unicode（√/α/ε/η/³）或斜杠分式，并填写不含 $ 与中文夹杂、反斜杠双写的纯 latex 及逐字非空 quote。"
+            )
+            if _EXPLICIT_JUDGMENT_CELL_RE.search(focus_delta):
+                live_lines.append(
+                    "结论格完整性提示：本轮多格正文中含有明确的个人判断/结论格（如「我的判断是：…」「结论是：…」），"
+                    "即使首格已产出多个方案与利弊卡，也必须同步为该判断格生成 kind=\"conclusion\" 卡片并附带客观犀利的 ai_review，严禁遗漏。"
+                )
+        if _REJECTED_OPTION_VERB_RE.search(focus_delta):
+            live_lines.append(
+                "否决语义保真提示：正文中若明确写有「彻底放弃/放弃/推翻/否定/排除…」某方案，"
+                "严禁剥离前导否定词并将其标为中性「候选路线」；必须在 quote 中完整保留该否定动词并将 tag 标为「已否决」。"
+                "若同时改为保留另一新方案，解释为何推翻旧方案的缺陷或原因严禁作为 con 挂到被保留/采纳的新方案 option 下，"
+                "应挂在已否决旧方案 option 下或父 issue 下（tag=\"推翻原因\"）。"
+            )
+        if _HARD_CONSTRAINT_SLA_RE.search(focus_delta) or _CONSTRAINT_CELL_PREFIX_RE.search(focus_delta):
+            live_lines.append(
+                "硬约束语义保真提示：正文中以「硬约束/强制前提/硬性要求/红线」引出或含「不得超过/不能超过/必须在…内/严禁/禁止」的 SLA 上限与前提条件，"
+                "属于尚未验证的约束边界（kind=\"fact\"、tag=\"约束事实\"），严禁反转为绿色 pro（如「性能优势」「故障切换快」）。"
+            )
+        if len(_extract_option_marker_keys(focus_delta)) >= 2:
+            live_lines.append(
+                "并行方案引文隔离提示：同一段出现多个并行方案（如方案一/方案二、方案三/方案四）时，"
+                "每张 option 卡的 quote 必须仅锚定各自对应的方案句段（如「而方案二…」「方案四则…」），严禁吞并前序兄弟方案前缀或共享导语。"
+            )
+        if has_tradeoff_decision_signal(focus_delta) and _CONTRAST_CLAUSE_SPLIT_RE.search(focus_delta):
+            live_lines.append(
+                "正反权衡完整性与连续引文提示：候选方案句中若以「但/不过/然而/却」引出约束、依赖或短板，"
+                "必须在保留 pro 优势卡的同时逐一产出对应的 con 风险短板卡（挂在对应 option 下），"
+                "且 pro/con 的 quote 必须为连续逐字原文切片（如只摘转折分句本身），严禁跳过中间文字拼合「方案名 + 短板」。"
+            )
+        if _INCIDENT_REVIEW_PROMPT_RE.search(focus_delta):
+            live_lines.append(
+                "故障复盘保真提示：客观故障现象、触发条件、量化中断指标与事实性根因陈述必须保持 kind=\"fact\"（严禁标为 conclusion 或附带 ai_review）；"
+                "同段若同时含多个现象/指标与多条「建议…」具体配置或治理措施，请逐条拆分提取，勿遗漏量化故障现象或显式配置建议。"
+            )
         live_lines.append(
             "先在 topology、anchor_parent_id、active_topic 与 is_new_topic 中显式确认本轮思维拓扑、最贴切的挂载父节点 ID（新建并列根时为 null）、聚焦主题以及是否独立新话题，"
             "再在 ops 中输出简洁的 6-18 字短标题卡片；"
             "若 is_new_topic=true，务必用全新 id 新建 parent_id=null 的并列 issue 根节点（绝不覆盖旧根）；"
+            "当前画布状态中已有卡片覆盖的句子严禁换新 id 重复建卡；"
             "若本轮是对已有卡片 quote 同一分句的续写补全，务必复用原卡片 id 原位更新而非新建平行卡。"
         )
+        if prev_body and current_body != prev_body and _CELL_SEPARATOR_RE.search(current_body):
+            live_lines[-1] += (
+                "若本轮在独立新思考格中新增内容，新卡片的 quote 必须逐字取自本轮新增/修改片段，不得借用前序未改动思考格的原句；"
+                "若本轮新增思考格与前序已有思考格内容重复、或仅包含开放提问/候选方案/纯约束条件而无拍板决定措辞，严禁捏造 kind=\"conclusion\"（「选型决策」）卡片（纯约束条件提为 fact），无新增信息时直接输出空 ops=[]；"
+                "跨格推进同一结论时复用原结论卡 id 原位更新，严禁并排生成逐字同名 conclusion 卡；"
+                "pro/con 标题须忠实于本卡 quote 切片，严禁借用他处参数偷换概念；"
+                "若本轮明确推翻/否定前序结论并改判相反新结论，请将反驳论据挂到被推翻的原结论 parent_id 下并在 edge relation 填「推翻/反驳」，"
+                "将改判新结论标为 kind=\"conclusion\"（勿降级为 option），将「接受最终一致性/牺牲吞吐」等代价让步标为 kind=\"con\"（勿误标为 pro）。"
+            )
         live_prompt = "\n".join(live_lines)
     messages.append({"role": "user", "content": live_prompt})
     return messages
@@ -4104,18 +9893,25 @@ def list_thinking_boards(db: Any, *, limit: int | None = None) -> list[dict[str,
                 while len(_BOARD_TIP_COUNT_CACHE) > _CKPT_DIGEST_CACHE_MAX:
                     _BOARD_TIP_COUNT_CACHE.popitem(last=False)
 
-    return [
-        {
-            "board_id": row["board_id"],
-            "title": row["title"] or DEFAULT_BOARD_TITLE,
-            "preview": _board_preview(row["body_head"] or ""),
-            "node_count": counts_by_ckpt.get(str(row["tip_ckpt_id"]), 0) if row["tip_ckpt_id"] else 0,
-            "archived_at": row["archived_at"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-        for row in rows
-    ]
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        tip_id = str(row["tip_ckpt_id"]) if row["tip_ckpt_id"] else None
+        node_cnt = counts_by_ckpt.get(tip_id, 0) if tip_id else 0
+        updated = row["updated_at"]
+        items.append(
+            {
+                "board_id": row["board_id"],
+                "title": row["title"] or DEFAULT_BOARD_TITLE,
+                "preview": _board_preview(row["body_head"] or ""),
+                "node_count": node_cnt,
+                "active_ckpt_id": tip_id,
+                "revision_token": f"{updated or ''}:{tip_id or ''}:{node_cnt}",
+                "archived_at": row["archived_at"],
+                "created_at": row["created_at"],
+                "updated_at": updated,
+            }
+        )
+    return items
 
 
 def create_thinking_board(
@@ -6711,6 +12507,7 @@ def create_checkpoint(
     ckpt_id = f"ckpt-{uuid.uuid4().hex[:12]}"
     created_at = now_iso()
 
+    archived_previous_root = False
     with db.transaction():
         resolved_branch = clean_branch_input or "main"
         inherited_pinned: list[dict[str, Any]] = list(pinned_rag or [])
@@ -6719,6 +12516,35 @@ def create_checkpoint(
         )
         parent_logical_seq = 0
         has_logical_seq = _has_logical_seq_column(db._conn)
+        if parent_ckpt_id is None:
+            # 重置或全删重写开启新根链时，将同日记旧活动检查点原子归档并分配独立分支名，杜绝同名 main 孤儿根链
+            prior_active = db._conn.execute(
+                "SELECT 1 FROM thought_checkpoints WHERE diary_id = ? AND status = 'active' LIMIT 1",
+                (clean_diary_id,),
+            ).fetchone()
+            if prior_active is not None:
+                archived_previous_root = True
+                if not clean_branch_input:
+                    existing_branches = {
+                        str(r[0] or "").strip()
+                        for r in db._conn.execute(
+                            "SELECT DISTINCT branch_name FROM thought_checkpoints WHERE diary_id = ?",
+                            (clean_diary_id,),
+                        ).fetchall()
+                    }
+                    seq = max(2, len(existing_branches) + 1)
+                    while f"branch-{seq}" in existing_branches:
+                        seq += 1
+                    resolved_branch = f"branch-{seq}"
+                db._conn.execute(
+                    """
+                    UPDATE thought_checkpoints
+                    SET status = 'archived',
+                        archive_note = COALESCE(archive_note, ?)
+                    WHERE diary_id = ? AND status = 'active'
+                    """,
+                    ("重置或重写前自动归档", clean_diary_id),
+                )
         if parent_ckpt_id:
             if has_logical_seq:
                 parent_row = db._conn.execute(
@@ -6819,6 +12645,8 @@ def create_checkpoint(
                 "UPDATE thinking_boards SET updated_at = MAX(updated_at, ?) WHERE board_id = ?",
                 (created_at, clean_diary_id),
             )
+    if archived_previous_root:
+        _invalidate_checkpoint_digest_cache(db, diary_id=clean_diary_id)
     created = get_checkpoint(db, ckpt_id)
     assert created is not None
     return created
@@ -7193,6 +13021,28 @@ def _heuristic_gate_decision(body: str, prev_body: str, graph_summary: str, *, g
 
     raw_delta = compute_text_delta(prev_body, body)
     delta = raw_delta.strip()
+    if (
+        has_nodes
+        and prev_body
+        and not deletion.is_significant
+        and not deletion.deleted_text.strip()
+        and strip_emoji_and_whitespace(body) == strip_emoji_and_whitespace(prev_body)
+    ):
+        profile = select_reasoning_profile(1, 0.95)
+        resolved_topo = _resolve_topology_heuristic(body, raw_delta, prev_body=prev_body)
+        return GateDecision(
+            should_update=False,
+            thinking_move="framing",
+            complexity=1,
+            label_mass=0.95,
+            need_rag=False,
+            profile=profile,
+            gate_ms=gate_ms,
+            fallback=True,
+            entry_mode=topology_to_entry_mode(resolved_topo),
+            topology=resolved_topo,
+            topology_source="structural_heuristic",
+        )
     if len(body.strip()) < 6 or (has_nodes and len(delta) < 6):
         profile = select_reasoning_profile(1, 0.95)
         resolved_topo = _resolve_topology_heuristic(body, raw_delta, prev_body=prev_body)
@@ -7533,7 +13383,11 @@ def _lexical_should_remove_node(
     )
     norm_probe = _normalize_for_quote_match(probe)
     if not norm_probe:
-        return False
+        probe_no_ws = re.sub(r"\s+", "", probe)
+        if not probe_no_ws:
+            return False
+        raw_no_ws = re.sub(r"\s+", "", raw_text)
+        return probe_no_ws not in raw_no_ws
     norm_raw = _normalize_for_quote_match(raw_text)
     if not norm_raw:
         return True
@@ -7769,6 +13623,7 @@ class DecisionGateClient:
                 delta=delta,
                 full_body=body,
                 prev_body=prev_body,
+                graph_summary=graph_summary,
             )
             if force_deletion_pass:
                 # 正文相对上轮明显缩短且画布仍有节点：自动放行门控进行语义对账；纯删减时避免误触发旁路 RAG
@@ -7803,6 +13658,7 @@ class DecisionGateClient:
         delta: str = "",
         full_body: str = "",
         prev_body: str = "",
+        graph_summary: str = "",
     ) -> GateDecision:
         q_update = _extract_decision_entry(data, "should_update", 0)
         q_move = _extract_decision_entry(data, "thinking_move", 1)
@@ -7855,6 +13711,22 @@ class DecisionGateClient:
             topology_source = "sglang_gate"
         else:
             topology = _resolve_topology_heuristic(full_body or delta, delta, prev_body=prev_body)
+            topology_source = "structural_heuristic"
+            entry_mode = topology_to_entry_mode(topology)
+
+        # 纠偏 0.6B 对无对比信号约束文本的 tradeoff_decision 过度先验偏置
+        has_existing_options = (
+            '"kind":"option"' in graph_summary or '"kind": "option"' in graph_summary
+        )
+        if (
+            topology == "tradeoff_decision"
+            and topology_source == "sglang_gate"
+            and not has_existing_options
+            and not has_tradeoff_decision_signal(full_body or delta)
+        ):
+            topology = _resolve_topology_heuristic(full_body or delta, delta, prev_body=prev_body)
+            if topology == "tradeoff_decision":
+                topology = "free_reflection"
             topology_source = "structural_heuristic"
             entry_mode = topology_to_entry_mode(topology)
 
@@ -8340,7 +14212,7 @@ class ThinkingStreamClient:
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
-        timeout: float = 45.0,
+        timeout: float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         from .agent_runtime import is_local_or_private_url
@@ -8363,10 +14235,25 @@ class ThinkingStreamClient:
             if api_key is not None
             else (os.environ.get("PENSIEVE_LLM_API_KEY") or os.environ.get("LLM_API_KEY") or "EMPTY")
         )
-        self.timeout = timeout
         self._transport = transport
         self.is_local_endpoint = is_local_or_private_url(self.base_url)
         self.dialect: LlmDialect = classify_llm_dialect(self.base_url, self.model)
+        if timeout is not None:
+            self.timeout = float(timeout)
+        else:
+            env_timeout_raw = (os.environ.get("PENSIEVE_STREAM_TIMEOUT") or "").strip()
+            resolved_timeout: float | None = None
+            if env_timeout_raw:
+                try:
+                    cand = float(env_timeout_raw)
+                    if math.isfinite(cand) and cand >= 5.0:
+                        resolved_timeout = cand
+                except ValueError:
+                    resolved_timeout = None
+            if resolved_timeout is not None:
+                self.timeout = resolved_timeout
+            else:
+                self.timeout = QWEN4_STREAM_TIMEOUT if self.dialect == "qwen4_sglang" else DEFAULT_STREAM_TIMEOUT
         self.use_structured_output = os.environ.get("PENSIEVE_STRUCTURED_OUTPUT", "1").strip().lower() not in (
             "0",
             "false",
@@ -8424,8 +14311,10 @@ class ThinkingStreamClient:
             request_payload["top_k"] = profile.top_k
             request_payload["presence_penalty"] = profile.presence_penalty
             request_payload["reasoning_effort"] = profile.effort
-            if profile.effort in ("high", "xhigh"):
-                request_payload["max_tokens"] = 2048
+            request_payload["max_tokens"] = QWEN4_MAX_TOKENS_BY_EFFORT[profile.effort]
+            think_budget = QWEN4_THINKING_BUDGET_BY_EFFORT.get(profile.effort)
+            if think_budget is not None:
+                request_payload["custom_params"] = {"thinking_budget": think_budget}
         else:
             # 公网 OpenAI 兼容商业 API（含本机代理转发的外部模型）：严禁传非标准 top_k / presence_penalty=1.5 / Qwen4 专属 "off"/"xhigh"
             lowered_model = self.model.strip().lower()
@@ -8474,6 +14363,7 @@ class ThinkingStreamClient:
         self.last_cache_hit = None
         self.last_finish_reason = None
         self.last_active_topic = None
+        self.last_op_example_rewritten = False
         had_schema_initially = "response_format" in request_payload
         attempts = _build_fallback_attempts(request_payload)
 
@@ -8532,17 +14422,28 @@ class ThinkingStreamClient:
                         approx_tokens += max(1, len(content) // 2)
                         elapsed = max(0.01, time.perf_counter() - started)
                         tok_per_sec = approx_tokens / elapsed
-                        for op in parser.feed(content):
+                        for idx, op in enumerate(parser.feed(content)):
                             if parser.active_topic and not self.last_active_topic:
                                 self.last_active_topic = parser.active_topic
+                            self.last_op_example_rewritten = (
+                                parser.last_op_rewritten_flags[idx]
+                                if idx < len(parser.last_op_rewritten_flags)
+                                else False
+                            )
                             yield op, tok_per_sec
 
                 elapsed = max(0.01, time.perf_counter() - started)
                 final_tps = approx_tokens / elapsed
-                for op in parser.flush():
+                for idx, op in enumerate(parser.flush()):
                     if parser.active_topic and not self.last_active_topic:
                         self.last_active_topic = parser.active_topic
+                    self.last_op_example_rewritten = (
+                        parser.last_op_rewritten_flags[idx]
+                        if idx < len(parser.last_op_rewritten_flags)
+                        else False
+                    )
                     yield op, final_tps
+                self.last_op_example_rewritten = False
                 if parser.active_topic and not self.last_active_topic:
                     self.last_active_topic = parser.active_topic
                 return
@@ -10266,10 +16167,9 @@ def _extract_mock_latex(sentence: str) -> str:
     raw = (sentence or "").strip()
     if not raw:
         return ""
-    match = _EXPLICIT_LATEX_BLOCK_RE.search(raw)
-    if match:
-        candidate = next((g for g in match.groups() if g), "")
-        cleaned = clean_latex_expression(candidate)
+    spans = _extract_explicit_math_spans(raw)
+    if spans:
+        cleaned = clean_latex_expression(spans[0][2])
         if cleaned:
             return cleaned
     if "\\" in raw and any(tok in raw for tok in ("\\frac", "\\sqrt", "\\sum", "\\int", "\\prod", "\\partial", "\\operatorname", "\\alpha", "\\beta", "\\sigma", "\\lambda", "\\nabla")):

@@ -6,6 +6,49 @@ import {
   type DevStatus,
   type ThinkingNode,
 } from '../features/thinking/types.ts';
+import { parseInlineTokens, type InlineNode } from '../ui/structuredDocument.ts';
+
+export type ReferenceChunkSegment =
+  | { type: 'text'; text: string }
+  | { type: 'math'; latex: string; displayMode: boolean };
+
+function collectMathTokens(
+  nodes: readonly InlineNode[],
+  out: Array<Extract<InlineNode, { type: 'math' }>>,
+): void {
+  for (const node of nodes) {
+    if (node.type === 'math') {
+      out.push(node);
+    } else if (node.type === 'strong' || node.type === 'em' || node.type === 'link') {
+      collectMathTokens(node.children, out);
+    }
+  }
+}
+
+/** 复用 structuredDocument.parseInlineTokens 切分精读原文中的行内/块级 LaTeX 公式片段，保留原文字面文本与精确码点区间。 */
+export function parseReferenceChunkSegments(text: string): ReferenceChunkSegment[] {
+  if (!text) return [];
+  const mathTokens: Array<Extract<InlineNode, { type: 'math' }>> = [];
+  collectMathTokens(parseInlineTokens(text, 0), mathTokens);
+  if (mathTokens.length === 0) {
+    return [{ type: 'text', text }];
+  }
+  const cps = Array.from(text);
+  const segments: ReferenceChunkSegment[] = [];
+  let cursor = 0;
+  for (const token of mathTokens) {
+    if (token.cpStart > cursor) {
+      segments.push({ type: 'text', text: cps.slice(cursor, token.cpStart).join('') });
+    }
+    const displayMode = token.raw.startsWith('$$') || token.raw.startsWith('\\[');
+    segments.push({ type: 'math', latex: token.latex, displayMode });
+    cursor = token.cpEnd;
+  }
+  if (cursor < cps.length) {
+    segments.push({ type: 'text', text: cps.slice(cursor).join('') });
+  }
+  return segments;
+}
 
 export type PluginSearchHitKind = 'card' | 'board' | 'inbox' | 'diary' | 'personal_item';
 
@@ -199,7 +242,6 @@ export function buildCandidateCardFromSearchHit(
       id,
       kind: 'source',
       tag: '知识召回',
-      icon: '📚',
       label: hit.title.slice(0, 220),
       parent_id: parentNodeId,
       origin: 'reference',
@@ -216,7 +258,6 @@ export function buildCandidateCardFromSearchHit(
     id,
     kind: resolvedKind,
     tag: cleanCardTag(hit.badge) || '历史召回',
-    icon: hit.dev_status === 'pitfall' ? '🕳️' : '🔎',
     label: hit.title.slice(0, 220),
     parent_id: parentNodeId,
     origin: 'node_input',
@@ -308,11 +349,11 @@ export function buildExcerptStudyCardFromChunk(params: {
     }
   }
 
-  const kindMeta: Record<ExcerptStudyKind, { tag: string; icon: string; devStatus?: DevStatus }> = {
-    fact: { tag: '文献要点', icon: '📖' },
-    formula: { tag: '核心公式', icon: '∑' },
-    conclusion: { tag: '精读结论', icon: '💡', devStatus: 'verified' },
-    con: { tag: '边界踩坑', icon: '🕳️', devStatus: 'pitfall' },
+  const kindMeta: Record<ExcerptStudyKind, { tag: string; devStatus?: DevStatus }> = {
+    fact: { tag: '文献要点' },
+    formula: { tag: '核心公式' },
+    conclusion: { tag: '精读结论', devStatus: 'verified' },
+    con: { tag: '边界踩坑', devStatus: 'pitfall' },
   };
   const meta = kindMeta[targetKind];
   const extractedLatex = targetKind === 'formula' ? extractInlineLatexFromText(chunk.chunk_text) : '';
@@ -321,7 +362,6 @@ export function buildExcerptStudyCardFromChunk(params: {
     id,
     kind: targetKind,
     tag: cleanCardTag(chunk.heading) || meta.tag,
-    icon: meta.icon,
     label: summarizeChunkHeadline(chunk.chunk_text, chunk.heading),
     parent_id: parentNodeId,
     origin: 'reference',

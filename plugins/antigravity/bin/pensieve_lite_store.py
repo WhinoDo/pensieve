@@ -479,7 +479,24 @@ def apply_lite_graph_ops_batch(
     for op in ops:
         if not isinstance(op, dict):
             continue
-        op_type = op.get("op")
+        raw_op = str(op.get("op") or "").strip()
+        if raw_op in ("upsert_node", "add_node", "create_node", "update_node"):
+            op_type: str | None = "upsert_node"
+        elif raw_op in ("upsert_edge", "add_edge", "create_edge", "update_edge"):
+            op_type = "upsert_edge"
+        elif raw_op in ("remove_node", "delete_node"):
+            op_type = "remove_node"
+        elif not raw_op:
+            if op.get("from") and op.get("to"):
+                op_type = "upsert_edge"
+            elif op.get("id") and any(
+                k in op for k in ("label", "kind", "latex", "note", "dev_status", "tag")
+            ):
+                op_type = "upsert_node"
+            else:
+                op_type = None
+        else:
+            op_type = raw_op
         if op_type == "upsert_node":
             applied += 1
             next_node, flags = _prepare_lite_upsert_node(op)
@@ -880,6 +897,7 @@ class LiteBoardStore:
                            END,
                            0
                        ) AS resolved_node_count,
+                       COALESCE(content_version, 1) AS resolved_content_version,
                        created_at,
                        updated_at
                 FROM boards
@@ -892,6 +910,12 @@ class LiteBoardStore:
                 "title": row["title"],
                 "preview": row["preview"] or "",
                 "node_count": int(row["resolved_node_count"] or 0),
+                "content_version": int(row["resolved_content_version"] or 1),
+                "revision_token": (
+                    f"{row['updated_at'] or ''}:"
+                    f"v{int(row['resolved_content_version'] or 1)}:"
+                    f"{int(row['resolved_node_count'] or 0)}"
+                ),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -1641,7 +1665,7 @@ class LiteBoardStore:
                         "board_id": r["board_id"] if "board_id" in r.keys() else None,
                         "node_id": None,
                         "title": rtitle,
-                        "badge": "📚 资料库",
+                        "badge": "资料库",
                         "route": "/inbox",
                         "snippet": snippet[:160],
                     }
@@ -2210,7 +2234,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": root_id,
                 "kind": "issue",
                 "tag": "变更走查",
-                "icon": "🔍",
                 "dev_status": "pitfall" if total_risks > 0 else "investigating",
                 "label": f"Git Diff 走查：{len(files)} 个文件变更（+{total_added} / -{total_removed}）",
                 "parent_id": clean_parent,
@@ -2233,7 +2256,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": f_node_id,
                     "kind": "fact",
                     "tag": "文件变更",
-                    "icon": "📄",
                     "dev_status": "located",
                     "label": f"{f_info['basename']}（+{f_info['added']} / -{f_info['removed']}，{max(1, len(f_info['hunks']))} 处 Hunk）",
                     "parent_id": root_id,
@@ -2251,7 +2273,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": f"{f_node_id}_r{r_idx}",
                         "kind": "con",
                         "tag": "潜在踩坑",
-                        "icon": "🕳️",
                         "dev_status": "pitfall",
                         "label": f"{risk['title']}（{f_info['basename']}）",
                         "parent_id": f_node_id,
@@ -2316,7 +2337,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": root_id,
                 "kind": "issue",
                 "tag": "异常故障",
-                "icon": "🩺",
                 "dev_status": "open",
                 "label": exc_title[:180],
                 "parent_id": clean_parent,
@@ -2329,7 +2349,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": f"{prefix}_crash",
                 "kind": "fact",
                 "tag": "崩溃栈顶",
-                "icon": "🎯",
                 "dev_status": "located",
                 "label": f"栈顶定位：{crash['anchor']['basename']}:{crash['anchor']['line']} in {crash['func']}",
                 "parent_id": root_id,
@@ -2345,7 +2364,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": f"{prefix}_chain",
                     "kind": "fact",
                     "tag": "上游调用链",
-                    "icon": "⛓️",
                     "dev_status": "investigating",
                     "label": f"上游业务调用路径（{len(upstream)} 跳）："
                     + " → ".join(f["func"] for f in upstream),
@@ -2359,7 +2377,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": f"{prefix}_act",
                 "kind": "action",
                 "tag": "核验行动",
-                "icon": "🛠️",
                 "dev_status": "open",
                 "label": f"核对 {crash['func']} 入参边界与 {py_exc_type or '异常'} 触发条件並补回归用例",
                 "parent_id": root_id,
@@ -2413,7 +2430,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": root_id,
                 "kind": "issue",
                 "tag": "前端/Node异常",
-                "icon": "🩺",
                 "dev_status": "open",
                 "label": headline[:180],
                 "parent_id": clean_parent,
@@ -2426,7 +2442,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": f"{prefix}_top",
                 "kind": "fact",
                 "tag": "故障栈顶",
-                "icon": "🎯",
                 "dev_status": "located",
                 "label": f"栈顶位置：{top['anchor']['short'] if 'short' in top['anchor'] else top['anchor']['basename']}:{top['anchor']['line']} ({top['func']})",
                 "parent_id": root_id,
@@ -2441,7 +2456,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": f"{prefix}_callers",
                     "kind": "fact",
                     "tag": "调用上下文",
-                    "icon": "⛓️",
                     "dev_status": "investigating",
                     "label": "调用栈路径：" + " ← ".join(f["func"] for f in callers),
                     "parent_id": root_id,
@@ -2454,7 +2468,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": f"{prefix}_fix",
                 "kind": "action",
                 "tag": "修复验证",
-                "icon": "🛠️",
                 "dev_status": "open",
                 "label": f"修复 {top['anchor']['basename']}:{top['anchor']['line']} 空值/类型守卫并补充单测",
                 "parent_id": root_id,
@@ -2531,7 +2544,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": root_id,
                     "kind": "issue",
                     "tag": "单测回归失败",
-                    "icon": "🧪",
                     "dev_status": "open",
                     "label": f"测试回归失败：{len(failed_tests)} 个用例未通过",
                     "parent_id": clean_parent,
@@ -2550,7 +2562,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": tid,
                         "kind": "con",
                         "tag": "失败用例",
-                        "icon": "🔴",
                         "dev_status": "open",
                         "label": f"{ft['name']}" + (f" — {ft['reason'][:90]}" if ft["reason"] else ""),
                         "parent_id": root_id,
@@ -2567,7 +2578,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": f"{prefix}_tfix",
                     "kind": "action",
                     "tag": "回归验证",
-                    "icon": "🛠️",
                     "dev_status": "open",
                     "label": f"修复 {failed_tests[0]['name']} 断言差异并重跑全套回归",
                     "parent_id": root_id,
@@ -2638,7 +2648,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": root_id,
                 "kind": "issue",
                 "tag": "编译/静态诊断",
-                "icon": "🧱",
                 "dev_status": "open",
                 "label": f"静态检查/编译报错：{len(diag_items)} 处问题（涉及 {len(by_file)} 个文件）",
                 "parent_id": clean_parent,
@@ -2655,7 +2664,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": f_id,
                     "kind": "fact",
                     "tag": "报错文件",
-                    "icon": "📄",
                     "dev_status": "located",
                     "label": f"{base_name}（{len(f_diags)} 处报错）",
                     "parent_id": root_id,
@@ -2669,7 +2677,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": f"{f_id}_d{d_idx}",
                         "kind": "con",
                         "tag": d["code"][:10] or "报错项",
-                        "icon": "🔴",
                         "dev_status": "open",
                         "label": f"[{d['code']}] {d['message'][:130]}",
                         "parent_id": f_id,
@@ -2756,7 +2763,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": root_id,
                 "kind": "issue",
                 "tag": "开发脉络",
-                "icon": "⛓️",
                 "dev_status": "located",
                 "label": f"执行脉络入口：{first_seg[:140]}",
                 "parent_id": clean_parent,
@@ -2780,7 +2786,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": sid,
                         "kind": "con",
                         "tag": "踩坑护栏",
-                        "icon": "🕳️",
                         "dev_status": "pitfall",
                         "label": d_label[:160],
                         "parent_id": prev_chain_id,
@@ -2798,7 +2803,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": sid,
                         "kind": "issue",
                         "tag": "链路卡点",
-                        "icon": "🔴",
                         "dev_status": "open",
                         "label": d_label[:160],
                         "parent_id": prev_chain_id,
@@ -2814,7 +2818,6 @@ def parse_diagnostic_to_graph_ops(
                         "id": sid,
                         "kind": "conclusion",
                         "tag": "已验环节",
-                        "icon": "🟢",
                         "dev_status": "verified",
                         "label": d_label[:160],
                         "parent_id": prev_chain_id,
@@ -2829,7 +2832,6 @@ def parse_diagnostic_to_graph_ops(
                     "id": sid,
                     "kind": "fact",
                     "tag": f"第 {s_idx + 1} 跳",
-                    "icon": "⛓️",
                     "dev_status": "located",
                     "label": seg[:160],
                     "parent_id": prev_chain_id,
@@ -2868,7 +2870,6 @@ def parse_diagnostic_to_graph_ops(
             "id": root_id,
             "kind": "issue",
             "tag": "日志分诊",
-            "icon": "🩺",
             "dev_status": "open",
             "label": headline,
             "parent_id": clean_parent,
@@ -2886,7 +2887,6 @@ def parse_diagnostic_to_graph_ops(
                 "id": f"{prefix}_ctx",
                 "kind": "fact",
                 "tag": "日志上下文",
-                "icon": "📋",
                 "dev_status": "investigating",
                 "label": non_empty[-1][:160] if non_empty[-1] != headline else non_empty[1][:160],
                 "parent_id": root_id,
@@ -2932,7 +2932,6 @@ def build_pitfall_recall_ops(
             "id": cand_id,
             "kind": "con" if is_pitfall else "conclusion",
             "tag": "历史踩坑" if is_pitfall else "历史经验",
-            "icon": "🧭",
             "dev_status": "pitfall" if is_pitfall else "verified",
             "label": str(hit.get("label") or "历史踩坑提示")[:180],
             "parent_id": root_node_id,

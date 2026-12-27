@@ -49,6 +49,10 @@ export interface PrunedNodeTombstone {
   cascadedNodes: PrunedCascadedNode[];
   /** 剪枝前正文的归一化文本（用于精准识别 Cmd+Z 撤销与剪切挪段） */
   sourceBodyNorm: string;
+  /** 剪枝后正文的归一化文本（防止清格/删格后紧随的同步拿未恢复正文误复活墓碑） */
+  postPruneBodyNorm?: string;
+  /** 剪枝后正文中该节点引用 quote 的精确出现次数（防止跨格同文误复活） */
+  postPruneQuoteCount?: number;
   /** 是否源自正文清空整批剪枝（Cmd+Z 时可一并恢复无 quote 归纳卡） */
   clearAllBatch: boolean;
   prunedAt: number;
@@ -323,9 +327,118 @@ function semiGlobalEditDistance(
 }
 
 /**
+ * 计算归一化引文被正文中连续匹配片段（长度 >= minRunLen）覆盖的非重叠字符占比，
+ * 防止长引文仅靠公共引导前缀撞上 8 字滑窗被误判仍受支撑。
+ */
+function measureMatchedQuoteCoverage(
+  normText: string,
+  qChars: readonly string[],
+  minRunLen: number = 8,
+): number {
+  const qLen = qChars.length;
+  if (qLen === 0 || !normText) return 0;
+  let matchedChars = 0;
+  let i = 0;
+  while (i <= qLen - minRunLen) {
+    const seed = qChars.slice(i, i + minRunLen).join('');
+    if (!normText.includes(seed)) {
+      i += 1;
+      continue;
+    }
+    let end = i + minRunLen;
+    while (end < qLen && normText.includes(qChars.slice(i, end + 1).join(''))) {
+      end += 1;
+    }
+    matchedChars += end - i;
+    i = end;
+  }
+  return matchedChars / qLen;
+}
+
+const QUOTE_CLAUSE_BOUNDARY_RE = /[。！？!?；;\n：:]+/u;
+const LABEL_ASCII_TOKEN_RE = /[a-z0-9]{2,}/giu;
+const LABEL_CJK_RUN_RE = /[\u4e00-\u9fff]{2,}/gu;
+
+/** 按句末/冒号边界拆分多句引文，仅在确有 >= 2 段时返回精确原文字面切片列表。 */
+function extractQuoteClauses(quote: string): string[] {
+  if (!QUOTE_CLAUSE_BOUNDARY_RE.test(quote)) return [];
+  const rawParts = quote.split(QUOTE_CLAUSE_BOUNDARY_RE);
+  const clauses: string[] = [];
+  for (const part of rawParts) {
+    const trimmed = part.trim();
+    if (trimmed) {
+      clauses.push(trimmed);
+    }
+  }
+  return clauses.length >= 2 ? clauses : [];
+}
+
+function extractDistinctiveLabelTokens(label: string): string[] {
+  const clean = (label || '').trim().toLowerCase();
+  if (!clean) return [];
+  const tokens = new Set<string>();
+  for (const match of clean.matchAll(LABEL_ASCII_TOKEN_RE)) {
+    tokens.add(match[0]);
+  }
+  for (const match of clean.matchAll(LABEL_CJK_RUN_RE)) {
+    const run = match[0];
+    for (let i = 0; i < run.length - 1; i += 1) {
+      tokens.add(run.slice(i, i + 2));
+    }
+  }
+  return Array.from(tokens);
+}
+
+/**
+ * 在多句/含引导冒号的长引文中寻找仍逐字存活且高置信度承载节点标题语义的独立句段，
+ * 供兄弟句被剪切后的存活节点重锚定与段首粘贴复活使用。
+ */
+function findBestSurvivingSegmentForLabel(
+  rawText: string,
+  quote: string,
+  nodeLabel?: string,
+  options?: { excludeNormText?: string; excludeNormQuotes?: ReadonlySet<string> },
+): string | undefined {
+  if (!rawText || !quote || !nodeLabel) return undefined;
+  const clauses = extractQuoteClauses(quote);
+  if (clauses.length === 0) return undefined;
+  const tokens = extractDistinctiveLabelTokens(nodeLabel);
+  if (tokens.length === 0) return undefined;
+
+  let bestSeg: string | undefined;
+  let bestScore = -1;
+  let bestLen = -1;
+  for (const seg of clauses) {
+    if (nonWhitespaceLength(seg) < 8) continue;
+    if (!rawText.includes(seg)) continue;
+    const normSeg = normalizeForEvidenceMatch(seg);
+    if (!normSeg) continue;
+    if (options?.excludeNormText && options.excludeNormText.includes(normSeg)) continue;
+    if (options?.excludeNormQuotes?.has(normSeg)) continue;
+    const segLower = seg.toLowerCase();
+    let hits = 0;
+    for (const tok of tokens) {
+      if (segLower.includes(tok)) hits += 1;
+    }
+    const coverage = hits / tokens.length;
+    const qualified =
+      (tokens.length === 1 && hits === 1) || (hits >= 2 && coverage >= 0.45);
+    if (!qualified) continue;
+    const segLen = nonWhitespaceLength(seg);
+    if (hits > bestScore || (hits === bestScore && segLen > bestLen)) {
+      bestScore = hits;
+      bestLen = segLen;
+      bestSeg = seg;
+    }
+  }
+  return bestSeg;
+}
+
+/**
  * 判断带 evidence.quote 的卡片是否仍被当前正文支撑：
  * 1. 原文或其去标点空白归一化文本中仍完整包含该引用片段；
- * 2. 或仍完整保留该引用片段的核心连续子串（长度 >= min(8, max(5, ceil(0.5 * L)))）；
+ * 2. 短中引文（<= 16 字）检查核心连续子串；长引文（> 16 字）要求 >= 45% 非重叠连续匹配覆盖，
+ *    避免仅凭公共引导前缀撞上 8 字滑窗保留幽灵卡；
  * 3. 或仅存在 1-2 个错字级别的局部编辑（半全局编辑距离 <= maxTypos），防止误删改错字的卡片。
  */
 export function isEvidenceQuoteSupported(rawText: string, quote: string): boolean {
@@ -333,10 +446,17 @@ export function isEvidenceQuoteSupported(rawText: string, quote: string): boolea
   if (!quote) return true;
   if (rawText.includes(quote)) return true;
 
+  // 纯 Emoji / 复合 ZWJ（U+200D 属 Cf 格式符）/ 符号引文不含字母或数字，按去空白精确匹配校验，严禁在删去表情后误判仍受支撑。
+  if (!/[\p{L}\p{N}]/u.test(quote)) {
+    const quoteNoWs = quote.replace(/\s+/gu, '');
+    if (!quoteNoWs) return false;
+    return rawText.replace(/\s+/gu, '').includes(quoteNoWs);
+  }
+
   const normText = normalizeForEvidenceMatch(rawText);
   const normQuote = normalizeForEvidenceMatch(quote);
   if (!normText) return false;
-  if (!normQuote) return true;
+  if (!normQuote) return false;
   if (normText.includes(normQuote)) return true;
 
   const qChars = Array.from(normQuote);
@@ -344,8 +464,12 @@ export function isEvidenceQuoteSupported(rawText: string, quote: string): boolea
   // 极短引用（<= 3 字）避免用 2 字通用词跨句误匹配，仅要求归一化子串存在
   if (qLen <= 3) return false;
 
-  // 核心连续子串保留检测：避免通用前缀（如 4 字“备选方案”）跨句误匹配
-  if (qLen >= 6) {
+  if (qLen > 16) {
+    if (measureMatchedQuoteCoverage(normText, qChars, 8) >= 0.45) {
+      return true;
+    }
+  } else if (qLen >= 6) {
+    // 短中引文核心连续子串保留检测：避免通用前缀（如 4 字“备选方案”）跨句误匹配
     const coreLen = Math.min(8, Math.max(5, Math.ceil(qLen * 0.5)));
     for (let i = 0; i <= qLen - coreLen; i += 1) {
       const slice = qChars.slice(i, i + coreLen).join('');
@@ -366,37 +490,358 @@ export function isEvidenceQuoteSupported(rawText: string, quote: string): boolea
   return false;
 }
 
-/** 若上游段落删减导致原文引用偏移移动，重新锚定 Unicode Code Point 切片以保持双向定位高亮。 */
-function reanchorEvidenceSpan(rawText: string, evidence: EvidenceSpan): EvidenceSpan {
-  if (verifyCodePointEvidence(rawText, evidence) !== null) {
-    return evidence;
+const BLANK_CELL_SEP_RE = /\n[ \t]*\n/;
+const EDGE_EMOJI_PREFIX_RE = /^[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{200D}\u{FE0E}\u{FE0F}\u{20E3}\u{E0020}-\u{E007F}\s]+/u;
+const EDGE_EMOJI_SUFFIX_RE = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{200D}\u{FE0E}\u{FE0F}\u{20E3}\u{E0020}-\u{E007F}\s]+$/u;
+
+/** 剥离引文首尾装饰性 Emoji / ZWJ / 变体选择符与空白（保留方括号、标点与文字），纯 Emoji 引文返回空串。 */
+export function stripEdgeEmojiDecorators(quote: string): string {
+  if (!quote) return '';
+  const core = quote.replace(EDGE_EMOJI_PREFIX_RE, '').replace(EDGE_EMOJI_SUFFIX_RE, '');
+  if (!core || core === quote || !/[\p{L}\p{N}]/u.test(core)) return '';
+  let cpCount = 0;
+  let i = 0;
+  while (i < core.length) {
+    const cp = core.codePointAt(i)!;
+    cpCount += 1;
+    i += cp > 0xffff ? 2 : 1;
   }
-  const { quote } = evidence;
-  if (!quote) return evidence;
+  return cpCount >= 4 ? core : '';
+}
+
+/** 在原文中按最近 hintStart 精确查找 needle 的 Unicode Code Point 切片。 */
+export function findNearestExactEvidenceSpan(
+  rawText: string,
+  needle: string,
+  hintStart: number,
+): EvidenceSpan | undefined {
+  if (!rawText || !needle || rawText.length < needle.length) return undefined;
   let searchFrom = 0;
   let bestCpStart = -1;
   let bestDist = Number.POSITIVE_INFINITY;
-  while (searchFrom <= rawText.length - quote.length) {
-    const idx = rawText.indexOf(quote, searchFrom);
+  while (searchFrom <= rawText.length - needle.length) {
+    const idx = rawText.indexOf(needle, searchFrom);
     if (idx < 0) break;
     const cpStart = utf16OffsetToCodePoint(rawText, idx);
-    const dist = Math.abs(cpStart - evidence.start);
+    const dist = Math.abs(cpStart - hintStart);
     if (dist < bestDist) {
       bestDist = dist;
       bestCpStart = cpStart;
     }
-    searchFrom = idx + Math.max(1, quote.length);
+    searchFrom = idx + 1;
   }
-  if (bestCpStart < 0) {
+  if (bestCpStart < 0) return undefined;
+  return {
+    start: bestCpStart,
+    end: bestCpStart + Array.from(needle).length,
+    quote: needle,
+  };
+}
+
+export function findWsCollapsedEvidenceSpan(
+  rawText: string,
+  quote: string,
+  hintStart: number,
+): EvidenceSpan | undefined {
+  const normChars: string[] = [];
+  const cpMap: number[] = [];
+  let inWs = false;
+  let cpIdx = 0;
+  let i = 0;
+  while (i < rawText.length) {
+    const cp = rawText.codePointAt(i)!;
+    const ch = cp > 0xffff ? rawText.slice(i, i + 2) : rawText[i]!;
+    if (isUnicodeWhitespaceCodePoint(cp)) {
+      if (normChars.length > 0 && !inWs) {
+        normChars.push(' ');
+        cpMap.push(cpIdx);
+        inWs = true;
+      }
+    } else {
+      normChars.push(ch);
+      cpMap.push(cpIdx);
+      inWs = false;
+    }
+    i += cp > 0xffff ? 2 : 1;
+    cpIdx += 1;
+  }
+  if (normChars[normChars.length - 1] === ' ') {
+    normChars.pop();
+    cpMap.pop();
+  }
+  const normQuote = quote.replace(/\s+/gu, ' ').trim();
+  if (!normQuote) return undefined;
+  const normRaw = normChars.join('');
+  if (normQuote.length > normRaw.length) return undefined;
+
+  const rawCps = Array.from(rawText);
+  const normQuoteCpLen = Array.from(normQuote).length;
+  let normCpOffset = 0;
+  let searchFrom = 0;
+  let bestStart = -1;
+  let bestEnd = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  while (searchFrom <= normRaw.length - normQuote.length) {
+    const idx = normRaw.indexOf(normQuote, searchFrom);
+    if (idx < 0) break;
+    normCpOffset += Array.from(normRaw.slice(searchFrom, idx)).length;
+    const origStart = cpMap[normCpOffset];
+    const origEndBase = cpMap[normCpOffset + normQuoteCpLen - 1];
+    if (origStart !== undefined && origEndBase !== undefined) {
+      const origEnd = origEndBase + 1;
+      const rawSlice = rawCps.slice(origStart, origEnd).join('');
+      if (!BLANK_CELL_SEP_RE.test(rawSlice)) {
+        const dist = Math.abs(origStart - hintStart);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestStart = origStart;
+          bestEnd = origEnd;
+        }
+      }
+    }
+    searchFrom = idx + 1;
+    normCpOffset += Array.from(normRaw.slice(idx, idx + 1)).length;
+  }
+  if (bestStart < 0 || bestEnd <= bestStart) return undefined;
+  return {
+    start: bestStart,
+    end: bestEnd,
+    quote: rawCps.slice(bestStart, bestEnd).join(''),
+  };
+}
+
+/** 维护正文证据切片恒等不变量：精确命中则保留，漂移则重锚（含跨空白/折行、首尾装饰 Emoji 剥离与多句引文存活句段重锚），彻底失配则清除返回 undefined。 */
+function reanchorEvidenceSpan(
+  rawText: string,
+  evidence: EvidenceSpan,
+  nodeLabel?: string,
+): EvidenceSpan | undefined {
+  if (evidence.source_type === 'inbox_doc' || evidence.source_type === 'node_note') {
     return evidence;
   }
-  const quoteCpLen = Array.from(quote).length;
-  return {
-    ...evidence,
-    start: bestCpStart,
-    end: bestCpStart + quoteCpLen,
-    quote,
-  };
+  if (verifyCodePointEvidence(rawText, evidence) !== null) {
+    return evidence;
+  }
+  const { quote } = evidence;
+  if (!quote) return undefined;
+  const exactMatch = findNearestExactEvidenceSpan(rawText, quote, evidence.start);
+  if (exactMatch) {
+    return { ...evidence, ...exactMatch };
+  }
+  const wsMatch = findWsCollapsedEvidenceSpan(rawText, quote, evidence.start);
+  if (wsMatch) {
+    return { ...evidence, ...wsMatch };
+  }
+  const core = stripEdgeEmojiDecorators(quote);
+  if (core) {
+    const coreExact = findNearestExactEvidenceSpan(rawText, core, evidence.start);
+    if (coreExact) {
+      return { ...evidence, ...coreExact };
+    }
+    const coreWs = findWsCollapsedEvidenceSpan(rawText, core, evidence.start);
+    if (coreWs) {
+      return { ...evidence, ...coreWs };
+    }
+  }
+  const survivingSeg = findBestSurvivingSegmentForLabel(rawText, quote, nodeLabel);
+  if (survivingSeg) {
+    const segExact = findNearestExactEvidenceSpan(rawText, survivingSeg, evidence.start);
+    if (segExact) {
+      return { ...evidence, ...segExact };
+    }
+  }
+  return undefined;
+}
+
+/** 对存量正文节点仅执行偏移重锚与失配 evidence 清除（不删除节点），供纯句中插入等非删减场景复用。 */
+export function reanchorGraphEvidenceForText(
+  graph: ThinkingGraphState,
+  rawText: string,
+): { graph: ThinkingGraphState; changed: boolean } {
+  if (!rawText || graph.nodes.length === 0) {
+    return { graph, changed: false };
+  }
+  let changed = false;
+  const nextNodes = graph.nodes.map((node) => {
+    if (!node.evidence || isNonBodyOriginNode(node) || node.kind === 'ghost_question') {
+      return node;
+    }
+    const nextEv = reanchorEvidenceSpan(rawText, node.evidence, node.label);
+    if (nextEv === node.evidence) {
+      return node;
+    }
+    changed = true;
+    if (!nextEv) {
+      const { evidence: _removed, ...rest } = node;
+      return rest;
+    }
+    return { ...node, evidence: nextEv };
+  });
+  return changed ? { graph: { nodes: nextNodes, edges: graph.edges }, changed: true } : { graph, changed: false };
+}
+
+/**
+ * 全文视图编辑时的精确增量重锚：
+ * - 公共前后缀之外的下游卡片按 Unicode Code Point 差值直接平移（即使存在重复引文也能一一对齐）；
+ * - 纯新增场景清除因句中插入而失效的 evidence，避免保留错误偏移；
+ * - 删改/覆盖场景保留失配 evidence，交由后续剪枝/撤销处理，防止提前丢失 quote 漏删旧卡。
+ */
+export function reanchorGraphEvidenceForTextEdit(
+  graph: ThinkingGraphState,
+  prevText: string,
+  nextText: string,
+  options?: { clearUnmatched?: boolean },
+): { graph: ThinkingGraphState; changed: boolean } {
+  if (!nextText || graph.nodes.length === 0 || prevText === nextText) {
+    return { graph, changed: false };
+  }
+  const clearUnmatched =
+    options?.clearUnmatched ?? !detectTextDeletion(prevText, nextText).hasRemovalOrEdit;
+  if (!prevText) {
+    return clearUnmatched ? reanchorGraphEvidenceForText(graph, nextText) : { graph, changed: false };
+  }
+
+  let uStart = 0;
+  const uLimit = Math.min(prevText.length, nextText.length);
+  while (uStart < uLimit && prevText.charCodeAt(uStart) === nextText.charCodeAt(uStart)) {
+    uStart += 1;
+  }
+  if (uStart > 0) {
+    const prevLead = prevText.charCodeAt(uStart - 1);
+    if (prevLead >= 0xd800 && prevLead <= 0xdbff) {
+      uStart -= 1;
+    }
+  }
+  let uEndPrev = prevText.length;
+  let uEndNext = nextText.length;
+  while (
+    uEndPrev > uStart &&
+    uEndNext > uStart &&
+    prevText.charCodeAt(uEndPrev - 1) === nextText.charCodeAt(uEndNext - 1)
+  ) {
+    uEndPrev -= 1;
+    uEndNext -= 1;
+  }
+  if (uEndPrev < prevText.length) {
+    const trail = prevText.charCodeAt(uEndPrev);
+    if (trail >= 0xdc00 && trail <= 0xdfff) {
+      uEndPrev += 1;
+      uEndNext += 1;
+    }
+  }
+
+  const cpStart = utf16OffsetToCodePoint(prevText, uStart);
+  const cpEndPrev = utf16OffsetToCodePoint(prevText, uEndPrev);
+  const cpEndNext = utf16OffsetToCodePoint(nextText, uEndNext);
+  const deltaCp = cpEndNext - cpEndPrev;
+
+  let changed = false;
+  const nextNodes = graph.nodes.map((node) => {
+    const evidence = node.evidence;
+    if (
+      !evidence ||
+      isNonBodyOriginNode(node) ||
+      node.kind === 'ghost_question' ||
+      evidence.source_type === 'inbox_doc' ||
+      evidence.source_type === 'node_note'
+    ) {
+      return node;
+    }
+
+    let nextEv: EvidenceSpan | undefined;
+    if (evidence.end <= cpStart) {
+      if (verifyCodePointEvidence(nextText, evidence) !== null) {
+        return node;
+      }
+      nextEv = clearUnmatched ? reanchorEvidenceSpan(nextText, evidence, node.label) : evidence;
+    } else if (evidence.start >= cpEndPrev) {
+      const shiftedStart = evidence.start + deltaCp;
+      const shiftedEnd = evidence.end + deltaCp;
+      const shifted: EvidenceSpan = { ...evidence, start: shiftedStart, end: shiftedEnd };
+      if (shiftedStart >= 0 && verifyCodePointEvidence(nextText, shifted) !== null) {
+        nextEv = shifted;
+      } else if (clearUnmatched) {
+        nextEv = reanchorEvidenceSpan(
+          nextText,
+          {
+            ...evidence,
+            start: Math.max(0, shiftedStart),
+            end: Math.max(0, shiftedEnd),
+          },
+          node.label,
+        );
+      } else {
+        nextEv = evidence;
+      }
+    } else if (clearUnmatched) {
+      nextEv = reanchorEvidenceSpan(nextText, evidence, node.label);
+    } else {
+      return node;
+    }
+
+    if (nextEv === evidence) {
+      return node;
+    }
+    if (
+      nextEv &&
+      nextEv.start === evidence.start &&
+      nextEv.end === evidence.end &&
+      nextEv.quote === evidence.quote
+    ) {
+      return node;
+    }
+    changed = true;
+    if (!nextEv) {
+      const { evidence: _removed, ...rest } = node;
+      return rest;
+    }
+    return { ...node, evidence: nextEv };
+  });
+
+  return changed ? { graph: { nodes: nextNodes, edges: graph.edges }, changed: true } : { graph, changed: false };
+}
+
+/**
+ * 判定当前正文的纯空白/换行调整（如删除空首格/中间空思考格、或插入空思考格）
+ * 是否已令后端活跃检查点与最新正文/图谱之间的证据偏移或切片失效，从而需要持久化轻量重锚检查点。
+ * 句末新增空格或空行不会让现有切片失效，返回 false 以避免无谓落库。
+ */
+export function needsWhitespaceReanchorPersist(params: {
+  checkpointBody: string | null | undefined;
+  checkpointGraph: ThinkingGraphState | null | undefined;
+  currentGraph: ThinkingGraphState;
+  currentBody: string;
+}): boolean {
+  const { checkpointBody, checkpointGraph, currentGraph, currentBody } = params;
+  if (!checkpointGraph || currentGraph.nodes.length === 0) return false;
+  if (checkpointBody === currentBody) return false;
+
+  const ckptNodesById = new Map<string, ThinkingNode>();
+  for (const node of checkpointGraph.nodes) {
+    ckptNodesById.set(node.id, node);
+  }
+
+  for (const node of currentGraph.nodes) {
+    if (node.kind === 'ghost_question' || isNonBodyOriginNode(node)) continue;
+    const ckptNode = ckptNodesById.get(node.id);
+    const ckptEv = ckptNode?.evidence;
+    if (!ckptEv || ckptEv.source_type === 'inbox_doc' || ckptEv.source_type === 'node_note') {
+      continue;
+    }
+    if (verifyCodePointEvidence(currentBody, ckptEv) === null) {
+      return true;
+    }
+    const currEv = node.evidence;
+    if (
+      currEv &&
+      currEv.source_type !== 'inbox_doc' &&
+      currEv.source_type !== 'node_note' &&
+      (currEv.start !== ckptEv.start || currEv.end !== ckptEv.end || currEv.quote !== ckptEv.quote)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** 判断节点是否由非主正文来源产生（节点发散、文献源或文献派生卡），受不变量 #1 保护免被正文剪枝误删。 */
@@ -465,26 +910,19 @@ export function pruneGraphForText(
   for (const node of graph.nodes) {
     if (isNonBodyOriginNode(node)) continue;
     const quote = node.evidence?.quote;
-    if (quote && !isEvidenceQuoteSupported(rawText, quote)) {
+    if (
+      quote &&
+      !isEvidenceQuoteSupported(rawText, quote) &&
+      !findBestSurvivingSegmentForLabel(rawText, quote, node.label)
+    ) {
       removedIds.add(node.id);
     }
   }
 
-  // 若没有任何卡片被移除，仅在偏移漂移时静默重锚 evidence
+  // 若没有任何卡片被移除，仅在偏移漂移时静默重锚或清除失配 evidence
   if (removedIds.size === 0) {
-    let anyReanchored = false;
-    const reanchoredNodes = graph.nodes.map((node) => {
-      if (!node.evidence) return node;
-      const nextEv = reanchorEvidenceSpan(rawText, node.evidence);
-      if (nextEv !== node.evidence) {
-        anyReanchored = true;
-        return { ...node, evidence: nextEv };
-      }
-      return node;
-    });
-    return anyReanchored
-      ? { graph: { nodes: reanchoredNodes, edges: graph.edges }, removedNodeIds: [], changed: true }
-      : { graph, removedNodeIds: [], changed: false };
+    const realigned = reanchorGraphEvidenceForText(graph, rawText);
+    return { graph: realigned.graph, removedNodeIds: [], changed: realigned.changed };
   }
 
   // Pass 2：级联清理悬空子节点（父节点已被移除且自身无独立原文证据支撑的节点，如 ghost_question / 派生子节点）
@@ -531,9 +969,10 @@ export function pruneGraphForText(
   for (const node of graph.nodes) {
     if (removedIds.has(node.id)) continue;
     survivingIds.add(node.id);
-    const nextEvidence = node.evidence
-      ? reanchorEvidenceSpan(rawText, node.evidence)
-      : undefined;
+    const nextEvidence =
+      node.evidence && !isNonBodyOriginNode(node) && node.kind !== 'ghost_question'
+        ? reanchorEvidenceSpan(rawText, node.evidence, node.label)
+        : node.evidence;
     let nextParentId = node.parent_id;
     if (nextParentId && removedIds.has(nextParentId)) {
       nextParentId = findSurvivingAncestor(nextParentId);
@@ -541,8 +980,9 @@ export function pruneGraphForText(
         reparentPairs.push({ from: nextParentId, to: node.id });
       }
     }
+    const { evidence: _prevEv, ...restNode } = node;
     const updated: ThinkingNode = {
-      ...node,
+      ...restNode,
       parent_id: nextParentId,
     };
     if (nextEvidence) {
@@ -576,6 +1016,74 @@ export function pruneGraphForText(
   };
 }
 
+function countExactQuoteOccurrences(rawText: string, quote: string): number {
+  if (!rawText || !quote) return 0;
+  let count = 0;
+  let searchFrom = 0;
+  while (searchFrom <= rawText.length - quote.length) {
+    const idx = rawText.indexOf(quote, searchFrom);
+    if (idx < 0) break;
+    count += 1;
+    searchFrom = idx + 1;
+  }
+  return count;
+}
+
+/** 严格判定单条墓碑是否可在当前正文中无失真复活（非整批清空墓碑禁止模糊子串跨格复活）。 */
+function resolveRestorableTombstoneEvidence(
+  entry: PrunedNodeTombstone,
+  rawText: string,
+  existingBodyNormQuotes: ReadonlySet<string>,
+): EvidenceSpan | undefined {
+  const evidence = entry.node.evidence;
+  const quote = evidence?.quote;
+  if (!evidence || !quote) return undefined;
+  const normQ = normalizeForEvidenceMatch(quote);
+  if (normQ && existingBodyNormQuotes.has(normQ)) {
+    return undefined;
+  }
+  if (rawText.includes(quote)) {
+    if (
+      entry.postPruneQuoteCount !== undefined &&
+      countExactQuoteOccurrences(rawText, quote) <= entry.postPruneQuoteCount
+    ) {
+      return undefined;
+    }
+    const reanchored = reanchorEvidenceSpan(rawText, evidence, entry.node.label);
+    return reanchored !== undefined && verifyCodePointEvidence(rawText, reanchored) !== null
+      ? reanchored
+      : undefined;
+  }
+  // 兼容多句/含引导冒号引文在剪切整句后被粘回段首（句序重排）：仅恢复曾被删净、现已逐字回归且匹配标题的核心句段。
+  if (entry.postPruneBodyNorm === undefined) {
+    return undefined;
+  }
+  const restoredSeg = findBestSurvivingSegmentForLabel(rawText, quote, entry.node.label, {
+    excludeNormText: entry.postPruneBodyNorm,
+    excludeNormQuotes: existingBodyNormQuotes,
+  });
+  if (!restoredSeg) return undefined;
+  const segSpan = findNearestExactEvidenceSpan(rawText, restoredSeg, evidence.start);
+  if (!segSpan) return undefined;
+  const candidate: EvidenceSpan = { ...evidence, ...segSpan };
+  return verifyCodePointEvidence(rawText, candidate) !== null ? candidate : undefined;
+}
+
+function canRestoreTombstoneEntry(
+  entry: PrunedNodeTombstone,
+  rawText: string,
+  currNorm: string,
+  existingBodyNormQuotes: ReadonlySet<string>,
+): boolean {
+  if (entry.clearAllBatch) {
+    return areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm);
+  }
+  if (entry.postPruneBodyNorm !== undefined && currNorm === entry.postPruneBodyNorm) {
+    return false;
+  }
+  return resolveRestorableTombstoneEvidence(entry, rawText, existingBodyNormQuotes) !== undefined;
+}
+
 /**
  * 将本地剪枝刚移除的 body 节点及其坐标/连线/级联悬空子节点写入 20 秒内存墓碑，
  * 以便用户 Cmd+Z 撤销或剪切粘贴挪段时原 ID、原坐标无缝复活。
@@ -587,6 +1095,7 @@ export function capturePrunedTombstones(params: {
   prevCollapsed: ReadonlySet<string>;
   removedNodeIds: readonly string[];
   prevBody: string;
+  postBody?: string;
   clearAllBatch: boolean;
   nowMs?: number;
 }): PrunedNodeTombstone[] {
@@ -601,6 +1110,8 @@ export function capturePrunedTombstones(params: {
   const removedSet = new Set(params.removedNodeIds);
   const byId = new Map<string, ThinkingNode>(params.prevGraph.nodes.map((n) => [n.id, n]));
   const sourceBodyNorm = normalizeForEvidenceMatch(params.prevBody);
+  const postPruneBodyNorm =
+    params.postBody !== undefined ? normalizeForEvidenceMatch(params.postBody) : undefined;
 
   const primaryIds = new Set<string>();
   const cascadedByPrimary = new Map<string, ThinkingNode[]>();
@@ -653,6 +1164,11 @@ export function capturePrunedTombstones(params: {
       collapsed: params.prevCollapsed.has(child.id) || undefined,
       edges: params.prevGraph.edges.filter((e) => e.from === child.id || e.to === child.id),
     }));
+    const quote = node.evidence?.quote;
+    const postPruneQuoteCount =
+      params.postBody !== undefined && quote
+        ? countExactQuoteOccurrences(params.postBody, quote)
+        : undefined;
     createdEntries.push({
       node,
       pinnedPos: params.prevPinned[id],
@@ -660,6 +1176,8 @@ export function capturePrunedTombstones(params: {
       edges: relatedEdges,
       cascadedNodes,
       sourceBodyNorm,
+      ...(postPruneBodyNorm !== undefined ? { postPruneBodyNorm } : {}),
+      ...(postPruneQuoteCount !== undefined ? { postPruneQuoteCount } : {}),
       clearAllBatch: params.clearAllBatch,
       prunedAt: nowMs,
     });
@@ -688,18 +1206,20 @@ export function hasMatchingPrunedTombstone(
 ): boolean {
   if (!rawText.trim() || tombstones.length === 0) return false;
   const existingIds = new Set(graph.nodes.map((n) => n.id));
+  const existingBodyNormQuotes = new Set<string>();
+  for (const node of graph.nodes) {
+    if (isNonBodyOriginNode(node)) continue;
+    const q = node.evidence?.quote;
+    if (q) {
+      const nq = normalizeForEvidenceMatch(q);
+      if (nq) existingBodyNormQuotes.add(nq);
+    }
+  }
   const currNorm = normalizeForEvidenceMatch(rawText);
   for (const entry of tombstones) {
     if (nowMs - entry.prunedAt > TOMBSTONE_TTL_MS) continue;
     if (existingIds.has(entry.node.id)) continue;
-    if (entry.clearAllBatch) {
-      if (areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)) {
-        return true;
-      }
-      continue;
-    }
-    const quote = entry.node.evidence?.quote;
-    if (quote && isEvidenceQuoteSupported(rawText, quote)) {
+    if (canRestoreTombstoneEntry(entry, rawText, currNorm, existingBodyNormQuotes)) {
       return true;
     }
   }
@@ -746,7 +1266,7 @@ export function restoreGraphFromTombstones(params: {
     }
   }
 
-  const matched: PrunedNodeTombstone[] = [];
+  const matched: Array<{ entry: PrunedNodeTombstone; resolvedEv?: EvidenceSpan }> = [];
   const remaining: PrunedNodeTombstone[] = [];
 
   for (const entry of active) {
@@ -755,29 +1275,35 @@ export function restoreGraphFromTombstones(params: {
     }
     if (entry.clearAllBatch) {
       if (areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)) {
-        matched.push(entry);
-        const quote = entry.node.evidence?.quote;
-        if (quote) {
-          const normQ = normalizeForEvidenceMatch(quote);
-          if (normQ) existingBodyNormQuotes.add(normQ);
-        }
+        const resolvedEv = entry.node.evidence
+          ? reanchorEvidenceSpan(params.rawText, entry.node.evidence, entry.node.label)
+          : undefined;
+        matched.push({ entry, resolvedEv });
+        const normQ = resolvedEv?.quote ? normalizeForEvidenceMatch(resolvedEv.quote) : '';
+        if (normQ) existingBodyNormQuotes.add(normQ);
         continue;
       }
       remaining.push(entry);
       continue;
     }
-    const quote = entry.node.evidence?.quote;
-    if (quote) {
-      const normQ = normalizeForEvidenceMatch(quote);
-      if (normQ && existingBodyNormQuotes.has(normQ)) {
-        remaining.push(entry);
-        continue;
-      }
-      if (isEvidenceQuoteSupported(params.rawText, quote)) {
-        matched.push(entry);
-        if (normQ) existingBodyNormQuotes.add(normQ);
-        continue;
-      }
+    if (entry.postPruneBodyNorm !== undefined && currNorm === entry.postPruneBodyNorm) {
+      remaining.push(entry);
+      continue;
+    }
+    const resolvedEv = resolveRestorableTombstoneEvidence(
+      entry,
+      params.rawText,
+      existingBodyNormQuotes,
+    );
+    if (resolvedEv !== undefined) {
+      matched.push({ entry, resolvedEv });
+      const normQ = normalizeForEvidenceMatch(resolvedEv.quote);
+      if (normQ) existingBodyNormQuotes.add(normQ);
+      const normOrig = entry.node.evidence?.quote
+        ? normalizeForEvidenceMatch(entry.node.evidence.quote)
+        : '';
+      if (normOrig) existingBodyNormQuotes.add(normOrig);
+      continue;
     }
     remaining.push(entry);
   }
@@ -795,9 +1321,14 @@ export function restoreGraphFromTombstones(params: {
   }
 
   const nextNodes: ThinkingNode[] = params.graph.nodes.map((node) => {
-    if (!node.evidence || isNonBodyOriginNode(node)) return node;
-    const reanchored = reanchorEvidenceSpan(params.rawText, node.evidence);
-    return reanchored !== node.evidence ? { ...node, evidence: reanchored } : node;
+    if (!node.evidence || isNonBodyOriginNode(node) || node.kind === 'ghost_question') return node;
+    const reanchored = reanchorEvidenceSpan(params.rawText, node.evidence, node.label);
+    if (reanchored === node.evidence) return node;
+    if (!reanchored) {
+      const { evidence: _removed, ...rest } = node;
+      return rest;
+    }
+    return { ...node, evidence: reanchored };
   });
   const nextPinned: PinnedPositionMap = { ...params.pinnedPositions };
   const nextCollapsed = new Set<string>(params.collapsedNodeIds);
@@ -805,13 +1336,12 @@ export function restoreGraphFromTombstones(params: {
   const addedNodeIdSet = new Set<string>(existingIds);
   const candidateEdges: ThinkingEdge[] = [];
 
-  for (const entry of matched) {
+  for (const { entry, resolvedEv } of matched) {
     if (!addedNodeIdSet.has(entry.node.id)) {
-      const nextEv = entry.node.evidence
-        ? reanchorEvidenceSpan(params.rawText, entry.node.evidence)
-        : undefined;
+      const nextEv = resolvedEv;
+      const { evidence: _oldEv, ...restEntryNode } = entry.node;
       nextNodes.push({
-        ...entry.node,
+        ...restEntryNode,
         ...(nextEv ? { evidence: nextEv } : {}),
         bornAt: nowMs,
       });
@@ -884,7 +1414,7 @@ export function restoreGraphFromTombstones(params: {
     }
   }
 
-  const fullyCovered = matched.some((entry) =>
+  const fullyCovered = matched.some(({ entry }) =>
     areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm),
   );
 

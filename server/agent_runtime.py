@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -16,6 +17,26 @@ ROOT = Path(__file__).resolve().parent.parent
 logger = logging.getLogger(__name__)
 
 VALID_QWEN4_EFFORTS = frozenset({'off', 'low', 'high', 'xhigh'})
+_DEFAULT_NODE_FALLBACKS: tuple[str, ...] = (
+    '/tools/node/bin/node',
+    '/usr/local/bin/node',
+    '/opt/homebrew/bin/node',
+    '/usr/bin/node',
+)
+
+
+def resolve_node_bin(*, fallback_candidates: tuple[str, ...] = _DEFAULT_NODE_FALLBACKS) -> str:
+    """解析 Pi Runtime 的 Node 可执行文件：优先 PENSIEVE_NODE_BIN -> PATH -> 常见标准安装路径（含 Colab /tools/node/bin）。"""
+    explicit = (os.environ.get('PENSIEVE_NODE_BIN') or '').strip()
+    if explicit:
+        return explicit
+    found = shutil.which('node')
+    if found:
+        return found
+    for cand in fallback_candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return 'node'
 
 # 测试显式注入的全局传输层（例如 httpx.MockTransport）；生产态为 None，
 # 测试与生产共用同一套 httpx.Client 超时、代理与离线策略，不再探测 httpx.post 补丁。
@@ -325,7 +346,14 @@ def complete(
         return parsed
     if runtime != 'pi':
         raise ValueError('PENSIEVE_AGENT_RUNTIME 只能为 pi 或 direct')
-    env = {'PATH': os.environ.get('PATH', ''), 'PENSIEVE_LLM_BASE_URL': base_url, 'PENSIEVE_LLM_API_KEY': api_key}
+    node_bin = resolve_node_bin()
+    raw_path = os.environ.get('PATH', '')
+    if os.path.sep in node_bin:
+        node_dir = str(Path(node_bin).parent)
+        path_parts = [p for p in raw_path.split(os.pathsep) if p]
+        if node_dir not in path_parts:
+            raw_path = os.pathsep.join([node_dir, *path_parts]) if path_parts else node_dir
+    env = {'PATH': raw_path, 'PENSIEVE_LLM_BASE_URL': base_url, 'PENSIEVE_LLM_API_KEY': api_key}
     # Node 依赖 HOME 查配置/缓存，Windows 还必需 SystemRoot/TEMP 才能起进程；
     # 缺了它们子进程直接失败，调用方只能看到通用报错，根因无从排查。
     for name in ('HOME', 'SystemRoot', 'TEMP', 'TMP', 'ELECTRON_RUN_AS_NODE', 'PENSIEVE_OFFLINE'):
@@ -336,7 +364,7 @@ def complete(
     pi_input = {**payload, 'kind': kind, 'timeout_ms': max(1000, int(float(timeout) * 1000))}
     cid = f'mc-{uuid.uuid4().hex[:8]}'
     try:
-        result = subprocess.run([os.environ.get('PENSIEVE_NODE_BIN', 'node'), str(runtime_dir / 'runtime.mjs')],
+        result = subprocess.run([node_bin, str(runtime_dir / 'runtime.mjs')],
             input=json.dumps(pi_input, ensure_ascii=False), text=True, encoding='utf-8', capture_output=True,
             timeout=timeout + 5, env=env, cwd=runtime_dir)
     except subprocess.TimeoutExpired as exc:

@@ -1,9 +1,7 @@
 import { buildSelectedNodesContextText } from '../features/thinking/boardIo.ts';
 import {
-  cleanCardIcon,
   DEV_STATUS_META,
   getCardDisplayMeta,
-  getCardMeta,
   type ThinkingGraphState,
   type ThinkingNode,
 } from '../features/thinking/types.ts';
@@ -50,22 +48,22 @@ export interface QuickComposePreset {
 export const COMPOSE_QUICK_PRESETS: readonly QuickComposePreset[] = [
   {
     id: 'root_cause',
-    chipLabel: '🔍 定位根因与行号',
+    chipLabel: '定位根因与行号',
     promptText: '请围绕上述节点继续定位根因，核对关键源码文件路径与精确行号。',
   },
   {
     id: 'minimal_fix',
-    chipLabel: '🛠️ 最小修改方案',
+    chipLabel: '最小修改方案',
     promptText: '请基于上述因果链与约束给出最小侵入的修改方案，先确认方案再改代码。',
   },
   {
     id: 'edge_tests',
-    chipLabel: '🧪 补齐边界测试',
+    chipLabel: '补齐边界测试',
     promptText: '请针对上述节点涉及的边界条件与踩坑点，设计并补齐回归测试用例。',
   },
   {
     id: 'tradeoff',
-    chipLabel: '🧭 评估取舍与风险',
+    chipLabel: '评估取舍与风险',
     promptText: '请评估上述节点的方案取舍、潜在回归风险与可执行验证步骤。',
   },
 ];
@@ -196,13 +194,11 @@ export function buildNodePillUiMeta(
   boardTitle: string,
 ): AntigravityPillUiMeta {
   const meta = getCardDisplayMeta(node);
-  const fallbackIcon = getCardMeta(node.kind).icon;
-  const icon = cleanCardIcon(node.icon) || meta.icon || fallbackIcon;
-  const label = `Pensieve · ${icon} ${truncateGraphemes(node.label, 16)}`;
+  const label = `Pensieve · [${meta.badge}] ${truncateGraphemes(node.label, 16)}`;
 
   const statusPart =
     node.dev_status && DEV_STATUS_META[node.dev_status]
-      ? ` · ${DEV_STATUS_META[node.dev_status].icon}${DEV_STATUS_META[node.dev_status].label}`
+      ? ` · ${DEV_STATUS_META[node.dev_status].label}`
       : '';
   const anchors = extractNodeSourceAnchors(node);
   const anchorPart =
@@ -243,7 +239,7 @@ export function buildStagedModelContextBlocks(params: {
       if (!node) continue;
       blocks.push({
         type: 'text',
-        text: buildSelectedNodesContextText([node], cleanTitle, graph),
+        text: buildSelectedNodesContextText([node], cleanTitle, graph, { hideEmojiIcons: true }),
         _meta: {
           'com.google.antigravity/ui': buildNodePillUiMeta(node, cleanTitle),
         },
@@ -258,7 +254,7 @@ export function buildStagedModelContextBlocks(params: {
     return [
       {
         type: 'text',
-        text: buildSelectedNodesContextText(committedNodes, cleanTitle, graph),
+        text: buildSelectedNodesContextText(committedNodes, cleanTitle, graph, { hideEmojiIcons: true }),
         _meta: {
           'com.google.antigravity/ui': {
             label: `Pensieve · 全图(${committedNodes.length}卡) ${truncateGraphemes(cleanTitle, 12)}`,
@@ -277,7 +273,7 @@ export function buildStagedModelContextBlocks(params: {
         text: compiledDevBrief,
         _meta: {
           'com.google.antigravity/ui': {
-            label: `Pensieve · ${briefMeta.icon} ${briefMeta.label}简报`,
+            label: `Pensieve · ${briefMeta.label}简报`,
             description: `画板《${cleanTitle}》 · ${briefMeta.subtitle}`,
           },
         },
@@ -303,13 +299,13 @@ export function resolveAttachButtonPresentation(
     }
     if (staged.nodeIds.length > 0) {
       return {
-        label: `📎 追加进输入框 (${staged.nodeIds.length})`,
+        label: `追加进输入框 (${staged.nodeIds.length})`,
         title: `保留输入框已有 ${staged.nodeIds.length} 张卡片胶囊，将当前卡片及上游因果链一并追加进去（不自动发送）`,
         isStaged: false,
       };
     }
     return {
-      label: '📎 放入输入框',
+      label: '放入输入框',
       title: '将当前卡片及上游因果链作为附件胶囊放入对话输入框（不自动发送，可继续补充文字或多选卡片）',
       isStaged: false,
     };
@@ -323,7 +319,7 @@ export function resolveAttachButtonPresentation(
     };
   }
   return {
-    label: '📎 全图放入输入框',
+    label: '全图放入输入框',
     title: '将当前画板全部已确认语义卡片作为附件胶囊放入对话输入框（不自动发送）',
     isStaged: false,
   };
@@ -364,6 +360,7 @@ export function buildComposeAgentMessageText(params: {
     targetNodes,
     boardTitle.trim() || '思考画板',
     graph,
+    { hideEmojiIcons: true },
   );
   const instruction = userNote.trim() || DEFAULT_COMPOSE_INSTRUCTION;
   return `${contextBlock}\n\n${instruction}`;

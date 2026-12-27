@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import { isObject } from '../../types/guards';
 import { errorMessage } from '../../ui/errors';
 import { EASE_OUT_EXPO } from '../../ui/motion';
+import { FormulaRenderer } from '../thinking/FormulaRenderer';
 import { DEV_STATUS_META, type ThinkingNode } from '../thinking/types';
 import {
   CARD_KIND_LABELS,
@@ -54,6 +55,60 @@ async function conflictApiRequest<T>(url: string, init?: RequestInit): Promise<T
     throw new Error(extractErrorDetail(parsed, `请求失败（HTTP ${res.status}）`));
   }
   return parsed as T;
+}
+
+const INLINE_MATH_SEGMENT_RE = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g;
+
+function renderTextWithInlineMath(raw: string) {
+  if (!raw.includes('$')) return raw;
+  const parts = raw.split(INLINE_MATH_SEGMENT_RE);
+  if (parts.length <= 1) return raw;
+  return parts.map((seg, idx) => {
+    if (!seg) return null;
+    if (
+      (seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) ||
+      (seg.startsWith('$') && seg.endsWith('$') && seg.length > 2)
+    ) {
+      return (
+        <FormulaRenderer
+          key={`math-${idx}`}
+          latex={seg}
+          displayMode={false}
+          compact
+        />
+      );
+    }
+    return <span key={`txt-${idx}`}>{seg}</span>;
+  });
+}
+
+function ConflictCardBodyContent({ node }: { node: ThinkingNode }) {
+  const hasDedicatedLatex = typeof node.latex === 'string' && node.latex.trim().length > 0;
+  const hasAiReview = typeof node.ai_review === 'string' && node.ai_review.trim().length > 0;
+  const cleanReview = hasAiReview
+    ? node.ai_review!.trim().replace(/^AI\s*评价[：:]\s*/i, '')
+    : '';
+  return (
+    <>
+      <p className="ps-conflict-card-label">
+        {hasDedicatedLatex ? node.label : renderTextWithInlineMath(node.label)}
+      </p>
+      {hasDedicatedLatex ? (
+        <div className="ps-conflict-card-formula">
+          <FormulaRenderer latex={node.latex} displayMode={false} compact />
+        </div>
+      ) : null}
+      {cleanReview ? (
+        <div className="ps-conflict-card-ai-review">
+          <span className="ps-conflict-card-ai-review-kicker">AI 评价：</span>
+          {renderTextWithInlineMath(cleanReview)}
+        </div>
+      ) : null}
+      {node.note ? (
+        <p className="ps-conflict-card-note">{renderTextWithInlineMath(node.note)}</p>
+      ) : null}
+    </>
+  );
 }
 
 function CardMiniMeta({ node }: { node: ThinkingNode }) {
@@ -109,6 +164,31 @@ export function LiteConflictResolverModal({
   });
   const [mergedTitle, setMergedTitle] = useState('');
   const [mergedBody, setMergedBody] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const originFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    originFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      const root = dialogRef.current;
+      if (!root) return;
+      if (root.contains(document.activeElement)) return;
+      const firstFocusable = root.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      if (firstFocusable) firstFocusable.focus();
+      else root.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      const prev = originFocusRef.current;
+      if (prev && prev.isConnected) {
+        window.requestAnimationFrame(() => prev.focus());
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -149,6 +229,24 @@ export function LiteConflictResolverModal({
       if (event.key === 'Escape' && !submitting) {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (event.shiftKey && (document.activeElement === first || !dialogRef.current.contains(document.activeElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -259,6 +357,8 @@ export function LiteConflictResolverModal({
       }}
     >
       <motion.div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="lite-conflict-workbench-title"
@@ -467,10 +567,7 @@ export function LiteConflictResolverModal({
                                 <span>{choice === 'desktop' ? '✓ 已选用' : '点击选用'}</span>
                               </div>
                               <CardMiniMeta node={item.desktop_node} />
-                              <p className="ps-conflict-card-label">{item.desktop_node.label}</p>
-                              {item.desktop_node.note ? (
-                                <p className="ps-conflict-card-note">{item.desktop_node.note}</p>
-                              ) : null}
+                              <ConflictCardBodyContent node={item.desktop_node} />
                             </div>
 
                             <div
@@ -492,10 +589,7 @@ export function LiteConflictResolverModal({
                                 <span>{choice === 'lite' ? '✓ 已选用' : '点击选用'}</span>
                               </div>
                               <CardMiniMeta node={item.lite_node} />
-                              <p className="ps-conflict-card-label">{item.lite_node.label}</p>
-                              {item.lite_node.note ? (
-                                <p className="ps-conflict-card-note">{item.lite_node.note}</p>
-                              ) : null}
+                              <ConflictCardBodyContent node={item.lite_node} />
                             </div>
                           </div>
                         </div>
@@ -534,10 +628,7 @@ export function LiteConflictResolverModal({
                                   />
                                   <div className="ps-stack" style={{ gap: 4, minWidth: 0 }}>
                                     <CardMiniMeta node={node} />
-                                    <p className="ps-conflict-card-label">{node.label}</p>
-                                    {node.note ? (
-                                      <p className="ps-conflict-card-note">{node.note}</p>
-                                    ) : null}
+                                    <ConflictCardBodyContent node={node} />
                                   </div>
                                 </label>
                               );
@@ -570,10 +661,7 @@ export function LiteConflictResolverModal({
                                   />
                                   <div className="ps-stack" style={{ gap: 4, minWidth: 0 }}>
                                     <CardMiniMeta node={node} />
-                                    <p className="ps-conflict-card-label">{node.label}</p>
-                                    {node.note ? (
-                                      <p className="ps-conflict-card-note">{node.note}</p>
-                                    ) : null}
+                                    <ConflictCardBodyContent node={node} />
                                   </div>
                                 </label>
                               );

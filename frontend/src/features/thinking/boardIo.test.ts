@@ -4,6 +4,7 @@ import {
   BOARD_EXPORT_OPTIONS,
   buildClientResearchDossier,
   buildGraphSvgMarkup,
+  formatSvgBadge,
 } from './boardIo.ts';
 import type { ThinkingGraphState } from './types.ts';
 
@@ -144,5 +145,158 @@ describe('boardIo 出版级研究汇编与明暗自适应矢量 SVG 导出引擎
     assert.ok(md.includes('[^ref-1]: **《SVG 2 CSS Custom Properties Specification》**'));
     assert.ok(md.includes('[^ev-1]: 思考原文锚点 `[0..24)`'));
     assert.ok(!md.includes('未采纳的外部字体注入候选方案'));
+  });
+
+  it('buildClientResearchDossier 将带公式结论的 LaTeX 紧跟自身结论并排除空公式卡', () => {
+    const graph: ThinkingGraphState = {
+      nodes: [
+        {
+          id: 'c1',
+          kind: 'conclusion',
+          label: '结论 A（含公式）',
+          latex: 'E=mc^2',
+          parent_id: null,
+          origin: 'node_input',
+          stage: 'committed',
+        },
+        {
+          id: 'c2',
+          kind: 'conclusion',
+          label: '结论 B（无公式）',
+          parent_id: null,
+          origin: 'node_input',
+          stage: 'committed',
+        },
+        {
+          id: 'f-empty',
+          kind: 'formula',
+          label: '空公式占位卡',
+          latex: '',
+          parent_id: 'c1',
+          origin: 'node_input',
+          stage: 'committed',
+        },
+        {
+          id: 'f-blank',
+          kind: 'formula',
+          label: '纯美元壳占位卡',
+          latex: '$$   $$',
+          parent_id: 'c1',
+          origin: 'node_input',
+          stage: 'committed',
+        },
+        {
+          id: 'f-valid',
+          kind: 'formula',
+          label: '有效推导公式',
+          latex: 'T_{p99} \\le \\tau',
+          parent_id: 'c1',
+          origin: 'node_input',
+          stage: 'committed',
+        },
+      ],
+      edges: [],
+    };
+    const md = buildClientResearchDossier({
+      title: '结论公式归属回归',
+      graph,
+    });
+    assert.ok(md.includes('公式推导 **2** 处'), md);
+    const idxA = md.indexOf('结论 A（含公式）');
+    const idxLatexA = md.indexOf('E=mc^2');
+    const idxB = md.indexOf('结论 B（无公式）');
+    assert.ok(idxA >= 0 && idxLatexA > idxA && idxLatexA < idxB, md);
+
+    const sec1 = md.split('## 一、核心结论与公式速览')[1]?.split('## 三、')[0] ?? '';
+    assert.ok(!sec1.includes('空公式占位卡'), sec1);
+    assert.ok(!sec1.includes('纯美元壳占位卡'), sec1);
+    assert.ok(sec1.includes('有效推导公式'), sec1);
+  });
+
+  it('BUG-20a4e0-R3-10: buildGraphSvgMarkup 为复合 Emoji + 12 字标签留足内边距并为单行公式/标题截断加省略号', () => {
+    const graph: ThinkingGraphState = {
+      nodes: [
+        {
+          id: 'n4',
+          kind: 'conclusion',
+          tag: '核心架构拍板结论十二字满',
+          icon: '👩🏽‍🔬',
+          dev_status: 'verified',
+          label: '[0, 1] 双层缓存收敛结论与跨区域一致性边界校验',
+          latex: '\\frac{\\partial L}{\\partial w} = 2(y - \\hat{y}) < \\epsilon',
+          parent_id: null,
+          origin: 'node_input',
+          stage: 'committed',
+          x: 0,
+          y: 0,
+        },
+        {
+          id: 'n5',
+          kind: 'formula',
+          tag: '尾延迟分位数数学推导式',
+          label: '尾延迟分位数推导',
+          latex: 'T_{p99} = \\frac{\\sum_{i=1}^{n} x_i}{n}',
+          parent_id: 'n4',
+          origin: 'node_input',
+          stage: 'committed',
+          x: 310,
+          y: 0,
+        },
+        {
+          id: 'n-long-tag',
+          kind: 'fact',
+          tag: '超长脏标签一二三四五六七八九十甲乙丙丁戊己庚辛',
+          icon: '👩🏽‍🔬',
+          dev_status: 'pitfall',
+          label: '超长徽标截断边界测试',
+          parent_id: 'n4',
+          origin: 'node_input',
+          stage: 'committed',
+          x: 620,
+          y: 0,
+        },
+        {
+          id: 'n4-no-dev',
+          kind: 'conclusion',
+          tag: '核心架构拍板结论十二字满',
+          icon: '👩🏽‍🔬',
+          label: '无状态徽标时完整显示十二字标签',
+          parent_id: 'n4',
+          origin: 'node_input',
+          stage: 'committed',
+          x: 930,
+          y: 0,
+        },
+      ],
+      edges: [],
+    };
+    const { svg } = buildGraphSvgMarkup({ graph, title: 'SVG 胶囊与公式截断回归' });
+
+    // 1) CARD_WIDTH=248 且右侧存在 dev_status 时，超宽徽标安全截断并保留完整复合 Emoji 与 >= 10px 留白，不撞右侧状态徽标
+    const n4WithDevMatch =
+      /<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="18" rx="9"[^>]*\/><text[^>]*>(👩🏽‍🔬 核心架构拍板结论[^<]*)<\/text>/.exec(
+        svg,
+      );
+    assert.ok(n4WithDevMatch, `未找到 n4 徽标胶囊：${svg}`);
+    const n4WithDevW = Number(n4WithDevMatch[1]);
+    assert.ok(n4WithDevMatch[2]?.endsWith('…'), `带状态徽标且宽度受限时应加省略号：${n4WithDevMatch[2]}`);
+    assert.ok(14 + n4WithDevW <= 248 - 12 - 48, `n4 徽标可能与 dev_status 撞边：${n4WithDevW}px`);
+
+    // 2) 无 dev_status 时完整保留 12 字标签 + 复合 Emoji，胶囊宽度 >= 165px（左右留白 >= 8px）
+    const n4FullMatch =
+      /<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="18" rx="9"[^>]*\/><text[^>]*>👩🏽‍🔬 核心架构拍板结论十二字满<\/text>/.exec(
+        svg,
+      );
+    assert.ok(n4FullMatch, `未找到完整 n4-no-dev 徽标胶囊：${svg}`);
+    assert.ok(Number(n4FullMatch[1]) >= 165, `完整徽标胶囊过窄：${n4FullMatch[1]}px`);
+
+    const trunc = formatSvgBadge('👩🏽‍🔬 超长脏标签一二三四五六七八九十甲乙丙丁戊己庚辛', '🕳️ 踩坑点');
+    assert.ok(trunc.text.startsWith('👩🏽‍🔬 '));
+    assert.ok(trunc.text.endsWith('…'), `超长徽标应加省略号：${trunc.text}`);
+    assert.ok(trunc.width <= 248 - 14 - 12 - 48);
+
+    assert.ok(svg.includes('\\frac{\\partial L}{\\partial…<'), svg);
+    assert.ok(svg.includes('T_{p99} = \\frac{\\sum_{i=1}…<'), svg);
+    assert.match(svg, /\[0, 1\] 双层缓存[^<]*…<\/text>/);
   });
 });

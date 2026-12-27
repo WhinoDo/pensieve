@@ -14,7 +14,7 @@ export interface FormulaRendererProps {
 /**
  * 基于 KaTeX 的纯同步公式渲染组件：
  * - 使用 trust: false 禁用超链接与任意内联样式指令；
- * - 使用 throwOnError: false 平滑兜底流式未闭合的半截 LaTeX；
+ * - 使用 throwOnError: true 配合中性 fallback 代码块，杜绝 KaTeX #cc0000 亮红未知宏与解析报错残留；
  * - 零异步重排，保障画布 60fps 阻尼布局稳定性。
  */
 export function FormulaRenderer({
@@ -31,13 +31,16 @@ export function FormulaRenderer({
     try {
       const html = katex.renderToString(cleaned, {
         displayMode,
-        throwOnError: false,
+        throwOnError: true,
         strict: 'ignore',
         trust: false,
         output: 'htmlAndMathml',
         maxSize: 12,
         maxExpand: 200,
       });
+      if (html.includes('#cc0000') || html.includes('katex-error')) {
+        return { html: '', failed: true };
+      }
       return { html, failed: false };
     } catch {
       return { html: '', failed: true };

@@ -17,7 +17,7 @@ import {
   inspectSubtreeStats,
 } from './subtreePortal';
 import {
-  MAX_ICON_LENGTH,
+  MAX_ICON_INPUT_UTF16_LENGTH,
   MAX_TAG_LENGTH,
   cleanCardIcon,
   cleanCardTag,
@@ -96,7 +96,7 @@ export interface NodeFocusBarProps {
   }) => Promise<void>;
   onAttachReference: (node: ThinkingNode) => void;
   onAskNode?: (node: ThinkingNode) => void;
-  onOpenReference: (docId: string) => void;
+  onOpenReference: (docId: string, trigger?: HTMLElement | null) => void;
   onNavigateBoardPortal?: (route: string) => void;
   onSplitSubtree?: (options: {
     rootNodeId: string;
@@ -303,7 +303,7 @@ export function NodeFocusBar({
       nodeId: snap.nodeId,
       label: cleanLabel,
       note: snap.note,
-      latex: snap.latex.trim() ? snap.latex : null,
+      latex: normalizeLatexInput(snap.latex) || null,
       kind: snap.kindLocked ? undefined : snap.kind,
       tag: cleanCardTag(snap.tag) || null,
       icon: cleanCardIcon(snap.icon) || null,
@@ -525,7 +525,7 @@ export function NodeFocusBar({
         nodeId: focusedNode.id,
         label: cleanLabel,
         note: editNote,
-        latex: editLatex.trim() ? editLatex : null,
+        latex: normalizedEditLatex || null,
         kind: kindLocked ? undefined : editKind,
         tag: cleanCardTag(editTag) || null,
         icon: cleanCardIcon(editIcon) || null,
@@ -544,7 +544,7 @@ export function NodeFocusBar({
     } finally {
       setSavingCard(false);
     }
-  }, [onUpdateNode, savingCard, editLabel, editNote, editLatex, editKind, editTag, editIcon, kindLocked, isCandidate, focusedNode.id]);
+  }, [onUpdateNode, savingCard, editLabel, editNote, normalizedEditLatex, editKind, editTag, editIcon, kindLocked, isCandidate, focusedNode.id]);
 
   const handleRevertCard = useCallback(() => {
     draftsMapRef.current.delete(focusedNode.id);
@@ -738,7 +738,7 @@ export function NodeFocusBar({
                       title={`切换到父卡片：${item.label}`}
                       onClick={() => handleSelectCrumb(item.id)}
                     >
-                      {item.label.slice(0, isDirectParent ? 18 : 12)}
+                      {item.label}
                     </button>
                   </span>
                 );
@@ -1126,7 +1126,7 @@ export function NodeFocusBar({
                 type="text"
                 className="tg-focus-icon-input"
                 aria-label="自定义卡片图标"
-                maxLength={MAX_ICON_LENGTH}
+                maxLength={MAX_ICON_INPUT_UTF16_LENGTH}
                 value={editIcon}
                 placeholder={activeMeta.icon}
                 title="输入单个 Emoji 或学科符号（留空回退默认图标）"
@@ -1190,16 +1190,27 @@ export function NodeFocusBar({
         )}
 
         {onUpdateNode && (activeKind === 'formula' || Boolean(editLatex.trim()) || Boolean(focusedNode.latex?.trim())) ? (
-          <FormulaFieldEditor
-            value={editLatex}
-            disabled={savingCard}
-            onChange={(next) => {
-              setEditLatex(next);
-              if (saveFeedback !== 'idle') setSaveFeedback('idle');
-            }}
-            onSaveShortcut={() => void handleSaveCard()}
-            onComposingChange={setEditComposing}
-          />
+          <>
+            <FormulaFieldEditor
+              value={editLatex}
+              disabled={savingCard}
+              onChange={(next) => {
+                setEditLatex(next);
+                if (saveFeedback !== 'idle') setSaveFeedback('idle');
+              }}
+              onSaveShortcut={() => void handleSaveCard()}
+              onComposingChange={setEditComposing}
+            />
+            {!kindLocked &&
+            focusedNode.kind === 'formula' &&
+            Boolean(normalizedSavedLatex) &&
+            !normalizedEditLatex &&
+            activeKind === 'formula' ? (
+              <p className="tg-focus-formula-downgrade-hint" role="status">
+                公式已清空，保存后将自动转为「事实」卡片
+              </p>
+            ) : null}
+          </>
         ) : null}
 
         {editLatex.trim() || focusedNode.latex?.trim() ? (
@@ -1248,7 +1259,7 @@ export function NodeFocusBar({
                 type="button"
                 className="tg-focus-ref-pill"
                 title={`点击阅读文献《${ref.title}》（共 ${ref.chunk_count} 个检索块）`}
-                onClick={() => onOpenReference(ref.doc_id)}
+                onClick={(e) => onOpenReference(ref.doc_id, e.currentTarget)}
               >
                 📚 {ref.title.slice(0, 16)}
               </button>

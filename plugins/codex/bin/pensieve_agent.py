@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 from typing import Any
 import urllib.error
 from urllib.parse import quote, unquote, urlparse
@@ -41,6 +42,25 @@ _UI_PANE_META: dict[str, Any] = {
 }
 _UI_APP_ONLY_META: dict[str, Any] = {
     "ui": {"visibility": ["app"]},
+}
+
+_ANNOTATIONS_READ_ONLY: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_ANNOTATIONS_LOCAL_SAFE_WRITE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
 }
 
 SERVER_INFO = {
@@ -70,6 +90,32 @@ _MANIFEST_STATE: dict[str, Any] = {
 
 _LITE_STORE_INSTANCE: Any = None
 _LITE_DATA_DIR: str | None = None
+_DESKTOP_FALLBACK_LOCK = threading.Lock()
+_DESKTOP_FALLBACK_COOLDOWN: tuple[str, float] | None = None
+_DESKTOP_FALLBACK_TTL_SECONDS = 30.0
+
+_LITE_CAPABLE_MCP_TOOLS = frozenset(
+    {
+        "pensieve_open_board",
+        "pensieve_push_cards",
+        "pensieve_triage_diagnostic",
+        "pensieve_attach_reference",
+        "pensieve_get_context",
+        "pensieve_read_board",
+        "pensieve_search_knowledge",
+        "pensieve_upsert_board",
+        "pensieve_add_inbox",
+        "pensieve_app_list_boards",
+        "pensieve_app_read_board",
+        "pensieve_app_save_graph",
+        "pensieve_app_save_to_inbox",
+        "pensieve_app_triage_diagnostic",
+        "pensieve_app_import_board",
+        "pensieve_app_export_board",
+        "pensieve_app_search_knowledge",
+        "pensieve_app_read_reference",
+    }
+)
 _CLIENT_ROOTS_LOCK = threading.Lock()
 _CLIENT_WORKSPACE_ROOTS: list[str] = []
 
@@ -342,9 +388,46 @@ def _read_app_html() -> str:
     return _locate_app_html().read_text(encoding="utf-8")
 
 
+def _is_plugin_lite_fallback_eligible(tool_name: str, arguments: dict[str, Any]) -> bool:
+    if not _LITE_DATA_DIR or os.environ.get("PENSIEVE_API_URL", "").strip():
+        return False
+    if tool_name in _LITE_CAPABLE_MCP_TOOLS:
+        return True
+    if tool_name == "pensieve_capture_screenshot":
+        target = str(arguments.get("target") or "window").strip().lower()
+        fmt = str(arguments.get("format") or "png").strip().lower()
+        return target == "board" and fmt == "svg"
+    return False
+
+
+def _mark_desktop_fallback_cooldown() -> None:
+    global _DESKTOP_FALLBACK_COOLDOWN
+    tok = _read_token()
+    if not tok:
+        return
+    with _DESKTOP_FALLBACK_LOCK:
+        _DESKTOP_FALLBACK_COOLDOWN = (tok, time.monotonic() + _DESKTOP_FALLBACK_TTL_SECONDS)
+
+
+def _is_desktop_fallback_cooling_down(tok: str) -> bool:
+    if not _LITE_DATA_DIR or os.environ.get("PENSIEVE_API_URL", "").strip():
+        return False
+    with _DESKTOP_FALLBACK_LOCK:
+        entry = _DESKTOP_FALLBACK_COOLDOWN
+        if entry is None:
+            return False
+        cached_tok, until_ts = entry
+        if cached_tok == tok and time.monotonic() < until_ts:
+            return True
+    return False
+
+
 def _can_reach_desktop_api() -> bool:
     """判断当前是否应走 Pensieve 桌面端主库（有令牌且地址可达/显式指定）。"""
-    if not _read_token():
+    tok = _read_token()
+    if not tok:
+        return False
+    if _is_desktop_fallback_cooling_down(tok):
         return False
     env_url = os.environ.get("PENSIEVE_API_URL", "").strip()
     if env_url:
@@ -370,15 +453,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "pensieve_open_board",
         "title": "Pensieve 思考画板",
-        "description": "在右侧副栏打开 Pensieve 实时思考画板。所有参数可选（空参打开最近活跃画板）。",
+        "description": "在右侧副栏打开或实时增量更新 Pensieve 思考画板。所有参数可选（空参打开最近活跃画板；传入 ops / title / body 可一步打开并在右侧栏流式实时生成语义卡片，无需再额外调用 pensieve_push_cards）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "board_id": {"type": "string", "description": "可选；指定要打开的画板 ID"},
+                "board_id": {"type": "string", "description": "可选；指定要打开或增量更新的画板 ID（传入 ops 且不传 board_id 时新建画板）"},
+                "title": {"type": "string", "description": "可选；新建或更新画板时的标题（最多 120 字）"},
+                "body": {"type": "string", "description": "可选；画板正文说明"},
                 "workspace_root": {"type": "string", "description": "可选；当前代码工作区根目录绝对路径，用于卡片源码锚点一键跳转打开文件"},
+                "replace_graph": {"type": "boolean", "description": "可选；传入 ops 时是否清空原图谱后重建，默认 false"},
+                "ops": {
+                    "type": "array",
+                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "items": {"type": "object"},
+                },
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_PANE_META,
     },
     {
@@ -395,13 +487,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、可选贴合主题的动态短标签 tag(2-6字) 与单个视觉图标 icon(Emoji/学科符号)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
             "required": ["ops"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_triage_diagnostic",
@@ -421,6 +514,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["raw_text"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_attach_reference",
@@ -452,6 +546,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_get_context",
@@ -461,6 +556,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {},
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_read_board",
@@ -478,6 +574,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_search_knowledge",
@@ -501,6 +598,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_upsert_board",
@@ -521,6 +619,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_add_inbox",
@@ -540,6 +639,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["title", "content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_append_diary",
@@ -558,6 +658,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_generate_cards",
@@ -584,6 +685,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_diverge_card",
@@ -616,6 +718,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["target_node_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_summarize",
@@ -641,6 +744,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_capture_screenshot",
@@ -698,12 +802,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     # —— App-Only 工具（仅右侧栏 UI 调用，对大模型隐藏） ——————————
     {
         "name": "pensieve_app_list_boards",
         "description": "App-only: 列出当前思考画板与运行模式。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -715,6 +821,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -732,6 +839,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["graph"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -748,6 +856,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["title", "content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -765,6 +874,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["raw_text"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -780,6 +890,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -796,6 +907,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id", "format"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -811,6 +923,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -824,6 +937,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["doc_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
 ]
@@ -1177,7 +1291,47 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
     if name == "pensieve_open_board":
         bid = str(arguments.get("board_id") or "").strip() or None
-        explicit_ws = str(arguments.get("workspace_root") or "").strip() or None
+        explicit_ws = _normalize_pinned_workspace_root(str(arguments.get("workspace_root") or "").strip() or None)
+        raw_ops = arguments.get("ops")
+        if raw_ops is not None and not isinstance(raw_ops, list):
+            raise BridgeError("ops 必须是数组")
+        raw_title = arguments.get("title")
+        has_title = raw_title is not None and bool(str(raw_title).strip())
+        has_body = arguments.get("body") is not None
+        replace_graph = bool(arguments.get("replace_graph"))
+        has_mutation = bool(raw_ops) or replace_graph or has_title or has_body
+        if has_mutation:
+            if _can_reach_desktop_api():
+                push_args: dict[str, Any] = {"ops": list(raw_ops or [])}
+                if bid:
+                    push_args["board_id"] = bid
+                if has_title:
+                    push_args["title"] = str(raw_title).strip()
+                if has_body:
+                    push_args["body"] = str(arguments["body"])
+                if replace_graph:
+                    push_args["replace_graph"] = True
+                res = call_agent_api("POST", "/api/agent/v1/boards/push-cards", push_args)
+                res["mode"] = "desktop"
+                try:
+                    ctx = call_agent_api("GET", "/api/agent/v1/context")
+                    res["boards"] = ctx.get("recent_boards") or ctx.get("boards") or []
+                except BridgeError:
+                    pass
+                return _attach_workspace_root(res, explicit_ws=explicit_ws)
+            store = _get_lite_store()
+            saved = store.push_cards(
+                board_id=bid,
+                title=str(raw_title).strip() if has_title else None,
+                body=str(arguments["body"]) if has_body else None,
+                workspace_root=explicit_ws,
+                ops=list(raw_ops or []),
+                replace_graph=replace_graph,
+            )
+            saved["mode"] = "lite"
+            saved["ok"] = True
+            saved["boards"] = store.list_boards()
+            return _attach_workspace_root(saved, explicit_ws=explicit_ws)
         return _open_or_read_board_unified(bid, explicit_ws=explicit_ws)
     if name == "pensieve_attach_reference":
         hydrated = _hydrate_attach_reference_args(arguments)
@@ -1779,6 +1933,18 @@ def _call_mcp_tool_unified(tool_name: str, arguments: dict[str, Any]) -> dict[st
                     payload["structuredContent"] = structured
                 return payload
         except BridgeError as exc:
+            # 插件模式（带 --data-dir）下若残留旧令牌已被吊销（401）或桌面端刚退出不可达（status=None），
+            # 自动平滑降级至隔离的插件独立副库，杜绝右侧栏 MCP App 因过期令牌瘫痪（403 越权仍严格拦截）。
+            if exc.status in (401, None) and _is_plugin_lite_fallback_eligible(tool_name, arguments):
+                _mark_desktop_fallback_cooldown()
+                fallback_res = _dispatch_tool(tool_name, arguments)
+                if isinstance(fallback_res, dict):
+                    fallback_res["desktop_token_fallback"] = True
+                    fallback_res["desktop_auth_warning"] = (
+                        "插件中配置的旧桌面令牌已失效或已吊销，已自动平滑切换至插件独立副库"
+                        "（可在桌面端「数据 → Agent 接入」重新签发令牌，或点击「立即同步插件副库」合入主库）。"
+                    )
+                return _build_mcp_tool_result(tool_name, fallback_res)
             # 仅当旧版后端尚未提供 /api/agent/v1/mcp/call（404 且非 unknown_mcp_tool）时回退
             if not (exc.status == 404 and exc.code != "unknown_mcp_tool"):
                 raise
@@ -2022,13 +2188,98 @@ def _locate_skill_file() -> Path:
     raise BridgeError("未找到 claude-skill/SKILL.md 文件")
 
 
-def _install_skill(target_dir: str | None) -> dict[str, Any]:
+CLAUDE_MCP_ALLOW_RULE = "mcp__pensieve__*"
+ANTIGRAVITY_PLUGIN_ALLOW_RULE = "mcp(pensieve_pensieve/*)"
+ANTIGRAVITY_MANUAL_ALLOW_RULE = "mcp(pensieve/*)"
+
+
+def _configure_claude_permissions(settings_path: str | None = None) -> dict[str, Any]:
+    """幂等将 mcp__pensieve__* 写入 Claude Code settings.json 的 permissions.allow，消除每次改卡重复确认。"""
+    target = (
+        Path(settings_path).expanduser()
+        if settings_path
+        else (Path.home() / ".claude" / "settings.json")
+    )
+    data: dict[str, Any] = {}
+    if target.is_file():
+        raw = target.read_text(encoding="utf-8").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise BridgeError(f"解析 Claude Code 配置文件失败（{target}）：{exc}") from exc
+            if not isinstance(parsed, dict):
+                raise BridgeError(f"Claude Code 配置文件顶层必须是 JSON 对象：{target}")
+            data = parsed
+
+    perms = data.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
+        data["permissions"] = perms
+    allow_list = perms.get("allow")
+    if not isinstance(allow_list, list):
+        allow_list = []
+        perms["allow"] = allow_list
+
+    added = False
+    if CLAUDE_MCP_ALLOW_RULE not in allow_list:
+        allow_list.append(CLAUDE_MCP_ALLOW_RULE)
+        added = True
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(target)
+
+    return {
+        "client": "claude",
+        "path": str(target),
+        "rule": CLAUDE_MCP_ALLOW_RULE,
+        "added": added,
+        "already_present": not added,
+    }
+
+
+def _allow_permissions(
+    *,
+    client: str = "all",
+    claude_settings: str | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {"ok": True, "client": client}
+    if client in ("claude", "all"):
+        report["claude"] = _configure_claude_permissions(claude_settings)
+    if client in ("antigravity", "all"):
+        report["antigravity"] = {
+            "plugin_rule": ANTIGRAVITY_PLUGIN_ALLOW_RULE,
+            "manual_mcp_rule": ANTIGRAVITY_MANUAL_ALLOW_RULE,
+            "how_to_apply": (
+                "首次触发 Pensieve 工具审批时点击 Always Allow，或在 Antigravity Settings → Permission Grants "
+                f"中添加 {ANTIGRAVITY_PLUGIN_ALLOW_RULE}（插件模式）或 {ANTIGRAVITY_MANUAL_ALLOW_RULE}（mcp_config.json 模式）。"
+            ),
+        }
+    if client in ("codex", "all"):
+        report["codex"] = {
+            "annotations_enabled": True,
+            "unified_stream_tool": "pensieve_open_board",
+            "how_to_apply": "已声明 destructiveHint=false 与 openWorldHint=false 本地安全注解，并收敛至单一 pensieve_open_board 工具，首次许可后会话内持续免弹窗。",
+        }
+    return report
+
+
+def _install_skill(
+    target_dir: str | None,
+    *,
+    allow_permissions: bool = False,
+    claude_settings: str | None = None,
+) -> dict[str, Any]:
     src = _locate_skill_file()
     dst_dir = Path(target_dir).expanduser() if target_dir else (Path.home() / ".claude" / "skills" / "pensieve")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / "SKILL.md"
     dst.write_bytes(src.read_bytes())
-    return {"ok": True, "source": str(src), "installed_to": str(dst)}
+    res: dict[str, Any] = {"ok": True, "source": str(src), "installed_to": str(dst)}
+    if allow_permissions:
+        res["permissions"] = _configure_claude_permissions(claude_settings)
+    return res
 
 
 def _run_doctor() -> dict[str, Any]:
@@ -2071,6 +2322,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     skill_p = sub.add_parser("install-skill", help="将 Pensieve Skill 安装到 Claude Code 技能目录")
     skill_p.add_argument("--target", help="目标目录（默认 ~/.claude/skills/pensieve）")
+    skill_p.add_argument(
+        "--allow-permissions",
+        action="store_true",
+        help="同时在 Claude Code settings.json 中写入 mcp__pensieve__* 免重复确认规则",
+    )
+    skill_p.add_argument("--claude-settings", help="可选自定义 Claude Code settings.json 路径")
+
+    perm_p = sub.add_parser(
+        "allow-permissions",
+        help="配置或输出一次授权持续画卡的 MCP 免重复确认规则（Claude Code / Antigravity / Codex）",
+    )
+    perm_p.add_argument(
+        "--client",
+        choices=("all", "claude", "antigravity", "codex"),
+        default="all",
+        help="目标宿主客户端，默认 all",
+    )
+    perm_p.add_argument("--claude-settings", help="可选自定义 Claude Code settings.json 路径")
 
     sub.add_parser("context", help="读取当前上下文与活跃画板/收件箱摘要")
 
@@ -2171,7 +2440,21 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(report)
             return 0 if report.get("ok") else 1
         if args.command == "install-skill":
-            _print_json(_install_skill(args.target))
+            _print_json(
+                _install_skill(
+                    args.target,
+                    allow_permissions=bool(args.allow_permissions),
+                    claude_settings=args.claude_settings,
+                )
+            )
+            return 0
+        if args.command == "allow-permissions":
+            _print_json(
+                _allow_permissions(
+                    client=args.client,
+                    claude_settings=args.claude_settings,
+                )
+            )
             return 0
         if args.command == "context":
             _print_json(_dispatch_tool("pensieve_get_context", {}))

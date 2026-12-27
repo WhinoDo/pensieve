@@ -21,6 +21,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,12 +40,22 @@ import {
 import {
   applyPinnedPositions,
   areNodesReadableInSafeViewport,
+  AUTO_READABLE_MIN_ZOOM,
   CARD_HEIGHT,
   CARD_WIDTH,
   computeAutoForestLayout,
+  computeBalancedAutoViewport,
   computeFocusViewport,
+  computeFullscreenSafeInsets,
   computeOutgoingPortCollapseTarget,
+  computeRadarExclusionRect,
+  computeSafeFitAllViewport,
+  DEFAULT_FULLSCREEN_SAFE_INSETS,
   filterVisibleGraph,
+  RADAR_MIN_NODES,
+  readStoredLayoutMode,
+  shouldAutoSettleFitAfterGeneration,
+  writeStoredLayoutMode,
 } from './layout';
 import {
   findWeighableIssueContext,
@@ -69,6 +80,7 @@ import { CanvasCognitiveNavigator } from './CanvasCognitiveNavigator';
 import { CanvasRadarMinimap } from './CanvasRadarMinimap';
 import {
   collectCollapsedAncestorsToUnfold,
+  computeCanvasMaskState,
   computeCollapsedIdsForMaxDepth,
   computeJudgmentBranchProjection,
   computeLineageSpotlight,
@@ -102,6 +114,7 @@ import {
   type ThinkingCardNodeData,
   type ThinkingFlowNode,
 } from './ThinkingCardNode';
+import { shouldClearHoveredNode } from './cardHover';
 import {
   ThinkingEdge,
   type ThinkingEdgeData,
@@ -109,13 +122,14 @@ import {
 } from './ThinkingEdge';
 import {
   getCardDisplayMeta,
+  stripEmojiText,
   computeDeleteNodeImpact,
   countSolidDescendants,
   EFFORT_LABELS,
   ENTRY_MODE_LABELS,
-  MOVE_LABELS,
   TOPOLOGY_LABELS,
   resolveGhostPromptInBody,
+  resolveGraphStatusText,
   resolveSemanticZoomLod,
   verifyCodePointEvidenceFromPoints,
   type CardKind,
@@ -187,30 +201,6 @@ const LAYOUT_PILL_OPTIONS: { key: LayoutMode; label: string; title: string }[] =
   { key: 'radial', label: '放射', title: '点状放射星图布局' },
 ];
 
-const LAYOUT_MODE_STORAGE_KEY = 'pensieve-tg-layout-mode-v1';
-
-function readStoredLayoutMode(): LayoutMode {
-  if (typeof window === 'undefined') return 'vertical';
-  try {
-    const raw = window.localStorage.getItem(LAYOUT_MODE_STORAGE_KEY);
-    if (raw === 'vertical' || raw === 'horizontal' || raw === 'radial') {
-      return raw;
-    }
-  } catch {
-    // 无痕或沙盒存储不可用时回退默认纵向
-  }
-  return 'vertical';
-}
-
-function writeStoredLayoutMode(mode: LayoutMode): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
-  } catch {
-    // 忽略存储配额异常
-  }
-}
-
 const TELEMETRY_VISIBLE_STORAGE_KEY = 'pensieve-tg-show-telemetry-v1';
 
 function readStoredTelemetryVisible(): boolean {
@@ -280,6 +270,8 @@ export interface ThinkingGraphPaneProps {
   rawText: string;
   telemetry: ThinkingTelemetry;
   capabilities?: ThinkingCapabilities;
+  layoutMode?: LayoutMode;
+  onLayoutModeChange?: (mode: LayoutMode) => void;
   pinnedPositions: PinnedPositionMap;
   onPinPosition: (nodeId: string, pos: Point2D) => void;
   onUnlockPin: (nodeId: string) => void;
@@ -339,6 +331,7 @@ export interface ThinkingGraphPaneProps {
   sidecarHints?: RagHintItem[];
   renderSidecarBadge?: (nodeId: string, hints: RagHintItem[]) => ReactNode;
   renderPluginFooterSlot?: (node: ThinkingNode) => ReactNode;
+  hideEmojiIcons?: boolean;
   timelineSlot?: ReactNode;
   hasTimeline?: boolean;
   footerExtraSlot?: ReactNode;
@@ -387,8 +380,10 @@ interface InnerCanvasProps {
   focusedNodeId: string | null;
   layoutMode: LayoutMode;
   safeViewportInsets?: ViewportSafeInsets;
+  safeInsetsReady?: boolean;
   reducedMotion: boolean;
   windowActive: boolean;
+  tourActive?: boolean;
   tourFocusRequest?: ThinkingGraphPaneProps['tourFocusRequest'];
   onTourUserPan?: () => void;
   dotRoamActive: boolean;
@@ -406,12 +401,14 @@ interface InnerCanvasProps {
   onLodChange?: (lod: SemanticZoomLod) => void;
   radarNodes: readonly ThinkingNode[];
   radarHighlightedIds?: ReadonlySet<string>;
+  hideEmojiIcons?: boolean;
 }
 
 const FlowZoomBridge = memo(function FlowZoomBridge({
   bus,
   nodeCount,
   onRequestFitView,
+  onManualZoom,
   onTourUserPan,
   onLodChange,
   reducedMotion,
@@ -419,6 +416,7 @@ const FlowZoomBridge = memo(function FlowZoomBridge({
   bus: ZoomControlBus;
   nodeCount: number;
   onRequestFitView: () => void;
+  onManualZoom?: () => void;
   onTourUserPan?: () => void;
   onLodChange?: (lod: SemanticZoomLod) => void;
   reducedMotion: boolean;
@@ -439,6 +437,7 @@ const FlowZoomBridge = memo(function FlowZoomBridge({
   useEffect(() => {
     bus.bindActions({
       zoomTo: (zoomLevel, options) => {
+        onManualZoom?.();
         onTourUserPan?.();
         void zoomTo(zoomLevel, {
           duration: options?.immediate || reducedMotion ? 0 : 180,
@@ -452,7 +451,7 @@ const FlowZoomBridge = memo(function FlowZoomBridge({
     return () => {
       bus.bindActions(null);
     };
-  }, [bus, zoomTo, onRequestFitView, onTourUserPan, reducedMotion]);
+  }, [bus, zoomTo, onRequestFitView, onManualZoom, onTourUserPan, reducedMotion]);
 
   return null;
 });
@@ -481,8 +480,10 @@ function FlowViewport({
   focusedNodeId,
   layoutMode,
   safeViewportInsets,
+  safeInsetsReady = true,
   reducedMotion,
   windowActive,
+  tourActive = false,
   tourFocusRequest,
   onTourUserPan,
   dotRoamActive,
@@ -500,6 +501,7 @@ function FlowViewport({
   onLodChange,
   radarNodes,
   radarHighlightedIds,
+  hideEmojiIcons = false,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -510,6 +512,8 @@ function FlowViewport({
   const prevRefocusNonceRef = useRef(manualRefocusNonce);
   const pannedBatchIdRef = useRef(-1);
   const currentBatchIdRef = useRef(0);
+  const manualCameraInteractedRef = useRef(false);
+  const firstBloomTimerRef = useRef<number | null>(null);
   const safeInsetsRef = useRef<ViewportSafeInsets | undefined>(safeViewportInsets);
   const targetPositionsRef = useRef<Record<string, Point2D>>(targetPositions);
   const measuredSizesRef = useRef<Record<string, NodeSize>>(measuredSizes);
@@ -518,6 +522,18 @@ function FlowViewport({
   const flowNodesRef = useRef<ThinkingFlowNode[]>(flowNodes);
   const focusedNodeIdRef = useRef<string | null>(focusedNodeId);
   const pinnedCountRef = useRef(pinnedCount);
+  const isGeneratingRef = useRef(isGenerating);
+  const tourActiveRef = useRef(tourActive);
+  const wasGeneratingRef = useRef(isGenerating);
+  const pendingSettleBatchRef = useRef(-1);
+  const lastSafeInsetsKeyRef = useRef<string | null>(null);
+  const [radarCollapsed, setRadarCollapsed] = useState(false);
+  const radarCollapsedRef = useRef(radarCollapsed);
+  const radarNodesCountRef = useRef(radarNodes.length);
+  const prevRadarVisibleRef = useRef(radarNodes.length >= RADAR_MIN_NODES && !radarCollapsed);
+  const prevAutoRefitNodeCountRef = useRef(nodeCount);
+  const dotRoamGraphRef = useRef(dotRoamGraph);
+  const selectedNodeIdRef = useRef(selectedNodeId);
 
   safeInsetsRef.current = safeViewportInsets;
   targetPositionsRef.current = targetPositions;
@@ -527,17 +543,116 @@ function FlowViewport({
   flowNodesRef.current = flowNodes;
   focusedNodeIdRef.current = focusedNodeId;
   pinnedCountRef.current = pinnedCount;
+  isGeneratingRef.current = isGenerating;
+  tourActiveRef.current = tourActive;
+  radarCollapsedRef.current = radarCollapsed;
+  radarNodesCountRef.current = radarNodes.length;
+  dotRoamGraphRef.current = dotRoamGraph;
+  selectedNodeIdRef.current = selectedNodeId;
   if (generationFocus) {
     currentBatchIdRef.current = generationFocus.batchId;
   }
 
+  const resolveExclusionRects = useCallback((containerSize: NodeSize) => {
+    const rect = computeRadarExclusionRect(
+      containerSize,
+      radarNodesCountRef.current,
+      radarCollapsedRef.current,
+    );
+    return rect ? [rect] : undefined;
+  }, []);
+
+  const fitAllNodesToSafeViewport = useCallback(
+    (duration: number) => {
+      const wrapEl = canvasWrapRef.current;
+      const containerSize: NodeSize = {
+        width: wrapEl?.clientWidth || 960,
+        height: wrapEl?.clientHeight || 640,
+      };
+      const allIds = flowNodesRef.current.map((n) => n.id);
+      if (allIds.length === 0) return;
+      const vp = computeSafeFitAllViewport(
+        allIds,
+        targetPositionsRef.current,
+        measuredSizesRef.current,
+        containerSize,
+        safeInsetsRef.current,
+        { exclusionRects: resolveExclusionRects(containerSize) },
+      );
+      if (vp) {
+        void setViewport(vp, { duration });
+        return;
+      }
+      void fitView({
+        padding: toFlowPadding(safeInsetsRef.current),
+        maxZoom: 1.06,
+        minZoom: 0.12,
+        duration,
+      });
+    },
+    [canvasWrapRef, fitView, setViewport, resolveExclusionRects],
+  );
+
+  const autoFitBalancedViewport = useCallback(
+    (duration: number, preferredFocusIds?: readonly string[]) => {
+      const wrapEl = canvasWrapRef.current;
+      const containerSize: NodeSize = {
+        width: wrapEl?.clientWidth || 960,
+        height: wrapEl?.clientHeight || 640,
+      };
+      const allIds = flowNodesRef.current.map((n) => n.id);
+      if (allIds.length === 0) return;
+      const gf = generationFocusRef.current;
+      const focusAnchorIds = [
+        ...(preferredFocusIds ?? []),
+        ...(selectedNodeIdRef.current ? [selectedNodeIdRef.current] : []),
+        ...(focusedNodeIdRef.current ? [focusedNodeIdRef.current] : []),
+        ...(gf?.anchorNodeId ? [gf.anchorNodeId] : []),
+        ...(gf?.latestNodeId ? [gf.latestNodeId] : []),
+      ];
+      const vp = computeBalancedAutoViewport({
+        graph: dotRoamGraphRef.current,
+        allNodeIds: allIds,
+        targetPositions: targetPositionsRef.current,
+        measuredSizes: measuredSizesRef.current,
+        containerSize,
+        safeInsets: safeInsetsRef.current,
+        focusAnchorIds,
+        exclusionRects: resolveExclusionRects(containerSize),
+        minReadableZoom: AUTO_READABLE_MIN_ZOOM,
+        maxZoom: 1.06,
+      });
+      if (vp) {
+        const cur = getViewport();
+        if (
+          Math.abs(vp.x - cur.x) < 1 &&
+          Math.abs(vp.y - cur.y) < 1 &&
+          Math.abs(vp.zoom - cur.zoom) < 0.005
+        ) {
+          return;
+        }
+        void setViewport(vp, { duration });
+      }
+    },
+    [canvasWrapRef, getViewport, setViewport, resolveExclusionRects],
+  );
+
+  const markManualCameraInteraction = useCallback(() => {
+    pannedBatchIdRef.current = currentBatchIdRef.current;
+    manualCameraInteractedRef.current = true;
+    if (firstBloomTimerRef.current !== null) {
+      window.clearTimeout(firstBloomTimerRef.current);
+      firstBloomTimerRef.current = null;
+    }
+  }, []);
+
   const handleMoveStart = useCallback<OnMoveStart>((event) => {
     if (event) {
-      pannedBatchIdRef.current = currentBatchIdRef.current;
+      markManualCameraInteraction();
       onViewportMoveStateChange?.(true);
       onTourUserPan?.();
     }
-  }, [onViewportMoveStateChange, onTourUserPan]);
+  }, [markManualCameraInteraction, onViewportMoveStateChange, onTourUserPan]);
 
   const handleMoveEnd = useCallback<OnMoveEnd>(() => {
     onViewportMoveStateChange?.(false);
@@ -565,50 +680,33 @@ function FlowViewport({
 
     if (explicitFit || modeChanged || arranged) {
       pannedBatchIdRef.current = -1;
+      manualCameraInteractedRef.current = false;
     }
 
     const staticFirstBloom =
-      firstBloom && (!generationFocusRef.current || !autoFocusRef.current);
+      firstBloom &&
+      (!generationFocusRef.current || !autoFocusRef.current || !isGeneratingRef.current);
     if (!staticFirstBloom && !modeChanged && !explicitFit && !arranged) return;
 
-    if (modeChanged || arranged) {
-      const wrapEl = canvasWrapRef.current;
-      const containerSize: NodeSize = {
-        width: wrapEl?.clientWidth || 960,
-        height: wrapEl?.clientHeight || 640,
-      };
-      const allIds = Object.keys(targetPositionsRef.current);
-      const vp = computeFocusViewport(
-        allIds,
-        targetPositionsRef.current,
-        measuredSizesRef.current,
-        containerSize,
-        safeInsetsRef.current,
-        {
-          minZoom: 0.12,
-          maxZoom: 1.06,
-          readableMinZoom: 0.12,
-        },
-      );
-      if (vp) {
-        void setViewport(vp, {
-          duration: reducedMotion ? 0 : 340,
-        });
-        return;
-      }
+    if (modeChanged || arranged || explicitFit) {
+      fitAllNodesToSafeViewport(reducedMotion ? 0 : 340);
+      return;
     }
 
     const duration = reducedMotion ? 0 : 380;
     const timer = window.setTimeout(() => {
-      void fitView({
-        padding: toFlowPadding(safeInsetsRef.current),
-        maxZoom: 1.08,
-        minZoom: 0.12,
-        duration,
-      });
+      firstBloomTimerRef.current = null;
+      if (manualCameraInteractedRef.current) return;
+      fitAllNodesToSafeViewport(duration);
     }, 48);
-    return () => window.clearTimeout(timer);
-  }, [nodeCount, layoutMode, fitViewNonce, arrangeNonce, canvasWrapRef, fitView, setViewport, reducedMotion]);
+    firstBloomTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (firstBloomTimerRef.current === timer) {
+        firstBloomTimerRef.current = null;
+      }
+    };
+  }, [nodeCount, layoutMode, fitViewNonce, arrangeNonce, fitAllNodesToSafeViewport, reducedMotion]);
 
   const activeFocusMeasuredKey = useMemo(() => {
     if (!isGenerating || !generationFocus) return '';
@@ -623,6 +721,7 @@ function FlowViewport({
     prevRefocusNonceRef.current = manualRefocusNonce;
     if (manualTriggered) {
       pannedBatchIdRef.current = -1;
+      manualCameraInteractedRef.current = false;
     }
 
     const latestNodes = flowNodesRef.current;
@@ -643,6 +742,9 @@ function FlowViewport({
       latestNodeId = generationFocus.latestNodeId;
       explicitNodeAction = generationFocus.explicitNodeAction;
       onlyIfOutsideOrZoomedOut = Boolean(generationFocus.onlyIfOutsideOrZoomedOut);
+      if (!explicitNodeAction) {
+        pendingSettleBatchRef.current = generationFocus.batchId;
+      }
     } else if (manualTriggered) {
       const fallbackId =
         focusedNodeIdRef.current ??
@@ -670,6 +772,33 @@ function FlowViewport({
       const latestMeasured = measuredSizesRef.current;
       const insets = safeInsetsRef.current;
 
+      if (!manualTriggered && !isGeneratingRef.current && !explicitNodeAction) {
+        if (
+          pendingSettleBatchRef.current !== -1 &&
+          !tourActiveRef.current &&
+          pinnedCountRef.current === 0 &&
+          !manualCameraInteractedRef.current
+        ) {
+          pendingSettleBatchRef.current = -1;
+          const allIds = flowNodesRef.current.map((n) => n.id);
+          const visible = areNodesReadableInSafeViewport(
+            allIds,
+            latestTargets,
+            latestMeasured,
+            getViewport(),
+            containerSize,
+            insets,
+            AUTO_READABLE_MIN_ZOOM,
+            0,
+            resolveExclusionRects(containerSize),
+          );
+          if (!visible) {
+            autoFitBalancedViewport(reducedMotion ? 0 : 280, focusIds);
+          }
+        }
+        return;
+      }
+
       if (!manualTriggered && pinnedCountRef.current > 0 && !explicitNodeAction) {
         return;
       }
@@ -683,6 +812,9 @@ function FlowViewport({
             getViewport(),
             containerSize,
             insets,
+            0.68,
+            14,
+            resolveExclusionRects(containerSize),
           )
         ) {
           return;
@@ -701,6 +833,7 @@ function FlowViewport({
           minZoom: 0.12,
           maxZoom: 1.04,
           readableMinZoom: 0.68,
+          exclusionRects: resolveExclusionRects(containerSize),
         },
       );
       if (!vp) return;
@@ -718,6 +851,8 @@ function FlowViewport({
     canvasWrapRef,
     getViewport,
     setViewport,
+    resolveExclusionRects,
+    autoFitBalancedViewport,
     reducedMotion,
   ]);
 
@@ -769,10 +904,139 @@ function FlowViewport({
     return () => window.clearTimeout(timer);
   }, [tourFocusRequest, canvasWrapRef, setViewport, reducedMotion]);
 
+  // 流式推演结束（true -> false）后平滑收拢镜头：避免停留在流式期局部 101%/104% 放大视角导致兄弟卡被写作舱遮挡或裁出右侧视口
+  useEffect(() => {
+    const wasGenerating = wasGeneratingRef.current;
+    wasGeneratingRef.current = isGenerating;
+    if (isGenerating) return;
+    const shouldSettle = shouldAutoSettleFitAfterGeneration({
+      wasGenerating,
+      isGenerating,
+      autoFocusGeneration,
+      nodeCount,
+      pinnedCount,
+      userPannedCurrentBatch: currentBatchIdRef.current === pannedBatchIdRef.current,
+      explicitNodeAction: Boolean(generationFocusRef.current?.explicitNodeAction),
+      tourActive,
+    });
+    if (!shouldSettle && pendingSettleBatchRef.current === -1) return;
+    if (
+      !shouldSettle &&
+      (!autoFocusGeneration ||
+        tourActive ||
+        pinnedCount > 0 ||
+        nodeCount === 0 ||
+        currentBatchIdRef.current === pannedBatchIdRef.current ||
+        Boolean(generationFocusRef.current?.explicitNodeAction))
+    ) {
+      pendingSettleBatchRef.current = -1;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      pendingSettleBatchRef.current = -1;
+      const wrapEl = canvasWrapRef.current;
+      const nodes = flowNodesRef.current;
+      if (!wrapEl || nodes.length === 0 || isGeneratingRef.current || tourActiveRef.current) return;
+      if (nodes.length > 24 || pinnedCountRef.current > 0 || !autoFocusRef.current) return;
+      if (currentBatchIdRef.current === pannedBatchIdRef.current) return;
+      const allIds = nodes.map((n) => n.id);
+      const containerSize: NodeSize = {
+        width: wrapEl.clientWidth || 960,
+        height: wrapEl.clientHeight || 640,
+      };
+      const exclusionRects = resolveExclusionRects(containerSize);
+      const visible = areNodesReadableInSafeViewport(
+        allIds,
+        targetPositionsRef.current,
+        measuredSizesRef.current,
+        getViewport(),
+        containerSize,
+        safeInsetsRef.current,
+        AUTO_READABLE_MIN_ZOOM,
+        0,
+        exclusionRects,
+      );
+      if (visible) return;
+      autoFitBalancedViewport(reducedMotion ? 0 : 320);
+    }, reducedMotion ? 0 : 140);
+    return () => window.clearTimeout(timer);
+  }, [
+    isGenerating,
+    autoFocusGeneration,
+    nodeCount,
+    pinnedCount,
+    tourActive,
+    canvasWrapRef,
+    getViewport,
+    resolveExclusionRects,
+    autoFitBalancedViewport,
+    reducedMotion,
+  ]);
+
+  // 节点数量增减（如剪枝删卡、补全插卡）或全景雷达自动显隐后，若已有卡片溢出视口、被缩得过小或被雷达遮挡，均衡回正镜头
+  const radarActive = radarNodes.length >= RADAR_MIN_NODES && !radarCollapsed;
+  useEffect(() => {
+    const prevCount = prevAutoRefitNodeCountRef.current;
+    prevAutoRefitNodeCountRef.current = nodeCount;
+    const prevRadar = prevRadarVisibleRef.current;
+    prevRadarVisibleRef.current = radarActive;
+
+    const countChangedAfterMount = prevCount > 0 && nodeCount > 0 && prevCount !== nodeCount;
+    const radarJustShown = !prevRadar && radarActive && nodeCount > 0;
+    if (!countChangedAfterMount && !radarJustShown) return;
+    if (isGenerating || tourActive || !autoFocusGeneration || pinnedCount > 0) return;
+    if (manualCameraInteractedRef.current || currentBatchIdRef.current === pannedBatchIdRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      const wrapEl = canvasWrapRef.current;
+      const nodes = flowNodesRef.current;
+      if (!wrapEl || nodes.length === 0 || isGeneratingRef.current || tourActiveRef.current) return;
+      if (pinnedCountRef.current > 0 || !autoFocusRef.current) return;
+      if (manualCameraInteractedRef.current || currentBatchIdRef.current === pannedBatchIdRef.current) return;
+      const containerSize: NodeSize = {
+        width: wrapEl.clientWidth || 960,
+        height: wrapEl.clientHeight || 640,
+      };
+      const exclusionRects = resolveExclusionRects(containerSize);
+      const vp = getViewport();
+      const allIds = nodes.map((n) => n.id);
+      const gf = generationFocusRef.current;
+      const checkIds =
+        radarJustShown && gf?.explicitNodeAction && gf.focusNodeIds.length > 0
+          ? gf.focusNodeIds.filter((id) => Boolean(targetPositionsRef.current[id]))
+          : allIds;
+      const targetCheckIds = checkIds.length > 0 ? checkIds : allIds;
+      const visible = areNodesReadableInSafeViewport(
+        targetCheckIds,
+        targetPositionsRef.current,
+        measuredSizesRef.current,
+        vp,
+        containerSize,
+        safeInsetsRef.current,
+        0.58,
+        0,
+        exclusionRects,
+      );
+      if (visible) return;
+      autoFitBalancedViewport(reducedMotion ? 0 : 300, radarJustShown ? targetCheckIds : undefined);
+    }, reducedMotion ? 0 : 160);
+    return () => window.clearTimeout(timer);
+  }, [
+    nodeCount,
+    radarActive,
+    isGenerating,
+    tourActive,
+    autoFocusGeneration,
+    pinnedCount,
+    canvasWrapRef,
+    getViewport,
+    resolveExclusionRects,
+    autoFitBalancedViewport,
+    reducedMotion,
+  ]);
+
   // 窗口或画布尺寸变化后（含悬浮写作舱随之改变安全区），若已有卡片被挤出未遮挡安全视口，
   // 自动重新适配；卡片仍完整可见时不动镜头，尊重用户手动平移缩放。生成中交给局部聚焦逻辑。
-  const isGeneratingRef = useRef(isGenerating);
-  isGeneratingRef.current = isGenerating;
   useEffect(() => {
     const wrapEl = canvasWrapRef.current;
     if (!wrapEl || typeof ResizeObserver === 'undefined') return;
@@ -790,23 +1054,28 @@ function FlowViewport({
       timer = window.setTimeout(() => {
         timer = null;
         const nodes = flowNodesRef.current;
-        if (nodes.length === 0 || isGeneratingRef.current) return;
+        if (
+          nodes.length === 0 ||
+          isGeneratingRef.current ||
+          manualCameraInteractedRef.current ||
+          currentBatchIdRef.current === pannedBatchIdRef.current
+        ) {
+          return;
+        }
+        const containerSize: NodeSize = { width: wrapEl.clientWidth, height: wrapEl.clientHeight };
         const visible = areNodesReadableInSafeViewport(
           nodes.map((n) => n.id),
           targetPositionsRef.current,
           measuredSizesRef.current,
           getViewport(),
-          { width: wrapEl.clientWidth, height: wrapEl.clientHeight },
+          containerSize,
           safeInsetsRef.current,
+          0.58,
           0,
+          resolveExclusionRects(containerSize),
         );
         if (visible) return;
-        void fitView({
-          padding: toFlowPadding(safeInsetsRef.current),
-          maxZoom: 1.08,
-          minZoom: 0.12,
-          duration: reducedMotion ? 0 : 280,
-        });
+        autoFitBalancedViewport(reducedMotion ? 0 : 280);
       }, 240);
     });
     observer.observe(wrapEl);
@@ -814,7 +1083,52 @@ function FlowViewport({
       observer.disconnect();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [canvasWrapRef, fitView, getViewport, reducedMotion]);
+  }, [canvasWrapRef, getViewport, resolveExclusionRects, autoFitBalancedViewport, reducedMotion]);
+
+  // 悬浮写作舱安全区变化（停靠切换、尺寸调整或时间轴展开）后，若非生成态且有卡片被遮挡则均衡回正
+  useEffect(() => {
+    if (!safeViewportInsets || !safeInsetsReady) return;
+    const key = `${Math.round(safeViewportInsets.top)},${Math.round(safeViewportInsets.right)},${Math.round(safeViewportInsets.bottom)},${Math.round(safeViewportInsets.left)}`;
+    if (lastSafeInsetsKeyRef.current === null) {
+      lastSafeInsetsKeyRef.current = key;
+      return;
+    }
+    if (lastSafeInsetsKeyRef.current === key) return;
+    lastSafeInsetsKeyRef.current = key;
+    const timer = window.setTimeout(() => {
+      const wrapEl = canvasWrapRef.current;
+      const nodes = flowNodesRef.current;
+      if (
+        !wrapEl ||
+        nodes.length === 0 ||
+        isGeneratingRef.current ||
+        tourActiveRef.current ||
+        pinnedCountRef.current > 0 ||
+        manualCameraInteractedRef.current ||
+        currentBatchIdRef.current === pannedBatchIdRef.current
+      ) {
+        return;
+      }
+      const containerSize: NodeSize = {
+        width: wrapEl.clientWidth || 960,
+        height: wrapEl.clientHeight || 640,
+      };
+      const visible = areNodesReadableInSafeViewport(
+        nodes.map((n) => n.id),
+        targetPositionsRef.current,
+        measuredSizesRef.current,
+        getViewport(),
+        containerSize,
+        safeInsetsRef.current,
+        0.58,
+        0,
+        resolveExclusionRects(containerSize),
+      );
+      if (visible) return;
+      autoFitBalancedViewport(reducedMotion ? 0 : 280);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [safeViewportInsets, safeInsetsReady, canvasWrapRef, getViewport, resolveExclusionRects, autoFitBalancedViewport, reducedMotion]);
 
   const initialFitOptions = useMemo(
     () => ({
@@ -841,6 +1155,7 @@ function FlowViewport({
       nodesDraggable
       nodesConnectable={false}
       elementsSelectable={false}
+      disableKeyboardA11y
       panOnDrag={PAN_ON_DRAG_BUTTONS}
       panActivationKeyCode={null}
       deleteKeyCode={null}
@@ -859,11 +1174,12 @@ function FlowViewport({
         bus={zoomBus}
         nodeCount={nodeCount}
         onRequestFitView={onRequestFitView}
+        onManualZoom={markManualCameraInteraction}
         onTourUserPan={onTourUserPan}
         onLodChange={onLodChange}
         reducedMotion={reducedMotion}
       />
-      {radarNodes.length >= 12 ? (
+      {radarNodes.length >= RADAR_MIN_NODES ? (
         <CanvasRadarMinimap
           nodes={radarNodes}
           positions={targetPositions}
@@ -871,6 +1187,8 @@ function FlowViewport({
           selectedNodeId={selectedNodeId}
           highlightedIds={radarHighlightedIds}
           canvasWrapRef={canvasWrapRef}
+          collapsed={radarCollapsed}
+          onCollapsedChange={setRadarCollapsed}
         />
       ) : null}
       <Background
@@ -913,6 +1231,7 @@ function FlowViewport({
           windowActive={windowActive}
           onJumpToNode={onPortalJumpToNode}
           onPeekNodeChange={onPeekNodeChange}
+          hideEmojiIcons={hideEmojiIcons}
         />
       ) : null}
     </ReactFlow>
@@ -924,6 +1243,8 @@ export function ThinkingGraphPane({
   rawText,
   telemetry,
   capabilities,
+  layoutMode: controlledLayoutMode,
+  onLayoutModeChange,
   pinnedPositions,
   onPinPosition,
   onUnlockPin,
@@ -977,6 +1298,7 @@ export function ThinkingGraphPane({
   sidecarHints = [],
   renderSidecarBadge,
   renderPluginFooterSlot,
+  hideEmojiIcons = false,
   timelineSlot,
   hasTimeline = false,
   footerExtraSlot,
@@ -1000,6 +1322,91 @@ export function ThinkingGraphPane({
 }: ThinkingGraphPaneProps) {
   const paneRef = useRef<HTMLElement>(null);
   const canvasWrapRef = useRef<HTMLDivElement>(null);
+  const hoverOwnerRef = useRef<string | null>(hoveredNodeId);
+  useEffect(() => {
+    hoverOwnerRef.current = hoveredNodeId;
+  }, [hoveredNodeId]);
+
+  const handleHoverEnter = useCallback(
+    (nodeId: string | null) => {
+      hoverOwnerRef.current = nodeId;
+      onHoverNode(nodeId);
+    },
+    [onHoverNode],
+  );
+
+  const handleHoverLeave = useCallback(
+    (nodeId: string) => {
+      if (!shouldClearHoveredNode(hoverOwnerRef.current, nodeId)) {
+        return;
+      }
+      hoverOwnerRef.current = null;
+      onHoverNode(null);
+    },
+    [onHoverNode],
+  );
+  const [measuredFullscreenInsets, setMeasuredFullscreenInsets] =
+    useState<ViewportSafeInsets | null>(null);
+  useLayoutEffect(() => {
+    if (!fullScreenStage) return;
+    const paneEl = paneRef.current;
+    if (!paneEl) return;
+    const measure = () => {
+      const paneRect = paneEl.getBoundingClientRect();
+      if (paneRect.height <= 0) return;
+      const chromeEl = paneEl.querySelector<HTMLElement>('.tg-top-chrome');
+      const dockEl = paneEl.querySelector<HTMLElement>('.tg-bottom-right-dock');
+      const chromeRect = chromeEl?.getBoundingClientRect() ?? null;
+      const dockRect = dockEl?.getBoundingClientRect() ?? null;
+      const next = computeFullscreenSafeInsets({
+        paneTop: paneRect.top,
+        paneBottom: paneRect.bottom,
+        chromeBottom: chromeRect ? chromeRect.bottom : null,
+        chromeHeight: chromeRect ? chromeRect.height : 0,
+        dockTop: dockRect ? dockRect.top : null,
+        dockHeight: dockRect ? dockRect.height : 0,
+      });
+      setMeasuredFullscreenInsets((prev) =>
+        prev &&
+        prev.top === next.top &&
+        prev.right === next.right &&
+        prev.bottom === next.bottom &&
+        prev.left === next.left
+          ? prev
+          : next,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(paneEl);
+    const chromeEl = paneEl.querySelector<HTMLElement>('.tg-top-chrome');
+    const dockEl = paneEl.querySelector<HTMLElement>('.tg-bottom-right-dock');
+    if (chromeEl) ro.observe(chromeEl);
+    if (dockEl) ro.observe(dockEl);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [fullScreenStage, graph.nodes.length, hasTimeline]);
+  const safeInsetsReady = Boolean(!fullScreenStage || measuredFullscreenInsets !== null);
+  const chromeSafeInsets = fullScreenStage
+    ? (measuredFullscreenInsets ?? DEFAULT_FULLSCREEN_SAFE_INSETS)
+    : undefined;
+  const effectiveSafeInsets = useMemo<ViewportSafeInsets | undefined>(() => {
+    if (!safeViewportInsets) return chromeSafeInsets;
+    if (!chromeSafeInsets) return safeViewportInsets;
+    return {
+      top: Math.max(safeViewportInsets.top, chromeSafeInsets.top),
+      right: Math.max(safeViewportInsets.right, chromeSafeInsets.right),
+      bottom: Math.max(safeViewportInsets.bottom, chromeSafeInsets.bottom),
+      left: Math.max(safeViewportInsets.left, chromeSafeInsets.left),
+    };
+  }, [safeViewportInsets, chromeSafeInsets]);
   const holdRingRef = useRef<SVGSVGElement>(null);
   const holdRingBarRef = useRef<SVGCircleElement>(null);
   const holdStateRef = useRef<{
@@ -1016,12 +1423,28 @@ export function ThinkingGraphPane({
     startAt: 0,
   });
 
-  const [layoutMode, setLayoutModeState] = useState<LayoutMode>(readStoredLayoutMode);
+  const [internalLayoutMode, setInternalLayoutMode] = useState<LayoutMode>(readStoredLayoutMode);
+  const layoutMode = controlledLayoutMode ?? internalLayoutMode;
   const layoutCapsule = useSlidingCapsule(layoutMode);
-  const setLayoutMode = useCallback((next: LayoutMode) => {
-    setLayoutModeState(next);
-    writeStoredLayoutMode(next);
-  }, []);
+  const pinnedPositionsCountRef = useRef(0);
+  pinnedPositionsCountRef.current = Object.keys(pinnedPositions).length;
+  const setLayoutMode = useCallback(
+    (next: LayoutMode) => {
+      if (next === layoutMode) return;
+      if (onLayoutModeChange) {
+        onLayoutModeChange(next);
+        return;
+      }
+      setInternalLayoutMode(next);
+      writeStoredLayoutMode(next);
+      // 非受控模式下外部 pinnedPositions 未按布局隔离，切换生长方向时主动清空旧坐标系锁定坐标
+      if (pinnedPositionsCountRef.current > 0) {
+        onResetAllPins?.();
+      }
+    },
+    [layoutMode, onLayoutModeChange, onResetAllPins],
+  );
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const cardDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const pendingFocusDomIdRef = useRef<string | null>(null);
   const handleRegisterCardDom = useCallback((nodeId: string, el: HTMLDivElement | null) => {
@@ -1081,18 +1504,93 @@ export function ThinkingGraphPane({
   }, []);
   const [labMenuOpen, setLabMenuOpen] = useState(false);
   const labMenuWrapRef = useRef<HTMLDivElement>(null);
-  useEscapeLayer(labMenuOpen, () => setLabMenuOpen(false));
+  const labMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const labMenuRef = useRef<HTMLDivElement>(null);
+  const wasLabMenuOpenRef = useRef(false);
+  const restoreLabMenuFocusRef = useRef(false);
+  const closeLabMenuWithFocusRestore = useCallback(() => {
+    restoreLabMenuFocusRef.current = true;
+    setLabMenuOpen(false);
+  }, []);
+  useEscapeLayer(labMenuOpen, closeLabMenuWithFocusRestore);
   useEffect(() => {
-    if (!labMenuOpen) return;
+    if (!labMenuOpen) {
+      if (wasLabMenuOpenRef.current) {
+        wasLabMenuOpenRef.current = false;
+        if (restoreLabMenuFocusRef.current) {
+          restoreLabMenuFocusRef.current = false;
+          labMenuTriggerRef.current?.focus({ preventScroll: true });
+        }
+      }
+      return;
+    }
+
+    wasLabMenuOpenRef.current = true;
+    const menu = labMenuRef.current;
+    if (menu && !menu.contains(document.activeElement)) {
+      const items = Array.from(
+        menu.querySelectorAll<HTMLButtonElement>('button:not([disabled])'),
+      );
+      items[0]?.focus({ preventScroll: true });
+    }
+
     const handlePointerDownOutside = (event: PointerEvent) => {
       const wrap = labMenuWrapRef.current;
       if (wrap && event.target instanceof Node && !wrap.contains(event.target)) {
+        restoreLabMenuFocusRef.current = false;
         setLabMenuOpen(false);
       }
     };
+    const handleMenuKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeLabMenuWithFocusRestore();
+        return;
+      }
+      const activeMenu = labMenuRef.current;
+      if (!activeMenu) return;
+      const target = event.target as Node | null;
+      const inMenuContext =
+        (target !== null && activeMenu.contains(target)) ||
+        activeMenu.contains(document.activeElement) ||
+        document.activeElement === labMenuTriggerRef.current;
+      if (!inMenuContext) return;
+      if (
+        event.key !== 'ArrowDown' &&
+        event.key !== 'ArrowUp' &&
+        event.key !== 'Home' &&
+        event.key !== 'End'
+      ) {
+        return;
+      }
+      const items = Array.from(
+        activeMenu.querySelectorAll<HTMLButtonElement>('button:not([disabled])'),
+      );
+      if (items.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = 0;
+      if (event.key === 'ArrowDown') {
+        nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+      } else if (event.key === 'ArrowUp') {
+        nextIndex = currentIndex <= 0 ? items.length - 1 : currentIndex - 1;
+      } else if (event.key === 'Home') {
+        nextIndex = 0;
+      } else {
+        nextIndex = items.length - 1;
+      }
+      items[nextIndex]?.focus({ preventScroll: true });
+    };
     window.addEventListener('pointerdown', handlePointerDownOutside, true);
-    return () => window.removeEventListener('pointerdown', handlePointerDownOutside, true);
-  }, [labMenuOpen]);
+    window.addEventListener('keydown', handleMenuKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDownOutside, true);
+      window.removeEventListener('keydown', handleMenuKeyDown, true);
+    };
+  }, [labMenuOpen, closeLabMenuWithFocusRestore]);
   const [peekNodeId, setPeekNodeId] = useState<string | null>(null);
   const [wheelRequest, setWheelRequest] = useState<WheelOpenRequest | null>(null);
   const [wheelTargetId, setWheelTargetId] = useState<string | null>(null);
@@ -1300,8 +1798,15 @@ export function ThinkingGraphPane({
   );
 
   const postCollapseTargets = useMemo(
-    () => applyPinnedPositions(postCollapseProjection.graph.nodes, autoForest, pinnedPositions),
-    [postCollapseProjection.graph.nodes, autoForest, pinnedPositions],
+    () =>
+      applyPinnedPositions(
+        postCollapseProjection.graph.nodes,
+        autoForest,
+        pinnedPositions,
+        measuredSizes,
+        layoutMode,
+      ),
+    [postCollapseProjection.graph.nodes, autoForest, pinnedPositions, measuredSizes, layoutMode],
   );
 
   const targetPositions = useMemo<Record<string, Point2D>>(() => {
@@ -1519,44 +2024,32 @@ export function ThinkingGraphPane({
     [lineageSpotlightOn, graph, selectedNodeId, focusedNodeId],
   );
 
-  const { effectivePreviewDimmedIds, effectivePreviewTargetIds } = useMemo(() => {
-    if (previewDimmedNodeIds && previewDimmedNodeIds.size > 0) {
-      return {
-        effectivePreviewDimmedIds: previewDimmedNodeIds,
-        effectivePreviewTargetIds: previewTargetNodeIds,
-      };
-    }
-    const targetSet = new Set<string>();
-    let activeMask = false;
-    if (navHasFilter) {
-      activeMask = true;
-      for (const m of navMatches) targetSet.add(m.id);
-    }
-    if (lineageSpotlight) {
-      if (!activeMask) {
-        activeMask = true;
-        for (const id of lineageSpotlight.nodeIds) targetSet.add(id);
-      } else {
-        for (const id of Array.from(targetSet)) {
-          if (!lineageSpotlight.nodeIds.has(id)) targetSet.delete(id);
-        }
-      }
-    }
-    if (!activeMask) {
-      return {
-        effectivePreviewDimmedIds: previewDimmedNodeIds,
-        effectivePreviewTargetIds: previewTargetNodeIds,
-      };
-    }
-    const dimmed = new Set<string>();
-    for (const node of graph.nodes) {
-      if (!targetSet.has(node.id)) dimmed.add(node.id);
-    }
-    return {
-      effectivePreviewDimmedIds: dimmed,
-      effectivePreviewTargetIds: targetSet,
-    };
-  }, [previewDimmedNodeIds, previewTargetNodeIds, navHasFilter, navMatches, lineageSpotlight, graph.nodes]);
+  const clearAndCloseNav = useCallback(() => {
+    setNavOpen(false);
+    setNavQuery('');
+    setNavPreset('all');
+    setNavMatchIdx(0);
+  }, []);
+
+  const canvasMask = useMemo(
+    () =>
+      computeCanvasMaskState({
+        graph,
+        previewDimmedNodeIds,
+        previewTargetNodeIds,
+        navHasFilter,
+        navMatches,
+        lineageNodeIds: lineageSpotlight?.nodeIds ?? null,
+      }),
+    [
+      graph,
+      previewDimmedNodeIds,
+      previewTargetNodeIds,
+      navHasFilter,
+      navMatches,
+      lineageSpotlight,
+    ],
+  );
   const prevVerifiedSetRef = useRef<ReadonlySet<string>>(new Set());
   const prevSeededGhostSetRef = useRef<ReadonlySet<string>>(new Set());
 
@@ -1831,7 +2324,7 @@ export function ThinkingGraphPane({
           if (selectedNodeId !== anchorNode.id) {
             onSelectNode(anchorNode);
           }
-          onHoverNode(anchorNode.id);
+          handleHoverEnter(anchorNode.id);
           pendingFocusDomIdRef.current = anchorNode.id;
           requestAnimationFrame(() => {
             if (!focusCardDom(anchorNode.id)) {
@@ -1851,7 +2344,7 @@ export function ThinkingGraphPane({
     selectedNodeId,
     focusedNodeId,
     onSelectNode,
-    onHoverNode,
+    handleHoverEnter,
     focusCardDom,
   ]);
 
@@ -1860,23 +2353,23 @@ export function ThinkingGraphPane({
       const targetNode = postCollapseProjection.graph.nodes.find((n) => n.id === nodeId);
       if (!targetNode) return;
       onSelectNode(targetNode);
-      onHoverNode(targetNode.id);
+      handleHoverEnter(targetNode.id);
       focusCardDom(targetNode.id);
     },
-    [postCollapseProjection.graph.nodes, onSelectNode, onHoverNode, focusCardDom],
+    [postCollapseProjection.graph.nodes, onSelectNode, handleHoverEnter, focusCardDom],
   );
 
   const handlePortalJumpToNode = useCallback(
     (targetNode: ThinkingNode) => {
       onTourUserPan?.();
       onSelectNode(targetNode);
-      onHoverNode(targetNode.id);
+      handleHoverEnter(targetNode.id);
       pendingFocusDomIdRef.current = targetNode.id;
       requestAnimationFrame(() => {
         focusCardDom(targetNode.id);
       });
     },
-    [onTourUserPan, onSelectNode, onHoverNode, focusCardDom],
+    [onTourUserPan, onSelectNode, handleHoverEnter, focusCardDom],
   );
 
   // 思维导图空间键盘流向导航：方向键按布局方向游走、Tab 新建子卡、⌘/Ctrl+Enter 新建同级、Shift+Enter 快发散、Enter 深挖/采纳、Space 折叠/展开
@@ -1923,12 +2416,13 @@ export function ThinkingGraphPane({
       if (event.defaultPrevented || event.isComposing) return;
       if (document.querySelector('dialog[open], [role="dialog"]')) return;
 
-      // ⌘/Ctrl + Shift + G：即使光标在写作输入框内也可一键启停光点漫游
+      // ⌘/Ctrl + Shift + E：即使光标在写作输入框内也可一键启停光点漫游（避免与顶部知识谱系 ⌘/Ctrl+Shift+G 冲突）
       if (
+        !event.repeat &&
         (event.metaKey || event.ctrlKey) &&
         event.shiftKey &&
         !event.altKey &&
-        event.key.toLowerCase() === 'g'
+        event.key.toLowerCase() === 'e'
       ) {
         event.preventDefault();
         handleToggleDotRoam();
@@ -2012,9 +2506,7 @@ export function ThinkingGraphPane({
         }
         if (navOpen) {
           event.preventDefault();
-          setNavOpen(false);
-          setNavQuery('');
-          setNavPreset('all');
+          clearAndCloseNav();
           return;
         }
         if (focusedNodeId && onExitFocusNode) {
@@ -2334,6 +2826,7 @@ export function ThinkingGraphPane({
     selectedNodeId,
     onExitFocusNode,
     onClearSelection,
+    clearAndCloseNav,
     onSelectNode,
     layoutMode,
     radialOrientationByNode,
@@ -2399,8 +2892,10 @@ export function ThinkingGraphPane({
         isWheelTarget: wheelTargetId === node.id,
         isCursorLinked:
           cursorMatchedNodeId === node.id || Boolean(highlightedNodeIds?.has(node.id)),
-        isPreviewDimmed: Boolean(effectivePreviewDimmedIds?.has(node.id)),
-        isPreviewTarget: Boolean(effectivePreviewTargetIds?.has(node.id)),
+        isPreviewDimmed: Boolean(canvasMask.archiveDimmedIds.has(node.id)),
+        isPreviewTarget: Boolean(canvasMask.archiveTargetIds.has(node.id)),
+        isFilterDimmed: Boolean(canvasMask.filterDimmedIds.has(node.id)),
+        isFilterTarget: Boolean(canvasMask.filterTargetIds.has(node.id)),
         isDeletePreview: deletePreviewIds.has(node.id),
         isDeleteBranchPreview: deleteBranchPreviewIds.has(node.id),
         isPromotePreview: promotePreviewIds.has(node.id),
@@ -2425,7 +2920,8 @@ export function ThinkingGraphPane({
         reducedMotion,
         active: windowActive,
         sidecarHints: hintsByNode.get(node.id) ?? EMPTY_RAG_HINTS,
-        onHoverNode,
+        onHoverNode: handleHoverEnter,
+        onHoverLeaveNode: handleHoverLeave,
         onSelectNode,
         onEditNode,
         onUnlockPin,
@@ -2448,6 +2944,7 @@ export function ThinkingGraphPane({
         onRegisterCardDom: handleRegisterCardDom,
         renderSidecarBadge,
         renderPluginFooterSlot,
+        hideEmojiIcons,
       };
       const prev = prevMap.get(node.id);
       if (prev && shallowEqualRecord(prev, candidateData)) {
@@ -2472,8 +2969,7 @@ export function ThinkingGraphPane({
     wheelTargetId,
     cursorMatchedNodeId,
     highlightedNodeIds,
-    effectivePreviewDimmedIds,
-    effectivePreviewTargetIds,
+    canvasMask,
     deletePreviewIds,
     deleteBranchPreviewIds,
     promotePreviewIds,
@@ -2488,7 +2984,8 @@ export function ThinkingGraphPane({
     reducedMotion,
     windowActive,
     hintsByNode,
-    onHoverNode,
+    handleHoverEnter,
+    handleHoverLeave,
     onSelectNode,
     onEditNode,
     onUnlockPin,
@@ -2520,6 +3017,7 @@ export function ThinkingGraphPane({
     radialOrientationByNode,
     renderSidecarBadge,
     renderPluginFooterSlot,
+    hideEmojiIcons,
   ]);
 
   // Stage 2：轻量组合坐标与节点对象，对静止且 data 未变的卡片直接复用上一帧 ThinkingFlowNode 引用（命中 React.memo 100%）
@@ -2540,6 +3038,7 @@ export function ThinkingGraphPane({
         prev &&
         prev.data === data &&
         prev.measured === measured &&
+        prev.selected === data.isSelected &&
         prev.position.x === pos.x &&
         prev.position.y === pos.y
       ) {
@@ -2551,8 +3050,8 @@ export function ThinkingGraphPane({
         type: 'thinkingCard',
         position: pos,
         initialWidth: CARD_WIDTH,
-        initialHeight: CARD_HEIGHT,
         measured,
+        selected: data.isSelected,
         draggable: !isFolding,
         data,
       };
@@ -2648,8 +3147,12 @@ export function ThinkingGraphPane({
               (activeGeneratingNodeId === edge.from || activeGeneratingNodeId === edge.to),
           ),
           isPreviewDimmed: Boolean(
-            effectivePreviewDimmedIds?.has(edge.from) ||
-              effectivePreviewDimmedIds?.has(edge.to),
+            canvasMask.archiveDimmedIds.has(edge.from) ||
+              canvasMask.archiveDimmedIds.has(edge.to),
+          ),
+          isFilterDimmed: Boolean(
+            canvasMask.filterDimmedIds.has(edge.from) ||
+              canvasMask.filterDimmedIds.has(edge.to),
           ),
           isFoldingOut,
           bornAt: edge.bornAt,
@@ -2691,7 +3194,8 @@ export function ThinkingGraphPane({
     activeGeneratingNodeId,
     cursorMatchedNodeId,
     highlightedNodeIds,
-    previewDimmedNodeIds,
+    lineageSpotlight,
+    canvasMask,
     judgmentBranchProj,
     spineFocusProj,
     reducedMotion,
@@ -2774,12 +3278,12 @@ export function ThinkingGraphPane({
   const handleFocusFirstHintNode = useCallback(() => {
     const firstNodeId = Array.from(hintsByNode.keys())[0];
     if (!firstNodeId) return;
-    onHoverNode(firstNodeId);
+    handleHoverEnter(firstNodeId);
     setFocusNodeRequest((prev) => ({
       nodeId: firstNodeId,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
-  }, [hintsByNode, onHoverNode]);
+  }, [hintsByNode, handleHoverEnter]);
 
   const activeWheelNode = useMemo(() => {
     const reqNode = wheelRequest?.node ?? null;
@@ -3086,7 +3590,7 @@ export function ThinkingGraphPane({
           ]
         : undefined;
 
-    return [
+    const rawSlices: WheelActionDescriptor[] = [
       {
         id: 'diverge',
         label: 'AI 发散',
@@ -3142,6 +3646,21 @@ export function ThinkingGraphPane({
       },
       inspectSlice,
     ];
+    if (!hideEmojiIcons) {
+      return rawSlices;
+    }
+    return rawSlices.map((slice) => ({
+      ...slice,
+      icon: stripEmojiText(slice.icon),
+      ...(slice.children
+        ? {
+            children: slice.children.map((sub) => ({
+              ...sub,
+              icon: stripEmojiText(sub.icon),
+            })),
+          }
+        : {}),
+    }));
   }, [
     graph,
     activeWheelNode,
@@ -3162,6 +3681,7 @@ export function ThinkingGraphPane({
     onOpenReference,
     onNavigateBoardPortal,
     onToggleCollapse,
+    hideEmojiIcons,
   ]);
 
   const handleTriggerWheelAction = useCallback(
@@ -3374,28 +3894,17 @@ export function ThinkingGraphPane({
   const sceneLabel = telemetry.topology
     ? TOPOLOGY_LABELS[telemetry.topology]
     : ENTRY_MODE_LABELS[telemetry.entryMode];
-  const statusText =
-    telemetry.phase === 'pending'
-      ? '感知停笔…'
-      : telemetry.phase === 'gating'
-        ? '判别中'
-        : telemetry.phase === 'streaming'
-          ? `生长 · ${sceneLabel}`
-          : telemetry.phase === 'error'
-            ? '离线待命'
-            : graph.nodes.length > 0
-              ? `${sceneLabel} · ${MOVE_LABELS[telemetry.thinkingMove]}`
-              : MOVE_LABELS[telemetry.thinkingMove];
+  const statusText = resolveGraphStatusText(telemetry, graph.nodes.length);
 
   const paneStyle = useMemo<CSSProperties | undefined>(() => {
-    if (!fullScreenStage || !safeViewportInsets) return undefined;
+    if (!fullScreenStage || !effectiveSafeInsets) return undefined;
     return {
-      '--tg-safe-top': `${Math.max(16, Math.round(safeViewportInsets.top))}px`,
-      '--tg-safe-right': `${Math.max(16, Math.round(safeViewportInsets.right))}px`,
-      '--tg-safe-bottom': `${Math.max(16, Math.round(safeViewportInsets.bottom))}px`,
-      '--tg-safe-left': `${Math.max(16, Math.round(safeViewportInsets.left))}px`,
+      '--tg-safe-top': `${Math.max(16, Math.round(effectiveSafeInsets.top))}px`,
+      '--tg-safe-right': `${Math.max(16, Math.round(effectiveSafeInsets.right))}px`,
+      '--tg-safe-bottom': `${Math.max(16, Math.round(effectiveSafeInsets.bottom))}px`,
+      '--tg-safe-left': `${Math.max(16, Math.round(effectiveSafeInsets.left))}px`,
     } as CSSProperties;
-  }, [fullScreenStage, safeViewportInsets]);
+  }, [fullScreenStage, effectiveSafeInsets]);
 
   const gateMode = capabilities?.gate_mode ?? 'sglang_decisions';
   const runtimeMode = capabilities?.runtime_mode ?? 'local_sglang';
@@ -3466,7 +3975,7 @@ export function ThinkingGraphPane({
                     setSpineFocusOn((prev) => !prev);
                   }}
                 >
-                  <span>⚖️ 判断主干</span>
+                  <span>{hideEmojiIcons ? '判断主干' : '⚖️ 判断主干'}</span>
                 </button>
               ) : null}
 
@@ -3579,6 +4088,7 @@ export function ThinkingGraphPane({
 
               <div ref={labMenuWrapRef} className="tg-lab-menu-wrap">
                 <button
+                  ref={labMenuTriggerRef}
                   type="button"
                   className={`tg-icon-btn tg-lab-menu-btn${labMenuOpen ? ' is-active' : labHasActiveFeature ? ' is-configured' : ''}`}
                   data-testid="tg-lab-menu-btn"
@@ -3586,7 +4096,10 @@ export function ThinkingGraphPane({
                   aria-haspopup="menu"
                   aria-expanded={labMenuOpen}
                   title="视图与实验选项（实时遥测、画像知识库、汇编正文、光点漫游、AI 导读）"
-                  onClick={() => setLabMenuOpen((prev) => !prev)}
+                  onClick={() => {
+                    restoreLabMenuFocusRef.current = false;
+                    setLabMenuOpen((prev) => !prev);
+                  }}
                 >
                   <span>视图与实验</span>
                   {contextKbCount > 0 ? (
@@ -3598,6 +4111,7 @@ export function ThinkingGraphPane({
 
                 {labMenuOpen ? (
                   <div
+                    ref={labMenuRef}
                     className="tg-lab-menu"
                     role="menu"
                     aria-label="视图与实验选项"
@@ -3614,7 +4128,7 @@ export function ThinkingGraphPane({
                         }}
                       >
                         <span className="tg-lab-menu-item-main">
-                          <span>⚡ SGLang 实时遥测</span>
+                          <span>{hideEmojiIcons ? 'SGLang 实时遥测' : '⚡ SGLang 实时遥测'}</span>
                           <small>显示 0.6B 门控耗时与 tok/s</small>
                         </span>
                         <span className="tg-lab-menu-state">
@@ -3658,7 +4172,7 @@ export function ThinkingGraphPane({
                         }}
                       >
                         <span className="tg-lab-menu-item-main">
-                          <span>🗂 画像·知识库</span>
+                          <span>{hideEmojiIcons ? '画像·知识库' : '🗂 画像·知识库'}</span>
                           <small>配置私人术语与背景知识</small>
                         </span>
                         {contextKbCount > 0 ? (
@@ -3679,7 +4193,13 @@ export function ThinkingGraphPane({
                         }}
                       >
                         <span className="tg-lab-menu-item-main">
-                          <span>📝 {synthesizing ? '汇编中…' : '汇编正文'}</span>
+                          <span>
+                            {hideEmojiIcons
+                              ? synthesizing
+                                ? '汇编中…'
+                                : '汇编正文'
+                              : `📝 ${synthesizing ? '汇编中…' : '汇编正文'}`}
+                          </span>
                           <small>将个人判断节点按拓扑汇入草稿</small>
                         </span>
                       </button>
@@ -3718,7 +4238,7 @@ export function ThinkingGraphPane({
                           <span>
                             <span className="tg-dot-roam-btn-orb" aria-hidden="true" /> 光点漫游
                           </span>
-                          <small>方向键滑索穿梭（G / ⌘⇧G）</small>
+                          <small>方向键滑索穿梭（G / ⌘/Ctrl+Shift+E）</small>
                         </span>
                         <span className="tg-lab-menu-state">
                           {dotRoamActive ? '运行中' : ''}
@@ -3739,7 +4259,7 @@ export function ThinkingGraphPane({
                         }}
                       >
                         <span className="tg-lab-menu-item-main">
-                          <span>🧭 AI 导读</span>
+                          <span>{hideEmojiIcons ? 'AI 导读' : '🧭 AI 导读'}</span>
                           <small>逐站推进镜头讲解全局脉络</small>
                         </span>
                         <span className="tg-lab-menu-state">
@@ -3818,7 +4338,7 @@ export function ThinkingGraphPane({
                       : '命中 SGLang RadixAttention 前缀树缓存'
                   }
                 >
-                  ⚡ 缓存
+                  {hideEmojiIcons ? '缓存' : '⚡ 缓存'}
                 </span>
               ) : null}
               {isHeuristicGate ? (
@@ -3938,9 +4458,7 @@ export function ThinkingGraphPane({
                 for (const id of effectiveCollapsed) onToggleCollapse(id);
               }
             }}
-            onClose={() => {
-              setNavOpen(false);
-            }}
+            onClose={clearAndCloseNav}
           />
         ) : null}
 
@@ -3965,10 +4483,20 @@ export function ThinkingGraphPane({
                     ? '正在推演首批思考卡片…'
                     : '边写边长出你的思考脉络'}
               </strong>
-              <p>
-                {telemetry.phase === 'gating' || telemetry.phase === 'streaming'
-                  ? `当前场景：${sceneLabel} · ${EFFORT_LABELS[telemetry.effort]}，首批卡片就绪后将自动淡入画布。`
-                  : '在悬浮写作舱自由输入停笔即长出卡片，也可直接双击空白画布创建核心议题节点。'}
+              <p className="tg-empty-hint">
+                {telemetry.phase === 'gating' || telemetry.phase === 'streaming' ? (
+                  <>
+                    {`当前场景：${sceneLabel} · ${EFFORT_LABELS[telemetry.effort]}`}
+                    <br />
+                    首批卡片就绪后将自动淡入画布。
+                  </>
+                ) : (
+                  <>
+                    在悬浮写作舱自由输入，停笔即长出卡片；
+                    <br />
+                    也可直接双击空白画布创建核心议题节点。
+                  </>
+                )}
               </p>
               {onAddManualNode || onAttachReference || onLoadSampleBoard || onOpenModelSettings ? (
                 <div className="tg-empty-actions">
@@ -3981,7 +4509,11 @@ export function ThinkingGraphPane({
                       title="免配置模型直接体验双检查点 IBIS 思考画板、公式符号恒等与原文切片双向溯源"
                       onClick={() => void onLoadSampleBoard()}
                     >
-                      {loadingSampleBoard ? '正在载入示例…' : '✨ 载入示例推演画板'}
+                      {loadingSampleBoard
+                        ? '正在载入示例…'
+                        : hideEmojiIcons
+                          ? '载入示例推演画板'
+                          : '✨ 载入示例推演画板'}
                     </button>
                   ) : null}
                   {onAddManualNode ? (
@@ -4001,7 +4533,7 @@ export function ThinkingGraphPane({
                       className="tg-empty-ref-cta"
                       onClick={() => onAttachReference(null)}
                     >
-                      📚 挂载参考文献起步
+                      {hideEmojiIcons ? '挂载参考文献起步' : '📚 挂载参考文献起步'}
                     </button>
                   ) : null}
                   {onOpenModelSettings ? (
@@ -4012,7 +4544,7 @@ export function ThinkingGraphPane({
                       title="选择本地 SGLang 双模型或 15 家本地/云端模型预设（密钥经系统安全加密保存）"
                       onClick={onOpenModelSettings}
                     >
-                      🔑 配置推理模型
+                      {hideEmojiIcons ? '配置推理模型' : '🔑 配置推理模型'}
                     </button>
                   ) : null}
                 </div>
@@ -4043,9 +4575,11 @@ export function ThinkingGraphPane({
                 isGenerating={isGenerating}
                 focusedNodeId={focusedNodeId}
                 layoutMode={layoutMode}
-                safeViewportInsets={safeViewportInsets}
+                safeViewportInsets={effectiveSafeInsets}
+                safeInsetsReady={safeInsetsReady}
                 reducedMotion={reducedMotion}
                 windowActive={windowActive}
+                tourActive={tourActive}
                 tourFocusRequest={tourFocusRequest}
                 onTourUserPan={onTourUserPan}
                 dotRoamActive={dotRoamActive}
@@ -4062,7 +4596,8 @@ export function ThinkingGraphPane({
                 onRequestFitView={handleRequestFitView}
                 onLodChange={setLodLevel}
                 radarNodes={postCollapseProjection.graph.nodes}
-                radarHighlightedIds={effectivePreviewTargetIds}
+                radarHighlightedIds={canvasMask.radarHighlightedIds}
+                hideEmojiIcons={hideEmojiIcons}
               />
             </ReactFlowProvider>
           )}
@@ -4094,7 +4629,7 @@ export function ThinkingGraphPane({
                       delay: idx * 0.03,
                     }}
                   >
-                    <span>{getCardDisplayMeta(item).icon}</span>
+                    {!hideEmojiIcons ? <span>{getCardDisplayMeta(item).icon}</span> : null}
                     <span>{item.label.slice(0, 22)}</span>
                   </motion.div>
                 ))}
@@ -4105,7 +4640,7 @@ export function ThinkingGraphPane({
 
         {hasNodes || sidecarHints.length > 0 || Boolean(footerExtraSlot) ? (
           fullScreenStage ? (
-            <div className="tg-bottom-right-dock">
+            <div className={`tg-bottom-right-dock${zoomMenuOpen ? ' is-zoom-open' : ''}`}>
               <footer className="tg-footer">
                 <div className="tg-footer-stats">
                   <span>{solidCount} 张推演卡</span>
@@ -4131,7 +4666,7 @@ export function ThinkingGraphPane({
                         title="定位到挂载过往参考的卡片"
                         onClick={handleFocusFirstHintNode}
                       >
-                        📎 {sidecarHints.length} 条过往参考
+                        {!hideEmojiIcons ? '📎 ' : ''}{sidecarHints.length} 条过往参考
                       </button>
                     </div>
                   ) : selectedNodeId ? (
@@ -4147,6 +4682,7 @@ export function ThinkingGraphPane({
                   bus={zoomBus}
                   minZoom={CANVAS_MIN_ZOOM}
                   maxZoom={CANVAS_MAX_ZOOM}
+                  onMenuOpenChange={setZoomMenuOpen}
                 />
               ) : null}
             </div>
@@ -4176,7 +4712,7 @@ export function ThinkingGraphPane({
                       title="定位到挂载过往参考的卡片"
                       onClick={handleFocusFirstHintNode}
                     >
-                      📎 {sidecarHints.length} 条过往参考
+                      {!hideEmojiIcons ? '📎 ' : ''}{sidecarHints.length} 条过往参考
                     </button>
                   </div>
                 ) : selectedNodeId ? (
@@ -4224,6 +4760,7 @@ export function ThinkingGraphPane({
         <ManualNodePopover
           containerRef={paneRef}
           draft={manualNodeDraft}
+          hideEmojiIcons={hideEmojiIcons}
           onClose={() => {
             setManualNodeDraft(null);
             const restoreId = selectedNodeId ?? focusedNodeId;

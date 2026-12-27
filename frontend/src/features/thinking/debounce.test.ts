@@ -122,3 +122,19 @@ test('shouldDeferCloudIncrementalSync throttles tiny mid-sentence cloud appends 
     false,
   );
 });
+
+test('computeThinkingDebounceMs treats open verb-complement endings like 迁移到/切换至/改为 as incomplete open clauses', () => {
+  const openMigrate = '为了解决高并发下的状态同步延迟，我打算把核心缓存从 Redis 迁移到';
+  const openSwitch = '为了减少单点故障风险，我们准备将核心读写链路切换至';
+  const openChange = '为了降低维护成本，我们决定把配置存储格式改为';
+  const validClosed = '这个核心缓存迁移方案下周就能正式落地';
+
+  assert.equal(computeThinkingDebounceMs(openMigrate), DEBOUNCE_OPEN_CLAUSE_MS);
+  assert.equal(computeThinkingDebounceMs(openSwitch), DEBOUNCE_OPEN_CLAUSE_MS);
+  assert.equal(computeThinkingDebounceMs(openChange), DEBOUNCE_OPEN_CLAUSE_MS);
+  assert.equal(
+    computeThinkingDebounceMs(openMigrate, { runtimeMode: 'cloud_api', primaryIsLocal: false }),
+    DEBOUNCE_CLOUD_OPEN_CLAUSE_MS,
+  );
+  assert.equal(computeThinkingDebounceMs(validClosed), DEBOUNCE_CLOSED_MS);
+});

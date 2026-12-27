@@ -76,11 +76,11 @@ test.describe('Iteration 19 — 插件窄侧栏开发逻辑脉络梳理、卡点
     await page.goto(fileUrl);
 
     const attachBtn = page.getByTestId('mcp-attach-context-btn');
-    await expect(attachBtn).toHaveText('📎 全图放入输入框');
+    await expect(attachBtn).toHaveText(/全图放入输入框/);
 
     // 1. 选中第一张卡片并放入输入框：按钮切换为「✓ 已在输入框 · 移出」，出现待发胶囊队列条
     await page.getByTestId('mcp-outline-card-dbg_h1').click();
-    await expect(attachBtn).toHaveText('📎 放入输入框');
+    await expect(attachBtn).toHaveText('放入输入框');
     await attachBtn.click();
     await expect(attachBtn).toHaveText('✓ 已在输入框 · 移出');
 
@@ -88,11 +88,11 @@ test.describe('Iteration 19 — 插件窄侧栏开发逻辑脉络梳理、卡点
     await expect(stagedStrip).toBeVisible();
     await expect(stagedStrip).toContainText('已在输入框 (1)');
     const pillH1 = page.getByTestId('mcp-staged-pill-dbg_h1');
-    await expect(pillH1).toHaveAttribute('title', /\[根因分支 A · 🔵已定位\]/);
+    await expect(pillH1).toHaveAttribute('title', /\[根因分支 A · (?:🔵)?已定位\]/);
 
-    // 2. 选中跨分支第二张公式卡：按钮提示「📎 追加进输入框 (1)」，点击后累计为 2 张而不覆盖第 1 张
+    // 2. 选中跨分支第二张公式卡：按钮提示「追加进输入框 (1)」，点击后累计为 2 张而不覆盖第 1 张
     await page.getByTestId('mcp-outline-card-dbg_formula').click();
-    await expect(attachBtn).toHaveText('📎 追加进输入框 (1)');
+    await expect(attachBtn).toHaveText('追加进输入框 (1)');
     await attachBtn.click();
     await expect(stagedStrip).toContainText('已在输入框 (2)');
     await expect(page.getByTestId('mcp-staged-pill-dbg_h1')).toBeVisible();

@@ -206,6 +206,7 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   const [visibleActiveLimit, setVisibleActiveLimit] = useState(40);
   const [visibleArchivedLimit, setVisibleArchivedLimit] = useState(40);
   const [atlasOpen, setAtlasOpen] = useState(false);
+  const atlasTriggerRef = useRef<HTMLButtonElement>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [runtimeCaps, setRuntimeCaps] = useState<ThinkingCapabilities | null>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -243,7 +244,9 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         ? '资料库'
         : location.pathname === '/more'
           ? '数据'
-          : '工作区';
+          : location.pathname === '/atlas'
+            ? '知识谱系'
+            : '工作区';
   const shortcut = platform === 'mac' ? '⌘' : 'Ctrl+';
   const openModelSettings = window.pensieveWorkspace?.openModelSettings;
   const hasUpdateBridge = Boolean(window.pensieveWorkspace?.checkForUpdates && window.pensieveWorkspace?.applyUpdate);
@@ -980,13 +983,16 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         ) : null}
         {authenticated && (
           <button
+            ref={atlasTriggerRef}
             type="button"
             data-testid="desktop-open-atlas-btn"
             aria-label="跨画板知识谱系"
             data-tip={`跨画板知识谱系与共引网络（${shortcut}⇧G）`}
             aria-keyshortcuts={platform === 'mac' ? 'Meta+Shift+G' : 'Control+Shift+G'}
-            aria-pressed={atlasOpen}
-            onClick={() => setAtlasOpen(true)}
+            aria-pressed={atlasOpen || location.pathname === '/atlas'}
+            onClick={() => {
+              if (location.pathname !== '/atlas') setAtlasOpen(true);
+            }}
           >
             <Icon kind="atlas" />
           </button>
@@ -1111,7 +1117,9 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
                   className="desktop-atlas-mini-btn"
                   data-tip={`打开跨画板知识谱系（${shortcut}⇧G）`}
                   aria-label="打开跨画板知识谱系"
-                  onClick={() => setAtlasOpen(true)}
+                  onClick={() => {
+                    if (location.pathname !== '/atlas') setAtlasOpen(true);
+                  }}
                 >
                   ⬡ 谱系
                 </button>
@@ -1440,14 +1448,16 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         </button>
       </div>
     </ConfirmDialog>
-    {atlasOpen ? (
+    {atlasOpen && location.pathname !== '/atlas' ? (
       <Suspense fallback={null}>
         <KnowledgeAtlasModal
           open={atlasOpen}
           activeBoardId={activeBoardId}
           activeDiaryDate={writing && !activeBoardId ? date : null}
+          returnFocusRef={atlasTriggerRef}
           onClose={() => setAtlasOpen(false)}
           onNavigateRoute={(route) => {
+            setAtlasOpen(false);
             if (route.startsWith('/write')) {
               recordLastEditedThinkingRoute(route.split('&focus_node=')[0] ?? route);
             }

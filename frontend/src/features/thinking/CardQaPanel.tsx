@@ -5,8 +5,10 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
+import { captureActiveTriggerElement, restoreFocusTarget } from '../../ui/focusTrap';
 import {
   CARD_CHAT_MAX_QUESTION_CHARS,
   getCardDisplayMeta,
@@ -27,11 +29,14 @@ export interface CardQaPanelProps {
   hasTimeline?: boolean;
   tourHudOpen?: boolean;
   reducedMotion?: boolean;
+  active?: boolean;
+  escapeActive?: boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onSendQuestion: (question: string, engineTier: EngineTier) => void;
   onStopStreaming: () => void;
   onClearHistory: () => void;
   onLocateNode?: (nodeId: string) => void;
-  onOpenCitation?: (citation: CardChatCitation) => void;
+  onOpenCitation?: (citation: CardChatCitation, trigger?: HTMLElement | null) => void;
   onDistillCandidate?: (params: {
     messageId: string;
     answer: string;
@@ -80,6 +85,9 @@ export function CardQaPanel({
   hasTimeline = false,
   tourHudOpen = false,
   reducedMotion = false,
+  active = true,
+  escapeActive,
+  returnFocusRef,
   onSendQuestion,
   onStopStreaming,
   onClearHistory,
@@ -95,12 +103,25 @@ export function CardQaPanel({
   const [distillingId, setDistillingId] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
-  useEscapeLayer(open && Boolean(node), onClose);
+  const isOpen = open && Boolean(node);
+  useEscapeLayer(escapeActive ?? (isOpen && active), onClose);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current = returnFocusRef?.current ?? captureActiveTriggerElement();
+    return () => {
+      restoreFocusTarget(returnFocusRef?.current, previousFocusRef.current);
+    };
+  }, [isOpen, returnFocusRef]);
 
   useEffect(() => {
     if (!open || !node) return;
     const raf = requestAnimationFrame(() => {
+      if (!activeRef.current) return;
       inputRef.current?.focus();
     });
     return () => cancelAnimationFrame(raf);
@@ -165,6 +186,7 @@ export function CardQaPanel({
       {open && node && meta ? (
         <motion.aside
           key="tg-card-qa-panel"
+          hidden={!active}
           className={`tg-qa-panel${hasTimeline ? ' has-timeline' : ''}${tourHudOpen ? ' is-below-tour' : ''}`}
           role="region"
           aria-label="卡片提问对话"
@@ -299,7 +321,7 @@ export function CardQaPanel({
                               type="button"
                               className="tg-qa-citation-chip"
                               title={`点击打开原文高亮核查（第 ${cit.char_start + 1}–${cit.char_end} 字）：\n${cit.snippet}`}
-                              onClick={() => onOpenCitation?.(cit)}
+                              onClick={(e) => onOpenCitation?.(cit, e.currentTarget)}
                             >
                               <span aria-hidden="true">📚</span>
                               <span>
@@ -363,11 +385,8 @@ export function CardQaPanel({
               onCompositionStart={() => setComposing(true)}
               onCompositionEnd={() => setComposing(false)}
               onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || composing) return;
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onClose();
+                if (e.nativeEvent.isComposing || composing) {
+                  if (e.key === 'Escape') e.stopPropagation();
                   return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {

@@ -443,4 +443,646 @@ def test_bracketed_card_titles_roundtrip_across_all_formats_without_swallowing()
                 assert by_label[orig_label].get("kind") == exp_kind
 
 
+def test_plain_bracket_prefixes_preserved_in_md_opml_and_canvas() -> None:
+    """R3-1 回归：无图标的 [P0]/[P1]/[0, 1]/[2027]/[WIP]/[v2.0] 等前缀在 MD/OPML/Canvas 导回时不得被误剥离为 tag。"""
+    from server.thinking_io import import_canvas
+
+    plain_labels = [
+        "[0, 1] 归一化区间根标题",
+        "[P0] 阻塞性 Bug：导出导回不得被吞掉前缀",
+        "[P1] 次高优先级：验证单字母加数字方括号",
+        "[2027] 年份方括号前缀验证",
+        "[P0-严重] 带连字符的优先级前缀",
+        "[WIP] 进行中模块重构",
+        "[v2.0] 接口兼容边界",
+    ]
+
+    md_text = f"# {plain_labels[0]}\n\n" + "\n".join(f"- {label}" for label in plain_labels[1:]) + "\n- [议题] 标准中文标签识别\n- [根因假设] 自定义中文标签识别\n"
+    md_imp = import_markdown(md_text)
+    md_by_label = {n["label"]: n for n in md_imp.graph["nodes"]}
+    for label in plain_labels:
+        assert label in md_by_label, f"MD 误吞前缀：{label!r} -> {list(md_by_label.keys())}"
+        assert md_by_label[label].get("tag") is None, f"MD 误提取 tag：{md_by_label[label]}"
+    assert md_by_label["标准中文标签识别"]["kind"] == "issue"
+    assert md_by_label["自定义中文标签识别"]["tag"] == "根因假设"
+
+    opml_items = "".join(f'<outline text="{label}"/>' for label in plain_labels[1:])
+    opml_text = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<opml version="2.0"><head><title>括号前缀测试</title></head><body><outline text="{plain_labels[0]}">{opml_items}</outline></body></opml>'
+    )
+    opml_imp = import_opml(opml_text)
+    opml_by_label = {n["label"]: n for n in opml_imp.graph["nodes"]}
+    for label in plain_labels:
+        assert label in opml_by_label, f"OPML 误吞前缀：{label!r} -> {list(opml_by_label.keys())}"
+        assert opml_by_label[label].get("tag") is None, f"OPML 误提取 tag：{opml_by_label[label]}"
+
+    canvas_payload = {
+        "nodes": [
+            {"id": f"c{idx}", "type": "text", "x": idx * 300, "y": 0, "width": 260, "height": 84, "text": label}
+            for idx, label in enumerate(plain_labels)
+        ],
+        "edges": [
+            {"id": f"e{idx}", "fromNode": "c0", "toNode": f"c{idx}"}
+            for idx in range(1, len(plain_labels))
+        ],
+    }
+    canvas_imp = import_canvas(json.dumps(canvas_payload, ensure_ascii=False))
+    canvas_by_label = {n["label"]: n for n in canvas_imp.graph["nodes"]}
+    for label in plain_labels:
+        assert label in canvas_by_label, f"Canvas 误吞前缀：{label!r} -> {list(canvas_by_label.keys())}"
+        assert canvas_by_label[label].get("tag") is None, f"Canvas 误提取 tag：{canvas_by_label[label]}"
+
+
+def test_full_7_card_roundtrip_preserves_formula_ai_review_kind_and_card_count() -> None:
+    """R3-2 回归：7 卡复杂画板在 md/xmind/canvas/opml/json 往返中无损保留 latex/ai_review/kind/tag/icon/节点数且不重复 AI 评价前缀。"""
+    latex = r"\mathcal{L}(\theta) = \sum_{i=1}^{N} \frac{\alpha_i \cdot \exp(-x_i^2)}{1 + \beta_i} \le 1"
+    title = 'D7极限往返与顶栏满载测试 <xml & "quote">'
+    body = (
+        "[0, 1] 归一化区间与 [P0] 前缀标题的往返保真验证。\n"
+        r"数学公式：$$\mathcal{L}(\theta) = \sum_{i=1}^{N} \frac{\alpha_i \cdot \exp(-x_i^2)}{1 + \beta_i} \le 1$$"
+    )
+    graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "tag": "十二字长标签极限排障验证",
+                "icon": "👩🏻‍💻",
+                "label": '[0, 1] 归一化区间前缀标题与 <script> & "XML" 转义验证',
+                "note": "包含 Markdown **加粗**、`行内代码` 与 & < > \"' 特殊字符",
+                "parent_id": None,
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n2",
+                "kind": "issue",
+                "tag": "超长十二字主题标签排版测",
+                "icon": "👥",
+                "label": "[P0] 高优先级方括号前缀标题（导出再导回不可被吞掉）",
+                "parent_id": "n1",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n3",
+                "kind": "option",
+                "tag": "方案一架构选型长标签十字",
+                "icon": "👷",
+                "label": "[P1] 备选方案 A：保留原始前缀与属性",
+                "parent_id": "n2",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n4",
+                "kind": "option",
+                "label": "[2027] 备选方案 B：兼容外部大纲格式",
+                "parent_id": "n2",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n5",
+                "kind": "conclusion",
+                "tag": "最终审视结论长标签十一字",
+                "icon": "🏳️‍🌈",
+                "label": "结论：双端格式导出的数学公式与 XML 实体必须保持无损",
+                "ai_review": "AI 评价：需重点验证 [0, 1] 与 [P0] 前缀在 OPML/Canvas/MD 往返时不被吞掉",
+                "parent_id": "n1",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n6",
+                "kind": "formula",
+                "tag": "关键热力学推导公式十字符",
+                "label": "目标函数与收敛边界推导 <x < y & z>",
+                "latex": latex,
+                "parent_id": "n1",
+                "origin": "node_input",
+                "stage": "committed",
+            },
+            {
+                "id": "n7",
+                "kind": "source",
+                "label": 'RFC & SVG 规范参考 <xml attr="test">',
+                "note": "https://example.com/spec?a=1&b=2",
+                "parent_id": "n1",
+                "origin": "reference",
+                "stage": "committed",
+            },
+        ],
+        "edges": [
+            {"id": "e12", "from": "n1", "to": "n2", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e23", "from": "n2", "to": "n3", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e24", "from": "n2", "to": "n4", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e15", "from": "n1", "to": "n5", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e16", "from": "n1", "to": "n6", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e17", "from": "n1", "to": "n7", "relation": "展开", "edge_kind": "tree"},
+        ],
+    }
+
+    expected_review_core = "需重点验证 [0, 1] 与 [P0] 前缀在 OPML/Canvas/MD 往返时不被吞掉"
+    expected_by_label = {n["label"]: n for n in graph["nodes"]}
+
+    for fmt in ("json", "md", "xmind", "canvas", "opml"):
+        raw_bytes, _, fname = export_board_payload(
+            fmt=fmt,
+            board_id="b-r3-2",
+            title=title,
+            body=body,
+            graph=graph,
+        )
+        if fmt != "xmind":
+            exported_text = raw_bytes.decode("utf-8")
+            assert "AI 评价：AI 评价：" not in exported_text, f"{fmt} 导出包含重复 AI 评价前缀"
+        else:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                assert "AI 评价：AI 评价：" not in zf.read("content.json").decode("utf-8")
+        if fmt == "opml":
+            opml_text = raw_bytes.decode("utf-8")
+            assert "∑ [关键热力学推导公式十字符]" in opml_text
+
+        imp = import_board_payload(
+            filename=fname,
+            fmt=fmt,
+            content_base64=base64.b64encode(raw_bytes).decode("ascii"),
+        )
+        assert len(imp.graph["nodes"]) == 7, (
+            f"{fmt} 往返节点数异常：{len(imp.graph['nodes'])} != 7 -> {[n['label'] for n in imp.graph['nodes']]}"
+        )
+        by_label = {n["label"]: n for n in imp.graph["nodes"]}
+        for orig_label, orig_node in expected_by_label.items():
+            assert orig_label in by_label, f"{fmt} 丢失或篡改了节点：{orig_label!r} -> {list(by_label.keys())}"
+            got = by_label[orig_label]
+            assert got["kind"] == orig_node["kind"], f"{fmt} 节点 {orig_node['id']} kind 退化：{got['kind']} != {orig_node['kind']}"
+            if orig_node.get("tag"):
+                assert got.get("tag") == orig_node["tag"], f"{fmt} 节点 {orig_node['id']} tag 异常：{got.get('tag')}"
+            if orig_node.get("icon"):
+                assert got.get("icon") == orig_node["icon"], f"{fmt} 节点 {orig_node['id']} icon 异常：{got.get('icon')}"
+
+        f_node = by_label["目标函数与收敛边界推导 <x < y & z>"]
+        assert f_node.get("latex") == latex, f"{fmt} formula latex 丢失：{f_node}"
+        assert "公式：" not in (f_node.get("note") or ""), f"{fmt} 公式退化塞入 note：{f_node}"
+
+        c_node = by_label["结论：双端格式导出的数学公式与 XML 实体必须保持无损"]
+        assert c_node.get("ai_review"), f"{fmt} ai_review 丢失：{c_node}"
+        assert expected_review_core in c_node["ai_review"]
+        assert "AI 评价：AI 评价：" not in c_node["ai_review"]
+        assert "AI 评价：" not in (c_node.get("note") or ""), f"{fmt} ai_review 退化塞入 note：{c_node}"
+
+        if fmt == "md":
+            assert imp.title == title
+            assert imp.body == body
+
+
+def test_native_json_roundtrip_preserves_dev_status_and_drops_invalid() -> None:
+    """R3-3 回归：原生 .pensieve-board.json 往返完整保留合法 dev_status 并过滤非法值。"""
+    statuses = ["open", "investigating", "located", "verified", "pitfall"]
+    graph = {
+        "nodes": [
+            {
+                "id": f"ds_{idx}",
+                "kind": "fact" if idx > 0 else "issue",
+                "label": f"状态节点 {st}",
+                "parent_id": None if idx == 0 else "ds_0",
+                "dev_status": st,
+            }
+            for idx, st in enumerate(statuses)
+        ]
+        + [
+            {
+                "id": "ds_bad",
+                "kind": "fact",
+                "label": "非法状态节点",
+                "parent_id": "ds_0",
+                "dev_status": "bogus_status",
+            }
+        ],
+        "edges": [],
+    }
+    raw_bytes, _, fname = export_board_payload(
+        fmt="json",
+        board_id="b-ds",
+        title="排障状态往返测试",
+        body="",
+        graph=graph,
+    )
+    imp = import_board_payload(filename=fname, content_text=raw_bytes.decode("utf-8"))
+    by_id = {n["id"]: n for n in imp.graph["nodes"]}
+    for idx, st in enumerate(statuses):
+        assert by_id[f"ds_{idx}"].get("dev_status") == st
+    assert "dev_status" not in by_id["ds_bad"]
+
+
+def test_research_dossier_keeps_conclusion_latex_attached_skips_empty_formula_and_escapes_backticks() -> None:
+    """R3-2 回归：带公式结论的 LaTeX 紧跟自身结论、空公式卡不虚增计数、备注反引号不击穿行内代码。"""
+    graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "label": "网关稳定性排查",
+                "parent_id": None,
+                "dev_status": "investigating",
+                "note": "包含 | table | 与 ```python\nprint('<x>&y')\n``` 的备注",
+            },
+            {
+                "id": "n4",
+                "kind": "conclusion",
+                "tag": "核心架构拍板结论十二字满",
+                "label": "结论 A（含公式）",
+                "parent_id": "n1",
+                "latex": "E=mc^2",
+                "ai_review": "需验证边界条件",
+            },
+            {
+                "id": "n13",
+                "kind": "conclusion",
+                "tag": "普通结论",
+                "label": "结论 B（无公式）",
+                "parent_id": "n1",
+            },
+            {
+                "id": "n6",
+                "kind": "formula",
+                "tag": "空公式边界卡",
+                "label": "待补充公式占位测试",
+                "parent_id": "n1",
+                "latex": "",
+            },
+            {
+                "id": "n7",
+                "kind": "formula",
+                "tag": "纯空白公式卡",
+                "label": "仅含美元壳占位",
+                "parent_id": "n1",
+                "latex": "$$   $$",
+            },
+            {
+                "id": "n8",
+                "kind": "formula",
+                "tag": "有效公式卡",
+                "label": "尾延迟边界公式",
+                "parent_id": "n1",
+                "latex": r"T_{p99} \le \tau",
+            },
+            {
+                "id": "n9",
+                "kind": "fact",
+                "label": "含反引号起始的排查备注",
+                "parent_id": "n1",
+                "dev_status": "pitfall",
+                "note": "```bash\necho hi",
+            },
+        ],
+        "edges": [],
+    }
+    raw_bytes, _, fname = export_board_payload(
+        fmt="dossier",
+        board_id="b-dossier-r3",
+        title="研究汇编回归",
+        body="",
+        graph=graph,
+    )
+    assert fname.endswith(".dossier.md")
+    md = raw_bytes.decode("utf-8")
+
+    # 1) 顶部公式计数仅统计含非空 latex 的节点：n4 + n8 = 2（不含 n6、n7 空公式）
+    assert "公式推导 **2** 处" in md, f"公式计数异常：{md}"
+
+    # 2) n4 的 E=mc^2 必须紧跟结论 A，且出现在结论 B 之前
+    idx_a = md.index("结论 A（含公式）")
+    idx_latex_a = md.index("E=mc^2")
+    idx_b = md.index("结论 B（无公式）")
+    assert idx_a < idx_latex_a < idx_b, f"结论 A 的公式被错挂到结论 B 下：{md}"
+
+    # 3) 空公式卡不得出现在「一、核心结论与公式速览」中
+    sec1 = md.split("## 一、核心结论与公式速览", 1)[1].split("## 二、", 1)[0]
+    assert "空公式边界卡" not in sec1
+    assert "纯空白公式卡" not in sec1
+    assert "有效公式卡" in sec1
+    assert r"T_{p99} \le \tau" in sec1
+
+    # 4) 备注里的 ```python 与起始 ```bash 必须使用更长的反引号包裹，不得破坏行内代码
+    assert "（`包含 | table | 与 ```python`）" not in md
+    assert "（````包含 | table | 与 ```python````）" in md
+    assert "（```` ```bash ````）" in md
+
+
+def test_xmind_roundtrip_preserves_multi_root_forest_without_ghost_root() -> None:
+    """R3-3 回归：多根节点画板经 XMind 导出再导回后不得注入伪总根节点，需保持原节点数与多根森林拓扑。"""
+    graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "tag": "主根议题", "label": "网关稳定性主根", "parent_id": None},
+            {"id": "n2", "kind": "fact", "label": "子事实节点", "parent_id": "n1"},
+            {"id": "n3", "kind": "conclusion", "label": "子结论节点", "parent_id": "n1"},
+            {"id": "n12", "kind": "issue", "tag": "独立根议题", "label": "是否需要跨地域双活？", "parent_id": None},
+            {"id": "n13", "kind": "formula", "label": "双活同步延迟公式", "parent_id": "n12", "latex": r"L = rtt + t_w"},
+        ],
+        "edges": [
+            {"id": "e1", "from": "n1", "to": "n2", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e2", "from": "n1", "to": "n3", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e3", "from": "n12", "to": "n13", "relation": "推导", "edge_kind": "tree"},
+            {"id": "er1", "from": "n13", "to": "n3", "relation": "佐证", "edge_kind": "reference_link"},
+        ],
+    }
+
+    xmind_bytes, _, fname = export_board_payload(
+        fmt="xmind",
+        board_id="b-multi-root",
+        title="多根XMind往返测试",
+        body="",
+        graph=graph,
+    )
+    assert fname.endswith(".xmind")
+
+    # 校验 XMind 内部将多根森林放在 detached 中并显式标记虚拟总根
+    with zipfile.ZipFile(io.BytesIO(xmind_bytes), "r") as zf:
+        sheets = json.loads(zf.read("content.json").decode("utf-8"))
+        root_topic = sheets[0]["rootTopic"]
+        assert root_topic.get("pensieve_virtual_root") is True
+        assert len(root_topic.get("children", {}).get("detached", [])) == 2
+        assert not root_topic.get("children", {}).get("attached")
+
+    imported = import_xmind_bytes(xmind_bytes)
+    assert imported.title == "多根XMind往返测试"
+    assert len(imported.graph["nodes"]) == 5, (
+        f"节点数异常（疑似注入伪根节点）：{[n['label'] for n in imported.graph['nodes']]}"
+    )
+    roots = [n for n in imported.graph["nodes"] if n.get("parent_id") is None]
+    assert len(roots) == 2
+    assert {r["label"] for r in roots} == {"网关稳定性主根", "是否需要跨地域双活？"}
+    assert any(e.get("edge_kind") == "reference_link" for e in imported.graph["edges"])
+    by_label = {n["label"]: n for n in imported.graph["nodes"]}
+    assert by_label["双活同步延迟公式"].get("latex") == r"L = rtt + t_w"
+
+
+def test_dev_status_and_opml_reference_links_roundtrip_across_4_formats() -> None:
+    """R3-4 回归：MD/Canvas/OPML/XMind 往返保留全部 5 种 dev_status，且 OPML 保留跨分支 reference_link 边。"""
+    graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "网关稳定性主议题", "parent_id": None, "dev_status": "investigating"},
+            {"id": "n2", "kind": "fact", "label": "连接池泄漏踩坑", "parent_id": "n1", "dev_status": "pitfall"},
+            {"id": "n3", "kind": "option", "label": "限流熔断待排查项", "parent_id": "n1", "dev_status": "open"},
+            {"id": "n4", "kind": "conclusion", "label": "双层缓存已验证结论", "parent_id": "n1", "dev_status": "verified"},
+            {"id": "n5", "kind": "action", "label": "超时配置已定位节点", "parent_id": "n4", "dev_status": "located"},
+            {"id": "n6", "kind": "fact", "label": "无状态普通卡片", "parent_id": "n1"},
+            {"id": "n7", "kind": "source", "label": "Raft 论文参考节点", "parent_id": "n2"},
+        ],
+        "edges": [
+            {"id": "e12", "from": "n1", "to": "n2", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e13", "from": "n1", "to": "n3", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e14", "from": "n1", "to": "n4", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e45", "from": "n4", "to": "n5", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e16", "from": "n1", "to": "n6", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e27", "from": "n2", "to": "n7", "relation": "引用", "edge_kind": "tree"},
+            {"id": "er1", "from": "n7", "to": "n4", "relation": "佐证", "edge_kind": "reference_link"},
+        ],
+    }
+    expected_statuses = {
+        "网关稳定性主议题": "investigating",
+        "连接池泄漏踩坑": "pitfall",
+        "限流熔断待排查项": "open",
+        "双层缓存已验证结论": "verified",
+        "超时配置已定位节点": "located",
+        "无状态普通卡片": None,
+        "Raft 论文参考节点": None,
+    }
+
+    for fmt in ("md", "canvas", "opml", "xmind"):
+        raw_bytes, _, fname = export_board_payload(
+            fmt=fmt,
+            board_id="b-r3-4",
+            title="dev_status 与引用边往返测试",
+            body="",
+            graph=graph,
+        )
+        imp = import_board_payload(
+            filename=fname,
+            fmt=fmt,
+            content_base64=base64.b64encode(raw_bytes).decode("ascii"),
+        )
+        assert len(imp.graph["nodes"]) == 7, (
+            f"{fmt} 节点数异常：{[n['label'] for n in imp.graph['nodes']]}"
+        )
+        by_label = {n["label"]: n for n in imp.graph["nodes"]}
+        for label, exp_st in expected_statuses.items():
+            assert label in by_label, f"{fmt} 丢失节点：{label}"
+            assert by_label[label].get("dev_status") == exp_st, (
+                f"{fmt} 节点 {label!r} dev_status 异常：{by_label[label].get('dev_status')} != {exp_st}"
+            )
+        ref_edges = [e for e in imp.graph["edges"] if e.get("edge_kind") == "reference_link"]
+        assert len(ref_edges) == 1, f"{fmt} reference_link 数量异常：{ref_edges}"
+        id_to_label = {n["id"]: n["label"] for n in imp.graph["nodes"]}
+        assert id_to_label[ref_edges[0]["from"]] == "Raft 论文参考节点"
+        assert id_to_label[ref_edges[0]["to"]] == "双层缓存已验证结论"
+        assert ref_edges[0]["relation"] == "佐证"
+
+
+def test_note_with_ai_review_prefix_and_latex_block_not_hijacked_across_4_formats() -> None:
+    """R3-5 回归：用户 note 中的「AI 评价：」与独立「$$...$$」段落往返不得被劫持为 ai_review 或 latex，且保留空行。"""
+    n11_note = "AI 评价：这不是 AI 评价，而是用户写在 note 里的正文！"
+    n14_note = "第一段说明。\n\n| 指标 | 数值 |\n| --- | --- |\n\n$$E = mc^2$$\n\n最后一段说明。"
+    mixed_note = "AI 评价：备注里的伪评价行\n\n$$a^2 + b^2 = c^2$$"
+    mixed_latex = r"\frac{1}{n}\sum_{i=1}^{n} x_i"
+    mixed_review = "真实 AI 审视建议\n第二行补充"
+
+    graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "备注防劫持测试根", "parent_id": None},
+            {"id": "n11", "kind": "fact", "label": "备注含 AI 评价前缀", "parent_id": "n1", "note": n11_note},
+            {"id": "n14", "kind": "fact", "label": "备注含表格与公式段", "parent_id": "n1", "note": n14_note},
+            {
+                "id": "n15",
+                "kind": "conclusion",
+                "label": "三字段并存卡片",
+                "parent_id": "n1",
+                "note": mixed_note,
+                "latex": mixed_latex,
+                "ai_review": mixed_review,
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "n1", "to": "n11", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e2", "from": "n1", "to": "n14", "relation": "展开", "edge_kind": "tree"},
+            {"id": "e3", "from": "n1", "to": "n15", "relation": "展开", "edge_kind": "tree"},
+        ],
+    }
+
+    for fmt in ("md", "canvas", "opml", "xmind"):
+        raw_bytes, _, fname = export_board_payload(
+            fmt=fmt,
+            board_id="b-r3-5",
+            title="备注防劫持往返测试",
+            body="",
+            graph=graph,
+        )
+        imp = import_board_payload(
+            filename=fname,
+            fmt=fmt,
+            content_base64=base64.b64encode(raw_bytes).decode("ascii"),
+        )
+        by_label = {n["label"]: n for n in imp.graph["nodes"]}
+
+        got_n11 = by_label["备注含 AI 评价前缀"]
+        assert got_n11.get("note") == n11_note, f"{fmt} n11 note 异常：{got_n11!r}"
+        assert got_n11.get("ai_review") is None, f"{fmt} n11 被劫持写入 ai_review：{got_n11!r}"
+        assert got_n11.get("latex") is None, f"{fmt} n11 意外写入 latex：{got_n11!r}"
+
+        got_n14 = by_label["备注含表格与公式段"]
+        assert got_n14.get("note") == n14_note, f"{fmt} n14 note 异常（含空行或 $$）：{got_n14!r}"
+        assert got_n14.get("latex") is None, f"{fmt} n14 被劫持写入 latex：{got_n14!r}"
+        assert got_n14.get("ai_review") is None, f"{fmt} n14 意外写入 ai_review：{got_n14!r}"
+
+        got_n15 = by_label["三字段并存卡片"]
+        assert got_n15.get("note") == mixed_note, f"{fmt} n15 note 异常：{got_n15!r}"
+        assert got_n15.get("latex") == mixed_latex, f"{fmt} n15 latex 异常：{got_n15!r}"
+        assert got_n15.get("ai_review") == mixed_review, f"{fmt} n15 ai_review 异常：{got_n15!r}"
+
+
+def test_emoji_prefixed_priority_brackets_preserved_on_import() -> None:
+    """R3-6 回归：带前导 Emoji 的 [P0]/[P1]/[P0-严重]/[v2.0] 等标题仍受优先级守卫保护，不得被吞为 tag。"""
+    md_text = (
+        "# 🚀 [P0] 启动核心服务\n\n"
+        "## 🔥 [0, 1] 阈值边界\n\n"
+        "- ✅ [P1] 回滚验证\n"
+        "- 🎯 [2027] 规划\n"
+        "- 🛠 [P0-严重] 崩溃修复\n"
+        "- 📦 [v2.0] 兼容边界\n"
+        "- 🩺 [故障现象] [P0] 真实自定义标签仍保留\n"
+    )
+    imp = import_markdown(md_text)
+    by_label = {n["label"]: n for n in imp.graph["nodes"]}
+
+    assert "[P0] 启动核心服务" in by_label, f"P0 被吞：{by_label}"
+    assert by_label["[P0] 启动核心服务"].get("tag") is None
+    assert by_label["[P0] 启动核心服务"].get("icon") == "🚀"
+
+    assert "[0, 1] 阈值边界" in by_label
+    assert by_label["[0, 1] 阈值边界"].get("tag") is None
+    assert by_label["[0, 1] 阈值边界"].get("icon") == "🔥"
+
+    assert "[P1] 回滚验证" in by_label, f"P1 被吞：{by_label}"
+    assert by_label["[P1] 回滚验证"].get("tag") is None
+    assert by_label["[P1] 回滚验证"]["kind"] == "action"
+
+    assert "[2027] 规划" in by_label
+    assert by_label["[2027] 规划"].get("tag") is None
+
+    assert "[P0-严重] 崩溃修复" in by_label, f"P0-严重 被吞：{by_label}"
+    assert by_label["[P0-严重] 崩溃修复"].get("tag") is None
+
+    assert "[v2.0] 兼容边界" in by_label, f"v2.0 被吞：{by_label}"
+    assert by_label["[v2.0] 兼容边界"].get("tag") is None
+
+    assert "[P0] 真实自定义标签仍保留" in by_label
+    assert by_label["[P0] 真实自定义标签仍保留"].get("tag") == "故障现象"
+    assert by_label["[P0] 真实自定义标签仍保留"].get("icon") == "🩺"
+
+
+def test_svg_badge_padding_latex_ellipsis_and_mermaid_escaping() -> None:
+    """BUG-20a4e0-R3-10 回归：SVG 徽标按字素留足内边距、单行公式/标题截断加省略号，Mermaid 安全转义实体。"""
+    import re
+
+    graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "tag": "分布式架构一致策略核验",
+                "icon": "🤖",
+                "label": "[P0] 网关稳定性与一致性选型 <script>&\"' 测试",
+                "parent_id": None,
+            },
+            {
+                "id": "n4",
+                "kind": "conclusion",
+                "tag": "核心架构拍板结论十二字满",
+                "icon": "👩🏽‍🔬",
+                "dev_status": "verified",
+                "label": "[0, 1] 双层缓存收敛结论与跨区域一致性边界校验",
+                "latex": r"\frac{\partial L}{\partial w} = 2(y - \hat{y}) < \epsilon",
+                "parent_id": "n1",
+            },
+            {
+                "id": "n5",
+                "kind": "formula",
+                "tag": "尾延迟分位数数学推导式",
+                "label": "尾延迟分位数推导",
+                "latex": r"T_{p99} = \frac{\sum_{i=1}^{n} x_i}{n}",
+                "parent_id": "n1",
+            },
+            {
+                "id": "n_long_tag",
+                "kind": "fact",
+                "tag": "超长脏标签一二三四五六七八九十甲乙丙丁戊己庚辛",
+                "icon": "👩🏽‍🔬",
+                "dev_status": "pitfall",
+                "label": "超长徽标截断边界测试",
+                "parent_id": "n1",
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "n1", "to": "n4", "relation": '收敛 <a&"b>', "edge_kind": "tree"},
+            {"id": "e2", "from": "n1", "to": "n5", "relation": "推导", "edge_kind": "tree"},
+            {"id": "e3", "from": "n1", "to": "n_long_tag", "relation": "边界", "edge_kind": "tree"},
+        ],
+    }
+
+    svg_bytes, _, _ = export_board_payload(
+        fmt="svg",
+        board_id="b-r3-10",
+        title="SVG 与 Mermaid 回归",
+        body="",
+        graph=graph,
+    )
+    svg_text = svg_bytes.decode("utf-8")
+
+    # 1) n4 复合 Emoji + 12 字标签：实测文本宽约 144.7px，胶囊宽应 >= 165px（左右留白 >= 8px）且不撞右侧 dev_status 徽标
+    n4_match = re.search(
+        r'<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="18" rx="9"[^>]*/>'
+        r'<text[^>]*>👩🏽‍🔬 核心架构拍板结论十二字满</text>',
+        svg_text,
+    )
+    assert n4_match is not None, f"未找到完整 n4 徽标胶囊：{svg_text}"
+    n4_badge_w = float(n4_match.group(1))
+    assert n4_badge_w >= 165.0, f"n4 徽标胶囊过窄：{n4_badge_w}px"
+    assert 14.0 + n4_badge_w <= 260.0 - 12.0 - 48.0, f"n4 徽标可能与 dev_status 撞边：{n4_badge_w}px"
+
+    # 2) 超长脏标签经 _format_svg_badge 应保留完整复合 Emoji 并以省略号截断，不溢出卡片宽度
+    from server.thinking_io import _format_svg_badge
+
+    trunc_badge, trunc_w = _format_svg_badge("👩🏽‍🔬 超长脏标签一二三四五六七八九十甲乙丙丁戊己庚辛", "🕳️ 踩坑点")
+    assert trunc_badge.startswith("👩🏽‍🔬 ")
+    assert trunc_badge.endswith("…"), f"超长徽标应加省略号：{trunc_badge}"
+    assert trunc_w <= 260.0 - 14.0 - 12.0 - 48.0
+
+    # 3) 单行公式与单行标题截断必须带省略号且不残留悬挂反斜杠
+    assert r"\frac{\partial L}{\partial…<" in svg_text, svg_text
+    assert r"T_{p99} = \frac{\sum_{i=1}…<" in svg_text, svg_text
+    assert "[0, 1] 双层缓存收敛结论" in svg_text
+    assert re.search(r"\[0, 1\] 双层缓存[^<]*…</text>", svg_text), svg_text
+
+    # 4) Mermaid 转义：<、>、&、"、' 必须统一安全转义，绝不出现 <script> 或 &&quot;
+    mmd_bytes, _, _ = export_board_payload(
+        fmt="mermaid",
+        board_id="b-r3-10",
+        title="SVG 与 Mermaid 回归",
+        body="",
+        graph=graph,
+    )
+    mmd_text = mmd_bytes.decode("utf-8")
+    assert "<script>" not in mmd_text, mmd_text
+    assert "&&quot;" not in mmd_text, mmd_text
+    assert "&lt;script&gt;&amp;&quot;&apos; 测试" in mmd_text, mmd_text
+    assert "收敛 &lt;a&amp;&quot;b&gt;" in mmd_text, mmd_text
+
+
+
+
+
+
 

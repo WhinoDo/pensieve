@@ -8,6 +8,7 @@ import {
   isPersonalEligibleNode,
   previewIbisSoftProbabilities,
   resolveBodyEvidenceForQuote,
+  resolveCanvasWeighableContext,
   resolveRootIssueId,
 } from './routingSampling.ts';
 import type { CheckpointRecord, ThinkingGraphState, ThinkingNode } from './types.ts';
@@ -145,4 +146,132 @@ test('detectRollbackOptionContrast detects distinct personal options across acti
   assert.ok(contrast);
   assert.equal(contrast.issueLabel, '前端画布方案');
   assert.deepEqual(contrast.archivedOptionLabels, ['每轮全量重绘 Mermaid']);
+});
+
+test('BUG-02d01b-R2-2: resolveCanvasWeighableContext suppresses weighing dock during comparePair, scrubCkpt, or focusedNode', () => {
+  const issueNode: ThinkingNode = {
+    id: 'iss',
+    kind: 'issue',
+    label: '本地知识库检索方案对比',
+    parent_id: null,
+    origin: 'body',
+    stage: 'committed',
+  };
+  const opt1: ThinkingNode = {
+    id: 'opt1',
+    kind: 'option',
+    label: '混合向量检索',
+    parent_id: 'iss',
+    origin: 'body',
+    stage: 'committed',
+  };
+  const opt2: ThinkingNode = {
+    id: 'opt2',
+    kind: 'option',
+    label: '倒排关键词索引',
+    parent_id: 'iss',
+    origin: 'body',
+    stage: 'committed',
+  };
+  const graph: ThinkingGraphState = {
+    nodes: [issueNode, opt1, opt2],
+    edges: [],
+  };
+
+  // 正常画布选中可拍板方案时弹出轻量拍板条
+  const normalCtx = resolveCanvasWeighableContext({
+    graph,
+    selectedNode: opt1,
+    focusedNode: null,
+    isComparingBranches: false,
+    isScrubbingTimeline: false,
+  });
+  assert.ok(normalCtx);
+  assert.equal(normalCtx.issueNode.id, 'iss');
+
+  // 只读分支对比（comparePair）即使自动选中了差异候选节点也绝不弹出拍板条遮挡 BranchDiffHud
+  assert.equal(
+    resolveCanvasWeighableContext({
+      graph,
+      selectedNode: opt1,
+      focusedNode: null,
+      isComparingBranches: true,
+      isScrubbingTimeline: false,
+    }),
+    null,
+  );
+
+  // 时间轴拖动预演态（scrubCkpt）同样屏蔽可写拍板条
+  assert.equal(
+    resolveCanvasWeighableContext({
+      graph,
+      selectedNode: opt1,
+      focusedNode: null,
+      isComparingBranches: false,
+      isScrubbingTimeline: true,
+    }),
+    null,
+  );
+
+  // 已进入节点聚焦发散栏（NodeFocusBar 内自有拍板条）时画布底栏不再重复挂载
+  assert.equal(
+    resolveCanvasWeighableContext({
+      graph,
+      selectedNode: opt1,
+      focusedNode: issueNode,
+      isComparingBranches: false,
+      isScrubbingTimeline: false,
+    }),
+    null,
+  );
+});
+
+test('BUG-20a4e0-R1-8: pruneWeighedIssueSelections clears orphaned preferred option badges when parent issue is pruned', async () => {
+  const { readFileSync } = await import('node:fs');
+  const mod = (await import('./routingSampling.ts')) as Record<string, unknown>;
+  assert.equal(
+    typeof mod.pruneWeighedIssueSelections,
+    'function',
+    'missing pruneWeighedIssueSelections export',
+  );
+
+  const pruneWeighedIssueSelections = mod.pruneWeighedIssueSelections as <
+    T extends { selectedOptionId: string },
+  >(
+    selections: Record<string, T>,
+    aliveNodeIds: ReadonlySet<string>,
+  ) => Record<string, T>;
+
+  const initial = {
+    n1: { selectedOptionId: 'opt_d_c763b2_1' },
+    n2: { selectedOptionId: 'opt_2' },
+  };
+
+  // 所有议题与选项都在时返回同一引用
+  const unchanged = pruneWeighedIssueSelections(
+    initial,
+    new Set(['n1', 'd_c763b2_1', 'n2', 'opt_2']),
+  );
+  assert.equal(unchanged, initial);
+
+  // 父议题 n1 被剪枝、孤立派生卡 d_c763b2_1 保留时，必须清掉 n1 的失效倾向记录
+  const afterIssuePruned = pruneWeighedIssueSelections(
+    initial,
+    new Set(['d_c763b2_1', 'n2', 'opt_2']),
+  );
+  assert.deepEqual(afterIssuePruned, {
+    n2: { selectedOptionId: 'opt_2' },
+  });
+
+  // 选项被删、父议题仍在时同样清理
+  const afterOptionDeleted = pruneWeighedIssueSelections(
+    initial,
+    new Set(['n1', 'n2']),
+  );
+  assert.deepEqual(afterOptionDeleted, {});
+
+  // 验证会话层在全部移除/重置/回退入口接入了 pruneWeighedIssueSelections
+  const sessionTs = readFileSync(new URL('./useThinkingSession.ts', import.meta.url), 'utf8');
+  assert.match(sessionTs, /pruneWeighedIssueSelections/);
+  assert.match(sessionTs, /pruneWeighedSelectionsForAlive/);
 });

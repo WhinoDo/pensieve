@@ -69,6 +69,41 @@ export function resolveSemanticZoomLod(
   return 'detail';
 }
 export type KbMode = 'context' | 'sidecar' | 'off';
+
+export const KB_MODE_LABELS: Record<KbMode, string> = {
+  context: '背景注入',
+  sidecar: '仅旁路',
+  off: '停用',
+};
+
+export const KB_MODE_OPTIONS: ReadonlyArray<{
+  value: KbMode;
+  label: string;
+  title: string;
+}> = [
+  {
+    value: 'context',
+    label: KB_MODE_LABELS.context,
+    title: '按段落检索命中后，自动注入当轮思考尾部辅助理解术语与业务关系',
+  },
+  {
+    value: 'sidecar',
+    label: KB_MODE_LABELS.sidecar,
+    title: '仅作为卡片右上角 📎 旁路参考提示，不自动进入主拆解模型',
+  },
+  {
+    value: 'off',
+    label: KB_MODE_LABELS.off,
+    title: '仅保留原文存档，不参与实时思考检索',
+  },
+];
+
+export function formatKbModeLabel(mode: string | null | undefined): string | null {
+  if (mode === 'context' || mode === 'sidecar' || mode === 'off') {
+    return KB_MODE_LABELS[mode];
+  }
+  return null;
+}
 export type CheckpointTriggerKind = 'text_milestone' | 'node_diverge' | 'ref_attach' | 'manual';
 
 export interface GlossaryEntry {
@@ -825,6 +860,8 @@ export const CARD_META: Record<CardKind, CardMeta> = {
 
 export const MAX_TAG_LENGTH = 12;
 export const MAX_ICON_LENGTH = 8;
+/** HTML input maxLength 按 UTF-16 码元截断，需足够容纳 8 码点复合 ZWJ Emoji（如 👨‍👩‍👧‍👦 = 7 码点 / 11 码元）。 */
+export const MAX_ICON_INPUT_UTF16_LENGTH = 24;
 
 const GENERIC_EMPTY_CARD_TAGS = new Set([
   '卡片',
@@ -909,6 +946,16 @@ export function cleanCardIcon(raw: unknown): string {
   }
   if (CONTROL_ONLY_CHAR_RE.test(cluster)) return '';
   return cluster;
+}
+
+const PICTOGRAPHIC_EMOJI_RE = /[\p{Extended_Pictographic}\u23E9-\u23FA\uFE0F\u200D]+/gu;
+
+/**
+ * 剥离文本中的彩色 Emoji 象形图标与组合序列，保留数学与学科符号（如 ∑ / ≤ / ≡ / → / ×）及正常标点。
+ */
+export function stripEmojiText(raw: string): string {
+  if (!raw) return '';
+  return raw.replace(PICTOGRAPHIC_EMOJI_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
 /**
@@ -1431,11 +1478,231 @@ export const DEFAULT_TREE_RELATION_BY_KIND: Partial<Record<CardKind, string>> = 
 };
 
 export const MAX_LATEX_LENGTH = 600;
+export const MIN_COMPACT_FORMULA_SCALE = 0.68;
 
-/** 剥离模型或用户误填的 $/$$/\[/\]/\(/\) 外层定界符，并按 Unicode Code Point 截断。 */
-export function normalizeLatexInput(raw: string): string {
-  let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  if (!text) return '';
+/**
+ * 计算卡片缩略态数学公式的自适应字号缩放系数：
+ * - 基于布局像素（免疫画布 transform zoom）将自然宽度缩排至容器可用宽度内；
+ * - 未溢出时返回 1；超出最小可读下限（0.68）时保持下限并交由横向滚动 + 渐隐提示接管。
+ */
+export function computeCompactFormulaScale(
+  naturalWidth: number,
+  containerWidth: number,
+  minScale = MIN_COMPACT_FORMULA_SCALE,
+): number {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(containerWidth) ||
+    naturalWidth <= 0 ||
+    containerWidth <= 0
+  ) {
+    return 1;
+  }
+  if (naturalWidth <= containerWidth) return 1;
+  const raw = (containerWidth / naturalWidth) * 0.97;
+  const floored = Math.floor(raw * 100) / 100;
+  return Math.max(minScale, Math.min(1, floored));
+}
+
+export interface FormulaWheelMetrics {
+  scrollWidth: number;
+  clientWidth: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
+
+export interface FormulaWheelEventLike {
+  deltaX: number;
+  deltaY: number;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+}
+
+/**
+ * 判定滚轮事件是否应由溢出公式容器独占消费（挂载 nowheel 隔离 ReactFlow panOnScroll）：
+ * - Ctrl/Meta 捏合缩放始终放行给画布缩放；
+ * - 横向溢出且具备横向滚轮意图（deltaX != 0 或 Shift+deltaY）时隔离；
+ * - 纵向溢出且存在纵向滚轮（deltaY != 0）时隔离。
+ */
+export function shouldIsolateFormulaWheel(
+  metrics: FormulaWheelMetrics,
+  event: FormulaWheelEventLike,
+): boolean {
+  if (event.ctrlKey || event.metaKey) return false;
+  const canScrollX = metrics.scrollWidth > metrics.clientWidth + 1;
+  const canScrollY = metrics.scrollHeight > metrics.clientHeight + 1;
+  const hasHorizontalIntent =
+    Math.abs(event.deltaX) > 0 || (event.shiftKey && Math.abs(event.deltaY) > 0);
+  if (canScrollX && hasHorizontalIntent) return true;
+  if (canScrollY && Math.abs(event.deltaY) > 0) return true;
+  return false;
+}
+
+const CTRL_LATEX_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/\x0c(?=[A-Za-z])/g, '\\f'],
+  [/\x08(?=[A-Za-z])/g, '\\b'],
+  [/\t(?=(?:ext|extrm|extbf|extit|exttt|imes|heta|au|an|o|riangle|ilde|frac)\b)/g, '\\t'],
+  [/\r(?=(?:ho|ight|ightarrow|angle|eal|m)\b)/g, '\\r'],
+  [/\n(?=(?:eq|e|abla|u|otin|eg|ewline|i)\b)/g, '\\n'],
+];
+const UNICODE_SUP_MAP: Record<string, string> = {
+  '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4',
+  '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  '⁺': '+', '⁻': '-',
+};
+const UNICODE_SUB_MAP: Record<string, string> = {
+  '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4',
+  '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9',
+};
+const UNICODE_SUP_RUN_RE = /[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+/g;
+const UNICODE_SUB_RUN_RE = /[₀₁₂₃₄₅₆₇₈₉]+/g;
+const UNICODE_MATH_TO_LATEX: Record<string, string> = {
+  α: '\\alpha', β: '\\beta', γ: '\\gamma', δ: '\\delta',
+  ε: '\\epsilon', ϵ: '\\epsilon', ζ: '\\zeta', η: '\\eta',
+  θ: '\\theta', ϑ: '\\vartheta', ι: '\\iota', κ: '\\kappa',
+  λ: '\\lambda', μ: '\\mu', ν: '\\nu', ξ: '\\xi',
+  π: '\\pi', ϖ: '\\varpi', ρ: '\\rho', ϱ: '\\varrho',
+  σ: '\\sigma', ς: '\\varsigma', τ: '\\tau', υ: '\\upsilon',
+  φ: '\\phi', ϕ: '\\varphi', χ: '\\chi', ψ: '\\psi', ω: '\\omega',
+  Γ: '\\Gamma', Δ: '\\Delta', Θ: '\\Theta', Λ: '\\Lambda',
+  Ξ: '\\Xi', Π: '\\Pi', Σ: '\\Sigma', Υ: '\\Upsilon',
+  Φ: '\\Phi', Ψ: '\\Psi', Ω: '\\Omega',
+  '∑': '\\sum', '∏': '\\prod', '∫': '\\int', '∞': '\\infty',
+  '∂': '\\partial', '∇': '\\nabla', '∀': '\\forall', '∃': '\\exists',
+  '∈': '\\in', '∉': '\\notin', '⊆': '\\subseteq', '⊇': '\\supseteq',
+  '⊂': '\\subset', '⊃': '\\supset', '∪': '\\cup', '∩': '\\cap',
+  '→': '\\rightarrow', '←': '\\leftarrow', '⇒': '\\Rightarrow',
+  '⇐': '\\Leftarrow', '⇔': '\\Leftrightarrow', '↦': '\\mapsto',
+  '÷': '\\div', '−': '-', '⋅': '\\cdot', '⋯': '\\cdots', '…': '\\ldots',
+  '∼': '\\sim', '≃': '\\simeq', '≡': '\\equiv', '∝': '\\propto',
+  '⊥': '\\perp', '∥': '\\parallel', '⟨': '\\langle', '⟩': '\\rangle',
+};
+const UNICODE_MATH_CHAR_RE = new RegExp(
+  `[${Object.keys(UNICODE_MATH_TO_LATEX).map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('')}]`,
+  'g',
+);
+const TEXT_BRACE_CMDS = new Set([
+  'text', 'textrm', 'textbf', 'textit', 'texttt', 'textsf', 'textup', 'textsl', 'textnormal', 'operatorname',
+]);
+const KNOWN_LATEX_COMMANDS = new Set([
+  'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'varepsilon', 'zeta', 'eta',
+  'theta', 'vartheta', 'iota', 'kappa', 'varkappa', 'lambda', 'mu', 'nu', 'xi',
+  'omicron', 'pi', 'varpi', 'rho', 'varrho', 'sigma', 'varsigma', 'tau', 'upsilon',
+  'phi', 'varphi', 'chi', 'psi', 'omega', 'Gamma', 'Delta', 'Theta', 'Lambda',
+  'Xi', 'Pi', 'Sigma', 'Upsilon', 'Phi', 'Psi', 'Omega', 'digamma',
+  'varGamma', 'varDelta', 'varTheta', 'varLambda', 'varXi', 'varPi', 'varSigma',
+  'varUpsilon', 'varPhi', 'varPsi', 'varOmega',
+  'frac', 'dfrac', 'tfrac', 'cfrac', 'sqrt', 'binom', 'dbinom', 'tbinom', 'choose',
+  'atop', 'over', 'begin', 'end', 'left', 'right', 'middle', 'big', 'Big', 'bigg',
+  'Bigg', 'bigl', 'bigr', 'bigm', 'Bigr', 'Bigl', 'Bigm', 'biggl', 'biggr', 'biggm',
+  'Biggl', 'Biggr', 'Biggm', 'newline', 'cr', 'hline', 'substack', 'boxed',
+  'text', 'textrm', 'textbf', 'textit', 'texttt', 'textsf', 'textup', 'textsl',
+  'textmd', 'textnormal', 'emph', 'mathrm', 'mathbf', 'mathcal', 'mathbb', 'mathfrak',
+  'mathsf', 'mathtt', 'mathit', 'mathnormal', 'boldsymbol', 'bm', 'pmb', 'rm', 'bf',
+  'it', 'sf', 'tt', 'cal', 'operatorname', 'operatornamewithlimits', 'limits',
+  'nolimits', 'displaylimits', 'displaystyle', 'textstyle', 'scriptstyle',
+  'scriptscriptstyle', 'color', 'textcolor', 'cancel', 'bcancel', 'xcancel',
+  'sum', 'prod', 'coprod', 'int', 'iint', 'iiint', 'oint', 'bigcup', 'bigcap',
+  'bigoplus', 'bigotimes', 'bigvee', 'bigwedge', 'bigsqcup', 'bigodot', 'biguplus',
+  'lim', 'liminf', 'limsup', 'log', 'ln', 'lg', 'exp', 'sin', 'cos', 'tan', 'cot',
+  'sec', 'csc', 'arcsin', 'arccos', 'arctan', 'sinh', 'cosh', 'tanh', 'coth',
+  'max', 'min', 'sup', 'inf', 'arg', 'det', 'dim', 'deg', 'gcd', 'hom', 'ker',
+  'Pr', 'mod', 'bmod', 'pmod', 'pod', 'erf', 'erfc',
+  'le', 'leq', 'leqslant', 'leqq', 'ge', 'geq', 'geqslant', 'geqq', 'ne', 'neq',
+  'approx', 'equiv', 'sim', 'simeq', 'cong', 'propto', 'doteq', 'triangleq',
+  'asymp', 'prec', 'succ', 'preceq', 'succeq', 'll', 'gg', 'lesssim', 'gtrsim',
+  'in', 'notin', 'ni', 'subset', 'subseteq', 'subsetneq', 'supset', 'supseteq',
+  'supsetneq', 'sqsubset', 'sqsubseteq', 'sqsupset', 'sqsupseteq', 'cup', 'cap',
+  'setminus', 'smallsetminus', 'uplus', 'sqcup', 'sqcap', 'emptyset', 'varnothing',
+  'forall', 'exists', 'nexists', 'not', 'neg', 'lnot', 'land', 'lor', 'wedge', 'vee',
+  'mid', 'nmid', 'perp', 'parallel', 'models', 'vdash', 'dashv',
+  'cdot', 'cdots', 'ldots', 'vdots', 'ddots', 'dots', 'dotsb', 'dotsc', 'dotsi',
+  'dotsm', 'dotso', 'times', 'div', 'pm', 'mp', 'oplus', 'otimes', 'odot', 'circ',
+  'bullet', 'star', 'dagger', 'ddagger', 'diamond', 'bigcirc', 'nabla', 'partial',
+  'infty', 'ell', 'hbar', 'hslash', 'Re', 'Im', 'aleph', 'wp', 'prime', 'imath',
+  'jmath', 'top', 'bot', 'surd', 'angle', 'triangle', 'triangledown', 'triangleleft',
+  'triangleright', 'square', 'blacksquare', 'Box', 'Diamond', 'lozenge', 'checkmark',
+  'flat', 'natural', 'sharp', 'degree', 'bowtie', 'frown', 'smile', 'wr', 'colon',
+  'to', 'mapsto', 'longmapsto', 'rightarrow', 'leftarrow', 'leftrightarrow',
+  'Rightarrow', 'Leftarrow', 'Leftrightarrow', 'implies', 'iff', 'impliedby',
+  'longleftarrow', 'longrightarrow', 'longleftrightarrow', 'Longleftarrow',
+  'Longrightarrow', 'Longleftrightarrow', 'uparrow', 'downarrow', 'updownarrow',
+  'Uparrow', 'Downarrow', 'Updownarrow', 'hookrightarrow', 'hookleftarrow',
+  'xrightarrow', 'xleftarrow', 'nearrow', 'searrow', 'swarrow', 'nwarrow',
+  'lfloor', 'rfloor', 'lceil', 'rceil', 'langle', 'rangle', 'lvert', 'rvert',
+  'lVert', 'rVert', 'vert', 'Vert', 'backslash', 'overline', 'underline',
+  'overbrace', 'underbrace', 'overset', 'underset', 'stackrel', 'hat', 'widehat',
+  'tilde', 'widetilde', 'bar', 'vec', 'dot', 'ddot', 'dddot', 'check', 'acute',
+  'grave', 'breve', 'mathring', 'overrightarrow', 'overleftarrow',
+  'underrightarrow', 'underleftarrow',
+  'quad', 'qquad', 'enspace', 'thinspace', 'medspace', 'thickspace', 'negthinspace',
+  'hspace', 'vspace', 'kern', 'mkern', 'phantom', 'hphantom', 'vphantom', 'tag',
+  'tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize', 'large', 'Large',
+  'LARGE', 'huge', 'Huge', 'mathclap', 'mathllap', 'mathrlap', 'llap', 'rlap', 'clap',
+]);
+
+const BARE_BRACE_CMD_RE =
+  /(?<![\\A-Za-z])(text|textrm|textbf|textit|texttt|mathrm|mathbf|mathcal|mathbb|operatorname|frac|dfrac|tfrac|sqrt|overline|underline|widehat|hat|bar|tilde|vec)\s*\{/g;
+
+const BARE_LATEX_COMMANDS = [
+  'subseteq', 'supseteq', 'subset', 'supset',
+  'rightarrow', 'leftarrow', 'Rightarrow', 'Leftarrow', 'implies', 'iff', 'mapsto',
+  'varepsilon', 'vartheta', 'varpi', 'varrho', 'varsigma', 'varphi',
+  'epsilon', 'lambda', 'partial', 'approx', 'propto', 'forall', 'exists',
+  'cdots', 'ldots', 'nabla', 'infty', 'equiv', 'simeq', 'times', 'notin',
+  'qquad', 'quad', 'cdot', 'dots', 'leq', 'geq', 'neq', 'pm', 'mp',
+  'Gamma', 'Delta', 'Theta', 'Lambda', 'Sigma', 'Upsilon', 'Phi', 'Psi', 'Omega',
+  'alpha', 'gamma', 'delta', 'theta', 'kappa', 'sigma', 'omega',
+  'beta', 'zeta', 'iota', 'upsilon', 'eta', 'rho', 'tau', 'phi', 'chi', 'psi', 'mu', 'nu', 'xi', 'pi',
+] as const;
+
+const BARE_LATEX_CMD_RE = new RegExp(
+  `(?<![\\\\A-Za-z])(${BARE_LATEX_COMMANDS.join('|')})(?![A-Za-z])`,
+  'g',
+);
+const ASCII_MATH_OP_RE = /(?<!\\)\b(softmax|argmax|argmin)\s*\(/g;
+const LATEX_TEXT_SPAN_RE = /(\\(?:text|textrm|texttt|textbf|textit)\s*\{[^{}]*\})/;
+const LATEX_PROTECTED_SPAN_RE =
+  /(\\(?:text|textrm|texttt|textbf|textit|operatorname)\s*\{[^{}]*\})/;
+const BARE_UNIT_TOKEN_RE =
+  /(?<![A-Za-z_])(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|TiB|PiB|GB\/s|MB\/s|KB\/s|tok\/s|GB|MB|KB|TB|PB|kHz|MHz|GHz|Hz|ms|us|ns|fps|QPS|TPS)(?![A-Za-z0-9_])/g;
+const BARE_ENGLISH_CONNECTOR_RE =
+  /(?:\s*[,;]\s*(?:[Ww]hen|[Ww]here|otherwise|given|then|if|and)|\s+(?:when|where|otherwise|given|then|if|and))(?:\s*[,;]\s*|\s+)/g;
+const MATH_LIKE_CONTENT_RE = /[=<>+\-*/^_\\]|(?<![A-Za-z])[A-Za-z](?![A-Za-z])/;
+const PURE_NUMERIC_CONST_RE = /^-?\d+(?:\.\d+)?$/;
+const PURE_MATH_GAP_RE = /^[=+\-*/<>≤≥≠≈→⇒↔]+$/;
+const HAS_CJK_RE = /[\u4e00-\u9fff]/;
+const TRAILING_PARTIAL_CMD_RE = /\\[A-Za-z]*$/;
+const FRAC_CMD_RE = /\\(?:frac|dfrac|tfrac)(?![A-Za-z])/g;
+const SQRT_CMD_RE = /\\sqrt(?![A-Za-z])/g;
+const ASCII_REL_REPLACEMENTS: ReadonlyArray<[string, string]> = [
+  ['<=', ' \\le '],
+  ['>=', ' \\ge '],
+  ['!=', ' \\ne '],
+  ['≤', ' \\le '],
+  ['≥', ' \\ge '],
+  ['≠', ' \\ne '],
+  ['≈', ' \\approx '],
+  ['·', ' \\cdot '],
+  ['×', ' \\times '],
+  ['±', ' \\pm '],
+];
+
+function restoreJsonEscapedLatex(raw: string): string {
+  let text = raw;
+  for (const [pat, repl] of CTRL_LATEX_PATTERNS) {
+    text = text.replace(pat, repl);
+  }
+  return text
+    .replace(/\x0c/g, ' ')
+    .replace(/\x08/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+}
+
+function stripOuterLatexDelimiters(raw: string): string {
+  let text = raw.trim();
   for (let i = 0; i < 2; i += 1) {
     if (text.length >= 4 && text.startsWith('$$') && text.endsWith('$$')) {
       text = text.slice(2, -2).trim();
@@ -1455,7 +1722,410 @@ export function normalizeLatexInput(raw: string): string {
       break;
     }
   }
+  return text;
+}
+
+function isUnescapedAt(text: string, pos: number): boolean {
+  let backslashes = 0;
+  for (let k = pos - 1; k >= 0 && text[k] === '\\'; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 0;
+}
+
+function stripLatexTextSpans(expr: string): string {
+  return expr.replace(new RegExp(LATEX_TEXT_SPAN_RE.source, 'g'), ' ');
+}
+
+function hasBalancedBraces(expr: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    if (!isUnescapedAt(expr, i)) continue;
+    const ch = expr[i];
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function consumeBraceGroup(text: string, start: number): { content: string; end: number } | null {
+  let pos = start;
+  while (pos < text.length && /\s/.test(text[pos] ?? '')) pos += 1;
+  if (pos >= text.length || text[pos] !== '{') return null;
+  let depth = 1;
+  let scan = pos + 1;
+  while (scan < text.length && depth > 0) {
+    if (isUnescapedAt(text, scan)) {
+      if (text[scan] === '{') depth += 1;
+      else if (text[scan] === '}') depth -= 1;
+    }
+    scan += 1;
+  }
+  if (depth !== 0) return null;
+  return { content: text.slice(pos + 1, scan - 1), end: scan };
+}
+
+function hasEmptyRequiredMathArg(expr: string): boolean {
+  FRAC_CMD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = FRAC_CMD_RE.exec(expr);
+  while (match !== null) {
+    const first = consumeBraceGroup(expr, match.index + match[0].length);
+    if (first !== null) {
+      if (!first.content.trim()) return true;
+      const second = consumeBraceGroup(expr, first.end);
+      if (second !== null && !second.content.trim()) return true;
+    }
+    match = FRAC_CMD_RE.exec(expr);
+  }
+  SQRT_CMD_RE.lastIndex = 0;
+  match = SQRT_CMD_RE.exec(expr);
+  while (match !== null) {
+    let pos = match.index + match[0].length;
+    while (pos < expr.length && /\s/.test(expr[pos] ?? '')) pos += 1;
+    if (pos < expr.length && expr[pos] === '[') {
+      const closeBracket = expr.indexOf(']', pos + 1);
+      if (closeBracket >= 0) pos = closeBracket + 1;
+    }
+    const radicand = consumeBraceGroup(expr, pos);
+    if (radicand !== null && !radicand.content.trim()) return true;
+    match = SQRT_CMD_RE.exec(expr);
+  }
+  return false;
+}
+
+function hasUnknownLatexCommand(expr: string): boolean {
+  const n = expr.length;
+  let i = 0;
+  while (i < n) {
+    if (expr[i] !== '\\') {
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= n) return true;
+    const nxt = expr[i + 1] ?? '';
+    if (nxt === '\\') {
+      i += 2;
+      continue;
+    }
+    if (/[A-Za-z]/.test(nxt)) {
+      let j = i + 2;
+      while (j < n && /[A-Za-z]/.test(expr[j] ?? '')) j += 1;
+      const cmd = expr.slice(i + 1, j);
+      if (!KNOWN_LATEX_COMMANDS.has(cmd)) return true;
+      if (TEXT_BRACE_CMDS.has(cmd)) {
+        const group = consumeBraceGroup(expr, j);
+        if (group !== null) {
+          i = group.end;
+          continue;
+        }
+      }
+      i = j;
+      continue;
+    }
+    i += 2;
+  }
+  return false;
+}
+
+function isValidFormulaLatex(expr: string, allowUnbalanced = false): boolean {
+  const cleaned = expr.trim();
+  if (!cleaned) return false;
+  const outside = stripLatexTextSpans(cleaned);
+  if (HAS_CJK_RE.test(outside)) return false;
+  if (!MATH_LIKE_CONTENT_RE.test(outside) && !PURE_NUMERIC_CONST_RE.test(outside.trim())) return false;
+  if (hasUnknownLatexCommand(cleaned)) return false;
+  if (hasEmptyRequiredMathArg(cleaned)) return false;
+  if (!allowUnbalanced && !hasBalancedBraces(cleaned)) return false;
+  return true;
+}
+
+function extractExplicitMathSpans(text: string): Array<{ start: number; end: number; inner: string }> {
+  const spans: Array<{ start: number; end: number; inner: string }> = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    if (text.startsWith('$$', i) && isUnescapedAt(text, i)) {
+      let closeIdx = -1;
+      for (let j = i + 2; j < n - 1; j += 1) {
+        if (text.startsWith('$$', j) && isUnescapedAt(text, j)) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx < 0) {
+        i += 2;
+        continue;
+      }
+      const inner = text.slice(i + 2, closeIdx).trim();
+      if (!inner) {
+        i = closeIdx + 2;
+        continue;
+      }
+      if (HAS_CJK_RE.test(stripLatexTextSpans(inner)) || !hasBalancedBraces(inner)) {
+        i += 2;
+        continue;
+      }
+      if (isValidFormulaLatex(inner)) {
+        spans.push({ start: i, end: closeIdx + 2, inner });
+      }
+      i = closeIdx + 2;
+      continue;
+    }
+
+    if (text.startsWith('\\[', i) && isUnescapedAt(text, i)) {
+      let closeIdx = -1;
+      for (let j = i + 2; j < n - 1; j += 1) {
+        if (text.startsWith('\\]', j) && isUnescapedAt(text, j)) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx < 0) {
+        i += 2;
+        continue;
+      }
+      const inner = text.slice(i + 2, closeIdx).trim();
+      if (inner && isValidFormulaLatex(inner)) {
+        spans.push({ start: i, end: closeIdx + 2, inner });
+      }
+      i = closeIdx + 2;
+      continue;
+    }
+
+    if (text.startsWith('\\(', i) && isUnescapedAt(text, i)) {
+      let closeIdx = -1;
+      for (let j = i + 2; j < n - 1; j += 1) {
+        if (text.startsWith('\\)', j) && isUnescapedAt(text, j)) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx < 0) {
+        i += 2;
+        continue;
+      }
+      const inner = text.slice(i + 2, closeIdx).trim();
+      if (inner && isValidFormulaLatex(inner)) {
+        spans.push({ start: i, end: closeIdx + 2, inner });
+      }
+      i = closeIdx + 2;
+      continue;
+    }
+
+    if (text[i] === '$' && isUnescapedAt(text, i) && text[i + 1] !== '$') {
+      const maxEnd = Math.min(n, i + 1 + MAX_LATEX_LENGTH + 1);
+      let closeIdx = -1;
+      for (let j = i + 1; j < maxEnd; j += 1) {
+        const ch = text[j];
+        if (ch === '\n') break;
+        if (ch === '$' && isUnescapedAt(text, j)) {
+          if (text[j + 1] === '$') break;
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx < 0) {
+        i += 1;
+        continue;
+      }
+      const inner = text.slice(i + 1, closeIdx).trim();
+      if (!inner) {
+        i = closeIdx + 1;
+        continue;
+      }
+      if (HAS_CJK_RE.test(stripLatexTextSpans(inner)) || !hasBalancedBraces(inner)) {
+        i += 1;
+        continue;
+      }
+      if (isValidFormulaLatex(inner)) {
+        spans.push({ start: i, end: closeIdx + 1, inner });
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+
+    i += 1;
+  }
+  return spans;
+}
+
+function stripMixedLatexDelimiters(raw: string): string {
+  const outer = stripOuterLatexDelimiters(raw);
+  if (!outer) return '';
+  const hasUnescapedDollar = /(?<!\\)\$/.test(outer);
+  const hasDelim =
+    hasUnescapedDollar ||
+    outer.includes('\\[') ||
+    outer.includes('\\(') ||
+    outer.includes('\\]') ||
+    outer.includes('\\)');
+  if (!hasDelim) return outer;
+
+  const spans = extractExplicitMathSpans(outer);
+
+  if (spans.length === 1) {
+    const only = spans[0]!;
+    const outside = `${outer.slice(0, only.start)}${outer.slice(only.end)}`.trim();
+    if (!outside || HAS_CJK_RE.test(outside) || /^[。！？!?；;，,:.：\s]+$/.test(outside)) {
+      return only.inner;
+    }
+  }
+  if (spans.length >= 2) {
+    const pieces: string[] = [];
+    let prevEnd: number | null = null;
+    for (const span of spans) {
+      if (prevEnd !== null) {
+        const gap = outer.slice(prevEnd, span.start).trim();
+        if (gap && !HAS_CJK_RE.test(gap) && PURE_MATH_GAP_RE.test(gap)) {
+          pieces.push(` ${gap} `);
+        } else {
+          pieces.push(' \\quad ');
+        }
+      }
+      pieces.push(span.inner);
+      prevEnd = span.end;
+    }
+    return pieces.join('').trim();
+  }
+  const fallback = outer.replace(/(?<!\\)\$/g, '').trim();
+  return fallback && isValidFormulaLatex(fallback, true) ? fallback : '';
+}
+
+function convertNestedAsciiSqrt(seg: string): string {
+  const pat = /(?<![\\A-Za-z])sqrt\s*\(/g;
+  let out = '';
+  let pos = 0;
+  while (pos < seg.length) {
+    pat.lastIndex = pos;
+    const match = pat.exec(seg);
+    if (!match) {
+      out += seg.slice(pos);
+      break;
+    }
+    out += seg.slice(pos, match.index);
+    const openEnd = match.index + match[0].length;
+    let depth = 1;
+    let scan = openEnd;
+    while (scan < seg.length && depth > 0) {
+      const ch = seg[scan];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      scan += 1;
+    }
+    if (depth === 0) {
+      const inner = convertNestedAsciiSqrt(seg.slice(openEnd, scan - 1));
+      out += `\\sqrt{${inner}}`;
+      pos = scan;
+    } else {
+      out += seg.slice(match.index, openEnd);
+      pos = openEnd;
+    }
+  }
+  return out;
+}
+
+function replaceUnicodeMathChars(seg: string): string {
+  let cur = seg.replace(UNICODE_SUP_RUN_RE, (run) => {
+    const converted = Array.from(run, (ch) => UNICODE_SUP_MAP[ch] ?? ch).join('');
+    return converted.length === 1 ? `^${converted}` : `^{${converted}}`;
+  });
+  cur = cur.replace(UNICODE_SUB_RUN_RE, (run) => {
+    const converted = Array.from(run, (ch) => UNICODE_SUB_MAP[ch] ?? ch).join('');
+    return converted.length === 1 ? `_${converted}` : `_{${converted}}`;
+  });
+  return cur.replace(UNICODE_MATH_CHAR_RE, (ch, offset: number, whole: string) => {
+    const cmd = UNICODE_MATH_TO_LATEX[ch] ?? ch;
+    const nextChar = whole[offset + ch.length] ?? '';
+    return cmd.startsWith('\\') && /[A-Za-z]/.test(nextChar) ? `${cmd} ` : cmd;
+  });
+}
+
+function convertUnicodeSqrt(seg: string): string {
+  if (!seg.includes('√')) return seg;
+  let out = '';
+  let pos = 0;
+  const n = seg.length;
+  while (pos < n) {
+    const idx = seg.indexOf('√', pos);
+    if (idx < 0) {
+      out += seg.slice(pos);
+      break;
+    }
+    out += seg.slice(pos, idx);
+    let scan = idx + 1;
+    while (scan < n && /\s/.test(seg[scan] ?? '')) scan += 1;
+    if (scan < n && seg[scan] === '(') {
+      let depth = 1;
+      let j = scan + 1;
+      while (j < n && depth > 0) {
+        if (seg[j] === '(') depth += 1;
+        else if (seg[j] === ')') depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        const inner = convertUnicodeSqrt(seg.slice(scan + 1, j - 1));
+        out += `\\sqrt{${inner}}`;
+        pos = j;
+        continue;
+      }
+    }
+    if (scan < n && seg[scan] === '{') {
+      const group = consumeBraceGroup(seg, scan);
+      if (group !== null) {
+        const inner = convertUnicodeSqrt(group.content);
+        out += `\\sqrt{${inner}}`;
+        pos = group.end;
+        continue;
+      }
+    }
+    const atomMatch = /^(\\[A-Za-z]+|[A-Za-z0-9]+)(?:(_(?:\{[^{}]*\}|[A-Za-z0-9])|\^(?:\{[^{}]*\}|[A-Za-z0-9])))*/.exec(
+      seg.slice(scan),
+    );
+    if (atomMatch) {
+      out += `\\sqrt{${atomMatch[0]}}`;
+      pos = scan + atomMatch[0].length;
+      continue;
+    }
+    out += '√';
+    pos = idx + 1;
+  }
+  return out;
+}
+
+function normalizeAsciiMathOutsideText(expr: string): string {
+  const withBraces = expr.replace(BARE_BRACE_CMD_RE, '\\$1{');
+  const parts = withBraces.split(LATEX_PROTECTED_SPAN_RE);
+  return parts
+    .map((seg, idx) => {
+      if (idx % 2 === 1 || !seg) return seg;
+      let cur = replaceUnicodeMathChars(seg);
+      cur = convertUnicodeSqrt(cur);
+      cur = convertNestedAsciiSqrt(cur);
+      cur = cur.replace(ASCII_MATH_OP_RE, '\\operatorname{$1}(');
+      for (const [src, dst] of ASCII_REL_REPLACEMENTS) {
+        cur = cur.replaceAll(src, dst);
+      }
+      cur = cur.replace(BARE_ENGLISH_CONNECTOR_RE, (tok) =>
+        tok.includes(',') || tok.includes(';') ? '; \\quad ' : ' \\quad ',
+      );
+      cur = cur.replace(BARE_LATEX_CMD_RE, '\\$1');
+      cur = cur.replace(BARE_UNIT_TOKEN_RE, '$1\\text{ $2}');
+      return cur;
+    })
+    .join('');
+}
+
+/** 还原控制字符误转义、剥离单/多段定界符与中文混排、补全缺失反斜杠命令并按 Unicode Code Point 安全截断。 */
+export function normalizeLatexInput(raw: string): string {
+  let text = restoreJsonEscapedLatex(raw).trim();
   if (!text) return '';
+  text = stripMixedLatexDelimiters(text);
+  if (!text) return '';
+  text = normalizeAsciiMathOutsideText(text);
   if (text.includes('\\begin{')) {
     text = text
       .split('\n')
@@ -1465,7 +2135,15 @@ export function normalizeLatexInput(raw: string): string {
   } else {
     text = text.replace(/\s+/g, ' ').trim();
   }
-  return clampCodePoints(text, MAX_LATEX_LENGTH);
+  if (!isValidFormulaLatex(text, true)) return '';
+  const chars = Array.from(text);
+  if (chars.length <= MAX_LATEX_LENGTH) return text;
+  let clipped = chars.slice(0, MAX_LATEX_LENGTH).join('');
+  const nextChar = chars[MAX_LATEX_LENGTH] ?? '';
+  if (/[A-Za-z]/.test(nextChar) || clipped.endsWith('\\')) {
+    clipped = clipped.replace(TRAILING_PARTIAL_CMD_RE, '').trimEnd();
+  }
+  return clipped;
 }
 
 export interface UpdateNodeFieldsPatch {
@@ -1491,9 +2169,17 @@ function clampCodePoints(value: string, maxCp: number): string {
   return chars.length > maxCp ? chars.slice(0, maxCp).join('') : value;
 }
 
+const GENERIC_FORMULA_TAGS: ReadonlySet<string> = new Set([
+  '核心公式',
+  '数学公式',
+  '公式推导',
+  '公式',
+]);
+
 /**
  * 不可变更新指定节点的标题、类型、备注、来源或阶段：
  * - 显式支持清空备注（note 为空字符串或 null 时删除字段，而非沿用旧值）；
+ * - 已有公式的 formula 卡片清空 latex 后自动降级为 fact（并清理默认公式标签/∑图标与默认边关系词）；
  * - 若节点为 source / ghost_question，锁定其 kind 不被误改；
  * - 若 kind 改变且父子树边 relation 仍是旧类型的默认关系词，同步更新为新类型关系词。
  */
@@ -1517,7 +2203,7 @@ export function updateNodeFieldsClient(
   }
 
   const kindLocked = existing.kind === 'source' || existing.kind === 'ghost_question';
-  const nextKind: CardKind =
+  const requestedKind: CardKind =
     !kindLocked && patch.kind && patch.kind !== 'source' && patch.kind !== 'ghost_question'
       ? patch.kind
       : existing.kind;
@@ -1545,6 +2231,23 @@ export function updateNodeFieldsClient(
   if (patch.latex !== undefined) {
     const cleanedLatex = patch.latex === null ? '' : normalizeLatexInput(patch.latex);
     nextLatex = cleanedLatex ? cleanedLatex : undefined;
+  }
+
+  const prevLatexNormalized = existing.latex ? normalizeLatexInput(existing.latex) : '';
+  const clearedExistingFormula =
+    existing.kind === 'formula' &&
+    Boolean(prevLatexNormalized) &&
+    patch.latex !== undefined &&
+    nextLatex === undefined &&
+    requestedKind === 'formula';
+  const nextKind: CardKind = clearedExistingFormula ? 'fact' : requestedKind;
+  if (clearedExistingFormula) {
+    if (nextTag && GENERIC_FORMULA_TAGS.has(nextTag)) {
+      nextTag = undefined;
+    }
+    if (nextIcon === '∑') {
+      nextIcon = undefined;
+    }
   }
 
   const nextOrigin = patch.origin ?? existing.origin;
@@ -1623,20 +2326,39 @@ export function cleanGhostTopicLabel(label: string): string {
   return cleaned || label.trim();
 }
 
-/** 提取盲点卡片插入草稿时的干净引导前缀（自动剥离末尾 ______ 填空占位符）。 */
+const FIRST_PERSON_SKELETON_PREFIX_RE =
+  /^(?:关于|针对|对于|围绕|如果|假如|我认为|我的|我打算|我准备|我觉得)/u;
+
+function stripRawGhostSkeleton(
+  node: Pick<ThinkingNode, 'insert_skeleton'>,
+): string {
+  const rawSkel = (node.insert_skeleton ?? '').trim();
+  if (!rawSkel) return '';
+  const blankMatch = /[_＿]{2,}/.exec(rawSkel);
+  if (blankMatch && blankMatch.index > 0) {
+    const prefix = rawSkel.slice(0, blankMatch.index).trimEnd();
+    if (prefix) return prefix;
+  }
+  return rawSkel.replace(/[_＿\s…]+$/u, '');
+}
+
+/** 提取盲点卡片插入草稿时的干净引导前缀（自动剥离末尾 ______ 占位符，并归一化为冒号结尾的第一人称引导句）。 */
 export function extractGhostSkeletonPrefix(
   node: Pick<ThinkingNode, 'label' | 'insert_skeleton'>,
 ): string {
   const topic = cleanGhostTopicLabel(node.label);
-  const rawSkel = (node.insert_skeleton ?? '').trim();
-  if (rawSkel) {
-    const blankMatch = /[_＿]{2,}/.exec(rawSkel);
-    if (blankMatch && blankMatch.index > 0) {
-      const prefix = rawSkel.slice(0, blankMatch.index).trimEnd();
-      if (prefix) return prefix;
+  const stripped = stripRawGhostSkeleton(node);
+  if (stripped) {
+    if (stripped.endsWith('：') || stripped.endsWith(':')) {
+      return stripped;
     }
-    const stripped = rawSkel.replace(/[_＿\s…]+$/u, '');
-    if (stripped) return stripped;
+    if (FIRST_PERSON_SKELETON_PREFIX_RE.test(stripped) && !/[？?]$/u.test(stripped)) {
+      return `${stripped}：`;
+    }
+    const cleanQ = stripped.replace(/[？?。!！；;\s]+$/u, '').trim();
+    if (cleanQ) {
+      return `关于「${cleanQ}」，我的判断是：`;
+    }
   }
   return topic ? `关于「${topic}」，我的判断是：` : '';
 }
@@ -1672,6 +2394,10 @@ export function resolveGhostPromptInBody(
   const candidates: string[] = [];
   if (skeletonPrefix) {
     candidates.push(skeletonPrefix);
+  }
+  const rawStripped = stripRawGhostSkeleton(node);
+  if (rawStripped && !candidates.includes(rawStripped)) {
+    candidates.push(rawStripped);
   }
   for (const t of [topic, topicNoQ]) {
     if (!t) continue;
@@ -2224,6 +2950,29 @@ export function truncateCodePoints(text: string, maxChars: number): string {
   return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('');
 }
 
+/** 规范化并按 Unicode code point 截断端口加号按钮无障碍标签，杜绝尾随空格引发双空格残句。 */
+export function formatPortAddAriaLabel(label: string, maxCodePoints = 18): string {
+  const normalized = label.replace(/\s+/g, ' ').trim();
+  const short = truncateCodePoints(normalized, maxCodePoints).trim();
+  return short ? `为 ${short} 添加子节点` : '为当前节点添加子节点';
+}
+
+/** 解析思考图谱顶栏状态胶囊文案：画布为空且处于非活跃态时统一显示「待输入」，避免残留上一轮动作标签。 */
+export function resolveGraphStatusText(
+  telemetry: Pick<ThinkingTelemetry, 'phase' | 'topology' | 'entryMode' | 'thinkingMove'>,
+  nodeCount: number,
+): string {
+  const sceneLabel = telemetry.topology
+    ? TOPOLOGY_LABELS[telemetry.topology]
+    : ENTRY_MODE_LABELS[telemetry.entryMode];
+  if (telemetry.phase === 'pending') return '感知停笔…';
+  if (telemetry.phase === 'gating') return '判别中';
+  if (telemetry.phase === 'streaming') return `生长 · ${sceneLabel}`;
+  if (telemetry.phase === 'error') return '离线待命';
+  if (nodeCount > 0) return `${sceneLabel} · ${MOVE_LABELS[telemetry.thinkingMove]}`;
+  return '待输入';
+}
+
 export interface CardChatTurn {
   role: 'user' | 'assistant';
   content: string;
@@ -2320,4 +3069,29 @@ export function evaluateLightweightFormulaEquivalences(
     result[pair.childId] = pNorm && pNorm === cNorm ? 'equivalent' : 'unknown';
   }
   return result;
+}
+
+/**
+ * 决定卡片底部是否显示「查看全部内容 / 只看缩略」切换按钮：
+ * 仅在已展开、DOM 实际发生截断/溢出、存在隐藏挂载文献，或包含显式换行（收起态会折叠空白）时显示，
+ * 避免短单行引文或短标题因固定字符数阈值误报冗余展开按钮。
+ */
+export function shouldShowCardExpandButton(input: {
+  hasToggleHandler: boolean;
+  isExpanded: boolean;
+  domTruncated: boolean;
+  hasExtraRefs: boolean;
+  label: string;
+  latex?: string | null;
+  note?: string | null;
+  shownQuote?: string | null;
+}): boolean {
+  if (!input.hasToggleHandler) return false;
+  if (input.isExpanded || input.domTruncated || input.hasExtraRefs) return true;
+  return (
+    input.label.includes('\n') ||
+    Boolean(input.latex && input.latex.includes('\n')) ||
+    Boolean(input.note && input.note.includes('\n')) ||
+    Boolean(input.shownQuote && input.shownQuote.includes('\n'))
+  );
 }

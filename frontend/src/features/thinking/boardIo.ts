@@ -127,36 +127,178 @@ function escapeXml(raw: string): string {
     .replaceAll("'", '&apos;');
 }
 
+const COMBINING_MARK_RE = /\p{M}/u;
+
+function splitGraphemes(text: string): string[] {
+  const codePoints = Array.from(text);
+  const clusters: string[] = [];
+  const n = codePoints.length;
+  let i = 0;
+  while (i < n) {
+    const start = i;
+    const firstCp = codePoints[i]!.codePointAt(0) ?? 0;
+    i += 1;
+    const nextCp = i < n ? (codePoints[i]!.codePointAt(0) ?? 0) : 0;
+    if (firstCp >= 0x1f1e6 && firstCp <= 0x1f1ff && nextCp >= 0x1f1e6 && nextCp <= 0x1f1ff) {
+      i += 1;
+    } else {
+      while (i < n) {
+        const ch = codePoints[i]!;
+        const cp = ch.codePointAt(0) ?? 0;
+        if (
+          cp === 0xfe0e ||
+          cp === 0xfe0f ||
+          cp === 0x20e3 ||
+          (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+          (cp >= 0xe0020 && cp <= 0xe007f) ||
+          COMBINING_MARK_RE.test(ch)
+        ) {
+          i += 1;
+          continue;
+        }
+        if (cp === 0x200d && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        break;
+      }
+    }
+    clusters.push(codePoints.slice(start, i).join(''));
+  }
+  return clusters;
+}
+
+function isEmojiGrapheme(cluster: string): boolean {
+  if (!cluster) return false;
+  if (cluster.includes('\u200d') || cluster.includes('\ufe0f') || cluster.includes('\u20e3')) {
+    return true;
+  }
+  const cps = Array.from(cluster);
+  const firstCp = cps[0]!.codePointAt(0) ?? 0;
+  if (cps.length >= 2 && firstCp >= 0x1f1e6 && firstCp <= 0x1f1ff) {
+    const secondCp = cps[1]!.codePointAt(0) ?? 0;
+    if (secondCp >= 0x1f1e6 && secondCp <= 0x1f1ff) return true;
+  }
+  return (
+    (firstCp >= 0x1f000 && firstCp <= 0x1faff) ||
+    (firstCp >= 0x2600 && firstCp <= 0x27bf) ||
+    (firstCp >= 0x2300 && firstCp <= 0x23ff) ||
+    (firstCp >= 0x2b50 && firstCp <= 0x2b55)
+  );
+}
+
+function isEastAsianWide(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x2fffd) ||
+    (cp >= 0x30000 && cp <= 0x3fffd)
+  );
+}
+
+function svgBadgeGraphemeUnits(cluster: string): number {
+  if (isEmojiGrapheme(cluster)) return 2.45;
+  const ch = Array.from(cluster)[0] ?? '';
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp <= 0x20) return 0.55;
+  if (cp <= 0x7f) {
+    if ("il1|.,:;!'\"()[]{}".includes(ch)) return 0.65;
+    if ('MWmw'.includes(ch)) return 1.55;
+    if (ch >= 'A' && ch <= 'Z') return 1.25;
+    return 1.0;
+  }
+  return isEastAsianWide(cp) ? 1.85 : 1.25;
+}
+
+function svgTextGraphemeUnits(cluster: string): number {
+  if (isEmojiGrapheme(cluster)) return 1.85;
+  const cp = cluster.codePointAt(0) ?? 0;
+  return cp > 127 ? 1.85 : 1.0;
+}
+
+function truncateGraphemesWithEllipsis(
+  text: string,
+  maxUnits: number,
+  unitFn: (cluster: string) => number,
+  ellipsisUnits = 1.5,
+): string {
+  const clusters = splitGraphemes(text);
+  if (clusters.length === 0) return '';
+  let total = 0;
+  for (const g of clusters) total += unitFn(g);
+  if (total <= maxUnits) return text;
+  const budget = maxUnits - ellipsisUnits;
+  let out = '';
+  let used = 0;
+  for (const g of clusters) {
+    const step = unitFn(g);
+    if (used + step > budget) {
+      return (out ? out.trimEnd() : g) + '…';
+    }
+    out += g;
+    used += step;
+  }
+  return out.trimEnd() + '…';
+}
+
+export function formatSvgBadge(badge: string, devLabel = ''): { text: string; width: number } {
+  const pxPerUnit = 6;
+  const hPadPx = 20;
+  const innerW = CARD_WIDTH - 14 - 12;
+  let devEstPx = 0;
+  if (devLabel) {
+    for (const g of splitGraphemes(devLabel)) {
+      devEstPx += svgBadgeGraphemeUnits(g) * pxPerUnit * (10 / 10.5);
+    }
+  }
+  const maxBadgeW = innerW - (devLabel ? Math.round((devEstPx + 10) * 10) / 10 : 0);
+  const maxTextUnits = Math.max(4, (maxBadgeW - hPadPx) / pxPerUnit);
+
+  const cleaned = badge.replace(/\s+/g, ' ').trim();
+  const display = truncateGraphemesWithEllipsis(cleaned, maxTextUnits, svgBadgeGraphemeUnits, 1.85);
+  let estPx = 0;
+  for (const g of splitGraphemes(display)) {
+    estPx += svgBadgeGraphemeUnits(g) * pxPerUnit;
+  }
+  const width = Math.max(56, Math.min(maxBadgeW, Math.round((estPx + hPadPx) * 10) / 10));
+  return { text: display, width };
+}
+
 function wrapTextLines(text: string, maxUnits: number, maxLines: number): string[] {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return [''];
+  if (maxLines <= 1) {
+    return [truncateGraphemesWithEllipsis(cleaned, maxUnits, svgTextGraphemeUnits)];
+  }
+  const clusters = splitGraphemes(cleaned);
   const lines: string[] = [];
   let current = '';
   let units = 0;
-  for (const ch of cleaned) {
-    const step = ch.charCodeAt(0) > 127 ? 1.85 : 1;
+  for (let idx = 0; idx < clusters.length; idx += 1) {
+    const cluster = clusters[idx]!;
+    const step = svgTextGraphemeUnits(cluster);
     if (units + step > maxUnits && current.length > 0) {
       lines.push(current);
       if (lines.length === maxLines - 1) {
-        const rest = cleaned.slice(lines.join('').length).trim();
-        let last = '';
-        let lastUnits = 0;
-        for (const rch of rest) {
-          const rstep = rch.charCodeAt(0) > 127 ? 1.85 : 1;
-          if (lastUnits + rstep > maxUnits - 1.5) {
-            last += '…';
-            break;
-          }
-          last += rch;
-          lastUnits += rstep;
+        const rest = clusters.slice(idx).join('').trim();
+        if (rest) {
+          lines.push(truncateGraphemesWithEllipsis(rest, maxUnits, svgTextGraphemeUnits));
         }
-        if (last) lines.push(last);
         return lines;
       }
-      current = ch;
+      current = cluster;
       units = step;
     } else {
-      current += ch;
+      current += cluster;
       units += step;
     }
   }
@@ -422,23 +564,24 @@ export function buildGraphSvgMarkup({
     const meta = getCardDisplayMeta(node);
     const badgeFallback = isDarkDefault ? palette.darkFill : palette.lightFill;
     const badgeFill = `var(--ps-fill-${safeKind}, ${badgeFallback})`;
-    const badgeText = meta.icon ? `${meta.icon} ${meta.badge}`.trim() : meta.badge;
-    let badgeUnits = 0;
-    for (const ch of badgeText) {
-      badgeUnits += (ch.codePointAt(0) ?? 0) > 127 ? 1.85 : 1;
-    }
-    const badgeW = Math.max(56, Math.min(148, Math.round(badgeUnits * 6 + 18)));
+    const rawBadgeText = meta.icon ? `${meta.icon} ${meta.badge}`.trim() : meta.badge;
     const devMeta = node.dev_status ? DEV_STATUS_META[node.dev_status] : undefined;
-    const devMarkup = devMeta
-      ? `<text x="${(x + CARD_WIDTH - 12).toFixed(1)}" y="${(y + 23).toFixed(1)}" text-anchor="end" font-size="10" font-weight="600" fill="var(--ps-sub, ${textSub})">${escapeXml(`${devMeta.icon} ${devMeta.label}`)}</text>`
+    const devLabel = devMeta ? `${devMeta.icon} ${devMeta.label}` : '';
+    const { text: badgeText, width: badgeW } = formatSvgBadge(rawBadgeText, devLabel);
+    const devMarkup = devLabel
+      ? `<text x="${(x + CARD_WIDTH - 12).toFixed(1)}" y="${(y + 23).toFixed(1)}" text-anchor="end" font-size="10" font-weight="600" fill="var(--ps-sub, ${textSub})">${escapeXml(devLabel)}</text>`
       : '';
 
     const rawLatex = (node.latex ?? '').replace(/\s+/g, ' ').trim();
     const dashAttr = node.stage === 'candidate' || node.kind === 'ghost_question' ? ' stroke-dasharray="5 4"' : '';
 
+    let latexPreview = rawLatex ? (wrapTextLines(rawLatex, 28, 1)[0] ?? '') : '';
+    if (latexPreview.endsWith('…')) {
+      latexPreview = latexPreview.slice(0, -1).replace(/[\s\\]+$/, '') + '…';
+    }
     const textLines = rawLatex
       ? `<text x="${(x + 16).toFixed(1)}" y="${(y + 44).toFixed(1)}" font-size="13" font-weight="500" fill="var(--ps-ink, ${textMain})">${escapeXml(wrapTextLines(node.label, 26, 1)[0] ?? '')}</text>` +
-        `<text x="${(x + 16).toFixed(1)}" y="${(y + 68).toFixed(1)}" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="${palette.accent}">${escapeXml(wrapTextLines(rawLatex, 28, 1)[0] ?? '')}</text>`
+        `<text x="${(x + 16).toFixed(1)}" y="${(y + 68).toFixed(1)}" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="${palette.accent}">${escapeXml(latexPreview)}</text>`
       : wrapTextLines(node.label, 26, 2)
           .map(
             (line, idx) =>
@@ -574,7 +717,9 @@ export function buildSelectedNodesContextText(
   nodes: ThinkingNode[],
   boardTitle?: string,
   fullGraph?: ThinkingGraphState,
+  options?: { hideEmojiIcons?: boolean },
 ): string {
+  const hideEmoji = Boolean(options?.hideEmojiIcons);
   const lines: string[] = [];
   const byId = new Map<string, ThinkingNode>(
     (fullGraph?.nodes ?? nodes).map((n) => [n.id, n]),
@@ -583,11 +728,16 @@ export function buildSelectedNodesContextText(
   for (const node of nodes) {
     const meta = getCardDisplayMeta(node);
     const defaultIcon = getCardMeta(node.kind).icon;
-    const customIcon = cleanCardIcon(node.icon);
-    const headTag = customIcon && customIcon !== defaultIcon ? `${customIcon} ${meta.badge}` : meta.badge;
+    const customIcon = hideEmoji ? '' : cleanCardIcon(node.icon);
+    const headTag =
+      !hideEmoji && customIcon && customIcon !== defaultIcon
+        ? `${customIcon} ${meta.badge}`
+        : meta.badge;
     const statusLabel =
       node.dev_status && DEV_STATUS_META[node.dev_status]
-        ? ` · ${DEV_STATUS_META[node.dev_status].icon}${DEV_STATUS_META[node.dev_status].label}`
+        ? hideEmoji
+          ? ` · ${DEV_STATUS_META[node.dev_status].label}`
+          : ` · ${DEV_STATUS_META[node.dev_status].icon}${DEV_STATUS_META[node.dev_status].label}`
         : '';
     lines.push(`- [${headTag}${statusLabel}] ${node.label}`);
     if (fullGraph && nodes.length <= 3) {
@@ -638,7 +788,7 @@ export function buildDistilledInboxMarkdown(
     const meta = getCardDisplayMeta(node);
     const ds =
       node.dev_status && DEV_STATUS_META[node.dev_status]
-        ? `（${DEV_STATUS_META[node.dev_status].icon} ${DEV_STATUS_META[node.dev_status].label}）`
+        ? `（${DEV_STATUS_META[node.dev_status].label}）`
         : '';
     lines.push(`### [${meta.badge}] ${node.label}${ds}`);
     if (node.latex && node.latex.trim()) {
@@ -653,6 +803,25 @@ export function buildDistilledInboxMarkdown(
     lines.push('');
   }
   return { title, content: lines.join('\n').trim() };
+}
+
+const MAX_CLIENT_LATEX_CHARS = 600;
+
+function cleanLatexText(raw?: string | null): string {
+  let text = (raw ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!text) return '';
+  for (let i = 0; i < 2; i += 1) {
+    if (text.length >= 4 && text.startsWith('$$') && text.endsWith('$$')) {
+      text = text.slice(2, -2).trim();
+    } else if (text.length >= 4 && text.startsWith('\\[') && text.endsWith('\\]')) {
+      text = text.slice(2, -2).trim();
+    } else if (text.length >= 2 && text.startsWith('$') && text.endsWith('$') && !text.includes('\n')) {
+      text = text.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return text.slice(0, MAX_CLIENT_LATEX_CHARS);
 }
 
 /**
@@ -749,7 +918,7 @@ export function buildClientResearchDossier({
 
   const conclusions = nodes.filter((n) => n.stage !== 'candidate' && n.kind === 'conclusion');
   const formulas = nodes.filter(
-    (n) => n.stage !== 'candidate' && (n.kind === 'formula' || Boolean(n.latex?.trim())),
+    (n) => n.stage !== 'candidate' && Boolean(cleanLatexText(n.latex)),
   );
   const openIssues = nodes.filter((n) => openIssueIds.has(n.id));
   const actions = nodes.filter((n) => n.stage !== 'candidate' && n.kind === 'action');
@@ -767,14 +936,18 @@ export function buildClientResearchDossier({
     for (const c of conclusions) {
       const meta = getCardDisplayMeta(c);
       lines.push(`- 💡 **[${meta.badge}]** ${c.label}${fnSuffix(c.id)}`);
+      const cLatex = cleanLatexText(c.latex);
+      if (cLatex) {
+        lines.push('  $$', ...cLatex.split('\n').map((fl) => `  ${fl}`), '  $$');
+      }
     }
     for (const f of formulas) {
+      if (f.kind === 'conclusion') continue;
       const meta = getCardDisplayMeta(f);
-      if (f.kind !== 'conclusion') {
-        lines.push(`- ∑ **[${meta.badge}]** ${f.label}${fnSuffix(f.id)}`);
-      }
-      if (f.latex?.trim()) {
-        lines.push('  $$', `  ${f.latex.trim()}`, '  $$');
+      lines.push(`- ∑ **[${meta.badge}]** ${f.label}${fnSuffix(f.id)}`);
+      const fLatex = cleanLatexText(f.latex);
+      if (fLatex) {
+        lines.push('  $$', ...fLatex.split('\n').map((fl) => `  ${fl}`), '  $$');
       }
     }
     lines.push('');
@@ -805,8 +978,9 @@ export function buildClientResearchDossier({
         lines.push(`${indent}${marker}**${head}** ${node.label}${fnSuffix(node.id)}`);
       }
       const inner = '  '.repeat(depth);
-      if (node.latex?.trim()) {
-        lines.push(`${inner}$$`, `${inner}${node.latex.trim()}`, `${inner}$$`);
+      const nLatex = cleanLatexText(node.latex);
+      if (nLatex) {
+        lines.push(`${inner}$$`, ...nLatex.split('\n').map((ml) => `${inner}${ml}`), `${inner}$$`);
       }
       if (node.note?.trim()) {
         for (const nl of node.note.split('\n')) {

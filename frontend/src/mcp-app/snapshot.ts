@@ -1,5 +1,6 @@
 import {
   EMPTY_GRAPH,
+  stripEmojiText,
   type ThinkingGraphState,
   type ThinkingNode,
 } from '../features/thinking/types.ts';
@@ -9,6 +10,7 @@ export interface BoardSummaryItem {
   title: string;
   node_count: number;
   updated_at?: string;
+  revision_token?: string;
 }
 
 export interface BoardSnapshotPayload {
@@ -39,9 +41,25 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function sanitizePluginNode(node: ThinkingNode): ThinkingNode {
+  const { icon: _ignoredIcon, ...rest } = node;
+  const cleanedLabel = stripEmojiText(rest.label);
+  return {
+    ...rest,
+    label: cleanedLabel || rest.label,
+    ...(typeof rest.tag === 'string' ? { tag: stripEmojiText(rest.tag) || undefined } : {}),
+    ...(typeof rest.note === 'string' ? { note: stripEmojiText(rest.note) || undefined } : {}),
+    ...(typeof rest.ai_review === 'string'
+      ? { ai_review: stripEmojiText(rest.ai_review) || undefined }
+      : {}),
+  };
+}
+
 export function parseGraph(raw: unknown): ThinkingGraphState {
   if (!isRecord(raw)) return EMPTY_GRAPH;
-  const nodes = Array.isArray(raw.nodes) ? (raw.nodes as ThinkingNode[]) : [];
+  const nodes = Array.isArray(raw.nodes)
+    ? (raw.nodes as ThinkingNode[]).map((n) => (isRecord(n) ? sanitizePluginNode(n as ThinkingNode) : n))
+    : [];
   const edges = Array.isArray(raw.edges) ? (raw.edges as ThinkingGraphState['edges']) : [];
   return { nodes, edges };
 }
@@ -51,11 +69,15 @@ export function parseBoardSummaries(raw: unknown): BoardSummaryItem[] {
   const items: BoardSummaryItem[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.board_id !== 'string') continue;
+    const rawTitle = typeof item.title === 'string' ? stripEmojiText(item.title) : '';
     items.push({
       board_id: item.board_id,
-      title: typeof item.title === 'string' ? item.title : '未命名思考画板',
+      title: rawTitle || '未命名思考画板',
       node_count: typeof item.node_count === 'number' ? item.node_count : 0,
       updated_at: typeof item.updated_at === 'string' ? item.updated_at : undefined,
+      ...(typeof item.revision_token === 'string' && item.revision_token.trim()
+        ? { revision_token: item.revision_token.trim() }
+        : {}),
     });
   }
   return items;
@@ -90,10 +112,12 @@ export function extractSnapshot(raw: unknown): BoardSnapshotPayload | null {
     }
   }
   if (isRecord(raw.board) && typeof raw.board.board_id === 'string' && raw.board.board_id.trim()) {
+    const cleanTitle =
+      typeof raw.board.title === 'string' ? stripEmojiText(raw.board.title) : '';
     payload.board = {
       board_id: raw.board.board_id.trim(),
-      title: typeof raw.board.title === 'string' ? raw.board.title : '未命名思考画板',
-      ...(typeof raw.board.body === 'string' ? { body: raw.board.body } : {}),
+      title: cleanTitle || '未命名思考画板',
+      ...(typeof raw.board.body === 'string' ? { body: stripEmojiText(raw.board.body) } : {}),
       ...(typeof raw.board.workspace_root === 'string' && raw.board.workspace_root.trim()
         ? { workspace_root: raw.board.workspace_root.trim() }
         : {}),
@@ -161,4 +185,52 @@ export function resolveSnapshotTransition(
     return { kind: 'switch_and_load', boardId: incomingBoardId };
   }
   return { kind: 'apply_resolved' };
+}
+
+export function isStandaloneWindow(
+  win?: { parent?: unknown } | null,
+): boolean {
+  if (!win) return true;
+  try {
+    return win.parent === win;
+  } catch {
+    return false;
+  }
+}
+
+export interface HostConnectErrorClassification {
+  isStandaloneFallback: boolean;
+  message: string | null;
+}
+
+/**
+ * 分类 MCP App 宿主握手错误：
+ * - 独立离线环境或宿主不支持 ui/initialize（-32601 / Method not found / not implemented）时静默回退；
+ * - 其余异常统一映射为清晰的中文提示，绝不向用户暴露原始英文协议错误。
+ */
+export function classifyHostConnectError(err: unknown): HostConnectErrorClassification {
+  const code = isRecord(err) && typeof err.code === 'number' ? err.code : null;
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : isRecord(err) && typeof err.message === 'string'
+        ? err.message
+        : typeof err === 'string'
+          ? err
+          : '';
+  if (
+    code === -32601 ||
+    /\bmethod not found\b/i.test(rawMessage) ||
+    /\bnot implemented\b/i.test(rawMessage)
+  ) {
+    return { isStandaloneFallback: true, message: null };
+  }
+  const hasChinese = /[\u4e00-\u9fff]/.test(rawMessage);
+  return {
+    isStandaloneFallback: false,
+    message:
+      hasChinese && !/\b(?:method not found|timeout|rpc|postmessage)\b/i.test(rawMessage)
+        ? rawMessage
+        : '当前为离线预览模式，未检测到 MCP 宿主连接',
+  };
 }

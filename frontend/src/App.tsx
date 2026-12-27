@@ -1,6 +1,6 @@
 import { errorMessage } from './ui/errors';
 import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { motion, MotionConfig } from 'motion/react';
 import { login, logout, me } from './api/client';
 import { AuroraBackdrop } from './features/writing/AuroraBackdrop';
@@ -8,6 +8,7 @@ import {
   LAST_EDITED_THINKING_EVENT,
   LAST_EDITED_THINKING_ROUTE_KEY,
   readLastEditedThinkingRoute,
+  recordLastEditedThinkingRoute,
 } from './features/writing/storageKeys';
 import { isLocalDesktop } from './api/base';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
@@ -23,6 +24,9 @@ const DesktopWorkspace = lazy(() => import('./desktop/DesktopWorkspace').then(m 
 const AnswerPage = lazy(() => import('./features/answering/AnswerPage').then(m => ({ default: m.AnswerPage })));
 const MorePage = lazy(() => import('./features/data/MorePage').then(m => ({ default: m.MorePage })));
 const InboxPage = lazy(() => import('./features/imports/InboxPage').then(m => ({ default: m.InboxPage })));
+const KnowledgeAtlasModal = lazy(() =>
+  import('./features/thinking/KnowledgeAtlasModal').then(m => ({ default: m.KnowledgeAtlasModal })),
+);
 
 type Theme = 'light' | 'dark' | 'system';
 
@@ -208,7 +212,10 @@ function ThemeButton({ theme, onCycle }: { theme: Theme; onCycle: () => void }) 
 
 export function App() {
   const location = useLocation();
+  const navigate = useNavigate();
+  const inAtlas = location.pathname === '/atlas';
   const writing = location.pathname === '/write' || location.pathname === '/';
+  const showWritingStage = writing || inAtlas;
   const inInbox = location.pathname === '/inbox';
   // 本机 Electron 桌面端由主进程强注单次启动令牌会话，乐观进入工作区并行校验 /api/me，消除首屏串行等待。
   const [authed, setAuthed] = useState<boolean | null>(() => (isLocalDesktop ? true : null));
@@ -259,6 +266,15 @@ export function App() {
   const [diaryRevision, setDiaryRevision] = useState(0);
   const [inboxOpened, setInboxOpened] = useState(inInbox);
   const diaryReady = useCallback(() => setDiaryRevision(value => value + 1), []);
+  const handleCloseAtlas = useCallback(() => {
+    navigate(lastThinkingRoute ?? '/write', { replace: true });
+  }, [navigate, lastThinkingRoute]);
+  const handleAtlasNavigate = useCallback((route: string) => {
+    if (route.startsWith('/write')) {
+      recordLastEditedThinkingRoute(route.split('&focus_node=')[0] ?? route);
+    }
+    navigate(route);
+  }, [navigate]);
   const soundButton = <SoundButton enabled={soundEnabled} onToggle={handleToggleSound} />;
   const themeButton = <ThemeButton theme={theme} onCycle={cycle} />;
 
@@ -324,7 +340,27 @@ export function App() {
     );
   }
 
-  const stageKey = writing ? '/write' : location.pathname;
+  const stageKey = showWritingStage ? '/write' : location.pathname;
+  const routeParams = inAtlas ? new URLSearchParams(location.search) : null;
+  const lastRouteParams =
+    inAtlas && lastThinkingRoute ? new URLSearchParams(lastThinkingRoute.split('?')[1] ?? '') : null;
+  const atlasActiveBoardId = inAtlas
+    ? (routeParams?.get('board') ?? lastRouteParams?.get('board') ?? null)
+    : null;
+  const atlasActiveDiaryDate =
+    inAtlas && !atlasActiveBoardId
+      ? (routeParams?.get('date') ?? lastRouteParams?.get('date') ?? null)
+      : null;
+
+  const writePageElement = (
+    <WritePage
+      focusMode={isLocalDesktop && focusMode}
+      editorExpanded={editorExpanded}
+      onToggleEditor={toggleEditor}
+      onSetEditorExpanded={setEditorExpanded}
+      onDiaryReady={diaryReady}
+    />
+  );
 
   const content = (
     <>
@@ -343,21 +379,11 @@ export function App() {
         </motion.div>
       )}
       {!inInbox && (
-        <StageTransition stageKey={stageKey} className={writing ? 'ps-stage--full' : undefined}>
+        <StageTransition stageKey={stageKey} className={showWritingStage ? 'ps-stage--full' : undefined}>
           <Suspense fallback={<p className="center-note muted" role="status">正在加载页面…</p>}>
             <Routes>
-              <Route
-                path="/write"
-                element={
-                  <WritePage
-                    focusMode={isLocalDesktop && focusMode}
-                    editorExpanded={editorExpanded}
-                    onToggleEditor={toggleEditor}
-                    onSetEditorExpanded={setEditorExpanded}
-                    onDiaryReady={diaryReady}
-                  />
-                }
-              />
+              <Route path="/write" element={writePageElement} />
+              <Route path="/atlas" element={writePageElement} />
               <Route path="/answer" element={<AnswerPage />} />
               <Route path="/inbox" element={null} />
               <Route path="/diary" element={<Navigate to="/write" replace />} />
@@ -370,6 +396,17 @@ export function App() {
           </Suspense>
         </StageTransition>
       )}
+      {inAtlas ? (
+        <Suspense fallback={null}>
+          <KnowledgeAtlasModal
+            open={inAtlas}
+            activeBoardId={atlasActiveBoardId}
+            activeDiaryDate={atlasActiveDiaryDate}
+            onClose={handleCloseAtlas}
+            onNavigateRoute={handleAtlasNavigate}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 
@@ -396,8 +433,8 @@ export function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className={`app-layout${writing ? ' app-layout--writing' : ''}`}>
-        {writing && <AuroraBackdrop />}
+      <div className={`app-layout${showWritingStage ? ' app-layout--writing' : ''}`}>
+        {showWritingStage && <AuroraBackdrop />}
         <header className="app-header">
           <div className="brand">
             <BrandMark size={24} />

@@ -1,7 +1,12 @@
-import { isEvidenceQuoteSupported, isNonBodyOriginNode } from '../thinking/prune.ts';
+import {
+  findNearestExactEvidenceSpan,
+  findWsCollapsedEvidenceSpan,
+  isEvidenceQuoteSupported,
+  isNonBodyOriginNode,
+  stripEdgeEmojiDecorators,
+} from '../thinking/prune.ts';
 import {
   codePointToUtf16Offset,
-  utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   type EvidenceSpan,
   type ThinkingEdge,
@@ -12,6 +17,11 @@ import {
 export const CELL_SEPARATOR = '\n\n';
 export const EDITOR_VIEW_MODE_STORAGE_KEY = 'pensieve-editor-view-mode-v1';
 export const EDITOR_SYNC_MODE_STORAGE_KEY = 'pensieve-editor-sync-mode-v1';
+export const CELL_LAYOUT_HISTORY_STORAGE_PREFIX = 'pensieve-cell-layout-history-v1:';
+export const CELL_OWNER_MAP_STORAGE_PREFIX = 'pensieve-cell-owners-v1:';
+const MAX_CELL_LAYOUT_SNAPSHOTS = 48;
+const MAX_CELL_LAYOUT_BODY_CHARS = 120_000;
+const MAX_CELL_OWNER_ENTRIES = 2000;
 
 export type EditorViewMode = 'cells' | 'full';
 export type EditorSyncMode = 'auto' | 'manual';
@@ -122,15 +132,229 @@ function isValidCachedCells(raw: unknown): raw is ThinkingCell[] {
   return true;
 }
 
-/** 仅当缓存的 cells 与当前 body 严格无损相等时复用（保住单格 ID 与格内空行）。 */
+/** 仅当缓存的 cells 与当前 body 严格无损相等时复用；失配且提供 fallbackScopeKey 时自动回查里程碑快照。 */
 export function restoreCellsForBody(
   body: string,
   cached?: unknown,
+  fallbackScopeKey?: string,
 ): ThinkingCell[] {
   if (isValidCachedCells(cached) && serializeCells(cached) === body) {
     return cached.map((cell) => ({ id: cell.id, text: cell.text }));
   }
+  if (fallbackScopeKey) {
+    const historyMatch = lookupCellLayoutSnapshot(fallbackScopeKey, body);
+    if (historyMatch) {
+      return historyMatch;
+    }
+  }
   return splitBodyIntoCells(body);
+}
+
+interface CompactCellLayoutEntry {
+  totalLen: number;
+  hash: number;
+  lengths: number[];
+  ids: string[];
+}
+
+function fnv1a32(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function isValidCompactEntry(raw: unknown): raw is CompactCellLayoutEntry {
+  if (!raw || typeof raw !== 'object') return false;
+  const cand = raw as {
+    totalLen?: unknown;
+    hash?: unknown;
+    lengths?: unknown;
+    ids?: unknown;
+  };
+  if (typeof cand.totalLen !== 'number' || cand.totalLen <= 0) return false;
+  if (typeof cand.hash !== 'number' || !Number.isInteger(cand.hash) || cand.hash < 0) return false;
+  if (!Array.isArray(cand.lengths) || !Array.isArray(cand.ids)) return false;
+  if (cand.lengths.length === 0 || cand.lengths.length !== cand.ids.length) return false;
+  const seen = new Set<string>();
+  for (let i = 0; i < cand.lengths.length; i += 1) {
+    const len = cand.lengths[i];
+    const id = cand.ids[i];
+    if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) return false;
+    if (typeof id !== 'string' || !id.trim() || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
+function readCompactLayoutEntries(scopeKey: string): CompactCellLayoutEntry[] {
+  if (!scopeKey) return [];
+  try {
+    const raw = localStorage.getItem(`${CELL_LAYOUT_HISTORY_STORAGE_PREFIX}${scopeKey}`);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidCompactEntry);
+  } catch {
+    return [];
+  }
+}
+
+function reconstructCellsFromCompact(
+  body: string,
+  entry: CompactCellLayoutEntry,
+  bodyHash: number,
+): ThinkingCell[] | null {
+  if (body.length !== entry.totalLen || bodyHash !== entry.hash) return null;
+  const out: ThinkingCell[] = [];
+  let cursor = 0;
+  for (let i = 0; i < entry.lengths.length; i += 1) {
+    const segLen = entry.lengths[i]!;
+    if (cursor + segLen > body.length) return null;
+    if (i > 0) {
+      if (body.slice(cursor - CELL_SEPARATOR.length, cursor) !== CELL_SEPARATOR) {
+        return null;
+      }
+    }
+    out.push({
+      id: entry.ids[i]!,
+      text: body.slice(cursor, cursor + segLen),
+    });
+    cursor += segLen + (i < entry.lengths.length - 1 ? CELL_SEPARATOR.length : 0);
+  }
+  if (cursor !== body.length) return null;
+  return out;
+}
+
+/**
+ * 记录某篇日记/画板在里程碑快照下的紧凑思考格切分索引（仅存 32 位哈希、每格 UTF-16 长度与 ID，零明文副本开销），
+ * 供清空重置、跨页恢复或时间轴回退时无损还原空白夹心格与格内多空行。
+ */
+export function rememberCellLayoutSnapshot(
+  scopeKey: string,
+  body: string,
+  cells: readonly ThinkingCell[],
+  maxEntries = MAX_CELL_LAYOUT_SNAPSHOTS,
+): void {
+  if (!scopeKey || !body || body.length > MAX_CELL_LAYOUT_BODY_CHARS || cells.length === 0) {
+    return;
+  }
+  if (serializeCells(cells) !== body) {
+    return;
+  }
+  const nextEntry: CompactCellLayoutEntry = {
+    totalLen: body.length,
+    hash: fnv1a32(body),
+    lengths: cells.map((c) => c.text.length),
+    ids: cells.map((c) => c.id),
+  };
+  try {
+    const existing = readCompactLayoutEntries(scopeKey).filter(
+      (e) =>
+        !(
+          e.totalLen === nextEntry.totalLen &&
+          e.hash === nextEntry.hash &&
+          e.lengths.length === nextEntry.lengths.length &&
+          e.lengths.every((len, idx) => len === nextEntry.lengths[idx])
+        ),
+    );
+    const limit = Math.max(1, maxEntries);
+    const next = [...existing, nextEntry].slice(-limit);
+    localStorage.setItem(`${CELL_LAYOUT_HISTORY_STORAGE_PREFIX}${scopeKey}`, JSON.stringify(next));
+  } catch {
+    // localStorage 受限或配额已满时安全降级
+  }
+}
+
+/** 按正文快照匹配并精确重构思考格数组。 */
+export function lookupCellLayoutSnapshot(
+  scopeKey: string,
+  body: string,
+): ThinkingCell[] | undefined {
+  if (!scopeKey || !body) return undefined;
+  const entries = readCompactLayoutEntries(scopeKey);
+  if (entries.length === 0) return undefined;
+  const bodyHash = fnv1a32(body);
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const restored = reconstructCellsFromCompact(body, entries[i]!, bodyHash);
+    if (restored && serializeCells(restored) === body) {
+      return restored;
+    }
+  }
+  return undefined;
+}
+
+/** 从 localStorage 恢复指定日记/画板的无证据卡片思考格归属映射（跨切页与刷新保留归属）。 */
+export function readStoredCellOwnerMap(scopeKey: string | null | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!scopeKey) return map;
+  try {
+    const raw = localStorage.getItem(`${CELL_OWNER_MAP_STORAGE_PREFIX}${scopeKey}`);
+    if (!raw) return map;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    for (const [nodeId, cellId] of Object.entries(parsed)) {
+      if (
+        typeof nodeId === 'string' &&
+        nodeId.trim() &&
+        typeof cellId === 'string' &&
+        cellId.trim()
+      ) {
+        map.set(nodeId, cellId);
+      }
+    }
+  } catch {
+    // localStorage 受限或内容损坏时安全回退空映射
+  }
+  return map;
+}
+
+/** 将指定日记/画板的无证据卡片思考格归属映射持久化到 localStorage（空映射时自动删除条目）。 */
+export function writeStoredCellOwnerMap(
+  scopeKey: string | null | undefined,
+  ownerMap: ReadonlyMap<string, string>,
+): void {
+  if (!scopeKey) return;
+  const storageKey = `${CELL_OWNER_MAP_STORAGE_PREFIX}${scopeKey}`;
+  try {
+    if (ownerMap.size === 0) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const entries = Array.from(ownerMap.entries()).slice(-MAX_CELL_OWNER_ENTRIES);
+    const payload: Record<string, string> = {};
+    for (const [nodeId, cellId] of entries) {
+      if (nodeId.trim() && cellId.trim()) {
+        payload[nodeId] = cellId;
+      }
+    }
+    if (Object.keys(payload).length === 0) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    localStorage.setItem(storageKey, JSON.stringify(payload));
+  } catch {
+    // localStorage 受限或配额已满时安全降级
+  }
+}
+
+/** 过滤掉已不在当前图谱中的节点归属项，无变化时返回 null。 */
+export function pruneCellOwnerMapForNodes(
+  ownerMap: ReadonlyMap<string, string>,
+  aliveNodeIds: ReadonlySet<string>,
+): Map<string, string> | null {
+  let changed = false;
+  const next = new Map<string, string>();
+  for (const [nodeId, cellId] of ownerMap.entries()) {
+    if (aliveNodeIds.has(nodeId)) {
+      next.set(nodeId, cellId);
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : null;
 }
 
 /** 计算字符串 Unicode Code Point 长度（与后端 Python `len(str)` 口径一致）。 */
@@ -200,7 +424,129 @@ export function findCellSpanForUtf16Offset(
   return spans[0] ?? null;
 }
 
-/** 判断某正文节点证据切片最匹配哪个思考格（优先 O(log C) 二分定位完全包含区间）。 */
+/**
+ * 若本次正文变动精确落在某一个思考格内（或首次输入仅单个非空思考格），返回该思考格 ID；
+ * 多格同时变更或纯空白/换行变动时返回 null。
+ */
+export function resolveSingleEditedCellId(
+  prevBody: string,
+  nextBody: string,
+  spans: readonly ThinkingCellSpan[],
+): string | null {
+  if (!nextBody || spans.length === 0) return null;
+  if (!prevBody) {
+    const nonEmpty = spans.filter((s) => s.text.trim().length > 0);
+    return nonEmpty.length === 1 ? nonEmpty[0]!.id : null;
+  }
+  if (prevBody === nextBody) return null;
+
+  let uStart = 0;
+  const limit = Math.min(prevBody.length, nextBody.length);
+  while (uStart < limit && prevBody.charCodeAt(uStart) === nextBody.charCodeAt(uStart)) {
+    uStart += 1;
+  }
+  if (uStart > 0) {
+    const prevLead = prevBody.charCodeAt(uStart - 1);
+    if (prevLead >= 0xd800 && prevLead <= 0xdbff) {
+      uStart -= 1;
+    }
+  }
+
+  let uEndPrev = prevBody.length;
+  let uEndNext = nextBody.length;
+  while (
+    uEndPrev > uStart &&
+    uEndNext > uStart &&
+    prevBody.charCodeAt(uEndPrev - 1) === nextBody.charCodeAt(uEndNext - 1)
+  ) {
+    uEndPrev -= 1;
+    uEndNext -= 1;
+  }
+  if (uEndNext < nextBody.length) {
+    const trail = nextBody.charCodeAt(uEndNext);
+    if (trail >= 0xdc00 && trail <= 0xdfff) {
+      uEndPrev += 1;
+      uEndNext += 1;
+    }
+  }
+
+  const nextMid = nextBody.slice(uStart, uEndNext);
+  if (!nextMid.trim()) {
+    return null;
+  }
+
+  let editStart = uStart;
+  while (editStart < uEndNext && /\s/u.test(nextBody[editStart] ?? '')) {
+    editStart += 1;
+  }
+  let editEnd = uEndNext;
+  while (editEnd > editStart && /\s/u.test(nextBody[editEnd - 1] ?? '')) {
+    editEnd -= 1;
+  }
+  if (editEnd <= editStart) {
+    return null;
+  }
+
+  const startSpan = findCellSpanForUtf16Offset(spans, editStart);
+  const endSpan = findCellSpanForUtf16Offset(spans, editEnd - 1);
+  if (startSpan && endSpan && startSpan.id === endSpan.id) {
+    return startSpan.id;
+  }
+  return null;
+}
+
+/**
+ * 依据正文前后真实 diff 区间推断本轮触发生成的思考格 ID（避免用户在防抖或流式期间切换光标导致归属错挂）。
+ * 仅当存在非空白字符变化且变动区间完全落入单个思考格时返回该格 ID，否则安全回退 fallbackCellId。
+ */
+export function resolveEditedCellId(
+  prevBody: string,
+  nextBody: string,
+  spans: readonly ThinkingCellSpan[],
+  fallbackCellId: string | null,
+): string | null {
+  if (!prevBody || prevBody === nextBody) return fallbackCellId;
+  return resolveSingleEditedCellId(prevBody, nextBody, spans) ?? fallbackCellId;
+}
+
+function isSpanCompatibleWithEvidence(
+  span: ThinkingCellSpan,
+  evidence: EvidenceSpan,
+): boolean {
+  if (!evidence.quote) return true;
+  if (verifyEvidenceWithinCellSpan(span, evidence.start, evidence.end, evidence.quote)) {
+    return true;
+  }
+  if (span.text.includes(evidence.quote)) {
+    return true;
+  }
+  if (isEvidenceQuoteSupported(span.text, evidence.quote)) {
+    return true;
+  }
+  // 跨格引用（包含 \n\n）允许归属至完整被包含在引文内的非空思考格切片
+  if (
+    evidence.quote.includes(CELL_SEPARATOR) &&
+    span.text.trim().length >= 2 &&
+    evidence.quote.includes(span.text.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function fallbackSpanForEvidenceQuote(
+  spans: readonly ThinkingCellSpan[],
+  quote: string,
+): ThinkingCellSpan | null {
+  if (!quote) return null;
+  const exactMatches = spans.filter((s) => s.text.includes(quote));
+  if (exactMatches.length === 1) return exactMatches[0]!;
+  if (exactMatches.length > 1) return null;
+  const supportedMatches = spans.filter((s) => isEvidenceQuoteSupported(s.text, quote));
+  return supportedMatches.length === 1 ? supportedMatches[0]! : null;
+}
+
+/** 判断某正文节点证据切片最匹配哪个思考格（优先 O(log C) 二分定位并校验引文支撑，杜绝陈旧偏移误挂无关格）。 */
 function findBestSpanForEvidence(
   spans: readonly ThinkingCellSpan[],
   evidence: EvidenceSpan,
@@ -219,7 +565,10 @@ function findBestSpanForEvidence(
       lo = mid + 1;
     } else {
       if (evidence.end <= span.cpEnd && span.cpEnd > span.cpStart) {
-        return span;
+        if (isSpanCompatibleWithEvidence(span, evidence)) {
+          return span;
+        }
+        return fallbackSpanForEvidenceQuote(spans, evidence.quote);
       }
       break;
     }
@@ -239,23 +588,196 @@ function findBestSpanForEvidence(
       bestSpan = span;
     }
   }
-  if (bestSpan) return bestSpan;
+  if (bestSpan) {
+    if (isSpanCompatibleWithEvidence(bestSpan, evidence)) {
+      return bestSpan;
+    }
+    return fallbackSpanForEvidenceQuote(spans, evidence.quote);
+  }
   for (let i = scanStart; i < spans.length; i += 1) {
     const span = spans[i]!;
     if (evidence.start >= span.cpStart && evidence.start <= span.cpEnd) {
-      return span;
+      if (isSpanCompatibleWithEvidence(span, evidence)) {
+        return span;
+      }
+      return fallbackSpanForEvidenceQuote(spans, evidence.quote);
     }
     if (span.cpStart > evidence.start) break;
   }
-  return null;
+  return fallbackSpanForEvidenceQuote(spans, evidence.quote);
+}
+
+const LABEL_GENERIC_FILLER_BIGRAMS = new Set([
+  '今天',
+  '今日',
+  '当前',
+  '进行',
+  '一个',
+  '相关',
+  '内容',
+  '主要',
+  '情况',
+  '方面',
+  '问题',
+]);
+const LABEL_ASCII_TOKEN_RE = /[a-z0-9]{2,}/g;
+const LABEL_CJK_RUN_RE = /[\u4e00-\u9fff]+/g;
+
+function normalizeForLabelMatch(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}_]+/gu, '');
+}
+
+function extractLabelMatchTokens(label: string): { tokens: string[]; compactLen: number } {
+  const lowered = label.toLowerCase();
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const match of lowered.matchAll(LABEL_ASCII_TOKEN_RE)) {
+    const tok = match[0];
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      tokens.push(tok);
+    }
+  }
+  for (const match of lowered.matchAll(LABEL_CJK_RUN_RE)) {
+    const run = match[0];
+    if (run.length < 2) continue;
+    for (let i = 0; i < run.length - 1; i += 1) {
+      const bg = run.slice(i, i + 2);
+      if (LABEL_GENERIC_FILLER_BIGRAMS.has(bg) || seen.has(bg)) continue;
+      seen.add(bg);
+      tokens.push(bg);
+    }
+  }
+  const compactLen = normalizeForLabelMatch(label).length;
+  return { tokens, compactLen };
+}
+
+interface LabelMatchResult {
+  span: ThinkingCellSpan;
+  hits: number;
+  exactSub: boolean;
+}
+
+function matchBestSpanForLabel(
+  spans: readonly ThinkingCellSpan[],
+  label: string,
+): LabelMatchResult | null {
+  if (spans.length < 2) return null;
+  const normLabel = normalizeForLabelMatch(label);
+  if (!normLabel) return null;
+  const { tokens, compactLen } = extractLabelMatchTokens(label);
+  const compactLabel = label.toLowerCase().replace(/\s+/g, '');
+
+  let bestSpan: ThinkingCellSpan | null = null;
+  let bestHits = 0;
+  let bestExactSub = false;
+  let bestScore = 0;
+  let secondQualifiedScore = 0;
+
+  for (const span of spans) {
+    if (!span.text.trim()) continue;
+    const normSeg = normalizeForLabelMatch(span.text);
+    if (!normSeg) continue;
+    let hits = 0;
+    let coverage = 0;
+    let exactSub = false;
+
+    if (normLabel.length >= 4 && normSeg.includes(normLabel)) {
+      exactSub = true;
+      hits = Math.max(2, Math.floor(normLabel.length / 2));
+      coverage = 1;
+    } else if (tokens.length > 0 && compactLen > 0) {
+      const segLower = span.text.toLowerCase();
+      const matched = new Array<boolean>(compactLabel.length).fill(false);
+      for (const tok of tokens) {
+        if (segLower.includes(tok) || normSeg.includes(tok)) {
+          hits += 1;
+          let pos = compactLabel.indexOf(tok);
+          while (pos >= 0) {
+            for (let k = pos; k < Math.min(matched.length, pos + tok.length); k += 1) {
+              matched[k] = true;
+            }
+            pos = compactLabel.indexOf(tok, pos + 1);
+          }
+        }
+      }
+      let covered = 0;
+      for (let i = 0; i < compactLabel.length; i += 1) {
+        if (matched[i] && /[\p{L}\p{N}]/u.test(compactLabel[i]!)) {
+          covered += 1;
+        }
+      }
+      coverage = covered / compactLen;
+    }
+
+    const qualifies = exactSub || (hits >= 2 && coverage >= 0.4);
+    if (!qualifies) continue;
+    const score = (exactSub ? 10 : 0) + hits;
+    if (score > bestScore) {
+      secondQualifiedScore = bestScore;
+      bestScore = score;
+      bestSpan = span;
+      bestHits = hits;
+      bestExactSub = exactSub;
+    } else if (score > secondQualifiedScore) {
+      secondQualifiedScore = score;
+    }
+  }
+
+  if (!bestSpan) return null;
+  if (secondQualifiedScore > 0 && bestScore < secondQualifiedScore + 2) return null;
+  return { span: bestSpan, hits: bestHits, exactSub: bestExactSub };
+}
+
+function findBestSpanForLabel(
+  spans: readonly ThinkingCellSpan[],
+  label: string,
+): ThinkingCellSpan | null {
+  return matchBestSpanForLabel(spans, label)?.span ?? null;
+}
+
+/**
+ * 收集已承载任意正文卡片的思考格 ID（包含有 evidence 的卡片、持有 directOwner 的卡片，
+ * 以及缺 directOwner 但可由词法唯一命中的卡片），防止词法回退从已有卡片的思考格误夺新生归属。
+ */
+function collectOccupiedCellIds(
+  nodes: Iterable<ThinkingNode>,
+  spans: readonly ThinkingCellSpan[],
+  cellOwnerMap: ReadonlyMap<string, string>,
+  aliveCellIds: ReadonlySet<string>,
+): Set<string> {
+  const occupied = new Set<string>();
+  if (spans.length === 0) return occupied;
+  for (const n of nodes) {
+    if (isNonBodyOriginNode(n) || n.kind === 'ghost_question') continue;
+    if (n.evidence && n.evidence.source_type !== 'inbox_doc') {
+      const hit = findBestSpanForEvidence(spans, n.evidence);
+      if (hit) {
+        occupied.add(hit.id);
+        continue;
+      }
+    }
+    const directOwner = cellOwnerMap.get(n.id);
+    if (directOwner && aliveCellIds.has(directOwner)) {
+      occupied.add(directOwner);
+      continue;
+    }
+    const labelHit = findBestSpanForLabel(spans, n.label);
+    if (labelHit) {
+      occupied.add(labelHit.id);
+    }
+  }
+  return occupied;
 }
 
 /**
  * 解析某语义卡片归属的思考格 ID：
  * 1. 非正文来源卡片（node_input / reference / ai_diverged / source / candidate）返回 null；
  * 2. 有正文 evidence 切片且非 ghost_question 时按区间落点确定归属；
- * 3. 其次读取会话内维护的 cellOwnerMap（覆盖无 quote 归纳卡）；
- * 4. 最后沿 parent_id 向上继承祖先归属（覆盖附属 ghost_question 与派生子卡）。
+ * 3. 多格文档中缺 evidence 的正文卡片若无 directOwner 且词法唯一显著命中某非空格，则归属该格；
+ *    仅当目标格尚无任何归属卡片且具备强词法匹配（exactSub 或 hits >= 3）时才修正旧版 stale ownerMap；
+ * 4. 其次读取会话持久化的 cellOwnerMap（覆盖无 quote 归纳卡与逐字重复格）；
+ * 5. 最后沿 parent_id 向上继承祖先归属（覆盖附属 ghost_question 与派生子卡）。
  */
 export function resolveNodeCellId(
   node: ThinkingNode,
@@ -263,6 +785,7 @@ export function resolveNodeCellId(
   nodesById: ReadonlyMap<string, ThinkingNode>,
   cellOwnerMap: ReadonlyMap<string, string>,
   precomputedAliveCellIds?: ReadonlySet<string>,
+  precomputedOccupiedCellIds?: ReadonlySet<string>,
 ): string | null {
   if (spans.length === 0 || isNonBodyOriginNode(node)) return null;
   const aliveCellIds = precomputedAliveCellIds ?? new Set(spans.map((s) => s.id));
@@ -273,7 +796,29 @@ export function resolveNodeCellId(
   }
 
   const directOwner = cellOwnerMap.get(node.id);
-  if (directOwner && aliveCellIds.has(directOwner)) {
+  const hasDirectOwner = Boolean(directOwner && aliveCellIds.has(directOwner));
+
+  if (node.kind !== 'ghost_question' && (!node.evidence || node.evidence.source_type !== 'inbox_doc')) {
+    const labelMatch = matchBestSpanForLabel(spans, node.label);
+    if (!hasDirectOwner && labelMatch) {
+      return labelMatch.span.id;
+    }
+    if (
+      hasDirectOwner &&
+      labelMatch &&
+      labelMatch.span.id !== directOwner &&
+      (labelMatch.exactSub || labelMatch.hits >= 3)
+    ) {
+      const occupiedCellIds =
+        precomputedOccupiedCellIds ??
+        collectOccupiedCellIds(nodesById.values(), spans, cellOwnerMap, aliveCellIds);
+      if (!occupiedCellIds.has(labelMatch.span.id)) {
+        return labelMatch.span.id;
+      }
+    }
+  }
+
+  if (hasDirectOwner && directOwner) {
     return directOwner;
   }
 
@@ -317,8 +862,9 @@ export function buildCellNodeIndex(
     return { nodeIdsByCellId, cellIdByNodeId };
   }
   const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const occupiedCellIds = collectOccupiedCellIds(graph.nodes, spans, cellOwnerMap, aliveCellIds);
   for (const node of graph.nodes) {
-    const cid = resolveNodeCellId(node, spans, nodesById, cellOwnerMap, aliveCellIds);
+    const cid = resolveNodeCellId(node, spans, nodesById, cellOwnerMap, aliveCellIds, occupiedCellIds);
     if (!cid) continue;
     cellIdByNodeId.set(node.id, cid);
     const bucket = nodeIdsByCellId.get(cid);
@@ -345,13 +891,15 @@ function verifyEvidenceWithinCellSpan(
   return verifyCodePointEvidence(span.text, localEv) !== null;
 }
 
-/** 在指定思考格对应的区间内优先使用局部码点重锚 evidence.quote，局部未命中才回退全文。 */
+/** 在指定思考格对应的区间内优先使用局部码点重锚 evidence.quote（含首尾装饰 Emoji 剥离与空白折行），局部未命中才回退全文；彻底失配时返回 undefined 清除过期切片。 */
 function reanchorEvidenceInRange(
   nextBody: string,
   evidence: EvidenceSpan,
   preferredSpan: ThinkingCellSpan | null,
-): EvidenceSpan {
-  if (evidence.source_type === 'inbox_doc') return evidence;
+): EvidenceSpan | undefined {
+  if (evidence.source_type === 'inbox_doc' || evidence.source_type === 'node_note') {
+    return evidence;
+  }
   if (
     preferredSpan &&
     verifyEvidenceWithinCellSpan(preferredSpan, evidence.start, evidence.end, evidence.quote)
@@ -359,68 +907,63 @@ function reanchorEvidenceInRange(
     return evidence;
   }
   const { quote } = evidence;
-  if (!quote) return evidence;
+  if (!quote) return undefined;
 
-  if (preferredSpan && preferredSpan.text.length >= quote.length) {
-    let localCursor = 0;
-    let bestGlobalCpStart = -1;
-    let bestDist = Number.POSITIVE_INFINITY;
-    while (localCursor <= preferredSpan.text.length - quote.length) {
-      const idx = preferredSpan.text.indexOf(quote, localCursor);
-      if (idx < 0) break;
-      const globalCpStart = preferredSpan.cpStart + utf16OffsetToCodePoint(preferredSpan.text, idx);
-      const dist = Math.abs(globalCpStart - evidence.start);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestGlobalCpStart = globalCpStart;
-      }
-      localCursor = idx + Math.max(1, quote.length);
-    }
-    if (bestGlobalCpStart >= 0) {
-      return {
-        ...evidence,
-        start: bestGlobalCpStart,
-        end: bestGlobalCpStart + countCodePoints(quote),
-        quote,
-      };
-    }
+  const searchInSpan = (needle: string): EvidenceSpan | undefined => {
+    if (!preferredSpan) return undefined;
+    const localHint = evidence.start - preferredSpan.cpStart;
+    const hit =
+      findNearestExactEvidenceSpan(preferredSpan.text, needle, localHint) ??
+      findWsCollapsedEvidenceSpan(preferredSpan.text, needle, localHint);
+    if (!hit) return undefined;
+    return {
+      ...evidence,
+      start: preferredSpan.cpStart + hit.start,
+      end: preferredSpan.cpStart + hit.end,
+      quote: hit.quote,
+    };
+  };
+
+  const localHit = searchInSpan(quote);
+  if (localHit) return localHit;
+
+  const core = stripEdgeEmojiDecorators(quote);
+  if (core) {
+    const localCoreHit = searchInSpan(core);
+    if (localCoreHit) return localCoreHit;
   }
 
   if (verifyCodePointEvidence(nextBody, evidence) !== null) {
     return evidence;
   }
 
-  let cursor = 0;
-  let bestCpStart = -1;
-  let bestDist = Number.POSITIVE_INFINITY;
-  while (cursor <= nextBody.length - quote.length) {
-    const idx = nextBody.indexOf(quote, cursor);
-    if (idx < 0) break;
-    const cpStart = utf16OffsetToCodePoint(nextBody, idx);
-    const dist = Math.abs(cpStart - evidence.start);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestCpStart = cpStart;
-    }
-    cursor = idx + Math.max(1, quote.length);
+  const globalHit =
+    findNearestExactEvidenceSpan(nextBody, quote, evidence.start) ??
+    findWsCollapsedEvidenceSpan(nextBody, quote, evidence.start);
+  if (globalHit) {
+    return { ...evidence, ...globalHit };
   }
-  if (bestCpStart < 0) return evidence;
-  return {
-    ...evidence,
-    start: bestCpStart,
-    end: bestCpStart + countCodePoints(quote),
-    quote,
-  };
+  if (core) {
+    const globalCoreHit =
+      findNearestExactEvidenceSpan(nextBody, core, evidence.start) ??
+      findWsCollapsedEvidenceSpan(nextBody, core, evidence.start);
+    if (globalCoreHit) {
+      return { ...evidence, ...globalCoreHit };
+    }
+  }
+  return undefined;
 }
 
-/** 将平移后的 Code Point 偏移优先在目标格局部文本内校验，失配时安全回退重锚。 */
+/** 将平移后的 Code Point 偏移优先在目标格局部文本内校验，失配时安全回退重锚或清除过期切片。 */
 function shiftOrReanchorEvidence(
   nextBody: string,
   evidence: EvidenceSpan,
   deltaCp: number,
   preferredNextSpan: ThinkingCellSpan | null,
-): EvidenceSpan {
-  if (evidence.source_type === 'inbox_doc') return evidence;
+): EvidenceSpan | undefined {
+  if (evidence.source_type === 'inbox_doc' || evidence.source_type === 'node_note') {
+    return evidence;
+  }
   if (deltaCp === 0) {
     return reanchorEvidenceInRange(nextBody, evidence, preferredNextSpan);
   }
@@ -466,10 +1009,16 @@ export function shiftGraphEvidenceForCellEdit(params: {
   nextSpans: readonly ThinkingCellSpan[];
   nextBody: string;
   cellOwnerMap: ReadonlyMap<string, string>;
-}): { graph: ThinkingGraphState; changed: boolean } {
+}): {
+  graph: ThinkingGraphState;
+  changed: boolean;
+  nextOwnerMap: Map<string, string>;
+  ownerMapChanged: boolean;
+} {
   const { graph, prevSpans, nextSpans, nextBody, cellOwnerMap } = params;
+  const nextOwnerMap = new Map(cellOwnerMap);
   if (graph.nodes.length === 0 || prevSpans.length === 0 || nextSpans.length === 0) {
-    return { graph, changed: false };
+    return { graph, changed: false, nextOwnerMap, ownerMapChanged: false };
   }
   const prevById = new Map<string, ThinkingCellSpan>();
   const prevAliveIds = new Set<string>();
@@ -481,6 +1030,7 @@ export function shiftGraphEvidenceForCellEdit(params: {
   const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
 
   let changed = false;
+  let ownerMapChanged = false;
   const nextNodes = graph.nodes.map((node) => {
     if (isNonBodyOriginNode(node) || !node.evidence || node.evidence.source_type === 'inbox_doc') {
       return node;
@@ -495,6 +1045,16 @@ export function shiftGraphEvidenceForCellEdit(params: {
       return node;
     }
     const nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, deltaCp, nextSpan);
+    if (!nextEv) {
+      changed = true;
+      // 保留丢失 evidence 节点的原归属思考格，防止其凭词法重叠静默飘移到其他已有卡片的思考格。
+      if (nextOwnerMap.get(node.id) !== cid) {
+        nextOwnerMap.set(node.id, cid);
+        ownerMapChanged = true;
+      }
+      const { evidence: _removed, ...rest } = node;
+      return rest;
+    }
     if (
       nextEv.start !== node.evidence.start ||
       nextEv.end !== node.evidence.end ||
@@ -506,7 +1066,9 @@ export function shiftGraphEvidenceForCellEdit(params: {
     return node;
   });
 
-  return changed ? { graph: { nodes: nextNodes, edges: graph.edges }, changed: true } : { graph, changed: false };
+  return changed || ownerMapChanged
+    ? { graph: changed ? { nodes: nextNodes, edges: graph.edges } : graph, changed, nextOwnerMap, ownerMapChanged }
+    : { graph, changed: false, nextOwnerMap, ownerMapChanged: false };
 }
 
 /**
@@ -559,6 +1121,17 @@ export function pruneGraphForCellChange(params: {
     const ownerCellId = cellIdByNodeId.get(node.id);
     if (ownerCellId !== changedCellId) continue;
 
+    // 防止因陈旧 offset 误归属而误删其他未改动思考格中的原句卡片（逐字重复格因 targetPrevSpan 仍含 quote，不受影响）
+    const nodeQuote = node.evidence?.quote;
+    if (
+      node.kind !== 'ghost_question' &&
+      nodeQuote &&
+      !isEvidenceQuoteSupported(targetPrevSpan.text, nodeQuote) &&
+      nextSpans.some((s) => s.id !== changedCellId && s.text.includes(nodeQuote))
+    ) {
+      continue;
+    }
+
     if (action === 'clear' || action === 'delete') {
       removedIds.add(node.id);
       continue;
@@ -569,10 +1142,9 @@ export function pruneGraphForCellChange(params: {
       continue;
     }
     const nextCellText = targetNextSpan?.text ?? '';
-    const quote = node.evidence?.quote;
     if (!nextCellText.trim()) {
       removedIds.add(node.id);
-    } else if (quote && !isEvidenceQuoteSupported(nextCellText, quote)) {
+    } else if (nodeQuote && !isEvidenceQuoteSupported(nextCellText, nodeQuote)) {
       removedIds.add(node.id);
     }
   }
@@ -585,7 +1157,19 @@ export function pruneGraphForCellChange(params: {
       if (removedIds.has(node.id) || isNonBodyOriginNode(node)) continue;
       const hasIndependentEvidence =
         node.kind !== 'ghost_question' && Boolean(node.evidence?.quote);
-      if (hasIndependentEvidence) continue;
+      const directOwner = cellOwnerMap.get(node.id);
+      const resolvedOwner = cellIdByNodeId.get(node.id);
+      const ownedBySurvivingOtherCell =
+        node.kind !== 'ghost_question' &&
+        Boolean(
+          (directOwner &&
+            directOwner !== changedCellId &&
+            nextById.get(directOwner)?.text.trim()) ||
+            (resolvedOwner &&
+              resolvedOwner !== changedCellId &&
+              nextById.get(resolvedOwner)?.text.trim()),
+        );
+      if (hasIndependentEvidence || ownedBySurvivingOtherCell) continue;
       const parentRemoved = Boolean(node.parent_id && removedIds.has(node.parent_id));
       const incoming = incomingById.get(node.id);
       const allIncomingRemoved =
@@ -631,6 +1215,7 @@ export function pruneGraphForCellChange(params: {
   }
 
   let anyNodeMutated = removedIds.size > 0;
+  let ownerMapChanged = false;
   const survivingIds = new Set<string>();
   const reparentPairs: Array<{ from: string; to: string }> = [];
   const nextNodes: ThinkingNode[] = [];
@@ -642,7 +1227,7 @@ export function pruneGraphForCellChange(params: {
     const oldSpan = oldCid ? prevById.get(oldCid) ?? null : null;
     const nextSpan = oldCid ? nextById.get(oldCid) ?? null : null;
 
-    let nextEv = node.evidence;
+    let nextEv: EvidenceSpan | undefined = node.evidence;
     if (node.evidence && node.evidence.source_type !== 'inbox_doc' && !isNonBodyOriginNode(node)) {
       const deltaForNode =
         oldSpan && nextSpan
@@ -653,7 +1238,12 @@ export function pruneGraphForCellChange(params: {
               ? afterDeltaCp
               : 0;
       nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, deltaForNode, nextSpan);
+      if (!nextEv && oldCid && nextById.has(oldCid) && nextOwnerMap.get(node.id) !== oldCid) {
+        nextOwnerMap.set(node.id, oldCid);
+        ownerMapChanged = true;
+      }
       if (
+        !nextEv ||
         nextEv.start !== node.evidence.start ||
         nextEv.end !== node.evidence.end ||
         nextEv.quote !== node.evidence.quote
@@ -672,7 +1262,8 @@ export function pruneGraphForCellChange(params: {
     }
 
     if (nextParentId !== node.parent_id || nextEv !== node.evidence) {
-      const updated: ThinkingNode = { ...node, parent_id: nextParentId };
+      const { evidence: _prevEv, ...restNode } = node;
+      const updated: ThinkingNode = { ...restNode, parent_id: nextParentId };
       if (nextEv) updated.evidence = nextEv;
       nextNodes.push(updated);
     } else {
@@ -680,7 +1271,7 @@ export function pruneGraphForCellChange(params: {
     }
   }
 
-  if (!anyNodeMutated) {
+  if (!anyNodeMutated && !ownerMapChanged) {
     return { graph, removedNodeIds: [], changed: false, nextOwnerMap };
   }
 

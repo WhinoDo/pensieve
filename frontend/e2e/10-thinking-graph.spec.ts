@@ -732,7 +732,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const wheel = page.locator('.tg-wheel-root');
     await expect(wheel).toHaveAttribute('data-wheel-open', 'true');
     await expect(wheel).toHaveAttribute('data-wheel-mode', 'sticky');
-    await page.getByRole('menuitem', { name: '✎ 添加节点' }).click();
+    await page.getByRole('menuitem', { name: /添加节点/ }).click();
 
     const manualDialog = page.getByRole('dialog', { name: '手动添加知识节点' });
     await expect(manualDialog).toBeVisible();
@@ -950,7 +950,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     });
 
     await targetChild.getByRole('button', { name: '呼出节点操作轮盘' }).click();
-    await page.getByRole('menuitem', { name: '✦ AI 发散' }).click();
+    await page.getByRole('menuitem', { name: /AI 发散/ }).click();
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
     await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
@@ -1044,7 +1044,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     expect(otherRailStyle.width).toBe('4px');
     expect(otherRailStyle.animationName).toBe('none');
 
-    await page.getByRole('menuitem', { name: '🗑 删除节点' }).click();
+    await page.getByRole('menuitem', { name: /删除节点/ }).click();
     await expect(cardToDeleteByWheel).toHaveCount(0);
     await expect(editor).toHaveValue(proseBeforeDelete);
 
@@ -1053,7 +1053,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       .locator('.tg-card-rail')
       .evaluate((el) => getComputedStyle(el).backgroundColor);
     await branchRootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
-    await page.getByRole('menuitem', { name: /🗑 删除/ }).click();
+    await page.getByRole('menuitem', { name: /删除/ }).click();
     const deleteBranchBtn = page.locator('[data-wheel-sub-action="delete_branch"]');
     await expect(deleteBranchBtn).toBeVisible();
     await deleteBranchBtn.focus();
@@ -1151,7 +1151,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     });
 
     await rootIssue.getByRole('button', { name: '呼出节点操作轮盘' }).click();
-    await page.getByRole('menuitem', { name: '✦ AI 发散' }).click();
+    await page.getByRole('menuitem', { name: /AI 发散/ }).click();
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
     // issue 节点在聚焦栏默认提供「🔀 展开方案」方向
@@ -1197,7 +1197,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(optChildCard).toBeVisible({ timeout: 5000 });
     await optCard.locator('.tg-card').click();
     await focusPanel.getByRole('button', { name: '更多卡片操作' }).click();
-    await expect(page.getByRole('menuitem', { name: '★ 取消方案倾向' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /取消方案倾向/ })).toBeVisible();
     await page.keyboard.press('Escape');
     await optCard.locator('.tg-card').click();
     await page.keyboard.press('Space');
@@ -1267,7 +1267,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await pane.locator('.tg-header').getByRole('button', { name: '适配全部卡片视野' }).click();
     await page.waitForTimeout(260);
     await rootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
-    await page.getByRole('menuitem', { name: '⚖️ 拍板权衡' }).hover();
+    await page.getByRole('menuitem', { name: /拍板权衡/ }).hover();
     await page.getByRole('menuitem', { name: /折叠子树/ }).click();
     await expect(child1).toHaveCount(0);
     await expect(rootCard).toHaveAttribute('data-selected', 'true');
@@ -1276,7 +1276,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await page.keyboard.press('ArrowLeft');
     await expect(rootCard).toHaveAttribute('data-selected', 'true');
     // 鼠标点选根节点后按 Space 可直接折叠子树，按 ArrowRight 沿出流方向自动展开
-    await rootCard.locator('.tg-card').click();
+    await rootCard.locator('.tg-card-label').click();
     await page.keyboard.press('Space');
     await expect(child1).toHaveCount(0);
     await page.keyboard.press('ArrowRight');
@@ -1325,7 +1325,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     // 1) 通过轮盘触发发散生成候选卡
     await rootCard.getByRole('button', { name: '呼出节点操作轮盘' }).click();
-    await page.getByRole('menuitem', { name: '✦ AI 发散' }).click();
+    await page.getByRole('menuitem', { name: /AI 发散/ }).click();
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
     await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
@@ -1428,7 +1428,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(focusPanel.getByRole('textbox', { name: '当前卡片备注' })).toHaveValue('来自左栏编辑验证');
     await expect(focusPanel.getByRole('button', { name: '保存修改' })).toHaveCount(0);
     await focusPanel.getByRole('button', { name: '更多卡片操作' }).click();
-    await expect(page.getByRole('menuitem', { name: '📝 插入草稿' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /插入草稿/ })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('menu', { name: '更多卡片操作菜单' })).toHaveCount(0);
     await focusPanel.getByRole('textbox', { name: '当前卡片备注' }).fill('');
@@ -1617,13 +1617,16 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const issueBeforeX = Number(await issueCard.getAttribute('data-pos-x'));
     const issueBeforeY = Number(await issueCard.getAttribute('data-pos-y'));
 
-    // 1) 手动拖拽两张卡片打乱排列
+    // 1) 手动拖拽两张卡片打乱排列（从卡片正文标签区起拖，避开头部 .nodrag 操作按钮）
     const dragCardBy = async (card: typeof issueCard, dx: number, dy: number) => {
-      const box = await card.boundingBox();
+      const labelEl = card.locator('.tg-card-label');
+      const box = (await labelEl.boundingBox()) ?? (await card.boundingBox());
       expect(box).not.toBeNull();
-      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      const startX = box!.x + Math.min(48, box!.width / 2);
+      const startY = box!.y + box!.height / 2;
+      await page.mouse.move(startX, startY);
       await page.mouse.down();
-      await page.mouse.move(box!.x + box!.width / 2 + dx, box!.y + box!.height / 2 + dy, { steps: 8 });
+      await page.mouse.move(startX + dx, startY + dy, { steps: 8 });
       await page.mouse.up();
     };
 
@@ -2100,7 +2103,15 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     expect(leafBox0).not.toBeNull();
     // 目标：把父卡底边推到顶栏之上（y <= 40），同时叶子卡落在视口中上部（约 y = 180..360）
     const neededShiftUp = Math.max(0, Math.round(parentBox0!.y + parentBox0!.height - 20));
-    const dragX = 1240;
+    const minCardLeft = Math.min(parentBox0!.x, leafBox0!.x);
+    const maxCardRight = Math.max(
+      parentBox0!.x + parentBox0!.width,
+      leafBox0!.x + leafBox0!.width,
+    );
+    const dragX =
+      minCardLeft > 500
+        ? Math.round((440 + minCardLeft) / 2)
+        : Math.min(1260, Math.round(maxCardRight + 36));
     let remaining = neededShiftUp;
     while (remaining > 0) {
       const step = Math.min(360, remaining);

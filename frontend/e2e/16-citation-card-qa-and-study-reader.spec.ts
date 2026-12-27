@@ -122,7 +122,7 @@ test.describe('Iteration 17: Citation-Grounded Card Q&A & Structured Desktop Ref
     await citationChip.click();
     const readerDrawer = page.getByLabel('参考文献原文阅读器');
     await expect(readerDrawer).toBeVisible();
-    await expect(readerDrawer.locator('mark.tg-ref-reader-mark')).toBeVisible();
+    await expect(readerDrawer.locator('mark.tg-ref-reader-mark').first()).toBeVisible();
     await expect(readerDrawer.getByRole('tab', { name: /0\.6B 网关温度校准/ })).toBeVisible();
     await expect(readerDrawer.getByText('∑ 含 LaTeX 公式')).toBeVisible();
 

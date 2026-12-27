@@ -5,33 +5,52 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  captureActiveTriggerElement,
+  getFocusableElements,
+  resolveFocusTrapTarget,
+  restoreFocusTarget,
+} from '../../ui/focusTrap';
+import { recordLastEditedThinkingRoute } from '../writing/storageKeys';
+import {
+  createThinkingBoard,
   fetchWorkspaceKnowledgeAtlas,
   type AtlasBridgeEdge,
   type AtlasGraphHub,
   type WorkspaceKnowledgeAtlas,
 } from './api';
+import { FormulaRenderer } from './FormulaRenderer';
 import {
+  ATLAS_DOC_PILL_CO_CITED,
+  ATLAS_DOC_PILL_SINGLE,
   ATLAS_STAGE_HEIGHT,
   ATLAS_STAGE_WIDTH,
   collectSelectionNeighborhood,
   computeKnowledgeAtlasLayout,
+  groupAtlasDocCitationsByHub,
+  measureAtlasLabelWidth,
   resolveAtlasDefaultSelection,
+  resolveAtlasEmptyMode,
   type AtlasLensMode,
   type AtlasSelection,
 } from './knowledgeAtlasLayout';
+import { formatKbModeLabel } from './types';
 import './knowledge-atlas.css';
 
 export interface KnowledgeAtlasModalProps {
   open: boolean;
   activeBoardId?: string | null;
   activeDiaryDate?: string | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onNavigateRoute: (route: string) => void;
 }
+
+const DEFAULT_VISIBLE_CONCEPTS = 6;
 
 const KIND_LABELS: Record<string, string> = {
   issue: '核心问题',
@@ -46,12 +65,6 @@ const KIND_LABELS: Record<string, string> = {
   ghost_question: '追问',
 };
 
-const KB_MODE_LABELS: Record<string, string> = {
-  context: '全局常驻',
-  sidecar: '按需挂载',
-  off: '仅存档',
-};
-
 function truncateLabel(raw: string, maxChars: number): string {
   const clean = raw.trim();
   if (clean.length <= maxChars) return clean;
@@ -62,6 +75,7 @@ export function KnowledgeAtlasModal({
   open,
   activeBoardId,
   activeDiaryDate,
+  returnFocusRef,
   onClose,
   onNavigateRoute,
 }: KnowledgeAtlasModalProps) {
@@ -74,6 +88,9 @@ export function KnowledgeAtlasModal({
   const [selection, setSelection] = useState<AtlasSelection>(null);
   const [hoveredSelection, setHoveredSelection] = useState<AtlasSelection>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [creatingBoard, setCreatingBoard] = useState(false);
+  const [emptyActionError, setEmptyActionError] = useState('');
+  const [showAllConcepts, setShowAllConcepts] = useState(false);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -88,6 +105,8 @@ export function KnowledgeAtlasModal({
   const composingRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const jumpedRef = useRef(false);
 
   const preferredHubId = useMemo(() => {
     if (activeBoardId) return activeBoardId;
@@ -120,9 +139,21 @@ export function KnowledgeAtlasModal({
 
   useEffect(() => {
     if (!open) return;
+    jumpedRef.current = false;
+    previousFocusRef.current = captureActiveTriggerElement() ?? returnFocusRef?.current ?? null;
     const raf = requestAnimationFrame(() => searchInputRef.current?.focus());
-    return () => cancelAnimationFrame(raf);
-  }, [open]);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (!jumpedRef.current) {
+        const fallbackTrigger =
+          returnFocusRef?.current ??
+          document.querySelector<HTMLElement>(
+            '[data-testid="desktop-open-atlas-btn"], [data-testid="web-open-atlas-btn"]',
+          );
+        restoreFocusTarget(previousFocusRef.current, fallbackTrigger);
+      }
+    };
+  }, [open, returnFocusRef]);
 
   const layout = useMemo(() => {
     if (!atlas) return null;
@@ -157,11 +188,27 @@ export function KnowledgeAtlasModal({
 
   const handleJump = useCallback(
     (route: string) => {
-      onClose();
+      jumpedRef.current = true;
       onNavigateRoute(route);
     },
-    [onClose, onNavigateRoute],
+    [onNavigateRoute],
   );
+
+  const handleCreateFirstBoard = useCallback(async () => {
+    if (creatingBoard) return;
+    setCreatingBoard(true);
+    setEmptyActionError('');
+    try {
+      const created = await createThinkingBoard();
+      const route = `/write?board=${encodeURIComponent(created.board_id)}`;
+      recordLastEditedThinkingRoute(route);
+      handleJump(route);
+    } catch (err: unknown) {
+      setEmptyActionError(err instanceof Error ? err.message : '新建思考画板失败');
+    } finally {
+      setCreatingBoard(false);
+    }
+  }, [creatingBoard, handleJump]);
 
   const resetCamera = useCallback(() => {
     setZoom(1);
@@ -223,6 +270,15 @@ export function KnowledgeAtlasModal({
     return layout.docById.get(selection.id)?.doc ?? null;
   }, [layout, selection]);
 
+  const groupedDocCitations = useMemo(
+    () => (selectedDoc ? groupAtlasDocCitationsByHub(selectedDoc.citations) : []),
+    [selectedDoc],
+  );
+
+  useEffect(() => {
+    setShowAllConcepts(false);
+  }, [selectedHub?.hub_id]);
+
   const selectedHubBridges = useMemo(() => {
     if (!atlas || !selectedHub) return [] as Array<{ bridge: AtlasBridgeEdge; peer: AtlasGraphHub }>;
     const hubMap = new Map(atlas.hubs.map((h) => [h.hub_id, h]));
@@ -242,6 +298,7 @@ export function KnowledgeAtlasModal({
   if (!open || typeof document === 'undefined') return null;
 
   const summary = atlas?.summary;
+  const emptyMode = resolveAtlasEmptyMode(atlas);
   const transformAttr = `translate(${pan.x.toFixed(1)} ${pan.y.toFixed(1)}) translate(${ATLAS_STAGE_WIDTH / 2} ${ATLAS_STAGE_HEIGHT / 2}) scale(${zoom}) translate(${-ATLAS_STAGE_WIDTH / 2} ${-ATLAS_STAGE_HEIGHT / 2})`;
 
   return createPortal(
@@ -254,6 +311,7 @@ export function KnowledgeAtlasModal({
     >
       <div
         ref={modalRef}
+        tabIndex={-1}
         className="ka-modal"
         role="dialog"
         aria-modal="true"
@@ -265,6 +323,20 @@ export function KnowledgeAtlasModal({
             event.preventDefault();
             event.stopPropagation();
             onClose();
+            return;
+          }
+          if (event.key === 'Tab' && modalRef.current) {
+            const focusables = getFocusableElements(modalRef.current);
+            const target = resolveFocusTrapTarget(
+              focusables,
+              document.activeElement,
+              event.shiftKey,
+              modalRef.current,
+            );
+            if (target) {
+              event.preventDefault();
+              target.focus();
+            }
           }
         }}
       >
@@ -338,6 +410,15 @@ export function KnowledgeAtlasModal({
               onClick={() => setLens('formulas')}
             >
               ∑ 公式与推导
+            </button>
+            <button
+              type="button"
+              className="ka-lens-btn"
+              data-testid="atlas-lens-conclusions"
+              aria-pressed={lens === 'conclusions'}
+              onClick={() => setLens('conclusions')}
+            >
+              结论
             </button>
           </div>
 
@@ -440,7 +521,7 @@ export function KnowledgeAtlasModal({
                           className={`ka-bridge-path ka-bridge-path--${br.edge.bridge_kind}`}
                           d={br.pathD}
                           strokeWidth={br.strokeWidth}
-                          opacity={active ? 0.78 : 0.12}
+                          opacity={active ? 0.84 : 0.18}
                         />
                       );
                     })}
@@ -453,7 +534,7 @@ export function KnowledgeAtlasModal({
                           key={t.id}
                           className="ka-tether-path"
                           d={t.pathD}
-                          opacity={active ? 0.72 : 0.1}
+                          opacity={active ? 0.78 : 0.16}
                         />
                       );
                     })}
@@ -464,16 +545,23 @@ export function KnowledgeAtlasModal({
                         selection?.kind === 'doc' && selection.id === pDoc.doc.doc_id;
                       const active =
                         !hasFocusDimming || neighborhood.activeDocIds.has(pDoc.doc.doc_id);
-                      const pillW = pDoc.doc.is_co_cited ? 56 : 44;
-                      const pillH = pDoc.doc.is_co_cited ? 28 : 24;
+                      const pill = pDoc.doc.is_co_cited
+                        ? ATLAS_DOC_PILL_CO_CITED
+                        : ATLAS_DOC_PILL_SINGLE;
+                      const caption = truncateLabel(pDoc.doc.title, 15);
+                      const captionW = measureAtlasLabelWidth(caption, 11);
+                      const captionH = 16;
+                      const captionY =
+                        pDoc.labelPlacement === 'above'
+                          ? -(pill.h / 2 + 12)
+                          : pill.h / 2 + 13;
                       return (
                         <g
                           key={`doc:${pDoc.doc.doc_id}`}
-                          className="ka-node-group"
+                          className={`ka-node-group${active ? '' : ' ka-node-group--dimmed'}`}
                           data-atlas-node="true"
                           data-testid={`atlas-doc-node-${pDoc.doc.doc_id}`}
                           transform={`translate(${pDoc.x} ${pDoc.y})`}
-                          opacity={active ? 1 : 0.22}
                           onMouseEnter={() =>
                             setHoveredSelection({ kind: 'doc', id: pDoc.doc.doc_id })
                           }
@@ -482,17 +570,25 @@ export function KnowledgeAtlasModal({
                         >
                           <rect
                             className={`ka-doc-pill${isSelected ? ' ka-doc-pill--selected' : ''}`}
-                            x={-pillW / 2}
-                            y={-pillH / 2}
-                            width={pillW}
-                            height={pillH}
+                            x={-pill.w / 2}
+                            y={-pill.h / 2}
+                            width={pill.w}
+                            height={pill.h}
                             rx={8}
                           />
                           <text className="ka-node-count-text" x={0} y={0}>
                             📚 ×{pDoc.doc.cited_hub_count}
                           </text>
-                          <text className="ka-doc-caption" x={0} y={pillH / 2 + 13}>
-                            {truncateLabel(pDoc.doc.title, 15)}
+                          <rect
+                            className="ka-caption-bg"
+                            x={-captionW / 2}
+                            y={captionY - captionH / 2}
+                            width={captionW}
+                            height={captionH}
+                            rx={4}
+                          />
+                          <text className="ka-doc-caption" x={0} y={captionY}>
+                            {caption}
                           </text>
                         </g>
                       );
@@ -505,14 +601,18 @@ export function KnowledgeAtlasModal({
                       const active =
                         !hasFocusDimming || neighborhood.activeHubIds.has(pHub.hub.hub_id);
                       const r = pHub.radius;
+                      const caption = truncateLabel(pHub.hub.title, 16);
+                      const captionW = measureAtlasLabelWidth(caption, 11.5);
+                      const captionH = 18;
+                      const captionY =
+                        pHub.labelPlacement === 'above' ? -(r + 14) : r + 15;
                       return (
                         <g
                           key={`hub:${pHub.hub.hub_id}`}
-                          className="ka-node-group"
+                          className={`ka-node-group${active ? '' : ' ka-node-group--dimmed'}`}
                           data-atlas-node="true"
                           data-testid={`atlas-hub-node-${pHub.hub.hub_id}`}
                           transform={`translate(${pHub.x} ${pHub.y})`}
-                          opacity={active ? 1 : 0.24}
                           onMouseEnter={() =>
                             setHoveredSelection({ kind: 'hub', id: pHub.hub.hub_id })
                           }
@@ -538,16 +638,32 @@ export function KnowledgeAtlasModal({
                             />
                           ) : null}
                           {pHub.hub.formula_count > 0 ? (
-                            <text
-                              className="ka-formula-badge"
-                              x={-r * 0.74}
-                              y={-r * 0.72}
-                            >
-                              ∑
-                            </text>
+                            <>
+                              <circle
+                                className="ka-formula-badge-bg"
+                                cx={-r * 0.74}
+                                cy={-r * 0.72}
+                                r={7}
+                              />
+                              <text
+                                className="ka-formula-badge"
+                                x={-r * 0.74}
+                                y={-r * 0.72}
+                              >
+                                ∑
+                              </text>
+                            </>
                           ) : null}
-                          <text className="ka-node-caption" x={0} y={r + 15}>
-                            {truncateLabel(pHub.hub.title, 16)}
+                          <rect
+                            className="ka-caption-bg"
+                            x={-captionW / 2}
+                            y={captionY - captionH / 2}
+                            width={captionW}
+                            height={captionH}
+                            rx={5}
+                          />
+                          <text className="ka-node-caption" x={0} y={captionY}>
+                            {caption}
                           </text>
                         </g>
                       );
@@ -595,10 +711,55 @@ export function KnowledgeAtlasModal({
                   <span className="ka-legend-item">双击圆盘直达画板</span>
                 </div>
               </>
+            ) : emptyMode === 'workspace_empty' ? (
+              <div className="ka-empty-stage" data-testid="knowledge-atlas-empty">
+                <strong>尚未建立任何思考画板或引用文献</strong>
+                <span>
+                  新建第一张思考画板，或在资料库导入文献并挂载到语义卡片后，这里会自动织成跨画板共引网络。
+                  {!includeArchived ? ' 若曾归档旧画板，可切换上方「隐藏归档」。' : ''}
+                </span>
+                <div className="ka-empty-actions">
+                  <button
+                    type="button"
+                    className="ka-empty-action-btn"
+                    data-testid="atlas-empty-create-board-btn"
+                    disabled={creatingBoard}
+                    onClick={() => void handleCreateFirstBoard()}
+                  >
+                    {creatingBoard ? '正在新建…' : '新建思考画板'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ka-lens-btn"
+                    data-testid="atlas-empty-open-inbox-btn"
+                    onClick={() => handleJump('/inbox')}
+                  >
+                    前往资料库导入文献
+                  </button>
+                </div>
+                {emptyActionError ? (
+                  <p className="ka-empty-error" role="alert">
+                    {emptyActionError}
+                  </p>
+                ) : null}
+              </div>
             ) : (
               <div className="ka-empty-stage" data-testid="knowledge-atlas-empty">
                 <strong>当前筛选条件下暂无匹配的画板或共引文献</strong>
                 <span>可切换至「全部谱系」或清空筛选词查看全量思考图谱</span>
+                <div className="ka-empty-actions">
+                  <button
+                    type="button"
+                    className="ka-lens-btn"
+                    data-testid="atlas-empty-reset-filter-btn"
+                    onClick={() => {
+                      setLens('all');
+                      setQuery('');
+                    }}
+                  >
+                    重置为全部谱系
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -657,7 +818,10 @@ export function KnowledgeAtlasModal({
                       <span>核心领域概念（点击筛选同主题画板）</span>
                     </h4>
                     <div className="ka-concept-pills">
-                      {selectedHub.concepts.map((concept) => (
+                      {(showAllConcepts
+                        ? selectedHub.concepts
+                        : selectedHub.concepts.slice(0, DEFAULT_VISIBLE_CONCEPTS)
+                      ).map((concept) => (
                         <button
                           key={concept}
                           type="button"
@@ -667,6 +831,18 @@ export function KnowledgeAtlasModal({
                           #{concept}
                         </button>
                       ))}
+                      {selectedHub.concepts.length > DEFAULT_VISIBLE_CONCEPTS ? (
+                        <button
+                          type="button"
+                          className="ka-concept-pill ka-concept-pill--toggle"
+                          aria-expanded={showAllConcepts}
+                          onClick={() => setShowAllConcepts((prev) => !prev)}
+                        >
+                          {showAllConcepts
+                            ? '收起'
+                            : `+${selectedHub.concepts.length - DEFAULT_VISIBLE_CONCEPTS} 展开`}
+                        </button>
+                      ) : null}
                     </div>
                   </section>
                 ) : null}
@@ -743,7 +919,7 @@ export function KnowledgeAtlasModal({
                         <li key={doc.doc_id} className="ka-item-card">
                           <div className="ka-item-card-top">
                             <span className="ka-badge ka-badge--gold">
-                              📚 {KB_MODE_LABELS[doc.kb_mode] ?? doc.kb_mode}
+                              📚 {formatKbModeLabel(doc.kb_mode) ?? doc.kb_mode}
                             </span>
                             <div style={{ display: 'flex', gap: '4px' }}>
                               {layout?.docById.has(doc.doc_id) ? (
@@ -804,7 +980,11 @@ export function KnowledgeAtlasModal({
                             </button>
                           </div>
                           <div className="ka-item-card-title">{hl.label}</div>
-                          {hl.latex ? <code className="ka-latex-code">{hl.latex}</code> : null}
+                          {hl.latex ? (
+                            <div className="ka-latex-code">
+                              <FormulaRenderer latex={hl.latex} displayMode={false} compact />
+                            </div>
+                          ) : null}
                         </li>
                       ))}
                     </ul>
@@ -818,7 +998,7 @@ export function KnowledgeAtlasModal({
                     <span className="ka-badge ka-badge--gold">
                       📚 {selectedDoc.is_co_cited ? '跨画板共引文献' : '已挂载参考文献'}
                     </span>
-                    <span>{KB_MODE_LABELS[selectedDoc.kb_mode] ?? selectedDoc.kb_mode}</span>
+                    <span>{formatKbModeLabel(selectedDoc.kb_mode) ?? selectedDoc.kb_mode}</span>
                   </div>
                   <h3>{selectedDoc.title}</h3>
                   <button
@@ -848,40 +1028,71 @@ export function KnowledgeAtlasModal({
                 <section className="ka-section">
                   <h4 className="ka-section-title">
                     <span>跨画板引用对照表</span>
-                    <span>{selectedDoc.citations.length}</span>
+                    <span>
+                      {groupedDocCitations.length} 画板 · {selectedDoc.citations.length} 处
+                    </span>
                   </h4>
                   <ul className="ka-item-list">
-                    {selectedDoc.citations.map((cit, index) => (
-                      <li
-                        key={`${cit.hub_id}:${cit.node_id ?? index}`}
-                        className="ka-item-card"
-                      >
-                        <div className="ka-item-card-top">
-                          <span className="ka-badge">{cit.hub_title}</span>
-                          <button
-                            type="button"
-                            className="ka-mini-link-btn"
-                            data-testid={`atlas-doc-citation-jump-${index}`}
-                            onClick={() => handleJump(cit.route)}
-                          >
-                            ↗ 直达引用卡
-                          </button>
+                    {groupedDocCitations.map((group) => (
+                      <li key={group.hubId} className="ka-item-card">
+                        <div className="ka-citation-group-head">
+                          <span className="ka-badge ka-citation-group-title">
+                            {group.hubTitle}
+                          </span>
+                          <div className="ka-citation-group-meta">
+                            <span className="ka-citation-group-count">
+                              {group.citations.length} 处
+                            </span>
+                            {layout?.hubById.has(group.hubId) ? (
+                              <button
+                                type="button"
+                                className="ka-mini-link-btn"
+                                onClick={() => setSelection({ kind: 'hub', id: group.hubId })}
+                              >
+                                聚焦
+                              </button>
+                            ) : null}
+                          </div>
                         </div>
-                        {cit.node_label ? (
-                          <div className="ka-item-card-title">{cit.node_label}</div>
-                        ) : null}
-                        {cit.anchor_quote ? (
-                          <div className="ka-item-card-sub">“{cit.anchor_quote}”</div>
-                        ) : null}
+                        <ul className="ka-citation-sublist">
+                          {group.citations.map(({ citation: cit, originalIndex }) => (
+                            <li
+                              key={`${group.hubId}:${cit.node_id ?? originalIndex}`}
+                              className="ka-citation-subitem"
+                            >
+                              <div className="ka-citation-subitem-body">
+                                {cit.node_label ? (
+                                  <div className="ka-item-card-title">{cit.node_label}</div>
+                                ) : null}
+                                {cit.anchor_quote ? (
+                                  <div className="ka-item-card-sub">“{cit.anchor_quote}”</div>
+                                ) : null}
+                              </div>
+                              <button
+                                type="button"
+                                className="ka-mini-link-btn"
+                                data-testid={`atlas-doc-citation-jump-${originalIndex}`}
+                                onClick={() => handleJump(cit.route)}
+                              >
+                                ↗ 直达引用卡
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
                       </li>
                     ))}
                   </ul>
                 </section>
               </>
+            ) : emptyMode === 'workspace_empty' ? (
+              <div className="ka-empty-stage">
+                <strong>暂无可检视的知识节点</strong>
+                <span>创建画板并沉淀结论、公式或文献引用后，可在此查看关联并直达卡片</span>
+              </div>
             ) : (
               <div className="ka-empty-stage">
-                <strong>点击左侧任意思考画板或共引文献</strong>
-                <span>查看跨画板共引关系并一键直达具体语义卡片</span>
+                <strong>点击左侧画板或共引文献</strong>
+                <span>查看跨画板共引关系，一键直达对应语义卡片</span>
               </div>
             )}
           </aside>

@@ -4,11 +4,25 @@ import {
   areNodesReadableInSafeViewport,
   CARD_HEIGHT,
   CARD_WIDTH,
+  clearPinsInLayout,
+  computeBalancedAutoViewport,
   computeFocusViewport,
+  computeFullscreenSafeInsets,
+  computeRadarExclusionRect,
+  computeSafeFitAllViewport,
   computeTargetPositions,
+  createEmptyPinnedPositionsByLayout,
+  DEFAULT_FULLSCREEN_SAFE_INSETS,
+  extractRemovedPinsByLayout,
   filterVisibleGraph,
   FOREST_RADIAL_GAP,
   FOREST_TREE_GAP,
+  getPinnedPositionsForLayout,
+  mergePinnedPositionsByLayout,
+  prunePinnedPositionsByLayout,
+  setPinnedPositionInLayout,
+  shouldAutoSettleFitAfterGeneration,
+  unlockPinInLayout,
 } from './layout.ts';
 import { pruneGraphForText } from './prune.ts';
 import {
@@ -21,10 +35,12 @@ import {
   clampWheelAnchor,
   computeSubSliceAngles,
   computeTwoTierWheelHit,
+  computeWheelSafeBand,
   computeWheelSector,
   roundedWedgePath,
   WHEEL_DEADZONE_R,
   WHEEL_HALF_GAP_PX,
+  WHEEL_OUTER_CLAMP_MARGIN,
   WHEEL_R2_IN,
   WHEEL_R2_LABEL,
   WHEEL_R2_OUT,
@@ -929,4 +945,782 @@ test('vertical semantic_kind orders facts/options/pros before formulas/sources a
   assert.ok(pos['m']!.x < pos['s']!.x);
   // 5 分支宽扇出层距自动大于窄分支基准 52px
   assert.ok(pos['o1']!.y > CARD_HEIGHT + 52);
+});
+
+test('BUG-02d01b-R4-2: pinnedPositions 按布局模式隔离，纵向拖拽锁定后切横向/放射不倒挂且零重叠，切回纵向仍保留原坐标', () => {
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '本地知识图谱检索系统选型', parent_id: null },
+      { id: 'n2', kind: 'option', label: '方案 A：SQLite FTS5 + 向量库', parent_id: 'n1' },
+      { id: 'n3', kind: 'option', label: '方案 B：图谱混合索引', parent_id: 'n1' },
+      { id: 'n4', kind: 'pro', label: '冷启动快', parent_id: 'n2' },
+      { id: 'n5', kind: 'con', label: '跨文档关联弱', parent_id: 'n2' },
+      { id: 'n6', kind: 'conclusion', label: '优先方案 A', parent_id: 'n1' },
+      { id: 'n7', kind: 'pro', label: '多跳推理强', parent_id: 'n3' },
+      { id: 'n8', kind: 'con', label: '部署复杂', parent_id: 'n3' },
+      { id: 'n9', kind: 'action', label: '本周进行混合检索离线评测', parent_id: 'n1' },
+      { id: 'n10', kind: 'action', label: '下周决定是否引入图谱重排模块', parent_id: 'n1' },
+      { id: 'n11', kind: 'pro', label: '推理优势', parent_id: 'n3' },
+      { id: 'n12', kind: 'con', label: '部署复杂度', parent_id: 'n3' },
+    ],
+    edges: [
+      { id: 'e1_2', from: 'n1', to: 'n2', relation: '备选方案' },
+      { id: 'e1_3', from: 'n1', to: 'n3', relation: '备选方案' },
+      { id: 'e2_4', from: 'n2', to: 'n4', relation: '优势' },
+      { id: 'e2_5', from: 'n2', to: 'n5', relation: '局限' },
+      { id: 'e1_6', from: 'n1', to: 'n6', relation: '结论' },
+      { id: 'e3_7', from: 'n3', to: 'n7', relation: '优势' },
+      { id: 'e3_8', from: 'n3', to: 'n8', relation: '局限' },
+      { id: 'e1_9', from: 'n1', to: 'n9', relation: '行动' },
+      { id: 'e1_10', from: 'n1', to: 'n10', relation: '行动' },
+      { id: 'e3_11', from: 'n3', to: 'n11', relation: '优势' },
+      { id: 'e3_12', from: 'n3', to: 'n12', relation: '局限' },
+    ],
+  };
+
+  let byLayout = createEmptyPinnedPositionsByLayout();
+  byLayout = setPinnedPositionInLayout(byLayout, 'vertical', 'n2', { x: -594.9, y: 156.9 });
+  byLayout = setPinnedPositionInLayout(byLayout, 'vertical', 'n3', { x: 86.8, y: 280.8 });
+
+  // 1) 纵向下严格锁定 n2/n3
+  const verticalPos = computeTargetPositions(
+    graph,
+    'vertical',
+    getPinnedPositionsForLayout(byLayout, 'vertical'),
+  );
+  assert.deepEqual(verticalPos['n2'], { x: -594.9, y: 156.9 });
+  assert.deepEqual(verticalPos['n3'], { x: 86.8, y: 280.8 });
+
+  // 2) 切到横向：隔离纵向坐标系，n2/n3 不再倒挂到根节点左侧，全图零重叠
+  const horizontalPins = getPinnedPositionsForLayout(byLayout, 'horizontal');
+  assert.deepEqual(horizontalPins, {});
+  const horizontalPos = computeTargetPositions(graph, 'horizontal', horizontalPins);
+  assert.ok(
+    horizontalPos['n2']!.x > horizontalPos['n1']!.x,
+    `expected n2 (${horizontalPos['n2']!.x}) to stay right of root n1 (${horizontalPos['n1']!.x}) in horizontal layout`,
+  );
+  assert.ok(
+    horizontalPos['n4']!.x > horizontalPos['n2']!.x,
+    `expected child n4 (${horizontalPos['n4']!.x}) right of n2 (${horizontalPos['n2']!.x})`,
+  );
+  assertNoCardOverlap(
+    horizontalPos,
+    graph.nodes.map((n) => n.id),
+  );
+
+  // 3) 切到放射：同样隔离旧坐标，全图零重叠
+  const radialPins = getPinnedPositionsForLayout(byLayout, 'radial');
+  assert.deepEqual(radialPins, {});
+  const radialPos = computeTargetPositions(graph, 'radial', radialPins);
+  assertNoCardOverlap(
+    radialPos,
+    graph.nodes.map((n) => n.id),
+  );
+
+  // 4) 在横向独立微调 n6 并整理（仅清空横向），切回纵向时 n2/n3 仍保留原锁定坐标
+  byLayout = setPinnedPositionInLayout(byLayout, 'horizontal', 'n6', { x: 410, y: 90 });
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'horizontal'), { n6: { x: 410, y: 90 } });
+  byLayout = clearPinsInLayout(byLayout, 'horizontal');
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'horizontal'), {});
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'vertical'), {
+    n2: { x: -594.9, y: 156.9 },
+    n3: { x: 86.8, y: 280.8 },
+  });
+
+  // 5) 解锁与跨布局删除/撤销恢复：删除 n3 时跨布局提取并清理，撤销后恢复
+  byLayout = unlockPinInLayout(byLayout, 'vertical', 'n2');
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'vertical'), {
+    n3: { x: 86.8, y: 280.8 },
+  });
+  const aliveAfterDelete = new Set(graph.nodes.filter((n) => n.id !== 'n3').map((n) => n.id));
+  const removedPatch = extractRemovedPinsByLayout(byLayout, aliveAfterDelete);
+  byLayout = prunePinnedPositionsByLayout(byLayout, aliveAfterDelete);
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'vertical'), {});
+  byLayout = mergePinnedPositionsByLayout(byLayout, removedPatch);
+  assert.deepEqual(getPinnedPositionsForLayout(byLayout, 'vertical'), {
+    n3: { x: 86.8, y: 280.8 },
+  });
+});
+
+test('BUG-299cb0-R1-4: safe fit-all viewport keeps 8-card and 11-card trees clear of left floating pod and right edge', () => {
+  // 模拟 1440×900 视口下「居左」悬浮写作舱（x=16..416, y=116..642）对应的安全边距
+  const container = { width: 1440, height: 900 };
+  const safeInsets = { top: 116, right: 36, bottom: 108, left: 440 };
+  const podRight = 416;
+
+  // 11 卡宽树（S2/S3 场景：n1 根 -> 4 个方案 -> 7 个底层叶卡，横向跨越 ~1900px）
+  const graph11: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '数据库锁竞争与 Kafka 削峰方案', parent_id: null },
+      { id: 'n11', kind: 'fact', label: '记录 P99 写延迟', parent_id: 'n1' },
+      { id: 'n2', kind: 'option', label: '直接引入 Kafka 削峰', parent_id: 'n1' },
+      { id: 'n4', kind: 'option', label: '放开异步消费并发', parent_id: 'n1' },
+      { id: 'n8', kind: 'action', label: '按租户维度令牌桶限流', parent_id: 'n1' },
+      { id: 'n3', kind: 'pro', label: '削峰效果明显', parent_id: 'n2' },
+      { id: 'n3b', kind: 'pro', label: '削峰效果明显（二）', parent_id: 'n2' },
+      { id: 'n5', kind: 'con', label: '可能引入延迟瓶颈', parent_id: 'n2' },
+      { id: 'n6', kind: 'con', label: '延迟瓶颈风险', parent_id: 'n2' },
+      { id: 'n7', kind: 'con', label: '瞬时写穿风险', parent_id: 'n4' },
+      { id: 'n9', kind: 'con', label: '瞬时写穿风险（二）', parent_id: 'n4' },
+      { id: 'n10', kind: 'action', label: '触发本地降级缓冲', parent_id: 'n8' },
+    ],
+    edges: [],
+  };
+  const targets = computeTargetPositions(graph11, 'vertical', {});
+  const allIds = graph11.nodes.map((n) => n.id);
+
+  // 通过导出 helper（流式结束后自动适配全图到安全视口）
+  assert.equal(
+    shouldAutoSettleFitAfterGeneration({
+      wasGenerating: true,
+      isGenerating: false,
+      autoFocusGeneration: true,
+      nodeCount: allIds.length,
+      pinnedCount: 0,
+      userPannedCurrentBatch: false,
+      explicitNodeAction: false,
+      tourActive: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoSettleFitAfterGeneration({
+      wasGenerating: true,
+      isGenerating: false,
+      autoFocusGeneration: false,
+      nodeCount: allIds.length,
+      pinnedCount: 0,
+      userPannedCurrentBatch: false,
+      explicitNodeAction: false,
+      tourActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoSettleFitAfterGeneration({
+      wasGenerating: true,
+      isGenerating: false,
+      autoFocusGeneration: true,
+      nodeCount: 30,
+      pinnedCount: 0,
+      userPannedCurrentBatch: false,
+      explicitNodeAction: false,
+      tourActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoSettleFitAfterGeneration({
+      wasGenerating: true,
+      isGenerating: false,
+      autoFocusGeneration: true,
+      nodeCount: allIds.length,
+      pinnedCount: 1,
+      userPannedCurrentBatch: false,
+      explicitNodeAction: false,
+      tourActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoSettleFitAfterGeneration({
+      wasGenerating: true,
+      isGenerating: false,
+      autoFocusGeneration: true,
+      nodeCount: allIds.length,
+      pinnedCount: 0,
+      userPannedCurrentBatch: true,
+      explicitNodeAction: false,
+      tourActive: false,
+    }),
+    false,
+  );
+  const vp = computeSafeFitAllViewport(allIds, targets, undefined, container, safeInsets);
+  assert.ok(vp, 'expected valid settle viewport');
+  assert.equal(
+    areNodesReadableInSafeViewport(allIds, targets, undefined, vp, container, safeInsets, 0.12, 0),
+    true,
+  );
+  for (const id of allIds) {
+    const pos = targets[id]!;
+    const leftScreen: number = pos.x * vp.zoom + vp.x;
+    const rightScreen: number = (pos.x + CARD_WIDTH) * vp.zoom + vp.x;
+    assert.ok(
+      leftScreen >= podRight + 16,
+      `card ${id} overlaps left floating pod (leftScreen=${leftScreen.toFixed(1)}, podRight=${podRight})`,
+    );
+    assert.ok(
+      rightScreen <= container.width - 16,
+      `card ${id} clips past right viewport edge (rightScreen=${rightScreen.toFixed(1)})`,
+    );
+  }
+});
+
+test('BUG-299cb0-R3-7: radial layout spreads 3-root heterogeneous forest in 2D and avoids single-row collapse', () => {
+  const forest3: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '消息总线选型权衡', parent_id: null },
+      { id: 'n2', kind: 'option', label: 'Kafka: 核心订单流', parent_id: 'n1' },
+      { id: 'n3', kind: 'con', label: '扩容需重平衡分区', parent_id: 'n2' },
+      { id: 'n4', kind: 'option', label: 'Pulsar: 离线日志接入', parent_id: 'n1' },
+      { id: 'n5', kind: 'pro', label: '存算分离扩容快', parent_id: 'n4' },
+      { id: 'n6', kind: 'fact', label: '听雨品茶时刻', parent_id: null },
+      { id: 'n7', kind: 'formula', label: '吞吐与排队延迟推导', parent_id: null },
+    ],
+    edges: [
+      { id: 'e1', from: 'n1', to: 'n2', relation: '' },
+      { id: 'e2', from: 'n2', to: 'n3', relation: '' },
+      { id: 'e3', from: 'n1', to: 'n4', relation: '' },
+      { id: 'e4', from: 'n4', to: 'n5', relation: '' },
+    ],
+  };
+  const measured = Object.fromEntries(
+    forest3.nodes.map((n) => [n.id, { width: CARD_WIDTH, height: 152 }]),
+  );
+  const allIds = forest3.nodes.map((n) => n.id);
+  const pos = computeTargetPositions(forest3, 'radial', {}, measured);
+
+  assertNoCardOverlap(pos, allIds, measured, 16);
+
+  // 1) 主 2 分支树自身不得退化为单行水平直线
+  const t1Ys = ['n1', 'n2', 'n3', 'n4', 'n5'].map((id) => pos[id]!.y);
+  const t1SpanY = Math.max(...t1Ys) + 152 - Math.min(...t1Ys);
+  assert.ok(t1SpanY >= 320, `expected 2-branch radial tree vertical span >= 320px, got ${t1SpanY.toFixed(1)}`);
+
+  // 2) 3 根森林应在二维平面分排展示（至少 3 层不同的 Y），而非一字长蛇
+  const distinctYs = new Set(allIds.map((id) => Math.round(pos[id]!.y / 10)));
+  assert.ok(distinctYs.size >= 3, `expected >= 3 distinct Y bands in 3-root radial forest, got ${distinctYs.size}`);
+
+  // 3) 1440×900 居左悬浮写作舱安全视口内，缩放倍率应显著高于原 43%（>= 0.72）
+  const container = { width: 1440, height: 900 };
+  const safeInsets = { top: 116, right: 36, bottom: 108, left: 440 };
+  const vp = computeSafeFitAllViewport(allIds, pos, measured, container, safeInsets);
+  assert.ok(vp, 'expected valid safe viewport for 3-root radial forest');
+  assert.ok(vp.zoom >= 0.72, `expected radial forest zoom >= 0.72, got ${vp.zoom}`);
+  assert.equal(
+    areNodesReadableInSafeViewport(allIds, pos, measured, vp, container, safeInsets, 0.72, 1),
+    true,
+  );
+
+  // 4) 3 个独立单根也应排布为二维三角构型且零重叠
+  const threeSolo: ThinkingGraphState = {
+    nodes: [
+      { id: 'r1', kind: 'issue', label: '主题一', parent_id: null },
+      { id: 'r2', kind: 'fact', label: '主题二', parent_id: null },
+      { id: 'r3', kind: 'formula', label: '主题三', parent_id: null },
+    ],
+    edges: [],
+  };
+  const soloIds = threeSolo.nodes.map((n) => n.id);
+  const soloPos = computeTargetPositions(threeSolo, 'radial', {});
+  assertNoCardOverlap(soloPos, soloIds, undefined, 16);
+  const soloYs = new Set(soloIds.map((id) => Math.round(soloPos[id]!.y)));
+  assert.ok(soloYs.size >= 2, `expected 3 solo roots in >= 2 rows under radial layout, got ${soloYs.size}`);
+
+  // 5) 4 根异构森林同样保持二维分布、确定性与零重叠
+  const forest4: ThinkingGraphState = {
+    nodes: [
+      ...forest3.nodes,
+      { id: 'n8', kind: 'issue', label: '补充主题', parent_id: null },
+      { id: 'n9', kind: 'action', label: '行动 1', parent_id: 'n8' },
+      { id: 'n10', kind: 'action', label: '行动 2', parent_id: 'n8' },
+    ],
+    edges: [
+      ...forest3.edges,
+      { id: 'e8', from: 'n8', to: 'n9', relation: '' },
+      { id: 'e9', from: 'n8', to: 'n10', relation: '' },
+    ],
+  };
+  const f4Ids = forest4.nodes.map((n) => n.id);
+  const f4Pos = computeTargetPositions(forest4, 'radial', {}, measured);
+  assertNoCardOverlap(f4Pos, f4Ids, measured, 16);
+  assert.deepEqual(computeTargetPositions(forest4, 'radial', {}, measured), f4Pos);
+});
+
+test('BUG-02d01b-R4-3: newly streamed unpinned cards avoid pinned card bounding boxes without moving pinned cards', () => {
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '本地知识图谱检索系统选型', parent_id: null },
+      { id: 'n2', kind: 'option', label: '方案 A：SQLite FTS5 + 向量库', parent_id: 'n1' },
+      { id: 'n3', kind: 'option', label: '方案 B：图谱混合索引', parent_id: 'n1' },
+      { id: 'n4', kind: 'pro', label: '冷启动快', parent_id: 'n2' },
+      { id: 'n5', kind: 'con', label: '跨文档关联弱', parent_id: 'n2' },
+      { id: 'n6', kind: 'conclusion', label: '优先方案 A', parent_id: 'n1' },
+      { id: 'n7', kind: 'pro', label: '多跳推理强', parent_id: 'n3' },
+      { id: 'n8', kind: 'con', label: '部署复杂', parent_id: 'n3' },
+      { id: 'n9', kind: 'action', label: '实验计划：本周进行混合检索离线评测', parent_id: 'n1' },
+      { id: 'n10', kind: 'action', label: '实验计划：下周决定是否引入图谱重排模块', parent_id: 'n1' },
+      { id: 'n11', kind: 'pro', label: '推理优势', parent_id: 'n3' },
+      { id: 'n12', kind: 'con', label: '部署复杂度', parent_id: 'n3' },
+    ],
+    edges: [
+      { id: 'e1_2', from: 'n1', to: 'n2', relation: '备选方案' },
+      { id: 'e1_3', from: 'n1', to: 'n3', relation: '备选方案' },
+      { id: 'e2_4', from: 'n2', to: 'n4', relation: '优势' },
+      { id: 'e2_5', from: 'n2', to: 'n5', relation: '局限' },
+      { id: 'e1_6', from: 'n1', to: 'n6', relation: '结论' },
+      { id: 'e3_7', from: 'n3', to: 'n7', relation: '优势' },
+      { id: 'e3_8', from: 'n3', to: 'n8', relation: '局限' },
+      { id: 'e1_9', from: 'n1', to: 'n9', relation: '行动' },
+      { id: 'e1_10', from: 'n1', to: 'n10', relation: '行动' },
+      { id: 'e3_11', from: 'n3', to: 'n11', relation: '优势' },
+      { id: 'e3_12', from: 'n3', to: 'n12', relation: '局限' },
+    ],
+  };
+  const allIds = graph.nodes.map((n) => n.id);
+  const pinned = {
+    n2: { x: -522.2, y: 278.5 },
+    n3: { x: 569.9, y: 170.8 },
+  };
+  const measured = Object.fromEntries(
+    graph.nodes.map((n) => [
+      n.id,
+      {
+        width: CARD_WIDTH,
+        height: n.id === 'n3' || n.id === 'n9' ? 156 : n.id === 'n10' ? 148 : 140,
+      },
+    ]),
+  );
+
+  // 1) 纵向模式：流式新卡 n9 / n10 与已锁定 n3 的真实测量包围盒零重叠，且 n2 / n3 严格零回弹
+  const autoBaseline = computeTargetPositions(graph, 'vertical', {}, measured);
+  const pos = computeTargetPositions(graph, 'vertical', pinned, measured);
+  assert.deepEqual(pos['n2'], pinned.n2);
+  assert.deepEqual(pos['n3'], pinned.n3);
+  assertNoCardOverlap(pos, allIds, measured, 16);
+  // 与 n3 无碰撞的未锁定节点保持原位不漂移
+  assert.deepEqual(pos['n1'], autoBaseline['n1']);
+  assert.deepEqual(pos['n6'], autoBaseline['n6']);
+  // 新卡 n9 / n10 留在第 1 层水平行，不跳到根节点 n1 上方
+  assert.ok(pos['n9']!.y >= autoBaseline['n1']!.y + measured['n1']!.height);
+  assert.ok(pos['n10']!.y >= autoBaseline['n1']!.y + measured['n1']!.height);
+  assert.deepEqual(computeTargetPositions(graph, 'vertical', pinned, measured), pos);
+
+  // 2) 首帧尚未测量新卡 n9 / n10 高度（undefined）时，同样避让已测量的 n3 包围盒
+  const partialMeasured = { ...measured };
+  delete partialMeasured['n9'];
+  delete partialMeasured['n10'];
+  const firstFramePos = computeTargetPositions(graph, 'vertical', pinned, partialMeasured);
+  assert.deepEqual(firstFramePos['n2'], pinned.n2);
+  assert.deepEqual(firstFramePos['n3'], pinned.n3);
+  assertNoCardOverlap(firstFramePos, allIds, partialMeasured, 16);
+
+  // 3) 横向与放射模式同样保持锁定卡零回弹且新卡零重叠
+  for (const mode of ['horizontal', 'radial'] as const) {
+    const modeAuto = computeTargetPositions(graph, mode, {}, measured);
+    const modePin = { n3: { x: modeAuto['n9']!.x + 40, y: modeAuto['n9']!.y + 20 } };
+    const modePos = computeTargetPositions(graph, mode, modePin, measured);
+    assert.deepEqual(modePos['n3'], modePin.n3);
+    assertNoCardOverlap(modePos, allIds, measured, 16);
+  }
+
+  // 4) 双锁定卡并排成墙 + 级联避让：未锁定卡跨越整堵锁定墙且不与邻近未锁定卡重叠
+  const wallGraph: ThinkingGraphState = {
+    nodes: [
+      { id: 'r', kind: 'issue', label: '根', parent_id: null },
+      { id: 'p1', kind: 'option', label: '锁1', parent_id: 'r' },
+      { id: 'p2', kind: 'option', label: '锁2', parent_id: 'r' },
+      { id: 'u1', kind: 'action', label: '新卡1', parent_id: 'r' },
+      { id: 'u2', kind: 'action', label: '新卡2', parent_id: 'r' },
+    ],
+    edges: [],
+  };
+  const wallAuto = computeTargetPositions(wallGraph, 'vertical', {});
+  const wallPins = {
+    p1: { x: wallAuto['u1']!.x, y: wallAuto['u1']!.y },
+    p2: { x: wallAuto['u1']!.x + CARD_WIDTH + 12, y: wallAuto['u1']!.y },
+  };
+  const wallPos = computeTargetPositions(wallGraph, 'vertical', wallPins);
+  assert.deepEqual(wallPos['p1'], wallPins.p1);
+  assert.deepEqual(wallPos['p2'], wallPins.p2);
+  // p1 与 p2 人为仅间隔 12px（无法塞入新卡），锁定卡本身保持原坐标，所有未锁定卡必须与任意卡片保持 >=16px 净距
+  const wallIds = wallGraph.nodes.map((n) => n.id);
+  for (let i = 0; i < wallIds.length; i += 1) {
+    const idA = wallIds[i]!;
+    for (let j = i + 1; j < wallIds.length; j += 1) {
+      const idB = wallIds[j]!;
+      if (idA in wallPins && idB in wallPins) continue;
+      assertNoCardOverlap(wallPos, [idA, idB], undefined, 16);
+    }
+  }
+});
+
+test('BUG-20a4e0-R1-3: clampWheelAnchor clears top toolbar and effect pill when outer sub-ring opens', () => {
+  // 1440x900 视口中 .tg-pane 高度约 847px，.tg-header 底边位于容器内 53px
+  const band = computeWheelSafeBand({
+    containerWidth: 1440,
+    containerHeight: 847,
+    headerBottomInContainer: 53,
+    hasOuterRing: true,
+  });
+  // 顶部效果胶囊需避开顶栏及 3 层堆叠上浮（-20px）
+  assert.ok(band.effectStageTop - 20 >= 53, `stacked pill would overlap header: top=${band.effectStageTop}`);
+  assert.ok(band.topInset >= band.pillClearBottom);
+
+  // 点击顶部节点 n1（靠近工具栏）时，夹紧后的外环顶端仍严格位于效果胶囊底边之下
+  const anchored = clampWheelAnchor(650, 210, 1440, 847, true, band.topInset);
+  assert.ok(
+    anchored.y - WHEEL_R2_OUT > band.pillClearBottom,
+    `outer ring top ${anchored.y - WHEEL_R2_OUT} overlaps pillClearBottom ${band.pillClearBottom}`,
+  );
+  assert.ok(
+    anchored.y - WHEEL_OUTER_CLAMP_MARGIN >= band.pillClearBottom,
+    `popped outer ring top ${anchored.y - WHEEL_OUTER_CLAMP_MARGIN} overlaps pillClearBottom ${band.pillClearBottom}`,
+  );
+
+  // 矮屏容器（如 420px，marginY=min(196, 420*0.45)=189）不得导致 minY > maxY 越界反转
+  const shortMarginY = Math.min(196, 420 * 0.45);
+  const shortAnchored = clampWheelAnchor(650, 80, 1440, 420, true, band.topInset);
+  assert.ok(Number.isFinite(shortAnchored.y));
+  assert.ok(shortAnchored.y >= shortMarginY && shortAnchored.y <= 420 - shortMarginY);
+
+  // 若因容器极矮或顶栏很高导致外环仍侵入顶部胶囊带，而下方仍有空间，则自动把效果胶囊翻转到底部
+  const flippedBand = computeWheelSafeBand({
+    containerWidth: 1440,
+    containerHeight: 620,
+    headerBottomInContainer: 120,
+    hasOuterRing: true,
+    anchorY: 320,
+  });
+  assert.equal(flippedBand.flipEffectBottom, true);
+});
+
+test('BUG-20a4e0-R1-5: radar minimap exclusion rect keeps 12-node candidate cards completely uncovered', () => {
+  const container = { width: 1440, height: 847 };
+  const safeInsets = { top: 82, right: 36, bottom: 108, left: 416 };
+
+  // <12 节点 / 折叠 / 窄屏不产生雷达避让区
+  assert.equal(computeRadarExclusionRect(container, 11, false), null);
+  assert.equal(computeRadarExclusionRect(container, 12, true), null);
+  assert.equal(computeRadarExclusionRect({ width: 640, height: 800 }, 12, false), null);
+
+  const radarRect = computeRadarExclusionRect(container, 12, false);
+  assert.ok(radarRect);
+  assert.ok(radarRect.left < 1258 && radarRect.top < 660);
+
+  // 复现 2 棵宽树共 12 节点（d_c763b2_2 位于树 1 最右侧，底部 ✕ 按钮曾被 12 节点雷达覆盖）
+  const graph12: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '核心订单服务架构选型', parent_id: null },
+      { id: 'n2', kind: 'option', label: 'CockroachDB 分布式数据库', parent_id: 'n1' },
+      { id: 'n4', kind: 'fact', label: '跨机房延迟预算', parent_id: 'n2' },
+      { id: 'n_manual', kind: 'fact', label: '云厂商锁态风险提示', parent_id: 'n1', origin: 'node_input' },
+      { id: 'd_c763b2_1', kind: 'option', label: 'AWS Aurora全局数据库集群', parent_id: 'n1', stage: 'candidate' },
+      { id: 'd_c763b2_2', kind: 'option', label: 'Cassandra分布式存储方案', parent_id: 'n1', stage: 'candidate' },
+      { id: 't2', kind: 'issue', label: '前端工程微前端架构选型', parent_id: null },
+      { id: 't2_opt', kind: 'option', label: '微前端架构迁移', parent_id: 't2' },
+      { id: 't2_c1', kind: 'fact', label: '构建耗时下降 40%', parent_id: 't2_opt' },
+      { id: 't2_c2', kind: 'fact', label: 'PR 合并周期缩短', parent_id: 't2_opt' },
+      { id: 't2_c3', kind: 'fact', label: '独立发布频次翻倍', parent_id: 't2_opt' },
+      { id: 't2_g', kind: 'ghost_question', label: '迁移后效率提升证明', parent_id: 't2_opt' },
+    ],
+    edges: [],
+  };
+  const measured = Object.fromEntries(
+    graph12.nodes.map((n) => [
+      n.id,
+      { width: CARD_WIDTH, height: n.stage === 'candidate' ? 210 : 128 },
+    ]),
+  );
+  const targets = computeTargetPositions(graph12, 'vertical', {}, measured);
+  const tree1Ids = ['n1', 'n2', 'n4', 'n_manual', 'd_c763b2_1', 'd_c763b2_2'];
+
+  // 故意构造一个把 d_c763b2_2 压在雷达底下的旧视口，验证 areNodesReadableInSafeViewport 能准确判为不可读
+  const d2 = targets['d_c763b2_2']!;
+  const overlappingVp = {
+    x: 1320 - (d2.x + CARD_WIDTH / 2) * 0.86,
+    y: 740 - (d2.y + 180) * 0.86,
+    zoom: 0.86,
+  };
+  assert.equal(
+    areNodesReadableInSafeViewport(
+      ['d_c763b2_2'],
+      targets,
+      measured,
+      overlappingVp,
+      container,
+      safeInsets,
+      0.6,
+      0,
+      [radarRect],
+    ),
+    false,
+  );
+
+  // 传入 exclusionRects 后，computeFocusViewport 必须保持树 1 全部卡片（含 d_c763b2_2）无遮挡且可读（>= 0.60）
+  const vp = computeFocusViewport(tree1Ids, targets, measured, container, safeInsets, {
+    anchorNodeId: 'n1',
+    latestNodeId: 'd_c763b2_2',
+    minZoom: 0.6,
+    maxZoom: 1.04,
+    readableMinZoom: 0.6,
+    exclusionRects: [radarRect],
+  });
+  assert.ok(vp);
+  assert.ok(vp.zoom >= 0.6 && vp.zoom <= 1.04, `expected readable zoom, got ${vp.zoom}`);
+  assert.equal(
+    areNodesReadableInSafeViewport(
+      tree1Ids,
+      targets,
+      measured,
+      vp,
+      container,
+      safeInsets,
+      0.6,
+      0,
+      [radarRect],
+    ),
+    true,
+  );
+});
+
+test('BUG-20a4e0-R1-6: balanced auto viewport prevents right-edge clipping, 41% micro-zoom, and post-prune overflow', () => {
+  const container = { width: 1440, height: 847 };
+  const safeInsets = { top: 82, right: 36, bottom: 108, left: 416 };
+
+  // 子场景 (1)：n3 抢跑生成 n5 后（共 7 节点），整图可在一屏 60%-106% 内无裁切呈现
+  const graph7: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '核心订单服务架构选型', parent_id: null },
+      { id: 'n2', kind: 'option', label: 'CockroachDB 分布式数据库', parent_id: 'n1' },
+      { id: 'n4', kind: 'fact', label: '跨机房延迟预算', parent_id: 'n2' },
+      { id: 't2', kind: 'issue', label: '前端工程微前端架构选型', parent_id: null },
+      { id: 't2_opt', kind: 'option', label: '微前端架构迁移', parent_id: 't2' },
+      { id: 'n5', kind: 'fact', label: '研发效率量化指标', parent_id: 't2_opt' },
+      { id: 'n3', kind: 'ghost_question', label: '迁移后效率提升证明', parent_id: 't2_opt' },
+    ],
+    edges: [],
+  };
+  const targets7 = computeTargetPositions(graph7, 'vertical', {});
+  const ids7 = graph7.nodes.map((n) => n.id);
+  const vp7 = computeBalancedAutoViewport({
+    graph: graph7,
+    allNodeIds: ids7,
+    targetPositions: targets7,
+    measuredSizes: undefined,
+    containerSize: container,
+    safeInsets,
+    focusAnchorIds: ['n5', 'n3'],
+  });
+  assert.ok(vp7);
+  assert.ok(vp7.zoom >= 0.6 && vp7.zoom <= 1.06, `expected 0.60-1.06 zoom, got ${vp7.zoom}`);
+  assert.equal(
+    areNodesReadableInSafeViewport(ids7, targets7, undefined, vp7, container, safeInsets, 0.6, 0),
+    true,
+  );
+
+  // 子场景 (2)：12 节点超宽双树（2232px 宽），full-fit 会缩到 ~41%，balanced auto viewport 应聚焦当前树并保持 >=60%
+  const graph12: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '核心订单服务架构选型', parent_id: null },
+      { id: 'n2', kind: 'option', label: 'CockroachDB 分布式数据库', parent_id: 'n1' },
+      { id: 'n4', kind: 'fact', label: '跨机房延迟预算', parent_id: 'n2' },
+      { id: 'n_manual', kind: 'fact', label: '云厂商锁态风险提示', parent_id: 'n1', origin: 'node_input' },
+      { id: 'd_c763b2_1', kind: 'option', label: 'AWS Aurora全局数据库集群', parent_id: 'n1' },
+      { id: 'd_c763b2_2', kind: 'option', label: 'Cassandra分布式存储方案', parent_id: 'n1', stage: 'candidate' },
+      { id: 't2', kind: 'issue', label: '前端工程微前端架构选型', parent_id: null },
+      { id: 't2_opt', kind: 'option', label: '微前端架构迁移', parent_id: 't2' },
+      { id: 't2_c1', kind: 'fact', label: '构建耗时下降 40%', parent_id: 't2_opt' },
+      { id: 't2_c2', kind: 'fact', label: 'PR 合并周期缩短', parent_id: 't2_opt' },
+      { id: 't2_c3', kind: 'fact', label: '独立发布频次翻倍', parent_id: 't2_opt' },
+      { id: 't2_g', kind: 'ghost_question', label: '迁移后效率提升证明', parent_id: 't2_opt' },
+    ],
+    edges: [],
+  };
+  const targets12 = computeTargetPositions(graph12, 'vertical', {});
+  const ids12 = graph12.nodes.map((n) => n.id);
+  const fullFit12 = computeSafeFitAllViewport(ids12, targets12, undefined, container, safeInsets);
+  assert.ok(fullFit12 && fullFit12.zoom < 0.5, `expected ultra-wide full fit < 0.50, got ${fullFit12?.zoom}`);
+
+  const radar12 = computeRadarExclusionRect(container, 12, false)!;
+  const vp12 = computeBalancedAutoViewport({
+    graph: graph12,
+    allNodeIds: ids12,
+    targetPositions: targets12,
+    measuredSizes: undefined,
+    containerSize: container,
+    safeInsets,
+    focusAnchorIds: ['d_c763b2_1', 'n1'],
+    exclusionRects: [radar12],
+  });
+  assert.ok(vp12);
+  assert.ok(vp12.zoom >= 0.6 && vp12.zoom <= 1.06, `expected balanced zoom >= 0.60, got ${vp12.zoom}`);
+  assert.equal(
+    areNodesReadableInSafeViewport(
+      ['n1', 'n2', 'n4', 'n_manual', 'd_c763b2_1', 'd_c763b2_2'],
+      targets12,
+      undefined,
+      vp12,
+      container,
+      safeInsets,
+      0.6,
+      0,
+      [radar12],
+    ),
+    true,
+  );
+
+  // 子场景 (3)：修改第 1 格剪枝为 3 张孤立卡片，全部卡片须落在未遮挡安全区内且不溢出 1440px 右界
+  const graph3: ThinkingGraphState = {
+    nodes: [
+      { id: 'd_c763b2_1', kind: 'option', label: 'AWS Aurora全局数据库集群', parent_id: null, origin: 'ai_diverged' },
+      { id: 'd_c763b2_3', kind: 'option', label: '自建 MySQL 分库分表过渡方案', parent_id: null, origin: 'ai_diverged' },
+      { id: 'n_manual_my4ph20r_886z', kind: 'fact', label: '云厂商锁态风险提示', parent_id: null, origin: 'node_input' },
+    ],
+    edges: [],
+  };
+  const targets3 = computeTargetPositions(graph3, 'vertical', {});
+  const ids3 = graph3.nodes.map((n) => n.id);
+  const vp3 = computeBalancedAutoViewport({
+    graph: graph3,
+    allNodeIds: ids3,
+    targetPositions: targets3,
+    measuredSizes: undefined,
+    containerSize: container,
+    safeInsets,
+    focusAnchorIds: [],
+  });
+  assert.ok(vp3);
+  assert.ok(vp3.zoom >= 0.6 && vp3.zoom <= 1.06, `expected readable zoom for 3 orphan cards, got ${vp3.zoom}`);
+  assert.equal(
+    areNodesReadableInSafeViewport(ids3, targets3, undefined, vp3, container, safeInsets, 0.6, 0),
+    true,
+  );
+  for (const id of ids3) {
+    const pos = targets3[id]!;
+    const rightScreen: number = (pos.x + CARD_WIDTH) * vp3.zoom + vp3.x;
+    assert.ok(rightScreen <= container.width - 16, `orphan card ${id} overflows right edge: ${rightScreen}`);
+  }
+});
+
+test('BUG-oop3wb-R2-4: fullscreen safe insets clear floating top chrome and bottom dock at 1440x900 and 1024x768', () => {
+  assert.ok(DEFAULT_FULLSCREEN_SAFE_INSETS.top >= 64);
+  assert.ok(DEFAULT_FULLSCREEN_SAFE_INSETS.bottom >= 52);
+
+  // 实测 MCP 画板全屏画布几何：chrome bottom 在容器内 58px，dock top 距底 42px
+  const measured = computeFullscreenSafeInsets({
+    paneTop: 87,
+    paneBottom: 847,
+    chromeBottom: 145,
+    chromeHeight: 46,
+    dockTop: 805,
+    dockHeight: 30,
+  });
+  assert.equal(measured.top, 68);
+  assert.equal(measured.bottom, 52);
+  assert.equal(measured.left, 24);
+  assert.equal(measured.right, 24);
+
+  // 窄屏换行后顶栏增高到 104px（paneTop=87 -> chromeBottom=191），必须动态抬高 top
+  const wrapped = computeFullscreenSafeInsets({
+    paneTop: 87,
+    paneBottom: 847,
+    chromeBottom: 191,
+    chromeHeight: 96,
+    dockTop: 805,
+    dockHeight: 30,
+  });
+  assert.equal(wrapped.top, 114);
+
+  // 合成 7 张卡片三层竖向图谱，验证 1440x760 与 1024x628 下根节点顶边不进入顶栏、末行底边不进入底栏
+  const nodes: ThinkingGraphState['nodes'] = [
+    { id: 'dbg_root', kind: 'issue', label: '线上卡点', parent_id: null, stage: 'committed' },
+    { id: 'dbg_h1', kind: 'option', label: '根因分支 A', parent_id: 'dbg_root', stage: 'committed' },
+    { id: 'dbg_pitfall', kind: 'con', label: '高频踩坑', parent_id: 'dbg_root', stage: 'committed' },
+    { id: 'dbg_source_doc', kind: 'source', label: '新知识文献', parent_id: 'dbg_root', stage: 'committed' },
+    { id: 'dbg_cand', kind: 'conclusion', label: '回归结论', parent_id: 'dbg_root', stage: 'candidate' },
+    { id: 'dbg_formula', kind: 'formula', label: '复杂度对比', parent_id: 'dbg_h1', stage: 'committed' },
+    { id: 'dbg_fix', kind: 'action', label: '修复补丁', parent_id: 'dbg_h1', stage: 'committed' },
+  ];
+  const measuredSizes = {
+    dbg_root: { width: 248, height: 199 },
+    dbg_h1: { width: 248, height: 220 },
+    dbg_pitfall: { width: 248, height: 198 },
+    dbg_source_doc: { width: 248, height: 201 },
+    dbg_cand: { width: 248, height: 255 },
+    dbg_formula: { width: 248, height: 219 },
+    dbg_fix: { width: 248, height: 241 },
+  };
+  const graph: ThinkingGraphState = { nodes, edges: [] };
+  const targets = computeTargetPositions(graph, 'vertical', {}, measuredSizes);
+  const allIds = nodes.map((n) => n.id);
+
+  for (const container of [
+    { width: 1440, height: 760 },
+    { width: 1024, height: 628 },
+  ]) {
+    const vp = computeSafeFitAllViewport(allIds, targets, measuredSizes, container, measured);
+    assert.ok(vp, `expected viewport for ${container.width}x${container.height}`);
+    const rootTop = targets.dbg_root!.y * vp.zoom + vp.y;
+    const fixBottom = (targets.dbg_fix!.y + measuredSizes.dbg_fix.height) * vp.zoom + vp.y;
+    assert.ok(
+      rootTop >= 58 + 12,
+      `root top ${rootTop.toFixed(1)} must clear 58px top chrome in ${container.width}x${container.height}`,
+    );
+    assert.ok(
+      fixBottom <= container.height - 42 - 12,
+      `fix bottom ${fixBottom.toFixed(1)} must clear 42px bottom dock in ${container.width}x${container.height}`,
+    );
+  }
+});
+
+test('BUG-36f765-R4-3: single wide 8-10 card tree stays fully inside left-docked safe viewport instead of zooming to 86%-104%', () => {
+  const container = { width: 1440, height: 900 };
+  const safeInsets = { top: 82, right: 36, bottom: 108, left: 416 };
+  const safeInsetsInitial = { top: 76, right: 36, bottom: 108, left: 440 };
+
+  const makeStarTree = (childCount: number): ThinkingGraphState => {
+    const nodes: ThinkingGraphState['nodes'] = [
+      { id: 'n1', kind: 'issue', label: '首屏延迟优化与状态机设计', parent_id: null },
+    ];
+    const edges: ThinkingGraphState['edges'] = [];
+    for (let i = 0; i < childCount; i += 1) {
+      const id = `n${i + 2}`;
+      nodes.push({ id, kind: i === 4 ? 'con' : 'fact', label: `子卡片 ${i + 2}`, parent_id: 'n1' });
+      edges.push({ id: `e_n1_${id}`, from: 'n1', to: id, relation: '' });
+    }
+    return { nodes, edges };
+  };
+
+  for (const [label, childCount, focusAnchors, insets] of [
+    ['8 cards manual sync', 7, ['n1', 'n8'], safeInsets],
+    ['8 cards post-reload safeInsets update', 7, [], safeInsetsInitial],
+    ['10 cards auto stream settle', 9, ['n1', 'n10'], safeInsets],
+  ] as const) {
+    const graph = makeStarTree(childCount);
+    const targets = computeTargetPositions(graph, 'vertical', {});
+    const allIds = graph.nodes.map((n) => n.id);
+    const vp = computeBalancedAutoViewport({
+      graph,
+      allNodeIds: allIds,
+      targetPositions: targets,
+      measuredSizes: undefined,
+      containerSize: container,
+      safeInsets: insets,
+      focusAnchorIds: focusAnchors,
+    });
+    assert.ok(vp, `${label}: expected viewport`);
+    assert.ok(
+      vp.zoom < 0.65,
+      `${label}: expected zoomed-out safe fit (< 0.65) so all cards fit, got ${vp.zoom}`,
+    );
+    assert.equal(
+      areNodesReadableInSafeViewport(allIds, targets, undefined, vp, container, insets, 0.12, 0),
+      true,
+      `${label}: all cards must lie inside the left-docked safe viewport`,
+    );
+    for (const id of allIds) {
+      const pos = targets[id]!;
+      const leftScreen: number = pos.x * vp.zoom + vp.x;
+      const rightScreen: number = (pos.x + CARD_WIDTH) * vp.zoom + vp.x;
+      assert.ok(
+        leftScreen >= insets.left,
+        `${label}: card ${id} left ${leftScreen.toFixed(1)} occluded by left pod (${insets.left})`,
+      );
+      assert.ok(
+        rightScreen <= container.width - insets.right,
+        `${label}: card ${id} right ${rightScreen.toFixed(1)} clips viewport right edge`,
+      );
+    }
+  }
 });

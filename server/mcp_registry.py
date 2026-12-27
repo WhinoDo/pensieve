@@ -28,6 +28,25 @@ _UI_APP_ONLY_META: dict[str, Any] = {
     "ui": {"visibility": ["app"]},
 }
 
+_ANNOTATIONS_READ_ONLY: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_ANNOTATIONS_LOCAL_SAFE_WRITE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
         "uri": APP_RESOURCE_URI,
@@ -42,14 +61,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "pensieve_open_board",
         "title": "Pensieve 思考画板",
-        "description": "在右侧副栏打开 Pensieve 实时思考画板。所有参数可选（空参打开最近活跃画板）。",
+        "description": "在右侧副栏打开或实时增量更新 Pensieve 思考画板。所有参数可选（空参打开最近活跃画板；传入 ops / title / body 可一步打开并在右侧栏流式实时生成语义卡片，无需再额外调用 pensieve_push_cards）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "board_id": {"type": "string", "description": "可选；指定要打开的画板 ID"},
+                "board_id": {"type": "string", "description": "可选；指定要打开或增量更新的画板 ID（传入 ops 且不传 board_id 时新建画板）"},
+                "title": {"type": "string", "description": "可选；新建或更新画板时的标题（最多 120 字）"},
+                "body": {"type": "string", "description": "可选；画板正文说明"},
+                "workspace_root": {"type": "string", "description": "可选；当前代码工作区根目录绝对路径，用于卡片源码锚点一键跳转打开文件"},
+                "replace_graph": {"type": "boolean", "description": "可选；传入 ops 时是否清空原图谱后重建，默认 false"},
+                "ops": {
+                    "type": "array",
+                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "items": {"type": "object"},
+                },
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_PANE_META,
     },
     {
@@ -65,13 +94,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、可选贴合主题的动态短标签 tag(2-6字) 与单个视觉图标 icon(Emoji/学科符号)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
             "required": ["ops"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_triage_diagnostic",
@@ -90,6 +120,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["raw_text"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_attach_reference",
@@ -121,6 +152,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_get_context",
@@ -130,6 +162,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {},
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_read_board",
@@ -147,6 +180,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_search_knowledge",
@@ -170,6 +204,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
     },
     {
         "name": "pensieve_upsert_board",
@@ -190,6 +225,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_add_inbox",
@@ -209,6 +245,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["title", "content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_append_diary",
@@ -227,6 +264,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_generate_cards",
@@ -253,6 +291,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_diverge_card",
@@ -285,6 +324,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["target_node_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_summarize",
@@ -310,6 +350,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     {
         "name": "pensieve_capture_screenshot",
@@ -367,12 +408,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
     },
     # —— App-Only 工具（仅右侧栏 UI 调用，对大模型隐藏） ——————————
     {
         "name": "pensieve_app_list_boards",
         "description": "App-only: 列出当前思考画板与运行模式。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -384,6 +427,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -401,6 +445,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["graph"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -417,6 +462,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["title", "content"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -434,6 +480,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["raw_text"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -449,6 +496,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_LOCAL_SAFE_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -465,6 +513,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["board_id", "format"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -480,6 +529,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
     {
@@ -493,6 +543,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["doc_id"],
             "additionalProperties": False,
         },
+        "annotations": _ANNOTATIONS_READ_ONLY,
         "_meta": _UI_APP_ONLY_META,
     },
 ]

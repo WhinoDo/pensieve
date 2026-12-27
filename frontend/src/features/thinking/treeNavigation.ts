@@ -1,4 +1,4 @@
-import { CARD_HEIGHT, CARD_WIDTH } from './layout';
+import { CARD_HEIGHT, CARD_WIDTH } from './layout.ts';
 import {
   computeDeleteNodeImpact,
   type LayoutMode,
@@ -6,7 +6,7 @@ import {
   type Point2D,
   type ThinkingGraphState,
   type ThinkingNode,
-} from './types';
+} from './types.ts';
 
 export type ArrowDirectionKey = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
 

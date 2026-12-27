@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
+import {
+  computeCellSpans,
+  createThinkingCell,
+  pruneGraphForCellChange,
+  serializeCells,
+} from '../writing/thinkingCells.ts';
 import {
   areNormalizedTextsCharEquivalent,
   capturePrunedTombstones,
   detectTextDeletion,
   hasMatchingPrunedTombstone,
+  isEvidenceQuoteSupported,
+  needsWhitespaceReanchorPersist,
   normalizeForEvidenceMatch,
   pruneGraphForText,
   restoreGraphFromTombstones,
@@ -554,3 +563,549 @@ test('resolveGhostInputSlots and buildEditorBackdropSegments track dynamic empty
   const promotedSlots = resolveGhostInputSlots(longAnsText, [{ ...ghostA, kind: 'issue' }]);
   assert.equal(promotedSlots.length, 0);
 });
+
+test('BUG-4048cb-R2-1: clearing cell 1 never resurrects pruned card into cell 2 via fuzzy substring or pre-existing duplicate quote', () => {
+  const cell1 = '经过初步评估，我拍板采用本地全量同步索引方案（结论 A），因为检索命中率最高。';
+  const cell2 = '经过实测，我彻底推翻上述采用全量同步索引的决定，改判只保留轻量级按需增量索引方案（结论 B），因为全量索引内存直接爆表。';
+  const fullBody = `${cell1}\n\n${cell2}`;
+  const afterClearBody = `\n\n${cell2}`;
+  const q2 = '全量同步索引方案';
+  const q2Start = cell1.indexOf(q2);
+  const c2Start = cell1.length + 2;
+  const q6 = '轻量级按需增量索引方案';
+  const q6Start = c2Start + cell2.indexOf(q6);
+
+  const preGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n1',
+        kind: 'issue',
+        label: '索引方案选型',
+        parent_id: null,
+        evidence: { start: 0, end: 12, quote: '经过初步评估，我拍板采用' },
+      },
+      {
+        id: 'n2',
+        kind: 'option',
+        label: '全量同步索引方案',
+        parent_id: 'n1',
+        evidence: { start: q2Start, end: q2Start + q2.length, quote: q2 },
+      },
+      {
+        id: 'n6',
+        kind: 'conclusion',
+        label: '轻量级按需增量索引方案',
+        parent_id: null,
+        evidence: { start: q6Start, end: q6Start + q6.length, quote: q6 },
+      },
+    ],
+    edges: [{ id: 'e_n1_n2', from: 'n1', to: 'n2', relation: '方案' }],
+  };
+
+  const afterClearGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n6',
+        kind: 'conclusion',
+        label: '轻量级按需增量索引方案',
+        parent_id: null,
+        evidence: { start: 2 + cell2.indexOf(q6), end: 2 + cell2.indexOf(q6) + q6.length, quote: q6 },
+      },
+    ],
+    edges: [],
+  };
+
+  const t0 = 20_000;
+  const tombstones = capturePrunedTombstones({
+    existing: [],
+    prevGraph: preGraph,
+    prevPinned: {},
+    prevCollapsed: new Set(),
+    removedNodeIds: ['n1', 'n2'],
+    prevBody: fullBody,
+    postBody: afterClearBody,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+
+  // 1) 格 2 含 6 字子串「全量同步索引」，严禁模糊命中并携带失真偏移复活 n2
+  assert.equal(hasMatchingPrunedTombstone(tombstones, afterClearGraph, afterClearBody, t0 + 350), false);
+  const resAfterClear = restoreGraphFromTombstones({
+    graph: afterClearGraph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: afterClearBody,
+    tombstones,
+    nowMs: t0 + 350,
+  });
+  assert.equal(resAfterClear.changed, false);
+  assert.equal(resAfterClear.restoredNodeIds.length, 0);
+
+  // 2) 即使格 2 随后新增含模糊子串「全量同步索引」的新句子，仍严禁误复活 n2
+  const editedCell2Body = `${afterClearBody}补充说明全量同步索引内存消耗过高。`;
+  assert.equal(hasMatchingPrunedTombstone(tombstones, afterClearGraph, editedCell2Body, t0 + 800), false);
+
+  // 3) 若格 2 原本就含有逐字完全相同的 quote，清空格 1 后也绝不能跨格误复活
+  const dupCell2 = `经过实测，我彻底推翻上述采用${q2}的决定，改判只保留${q6}。`;
+  const dupFullBody = `${cell1}\n\n${dupCell2}`;
+  const dupAfterClearBody = `\n\n${dupCell2}`;
+  const dupTombstones = capturePrunedTombstones({
+    existing: [],
+    prevGraph: preGraph,
+    prevPinned: {},
+    prevCollapsed: new Set(),
+    removedNodeIds: ['n1', 'n2'],
+    prevBody: dupFullBody,
+    postBody: dupAfterClearBody,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+  assert.equal(hasMatchingPrunedTombstone(dupTombstones, afterClearGraph, dupAfterClearBody, t0 + 350), false);
+
+  // 4) 用户真正 Cmd+Z 撤销恢复格 1 后，n1 与 n2 精准复活且 evidence 偏移严格满足 slice === quote
+  assert.equal(hasMatchingPrunedTombstone(tombstones, afterClearGraph, fullBody, t0 + 1_200), true);
+  const resUndo = restoreGraphFromTombstones({
+    graph: afterClearGraph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: fullBody,
+    tombstones,
+    nowMs: t0 + 1_200,
+  });
+  assert.equal(resUndo.changed, true);
+  assert.equal(resUndo.fullyCovered, true);
+  const restoredN2 = resUndo.graph.nodes.find((n) => n.id === 'n2');
+  assert.ok(restoredN2?.evidence);
+  assert.equal(
+    Array.from(fullBody).slice(restoredN2.evidence.start, restoredN2.evidence.end).join(''),
+    q2,
+  );
+  const resDupUndo = restoreGraphFromTombstones({
+    graph: afterClearGraph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: dupFullBody,
+    tombstones: dupTombstones,
+    nowMs: t0 + 1_200,
+  });
+  assert.equal(resDupUndo.changed, true);
+  assert.equal(resDupUndo.restoredNodeIds.includes('n2'), true);
+});
+
+test('BUG-299cb0-R1-1: pruneGraphForText clears stale evidence on mid-sentence insertion instead of keeping mismatched offsets', () => {
+  const step2Body =
+    '为了解决高峰期的写入阻塞问题，我打算评估是否因为多进程并发导致数据库锁竞争加剧，进而如果不加限流直接考虑引入 Kafka 批量削峰。';
+  const step3Body =
+    '为了解决高峰期的写入阻塞问题，我打算评估是否因为多进程并发导致数据库锁竞争加剧，进而放开异步消费并发，下游数据库会被瞬时写穿。如果不加限流直接考虑引入 Kafka 批量削峰。';
+  const n1Quote =
+    '为了解决高峰期的写入阻塞问题，我打算评估是否因为多进程并发导致数据库锁竞争加剧，进而考虑引入 Kafka 批量削峰';
+  const n2Quote = '进而如果不加限流直接考虑引入 Kafka 批量削峰';
+  const n2Start = step2Body.indexOf(n2Quote);
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n1',
+        kind: 'issue',
+        label: '数据库锁竞争与 Kafka 削峰方案',
+        parent_id: null,
+        evidence: { start: 0, end: Array.from(n1Quote).length, quote: n1Quote },
+      },
+      {
+        id: 'n2',
+        kind: 'option',
+        label: '直接引入 Kafka 削峰',
+        parent_id: 'n1',
+        evidence: {
+          start: n2Start,
+          end: n2Start + Array.from(n2Quote).length,
+          quote: n2Quote,
+        },
+      },
+    ],
+    edges: [{ id: 'e_n1_n2', from: 'n1', to: 'n2', relation: '' }],
+  };
+
+  const pruned = pruneGraphForText(graph, step3Body);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.removedNodeIds, []);
+  const n1 = pruned.graph.nodes.find((n) => n.id === 'n1');
+  const n2 = pruned.graph.nodes.find((n) => n.id === 'n2');
+  assert.equal(n1?.evidence, undefined);
+  assert.equal(n2?.evidence, undefined);
+});
+
+test('BUG-299cb0-R4-2: isEvidenceQuoteSupported and pruneGraphForText handle pure ZWJ emoji quotes strictly', () => {
+  const emojiLine = '🚀👨‍💻🛠️✨👨‍👩‍👧‍👦';
+  const afterEmojiDelete = '🚀👨‍💻🛠️✨\n\n🏳️‍🌈👩‍🚀\n\n[P0] 核心约束：必须把首屏延迟压到 40ms 以下。';
+
+  assert.equal(isEvidenceQuoteSupported(afterEmojiDelete, emojiLine), false);
+  assert.equal(isEvidenceQuoteSupported(`${emojiLine}\n\n${afterEmojiDelete}`, emojiLine), true);
+  assert.equal(isEvidenceQuoteSupported('🚀 👨‍💻 🛠️ ✨ 👨‍👩‍👧‍👦', emojiLine), true);
+
+  const q2 = '[P0] 核心约束：必须把首屏延迟压到 40ms 以下。';
+  const fullBody = `${emojiLine}\n\n🏳️‍🌈👩‍🚀\n\n${q2}`;
+  const makeEv = (text: string, quote: string) => {
+    const start = Array.from(text.slice(0, text.indexOf(quote))).length;
+    return { start, end: start + Array.from(quote).length, quote };
+  };
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '首屏延迟优化方案选型', parent_id: null, evidence: makeEv(fullBody, emojiLine) },
+      { id: 'n2', kind: 'fact', label: '首屏延迟约束', parent_id: 'n1', evidence: makeEv(fullBody, q2) },
+    ],
+    edges: [{ id: 'e12', from: 'n1', to: 'n2', relation: '' }],
+  };
+  const pruned = pruneGraphForText(graph, afterEmojiDelete);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.removedNodeIds, ['n1']);
+  assert.deepEqual(pruned.graph.nodes.map((n) => n.id), ['n2']);
+  assert.equal(pruned.graph.nodes[0]?.parent_id, null);
+});
+
+test('BUG-299cb0-R4-5: reanchorGraphEvidenceForText and pruneGraphForText reanchor quote after stripping leading emoji prefix', () => {
+  const prevBody =
+    '🚀👨‍💻🛠️✨👨‍👩‍👧‍👦\n\n🏳️‍🌈👩‍🚀🧑‍🔬\n\n   \n\n\n\n   \n\n\n\n' +
+    '🚀👨‍💻 [P0] 核心约束：必须把首屏延迟压到 40ms 以下。\n' +
+    '👨‍👩‍👧‍👦 [0, 1] 状态机只允许从 0 单调递增到 1。\n' +
+    '✨ [2027] 路线图保留多端离线同步接口。';
+  const nextBody =
+    '🚀👨‍💻🛠️✨👨‍👩‍👧‍👦\n\n🏳️‍🌈👩‍🚀🧑‍🔬\n\n   \n\n\n\n   \n\n\n\n' +
+    '[P0] 核心约束：必须把首屏延迟压到 40ms 以下。\n' +
+    '[0, 1] 状态机只允许从 0 单调递增到 1。\n' +
+    '[2027] 路线图保留多端离线同步接口。';
+  const oldQ = '✨ [2027] 路线图保留多端离线同步接口。';
+  const coreQ = '[2027] 路线图保留多端离线同步接口。';
+  const oldStart = Array.from(prevBody.slice(0, prevBody.indexOf(oldQ))).length;
+  const expectedStart = Array.from(nextBody.slice(0, nextBody.indexOf(coreQ))).length;
+  const expectedEnd = expectedStart + Array.from(coreQ).length;
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n3',
+        kind: 'option',
+        label: '方案 B：离线同步',
+        parent_id: null,
+        evidence: { start: oldStart, end: oldStart + Array.from(oldQ).length, quote: oldQ },
+      },
+    ],
+    edges: [],
+  };
+
+  const pruned = pruneGraphForText(graph, nextBody);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.removedNodeIds, []);
+  const n3 = pruned.graph.nodes[0];
+  assert.deepEqual(n3?.evidence, { start: expectedStart, end: expectedEnd, quote: coreQ });
+  assert.equal(
+    Array.from(nextBody).slice(expectedStart, expectedEnd).join(''),
+    coreQ,
+  );
+});
+
+test('BUG-20a4e0-R1-2: extractGhostSkeletonPrefix normalizes bare question skeletons and resolveGhostPromptInBody supports legacy bare questions', () => {
+  const bareQ = '如何量化评估迁移后的研发效率提升？';
+  const ghostNode = {
+    id: 'n3',
+    kind: 'ghost_question' as const,
+    label: '迁移后效率提升证明',
+    parent_id: 'n2_t2',
+    insert_skeleton: bareQ,
+  };
+
+  // 1) 对外引导前缀必须是以冒号结尾的第一人称引导句
+  const prefix = extractGhostSkeletonPrefix(ghostNode);
+  assert.ok(prefix.endsWith('：') || prefix.endsWith(':'), `expected colon-terminated prefix, got ${prefix}`);
+  assert.ok(prefix.includes('如何量化评估迁移后的研发效率提升'));
+  assert.match(prefix, /^(?:关于|针对|对于|围绕|我认为|我的|我打算|我准备|我觉得)/);
+
+  // 2) 兼容存量无冒号骨架：仅种入问句时识别为已种入且答案区间为空
+  const seededBody = `微前端迁移背景。\n\n${bareQ}`;
+  const seeded = resolveGhostPromptInBody(seededBody, ghostNode);
+  assert.equal(seeded.seeded, true);
+  assert.equal(seeded.utf16PrefixEnd, seededBody.length);
+  assert.equal(seeded.utf16AnswerStart, seeded.utf16AnswerEnd);
+
+  // 3) 用户紧随问号作答时，回答区间精确覆盖问号后的实质内容
+  const answer = '我的评估方案是追踪构建耗时中位数下降 40%。';
+  const answeredBody = `${seededBody}${answer}`;
+  const answered = resolveGhostPromptInBody(answeredBody, ghostNode);
+  assert.equal(answered.seeded, true);
+  assert.equal(answeredBody.slice(answered.utf16AnswerStart, answered.utf16AnswerEnd), answer);
+});
+
+test('BUG-36f765-R1-2: cutting middle sentence from overlapping multi-sentence quotes prunes unsupported ghost card, reanchors surviving sibling, and restores full evidence on paste-at-start', () => {
+  const prefix = '此外还需要权衡读写分离代理层的部署方案：';
+  const sent3 = '方案三使用 PgBouncer 事务级连接池，能够将千级并发连接收敛到几十个后端连接，但无法支持会话级临时表。';
+  const sent4 = '方案四则直接上应用层分片中间件，吞吐更高但排障复杂度大幅上升。';
+  const tail = '如果只看首期稳定性，我更关注连接池雪崩保护阈值。';
+  const fullBody = `${prefix}${sent3}${sent4}${tail}`;
+  const afterCutBody = `${prefix}${sent4}${tail}`;
+  const pastedAtStartBody = `${sent3}${prefix}${sent4}${tail}`;
+
+  const n4Quote = `${prefix}${sent3}`;
+  const n5Quote = `${prefix}${sent3}${sent4.slice(0, -1)}`;
+  const n6Quote = '能够将千级并发连接收敛到几十个后端连接';
+  const n7Quote = '但无法支持会话级临时表';
+  const makeEv = (text: string, quote: string) => {
+    const start = Array.from(text.slice(0, text.indexOf(quote))).length;
+    return { start, end: start + Array.from(quote).length, quote };
+  };
+
+  // 直接校验：仅剩 19 字公共引导前缀时，68 字长引文不得被 8 字滑窗误判仍受支撑
+  assert.equal(isEvidenceQuoteSupported(afterCutBody, n4Quote), false);
+  // 方案四句段仍完整存活（48/97 ≈ 49.5% 覆盖），仍判为受支撑
+  assert.equal(isEvidenceQuoteSupported(afterCutBody, n5Quote), true);
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '架构重构与TiDB迁移决策', parent_id: null },
+      { id: 'n4', kind: 'option', label: '方案三：PgBouncer 事务级连接池', parent_id: 'n1', evidence: makeEv(fullBody, n4Quote) },
+      { id: 'n5', kind: 'option', label: '方案四：应用层分片中间件', parent_id: 'n1', evidence: makeEv(fullBody, n5Quote) },
+      { id: 'n6', kind: 'pro', label: '连接池收敛效果', parent_id: 'n4', evidence: makeEv(fullBody, n6Quote) },
+      { id: 'n7', kind: 'con', label: '不支持会话级临时表', parent_id: 'n4', evidence: makeEv(fullBody, n7Quote) },
+    ],
+    edges: [
+      { id: 'e14', from: 'n1', to: 'n4', relation: '' },
+      { id: 'e15', from: 'n1', to: 'n5', relation: '' },
+      { id: 'e46', from: 'n4', to: 'n6', relation: '' },
+      { id: 'e47', from: 'n4', to: 'n7', relation: '' },
+    ],
+  };
+
+  // 1) 剪切方案三整句后：n4、n6、n7 必须被剪枝；n5 必须保留并重锚定到「方案四…」且不得丢失 evidence
+  const pruned = pruneGraphForText(graph, afterCutBody);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(new Set(pruned.removedNodeIds), new Set(['n4', 'n6', 'n7']));
+  assert.equal(pruned.graph.nodes.some((n) => n.id === 'n4'), false);
+
+  const survivingN5 = pruned.graph.nodes.find((n) => n.id === 'n5');
+  assert.ok(survivingN5?.evidence, 'n5 evidence must remain populated after cutting sibling sentence');
+  assert.equal(
+    Array.from(afterCutBody).slice(survivingN5.evidence.start, survivingN5.evidence.end).join(''),
+    survivingN5.evidence.quote,
+  );
+  assert.ok(survivingN5.evidence.quote.includes('方案四则直接上应用层分片中间件'));
+  assert.ok(!survivingN5.evidence.quote.includes('方案三'));
+
+  // 2) 1.5s 后粘回思考格 3 段首：n4/n6/n7 零请求原 ID 复活且均带有效 evidence，n5 重锚定后仍保持有效 evidence
+  const t0 = 30_000;
+  const tombstones = capturePrunedTombstones({
+    existing: [],
+    prevGraph: graph,
+    prevPinned: {},
+    prevCollapsed: new Set(),
+    removedNodeIds: pruned.removedNodeIds,
+    prevBody: fullBody,
+    postBody: afterCutBody,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+  assert.equal(hasMatchingPrunedTombstone(tombstones, pruned.graph, pastedAtStartBody, t0 + 1_500), true);
+  const restored = restoreGraphFromTombstones({
+    graph: pruned.graph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: pastedAtStartBody,
+    tombstones,
+    nowMs: t0 + 1_500,
+  });
+  assert.equal(restored.changed, true);
+  assert.equal(restored.fullyCovered, true);
+  assert.deepEqual(new Set(restored.restoredNodeIds), new Set(['n4', 'n6', 'n7']));
+  for (const id of ['n4', 'n5', 'n6', 'n7']) {
+    const node = restored.graph.nodes.find((n) => n.id === id);
+    assert.ok(node?.evidence, `${id} must retain valid evidence after paste-back`);
+    assert.equal(
+      Array.from(pastedAtStartBody).slice(node.evidence.start, node.evidence.end).join(''),
+      node.evidence.quote,
+    );
+  }
+  const restoredN4 = restored.graph.nodes.find((n) => n.id === 'n4');
+  assert.ok(restoredN4?.evidence?.quote.includes('方案三使用 PgBouncer'));
+});
+
+test('BUG-36f765-R2-1: clearing then deleting an empty first or middle cell persists reanchored snapshot and evidence offsets', () => {
+  // 1) 真实运行时验证：首格与中间格「清格 → 删空思考格」后下游偏移精确回移且触发持久化判定
+  const c1Text = '核心议题：支付核心数据库分布式锁选型？最终拍板结论 A：采用 Redis Redlock 方案。';
+  const c2Text = '彻底推翻结论 A：Redis Redlock 存在时钟漂移脑裂风险，改用 etcd 租约方案，保证 Raft 强一致性。';
+  const c3Text = '备注：MySQL GET_LOCK 方案部署最简单但高并发下锁争用严重。';
+
+  const cell1 = createThinkingCell(c1Text);
+  const cell2 = createThinkingCell(c2Text);
+  const cell3 = createThinkingCell(c3Text);
+  const initialCells = [cell1, cell2, cell3];
+  const initialBody = serializeCells(initialCells);
+  const quote1 = '采用 Redis Redlock 方案';
+  const quote2 = 'etcd 租约方案';
+  const quote3 = '高并发下锁争用严重';
+  const initialGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n1',
+        kind: 'conclusion',
+        label: 'Redis Redlock',
+        parent_id: null,
+        evidence: {
+          start: Array.from(initialBody.slice(0, initialBody.indexOf(quote1))).length,
+          end: Array.from(initialBody.slice(0, initialBody.indexOf(quote1))).length + Array.from(quote1).length,
+          quote: quote1,
+        },
+      },
+      {
+        id: 'n2',
+        kind: 'conclusion',
+        label: 'etcd 租约方案',
+        parent_id: null,
+        evidence: {
+          start: Array.from(initialBody.slice(0, initialBody.indexOf(quote2))).length,
+          end: Array.from(initialBody.slice(0, initialBody.indexOf(quote2))).length + Array.from(quote2).length,
+          quote: quote2,
+        },
+      },
+      {
+        id: 'n3',
+        kind: 'con',
+        label: '高并发下锁争用严重',
+        parent_id: null,
+        evidence: {
+          start: Array.from(initialBody.slice(0, initialBody.indexOf(quote3))).length,
+          end: Array.from(initialBody.slice(0, initialBody.indexOf(quote3))).length + Array.from(quote3).length,
+          quote: quote3,
+        },
+      },
+    ],
+    edges: [],
+  };
+
+  // 清空中间格 2（模拟 clear 检查点已保存，正文含 \n\n\n\n）
+  const afterClearC2Cells = [cell1, { ...cell2, text: '' }, cell3];
+  const afterClearC2Body = serializeCells(afterClearC2Cells);
+  const clearC2Res = pruneGraphForCellChange({
+    graph: initialGraph,
+    prevSpans: computeCellSpans(initialCells),
+    nextSpans: computeCellSpans(afterClearC2Cells),
+    nextBody: afterClearC2Body,
+    changedCellId: cell2.id,
+    action: 'clear',
+    cellOwnerMap: new Map(),
+  });
+  assert.equal(clearC2Res.changed, true);
+  assert.deepEqual(clearC2Res.removedNodeIds, ['n2']);
+
+  // 删除已清空的中间格 2（removedNodeIds 为空，但下游 n3 偏移需回移 -2 码点）
+  const afterDelC2Cells = [cell1, cell3];
+  const afterDelC2Body = serializeCells(afterDelC2Cells);
+  const delC2Res = pruneGraphForCellChange({
+    graph: clearC2Res.graph,
+    prevSpans: computeCellSpans(afterClearC2Cells),
+    nextSpans: computeCellSpans(afterDelC2Cells),
+    nextBody: afterDelC2Body,
+    changedCellId: cell2.id,
+    action: 'delete',
+    cellOwnerMap: clearC2Res.nextOwnerMap,
+  });
+  assert.equal(delC2Res.changed, true);
+  assert.deepEqual(delC2Res.removedNodeIds, []);
+  const n3AfterDel = delC2Res.graph.nodes.find((n) => n.id === 'n3');
+  assert.ok(n3AfterDel?.evidence);
+  assert.equal(
+    Array.from(afterDelC2Body).slice(n3AfterDel.evidence.start, n3AfterDel.evidence.end).join(''),
+    quote3,
+  );
+  assert.equal(
+    needsWhitespaceReanchorPersist({
+      checkpointBody: afterClearC2Body,
+      checkpointGraph: clearC2Res.graph,
+      currentGraph: delC2Res.graph,
+      currentBody: afterDelC2Body,
+    }),
+    true,
+  );
+
+  // 清空并删除首格 1（前导 \n\n 被移除）
+  const afterClearC1Cells = [{ ...cell1, text: '' }, cell3];
+  const afterClearC1Body = serializeCells(afterClearC1Cells);
+  const clearC1Res = pruneGraphForCellChange({
+    graph: delC2Res.graph,
+    prevSpans: computeCellSpans(afterDelC2Cells),
+    nextSpans: computeCellSpans(afterClearC1Cells),
+    nextBody: afterClearC1Body,
+    changedCellId: cell1.id,
+    action: 'clear',
+    cellOwnerMap: delC2Res.nextOwnerMap,
+  });
+  const afterDelC1Cells = [cell3];
+  const afterDelC1Body = serializeCells(afterDelC1Cells);
+  const delC1Res = pruneGraphForCellChange({
+    graph: clearC1Res.graph,
+    prevSpans: computeCellSpans(afterClearC1Cells),
+    nextSpans: computeCellSpans(afterDelC1Cells),
+    nextBody: afterDelC1Body,
+    changedCellId: cell1.id,
+    action: 'delete',
+    cellOwnerMap: clearC1Res.nextOwnerMap,
+  });
+  assert.equal(delC1Res.changed, true);
+  assert.deepEqual(delC1Res.removedNodeIds, []);
+  const n3Final = delC1Res.graph.nodes.find((n) => n.id === 'n3');
+  assert.ok(n3Final?.evidence);
+  assert.equal(
+    Array.from(afterDelC1Body).slice(n3Final.evidence.start, n3Final.evidence.end).join(''),
+    quote3,
+  );
+  assert.equal(
+    needsWhitespaceReanchorPersist({
+      checkpointBody: afterClearC1Body,
+      checkpointGraph: clearC1Res.graph,
+      currentGraph: delC1Res.graph,
+      currentBody: afterDelC1Body,
+    }),
+    true,
+  );
+
+  // 负向对照：仅在句末追加空格/换行不得触发轻量检查点落库
+  assert.equal(
+    needsWhitespaceReanchorPersist({
+      checkpointBody: afterDelC1Body,
+      checkpointGraph: delC1Res.graph,
+      currentGraph: delC1Res.graph,
+      currentBody: `${afterDelC1Body}  \n`,
+    }),
+    false,
+  );
+
+  // 2) 源码契约：useThinkingSession 在自动模式与手动模式下均串行持久化空思考格删除重锚
+  const sessionSource = fs.readFileSync(
+    new URL('./useThinkingSession.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    sessionSource,
+    /const\s+persistPrunedCheckpoint\s*=/,
+    'expected useThinkingSession to share a serialized persistPrunedCheckpoint helper',
+  );
+  assert.match(
+    sessionSource,
+    /needsWhitespaceReanchorPersist\(/,
+    'expected useThinkingSession whitespace-only sync path to check needsWhitespaceReanchorPersist',
+  );
+  assert.doesNotMatch(
+    sessionSource,
+    /manualModeRef\.current\s*&&\s*\(params\.action === 'clear' \|\| params\.action === 'delete'\)\s*&&\s*pruned\.removedNodeIds\.length > 0/,
+    'expected applyCellPruneLocal to handle empty-cell delete and auto-mode reanchor persistence',
+  );
+  assert.match(
+    sessionSource,
+    /prunePersistChainRef\.current/,
+    'expected persistPrunedCheckpoint to serialize rapid clear->delete saves',
+  );
+  assert.match(
+    sessionSource,
+    /if\s*\(!manualModeRef\.current\s*&&\s*pruned\.removedNodeIds\.length === 0\)\s*\{\s*preemptInFlight\(\);/,
+    'expected empty-cell delete in auto mode to abort stale in-flight stream before persisting',
+  );
+});
+
+

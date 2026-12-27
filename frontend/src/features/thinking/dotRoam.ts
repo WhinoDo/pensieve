@@ -1119,10 +1119,105 @@ export function stepDotRoamPhysics(
     y: prevPos.y + nextVel.y * dt,
   };
   const clamped = clampPointInsideCard(rawNextPos, activeCard);
-  const nextPos = clamped.point;
+  let nextPos = clamped.point;
   // 贴壁时立即清空垂直于壁面的残留速度，避免拐角/松手反弹或反向离壁延迟
   if (clamped.clampedX) nextVel.x = 0;
   if (clamped.clampedY) nextVel.y = 0;
+
+  const cardPorts = scene.portsByCardId.get(activeCard.id) ?? [];
+
+  // 检查防回吸冷却：冷却期满且离开原端口门洞后重新武装，允许主动反向滑回上一张卡片
+  let disarmedEdgeId = state.disarmedEdgeId;
+  if (disarmedEdgeId) {
+    const disarmedPort = cardPorts.find((p) => p.edgeId === disarmedEdgeId);
+    if (!disarmedPort) {
+      disarmedEdgeId = null;
+    } else {
+      const normalDist = Math.abs(
+        (disarmedPort.point.x - nextPos.x) * disarmedPort.outwardNormal.x +
+          (disarmedPort.point.y - nextPos.y) * disarmedPort.outwardNormal.y,
+      );
+      const tangentDist = Math.abs(
+        (nextPos.x - disarmedPort.point.x) * disarmedPort.borderTangent.x +
+          (nextPos.y - disarmedPort.point.y) * disarmedPort.borderTangent.y,
+      );
+      const prevNormalDist = Math.abs(
+        (disarmedPort.point.x - prevPos.x) * disarmedPort.outwardNormal.x +
+          (disarmedPort.point.y - prevPos.y) * disarmedPort.outwardNormal.y,
+      );
+      const prevTangentDist = Math.abs(
+        (prevPos.x - disarmedPort.point.x) * disarmedPort.borderTangent.x +
+          (prevPos.y - disarmedPort.point.y) * disarmedPort.borderTangent.y,
+      );
+      const outsidePortGate =
+        normalDist > PORT_NORMAL_DEPTH + 2 ||
+        tangentDist > PORT_TANGENT_HALF_WIDTH + 4 ||
+        prevNormalDist > PORT_NORMAL_DEPTH + 2 ||
+        prevTangentDist > PORT_TANGENT_HALF_WIDTH + 4;
+      if (outsidePortGate && nowMs >= state.cooldownUntilMs) {
+        disarmedEdgeId = null;
+      }
+    }
+  }
+
+  // 墙壁漏斗滑移：正对有连线端口的边框垂直施力（如偶分支父卡中心直下、或偏移子卡直上）时，沿内壁磁吸滑向最近已武装端口
+  const inEmergeGrace = nowMs < nextEmergeGraceUntilMs;
+  if (
+    hasInput &&
+    !inEmergeGrace &&
+    nextPresence !== 'submerging' &&
+    nextPresence !== 'submerged' &&
+    (clamped.clampedX || clamped.clampedY)
+  ) {
+    let wallNormal: Point2D | null = null;
+    if (clamped.clampedY && Math.abs(normDir.y) >= 0.72 && Math.abs(normDir.x) <= 0.7) {
+      wallNormal = { x: 0, y: normDir.y > 0 ? 1 : -1 };
+    } else if (clamped.clampedX && Math.abs(normDir.x) >= 0.72 && Math.abs(normDir.y) <= 0.7) {
+      wallNormal = { x: normDir.x > 0 ? 1 : -1, y: 0 };
+    }
+    if (wallNormal) {
+      let nearestPort: DotRoamCardPort | null = null;
+      let nearestDist = Number.POSITIVE_INFINITY;
+      let nearestCoord = Number.POSITIVE_INFINITY;
+      for (const port of cardPorts) {
+        if (port.edgeId === disarmedEdgeId) continue;
+        if (
+          port.outwardNormal.x * wallNormal.x + port.outwardNormal.y * wallNormal.y <
+          0.99
+        ) {
+          continue;
+        }
+        const tDist = Math.abs(
+          (port.point.x - nextPos.x) * port.borderTangent.x +
+            (port.point.y - nextPos.y) * port.borderTangent.y,
+        );
+        const coord = port.point.x * port.borderTangent.x + port.point.y * port.borderTangent.y;
+        if (
+          tDist < nearestDist - 0.5 ||
+          (Math.abs(tDist - nearestDist) <= 0.5 &&
+            (coord < nearestCoord - 0.5 ||
+              (Math.abs(coord - nearestCoord) <= 0.5 &&
+                (!nearestPort || port.edgeId < nearestPort.edgeId))))
+        ) {
+          nearestDist = tDist;
+          nearestCoord = coord;
+          nearestPort = port;
+        }
+      }
+      if (nearestPort && nearestDist > 0.5) {
+        const deltaT =
+          (nearestPort.point.x - nextPos.x) * nearestPort.borderTangent.x +
+          (nearestPort.point.y - nextPos.y) * nearestPort.borderTangent.y;
+        const maxGlideStep = Math.max(maxSpeed * 2.6, 280) * dt;
+        const stepT = Math.sign(deltaT) * Math.min(Math.abs(deltaT), maxGlideStep);
+        const funneledRaw: Point2D = {
+          x: nextPos.x + nearestPort.borderTangent.x * stepT,
+          y: nextPos.y + nearestPort.borderTangent.y * stepT,
+        };
+        nextPos = clampPointInsideCard(funneledRaw, activeCard).point;
+      }
+    }
+  }
 
   // 静止驻留计时与自动水波沉入推进
   const isRestingStill = !rawInputActive && !paused && Math.hypot(nextVel.x, nextVel.y) < 1.5;
@@ -1168,33 +1263,7 @@ export function stepDotRoamPhysics(
     }
   }
 
-  const cardPorts = scene.portsByCardId.get(activeCard.id) ?? [];
-
-  // 检查防回吸冷却：冷却期满且离开原端口门洞后重新武装，允许主动反向滑回上一张卡片
-  let disarmedEdgeId = state.disarmedEdgeId;
-  if (disarmedEdgeId) {
-    const disarmedPort = cardPorts.find((p) => p.edgeId === disarmedEdgeId);
-    if (!disarmedPort) {
-      disarmedEdgeId = null;
-    } else {
-      const normalDist = Math.abs(
-        (disarmedPort.point.x - nextPos.x) * disarmedPort.outwardNormal.x +
-          (disarmedPort.point.y - nextPos.y) * disarmedPort.outwardNormal.y,
-      );
-      const tangentDist = Math.abs(
-        (nextPos.x - disarmedPort.point.x) * disarmedPort.borderTangent.x +
-          (nextPos.y - disarmedPort.point.y) * disarmedPort.borderTangent.y,
-      );
-      const outsidePortGate =
-        normalDist > PORT_NORMAL_DEPTH + 6 || tangentDist > PORT_TANGENT_HALF_WIDTH + 6;
-      if (outsidePortGate && nowMs >= state.cooldownUntilMs) {
-        disarmedEdgeId = null;
-      }
-    }
-  }
-
   // 端口触碰检测：采用「法向贴壁深度 × 沿边门洞半宽」精确门控，既防止卡片中央误触，又允许流畅选枝
-  const inEmergeGrace = nowMs < nextEmergeGraceUntilMs;
   const intentVec: Point2D = hasInput ? normDir : nextVel;
   const intentLen = Math.hypot(intentVec.x, intentVec.y);
   const hasPushIntent =
@@ -1242,7 +1311,7 @@ export function stepDotRoamPhysics(
       continue;
     }
 
-    // 校验施力方向是否指向该端口或压向端口所在边框外法向（防止路过端口朝反方向离开时误吸）
+    // 校验施力方向是否具备朝向端口所在边框的外法向分量（避免纯切向平行移动误触发正交边框端口）
     const toPortX = port.point.x - nextPos.x;
     const toPortY = port.point.y - nextPos.y;
     const toPortLen = Math.hypot(toPortX, toPortY);
@@ -1252,7 +1321,7 @@ export function stepDotRoamPhysics(
         : 1;
     const alignOutward =
       intentUnit.x * port.outwardNormal.x + intentUnit.y * port.outwardNormal.y;
-    if (alignToPort < 0.2 && alignOutward < 0.25) continue;
+    if (alignOutward < 0.2 || (alignToPort < 0.2 && alignOutward < 0.25)) continue;
 
     // 共享端口多分支扇出：结合按键朝向与光点相对端口中心的沿边偏置，单键偏左/偏右或斜键均可精准选枝
     const lateralRaw = tangentOffset / PORT_TANGENT_HALF_WIDTH;
