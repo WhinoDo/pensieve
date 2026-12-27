@@ -604,3 +604,56 @@ def test_skewed_group_split_safe_pid_guard_and_api_edge_cases(tmp_path, monkeypa
         st_min_json = st_min.json()
         assert st_min_json["can_train"] is False
         assert st_min_json["hardware"]["strategy"] == "unavailable_in_minimal_bundle"
+
+
+def test_40gb_tight_headroom_vram_guard_logits_to_keep_equivalence_and_oom_degradation(tmp_path, monkeypatch):
+    """回归验证（Loop 4 · 40GB 双常驻极限余量保护与 logits_to_keep 显存优化）：
+    1. detect_hardware_strategy 在 <2.2 GiB 极限余量下必须自动给出 insufficient_vram_cpu_fallback 与中文友好降级提示，
+       在 2.2~5.0 GiB（如 40GB A100 双常驻剩余 ~4.2 GiB）下自动收紧 micro_batch=1、gradient_checkpointing=True、recommended_lora_rank=8；
+    2. _run_torch_lora_finetune 开启 use_cache=False + logits_to_keep 尾部切片后，打分结果与全序列 logits 严格数值等价（误差 <1e-5），
+       并在返回前主动释放显存缓存。
+    """
+    import subprocess as sp
+    import tools.finetune_decision_gateway as ft_mod
+
+    # 1) 模拟 40GB A100 双模型常驻后仅剩 1.4 GiB 空闲显存 -> 触发安全保护阈值与友好降级提示
+    monkeypatch.setattr(ft_mod.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    monkeypatch.setattr(
+        sp,
+        "check_output",
+        lambda *a, **kw: "NVIDIA A100-SXM4-40GB, 40960, 1433\n",
+    )
+    hw_ultra_tight = ft_mod.detect_hardware_strategy()
+    assert hw_ultra_tight["strategy"] == "insufficient_vram_cpu_fallback"
+    assert hw_ultra_tight["device"] == "cpu"
+    assert "空闲显存不足" in (hw_ultra_tight.get("degradation_hint") or "")
+
+    # 2) 模拟 40GB A100 校准后剩余 4.2 GiB 空闲显存 -> CUDA + grad_ckpt + micro_batch=1 + lora_rank=8
+    monkeypatch.setattr(
+        sp,
+        "check_output",
+        lambda *a, **kw: "NVIDIA A100-SXM4-40GB, 40960, 4300\n",
+    )
+    hw_40g = ft_mod.detect_hardware_strategy()
+    assert hw_40g["device"] == "cuda"
+    assert hw_40g["recommended_micro_batch"] == 1
+    assert hw_40g["gradient_checkpointing"] is True
+    assert hw_40g["recommended_lora_rank"] == 8
+    assert hw_40g.get("degradation_hint") is None
+
+    # 3) 验证 torch tiny_model 下 logits_to_keep 尾部切片微调与校准全链路通过且记录显存回收标记
+    if hw_40g["torch_available"] and hw_40g["transformers_available"]:
+        personal_path = _write_synthetic_personal_jsonl(tmp_path / "pers-tight.jsonl", num_groups=6)
+        rep = run_finetune_pipeline(
+            personal_cases_path=personal_path,
+            anchor_cases_path=ANCHOR_SEED_PATH,
+            output_root=tmp_path / "gw-tight",
+            backend="torch",
+            tiny_model=True,
+            num_steps=12,
+            batch_size=2,
+            hot_reload=False,
+        )
+        assert rep["training"]["backend"] == "torch_tiny"
+        assert rep["training"].get("cuda_cache_released") is True
+

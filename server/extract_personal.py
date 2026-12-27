@@ -22,20 +22,23 @@ from .question_gen import generate_confirmation_group, prioritize, to_question_r
 from .questions import extract_json_array
 
 EXTRACT_TIMEOUT = 120.0
+QWEN4_EXTRACT_TIMEOUT = 240.0
 EXTRACT_RECIPE = "extract-v2"
 
 
+def _default_extract_timeout() -> float:
+    model_name = (
+        os.environ.get("PENSIEVE_LLM_MODEL")
+        or os.environ.get("LLM_MODEL")
+        or ""
+    ).strip().lower()
+    if "qwen4" in model_name:
+        return QWEN4_EXTRACT_TIMEOUT
+    return EXTRACT_TIMEOUT
+
+
 def resolve_extract_timeout() -> float:
-    raw = os.environ.get("PENSIEVE_EXTRACT_TIMEOUT")
-    if raw is None or not raw.strip():
-        return EXTRACT_TIMEOUT
-    try:
-        value = float(raw)
-    except ValueError:
-        return EXTRACT_TIMEOUT
-    if not math.isfinite(value):
-        return EXTRACT_TIMEOUT
-    # 保持严格小于 JobWorker 租约（默认 300s），避免未超时前被回收引发重复扣费/丢结果
+    # 无论是否显式配置 PENSIEVE_EXTRACT_TIMEOUT，均须保持严格小于 JobWorker 租约（默认 300s），避免未超时前被回收引发重复扣费/丢结果
     try:
         lease_ttl = float(os.environ.get("PENSIEVE_JOB_LEASE_TTL", "300"))
         if not math.isfinite(lease_ttl) or lease_ttl <= 20.0:
@@ -43,6 +46,17 @@ def resolve_extract_timeout() -> float:
     except ValueError:
         lease_ttl = 300.0
     max_bound = max(5.0, min(285.0, lease_ttl - 15.0))
+
+    default_val = _default_extract_timeout()
+    raw = os.environ.get("PENSIEVE_EXTRACT_TIMEOUT")
+    if raw is None or not raw.strip():
+        return max(5.0, min(max_bound, default_val))
+    try:
+        value = float(raw)
+    except ValueError:
+        return max(5.0, min(max_bound, default_val))
+    if not math.isfinite(value):
+        return max(5.0, min(max_bound, default_val))
     return max(5.0, min(max_bound, value))
 
 # 与 jobs.py 的重试判定共用，避免双处维护同一句文案

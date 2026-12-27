@@ -310,6 +310,8 @@ def export_openai_dataset(
             row["chat_template_kwargs"] = payload["chat_template_kwargs"]
         if "reasoning_effort" in payload:
             row["reasoning_effort"] = payload["reasoning_effort"]
+        if "custom_params" in payload:
+            row["custom_params"] = payload["custom_params"]
         exported.append(row)
 
     if write_file and output_path is not None:
@@ -770,9 +772,12 @@ async def _run_single_main_stream(
 
     started = time.perf_counter()
     ttft_ms: float | None = None
+    first_content_ms: float | None = None
     first_op_ms: float | None = None
     validated_ops: list[dict[str, Any]] = []
     content_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
+    finish_reason: str | None = None
     usage: dict[str, Any] = {}
     error_text: str | None = None
     schema_fallback_used = False
@@ -786,9 +791,12 @@ async def _run_single_main_stream(
     for attempt_idx, req_payload in enumerate(attempts):
         started = time.perf_counter()
         ttft_ms = None
+        first_content_ms = None
         first_op_ms = None
         validated_ops = []
         content_chunks = []
+        reasoning_chunks = []
+        finish_reason = None
         usage = {}
         parser = NdjsonGraphOpParser(
             body,
@@ -824,12 +832,19 @@ async def _run_single_main_stream(
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
+                    fr = choices[0].get("finish_reason")
+                    if isinstance(fr, str) and fr:
+                        finish_reason = fr
                     delta = choices[0].get("delta") or {}
                     text_piece = delta.get("content") or ""
                     reasoning_piece = delta.get("reasoning_content") or ""
                     if (text_piece or reasoning_piece) and ttft_ms is None:
                         ttft_ms = (time.perf_counter() - started) * 1000.0
+                    if reasoning_piece:
+                        reasoning_chunks.append(reasoning_piece)
                     if text_piece:
+                        if first_content_ms is None:
+                            first_content_ms = (time.perf_counter() - started) * 1000.0
                         content_chunks.append(text_piece)
                         for op_item in parser.feed(text_piece):
                             validated_ops.append(op_item)
@@ -901,7 +916,13 @@ async def _run_single_main_stream(
         "error": error_text,
         "dispatch_seq": dispatch_seq,
         "schema_name": schema_name,
+        "effort_sent": payload.get("reasoning_effort"),
+        "max_tokens_sent": payload.get("max_tokens"),
+        "finish_reason": finish_reason,
+        "truncated_by_length": finish_reason == "length",
+        "reasoning_chars": sum(len(x) for x in reasoning_chunks),
         "ttft_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
+        "first_content_ms": round(first_content_ms, 2) if first_content_ms is not None else None,
         "tpot_ms": tpot_ms,
         "first_op_ms": round(first_op_ms, 2) if first_op_ms is not None else None,
         "total_ms": round(total_ms, 2),
@@ -947,7 +968,7 @@ async def run_replay_benchmark(
     profile_prefix: str = "pensieve_replay",
     admin_api_key: str | None = None,
     server_log_path: Path | None = None,
-    timeout: float = 90.0,
+    timeout: float = 240.0,
     transport: httpx.AsyncBaseTransport | None = None,
     fsm_already_warm: bool = False,
 ) -> dict[str, Any]:
@@ -1026,6 +1047,10 @@ async def run_replay_benchmark(
 
         sem = asyncio.Semaphore(max(1, int(concurrency)))
         dispatch_counter = 0
+        vram_snapshots: list[dict[str, Any]] = []
+        vram_initial = collect_gpu_vram_snapshot()
+        if vram_initial.get("available"):
+            vram_snapshots.append(vram_initial)
 
         async def run_one(case: dict[str, Any]) -> dict[str, Any]:
             nonlocal dispatch_counter
@@ -1115,6 +1140,10 @@ async def run_replay_benchmark(
                         gate_decision=gate_obj,
                         dispatch_seq=cur_seq,
                     )
+                    if cur_seq == 0 or (concurrency > 1 and cur_seq % max(1, concurrency) == 0):
+                        snap = await asyncio.to_thread(collect_gpu_vram_snapshot)
+                        if snap.get("available"):
+                            vram_snapshots.append(snap)
                 return entry
 
         # 同 session_group 按 turn_index 顺序执行以保证 RadixAttention 前缀复用真实有效；
@@ -1180,6 +1209,7 @@ async def run_replay_benchmark(
     aggregate_tok_per_sec = round(total_completion_tokens / max(wall_sec, 1e-3), 2) if total_completion_tokens > 0 else None
 
     json_valid_count = sum(1 for r in ordered_ok_rows if r["main"]["json_valid"])
+    truncated_count = sum(1 for r in ordered_ok_rows if r["main"].get("truncated_by_length"))
     schema_fallback_count = sum(1 for r in ordered_ok_rows if r["main"].get("schema_fallback_used"))
     total_valid_ops = sum(int(r["main"]["valid_ops"]) for r in ordered_ok_rows)
     total_solid_nodes = sum(int(r["main"].get("solid_nodes") or 0) for r in ordered_ok_rows)
@@ -1270,6 +1300,22 @@ async def run_replay_benchmark(
             effective_cache_hit_rate = round(d_cached / d_prompt, 6)
 
     gpu_vram = collect_gpu_vram_snapshot()
+    if gpu_vram.get("available"):
+        vram_snapshots.append(gpu_vram)
+    if vram_snapshots:
+        used_vals = [float(s["used_mib"]) for s in vram_snapshots if isinstance(s.get("used_mib"), (int, float))]
+        free_vals = [float(s["free_mib"]) for s in vram_snapshots if isinstance(s.get("free_mib"), (int, float))]
+        if not gpu_vram.get("available"):
+            gpu_vram = dict(vram_snapshots[-1])
+        else:
+            gpu_vram = dict(gpu_vram)
+        if used_vals:
+            gpu_vram["peak_used_mib"] = round(max(used_vals), 1)
+            total_mib = gpu_vram.get("total_mib")
+            if isinstance(total_mib, (int, float)) and total_mib > 0:
+                gpu_vram["peak_used_pct"] = round((max(used_vals) / float(total_mib)) * 100.0, 2)
+        if free_vals:
+            gpu_vram["min_free_mib"] = round(min(free_vals), 1)
 
     report: dict[str, Any] = {
         "mode": "replay",
@@ -1296,6 +1342,7 @@ async def run_replay_benchmark(
             "failed": len(main_rows) - len(ordered_ok_rows),
             "json_valid_count": json_valid_count,
             "json_compliance_rate": round(json_valid_count / len(ordered_ok_rows), 4) if ordered_ok_rows else None,
+            "truncated_count": truncated_count,
             "schema_fallback_count": schema_fallback_count,
             "total_valid_ops": total_valid_ops,
             "total_solid_nodes": total_solid_nodes,
@@ -1375,7 +1422,7 @@ async def run_concurrency_sweep(
     profile_prefix: str = "pensieve_sweep",
     admin_api_key: str | None = None,
     server_log_path: Path | None = None,
-    timeout: float = 90.0,
+    timeout: float = 240.0,
     transport: httpx.AsyncBaseTransport | None = None,
     fsm_already_warm: bool = False,
 ) -> dict[str, Any]:
@@ -2600,6 +2647,7 @@ def main() -> None:
         default=Path(os.environ["PENSIEVE_SGLANG_MAIN_LOG"]) if os.environ.get("PENSIEVE_SGLANG_MAIN_LOG") else None,
         help="可选：SGLang 主模型启动日志路径（用于提取 max_total_tokens）",
     )
+    p_rep.add_argument("--timeout", type=float, default=240.0, help="单条请求流式超时秒数（默认 240s，覆盖 35B c=8 长思考链）")
     p_rep.add_argument("--output", type=Path, default=None)
 
     # 2) export-openai
@@ -2685,6 +2733,7 @@ def main() -> None:
                     profile_prefix=args.profile_prefix,
                     admin_api_key=args.admin_api_key,
                     server_log_path=args.server_log_path,
+                    timeout=args.timeout,
                     transport=mock_transport,
                 )
             )
@@ -2712,6 +2761,7 @@ def main() -> None:
                     profile_prefix=args.profile_prefix,
                     admin_api_key=args.admin_api_key,
                     server_log_path=args.server_log_path,
+                    timeout=args.timeout,
                     transport=mock_transport,
                 )
             )

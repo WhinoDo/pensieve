@@ -119,6 +119,12 @@ def test_export_openai_dataset_respects_qwen3_and_qwen4_invariants(tmp_path):
         assert row["reasoning_effort"] in {"off", "low", "high", "xhigh"}
         assert row["reasoning_effort"] != "medium"
         assert "chat_template_kwargs" not in row
+        if row["reasoning_effort"] == "off":
+            assert "custom_params" not in row
+        else:
+            assert isinstance(row.get("custom_params"), dict)
+            assert row["custom_params"]["thinking_budget"] in {512, 1024, 1536}
+            assert row["max_tokens"] - row["custom_params"]["thinking_budget"] >= 2048
 
 
 def test_parse_prometheus_metrics_log_tokens_and_gpu_vram():
@@ -782,3 +788,66 @@ def test_code_review_hardening_and_cli_mock_replay_compare_e2e(tmp_path):
     cmp_drop = compare_benchmark_reports(base_data, dropped_quote)
     assert cmp_drop["passed"] is False
     assert "quote_unicode_slice_alignment" in cmp_drop["failed_gate_ids"]
+
+
+def test_35b_long_cot_truncation_finish_reason_and_peak_vram_telemetry(monkeypatch):
+    """回归验证（Loop 2 · 35B 长思考链截断与 c=8 峰值显存遥测）：
+    1. 流式响应携带 reasoning_content 且最终以 finish_reason='length' 截断时，
+       单条结果与 main_summary 必须精确记录 finish_reason、truncated_by_length、reasoning_chars、first_content_ms 与 truncated_count；
+    2. 压测飞行途中采样到更高 GPU 显存占用时，telemetry.gpu_vram 必须保留 peak_used_mib 与 min_free_mib。
+    """
+    import tools.benchmark_thinking_sglang as bench_mod
+
+    vram_samples = iter(
+        [
+            {"available": True, "tool": "nvidia-smi", "device_name": "A100", "used_mib": 34200.0, "total_mib": 40960.0, "free_mib": 6760.0, "used_pct": 83.5},
+            {"available": True, "tool": "nvidia-smi", "device_name": "A100", "used_mib": 37950.0, "total_mib": 40960.0, "free_mib": 3010.0, "used_pct": 92.65},
+            {"available": True, "tool": "nvidia-smi", "device_name": "A100", "used_mib": 34500.0, "total_mib": 40960.0, "free_mib": 6460.0, "used_pct": 84.23},
+        ]
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "collect_gpu_vram_snapshot",
+        lambda: next(vram_samples, {"available": True, "tool": "nvidia-smi", "device_name": "A100", "used_mib": 34500.0, "total_mib": 40960.0, "free_mib": 6460.0, "used_pct": 84.23}),
+    )
+
+    def truncated_cot_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="")
+        if request.url.path == "/v1/chat/completions":
+            sse = (
+                'data: {"choices":[{"delta":{"reasoning_content":"深度推演第一段..."},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"delta":{"reasoning_content":"继续耗尽预算..."},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"{\\"topology\\":\\"tradeoff_decision\\",\\"ops\\":["},"finish_reason":"length"}],"usage":{"prompt_tokens":512,"completion_tokens":2048}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    rep = asyncio.run(
+        run_replay_benchmark(
+            dataset_path=DEFAULT_DATASET,
+            main_base_url="http://127.0.0.1:30000/v1",
+            main_model="Qwen4-35B-A3B",
+            main_api_key="EMPTY",
+            decision_base_url="http://127.0.0.1:30001",
+            decision_model="Qwen/Qwen3-0.6B",
+            decision_api_key="EMPTY",
+            categories={"initial_graph"},
+            limit=1,
+            skip_decision=True,
+            structured_output=True,
+            timeout=180.0,
+            transport=httpx.MockTransport(truncated_cot_handler),
+        )
+    )
+    row = rep["results"][0]["main"]
+    assert row["finish_reason"] == "length"
+    assert row["truncated_by_length"] is True
+    assert row["reasoning_chars"] > 10
+    assert row["first_content_ms"] is not None
+    assert row["json_valid"] is False
+    assert rep["main_summary"]["truncated_count"] == 1
+    assert rep["telemetry"]["gpu_vram"]["peak_used_mib"] == 37950.0
+    assert rep["telemetry"]["gpu_vram"]["min_free_mib"] == 3010.0
+

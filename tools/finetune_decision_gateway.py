@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import importlib.util
 import json
@@ -581,8 +582,48 @@ def detect_hardware_strategy() -> dict[str, Any]:
         "vram_free_gb": None,
         "strategy": "cpu_or_toy",
         "recommended_micro_batch": 2,
+        "recommended_lora_rank": 16,
         "gradient_checkpointing": False,
+        "degradation_hint": None,
     }
+
+    raw_min_vram = (os.environ.get("PENSIEVE_GATEWAY_MIN_VRAM_GB") or "").strip()
+    min_safe_vram_gb = 2.2
+    if raw_min_vram:
+        try:
+            parsed_min = float(raw_min_vram)
+            if math.isfinite(parsed_min) and parsed_min >= 0.5:
+                min_safe_vram_gb = parsed_min
+        except ValueError:
+            pass
+    force_cuda = (os.environ.get("PENSIEVE_GATEWAY_FORCE_CUDA") or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def _apply_vram_policy(free_gb: float) -> None:
+        if free_gb >= 5.0:
+            info["device"] = "cuda"
+            info["strategy"] = "live_coexist_bf16_lora"
+            info["recommended_micro_batch"] = 2
+            info["recommended_lora_rank"] = 16
+            info["gradient_checkpointing"] = False
+            info["degradation_hint"] = None
+        elif free_gb >= min_safe_vram_gb or force_cuda:
+            info["device"] = "cuda"
+            info["strategy"] = "low_vram_grad_ckpt_or_pause_decision"
+            info["recommended_micro_batch"] = 1
+            info["recommended_lora_rank"] = 8
+            info["gradient_checkpointing"] = True
+            info["degradation_hint"] = None
+        else:
+            info["device"] = "cpu"
+            info["strategy"] = "insufficient_vram_cpu_fallback"
+            info["recommended_micro_batch"] = 1
+            info["recommended_lora_rank"] = 8
+            info["gradient_checkpointing"] = True
+            info["degradation_hint"] = (
+                f"当前 GPU 空闲显存不足（{free_gb:.2f} GiB < 安全阈值 {min_safe_vram_gb:.1f} GiB），"
+                "已自动切换低显存保护模式（回退 CPU 微调以避免触发 OOM 中断 :30000 在途请求；"
+                "如需 GPU 加速请待主模型并发空闲或调低 PENSIEVE_MAIN_MEM_FRACTION）。"
+            )
 
     # 1) 优先用只读 rocm-smi / /dev/kfd 检测 AMD ROCm (W7900D)
     if shutil.which("rocm-smi") or Path("/dev/kfd").exists():
@@ -606,10 +647,7 @@ def detect_hardware_strategy() -> dict[str, Any]:
                     free_gb = round(max(0.0, total_b - used_b) / (1024**3), 2)
                     info["vram_total_gb"] = total_gb
                     info["vram_free_gb"] = free_gb
-                    if free_gb < 5.0:
-                        info["strategy"] = "low_vram_grad_ckpt_or_pause_decision"
-                        info["recommended_micro_batch"] = 1
-                        info["gradient_checkpointing"] = True
+                    _apply_vram_policy(free_gb)
         except Exception:
             pass
         return info
@@ -632,19 +670,11 @@ def detect_hardware_strategy() -> dict[str, Any]:
                 gpu_name = parts[0]
                 total_gb = round(float(parts[1]) / 1024.0, 2)
                 free_gb = round(float(parts[2]) / 1024.0, 2)
-                info["device"] = "cuda"
                 info["gpu_name"] = gpu_name
                 info["vram_total_gb"] = total_gb
                 info["vram_free_gb"] = free_gb
                 info["profile"] = "local-12g" if total_gb <= 16.0 else "cuda-large"
-                if free_gb >= 5.0:
-                    info["strategy"] = "live_coexist_bf16_lora"
-                    info["recommended_micro_batch"] = 2
-                    info["gradient_checkpointing"] = False
-                else:
-                    info["strategy"] = "low_vram_grad_ckpt_or_pause_decision"
-                    info["recommended_micro_batch"] = 1
-                    info["gradient_checkpointing"] = True
+                _apply_vram_policy(free_gb)
         except Exception:
             pass
     return info
@@ -696,8 +726,12 @@ def _run_torch_lora_finetune(
     from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config, Qwen2ForCausalLM  # type: ignore[import-not-found]
 
     torch.manual_seed(seed)
-    device = torch.device("cuda" if (torch.cuda.is_available() and not tiny_model) else "cpu")
+    hw_force_cpu = (hardware or {}).get("strategy") == "insufficient_vram_cpu_fallback"
+    use_cuda = torch.cuda.is_available() and (not tiny_model) and (not hw_force_cpu)
+    device = torch.device("cuda" if use_cuda else "cpu")
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     class _ByteTokenizer:
         """仅用于 --tiny-model 纯离线零下载 CPU/GPU 端到端测试的确定性字节分词器。"""
@@ -731,11 +765,24 @@ def _run_torch_lora_finetune(
         tokenizer = AutoTokenizer.from_pretrained(base_model_path, local_files_only=True, trust_remote_code=True)
         model = _load_causal_lm_compat(AutoModelForCausalLM, base_model_path, dtype).to(device)
 
+    if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
     use_grad_ckpt = bool((hardware or {}).get("gradient_checkpointing")) and not tiny_model
     if use_grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
+
+    effective_lora_rank = (
+        max(1, int(lora_rank))
+        if tiny_model
+        else max(1, min(int(lora_rank), int((hardware or {}).get("recommended_lora_rank") or lora_rank)))
+    )
+    effective_lora_alpha = (
+        max(1, int(lora_alpha))
+        if effective_lora_rank == lora_rank
+        else max(1, int(round(float(lora_alpha) * float(effective_lora_rank) / max(1.0, float(lora_rank)))))
+    )
 
     class LoRALinear(nn.Module):
         """fp32 参数存储避免 bf16 小步长更新下溢，前向与 merge 均保持数值稳定。"""
@@ -775,11 +822,12 @@ def _run_torch_lora_finetune(
     for _mod_name, module in list(model.named_modules()):
         for child_name, child in list(module.named_children()):
             if isinstance(child, nn.Linear) and child_name in target_suffixes and child.weight.is_floating_point():
-                wrapped = LoRALinear(child, r=lora_rank, alpha=lora_alpha)
+                wrapped = LoRALinear(child, r=effective_lora_rank, alpha=effective_lora_alpha)
                 setattr(module, child_name, wrapped)
                 injected.append((module, child_name, wrapped))
     if not injected:
         raise RuntimeError("未在目标模型中匹配到可注入 LoRA 的浮点线性层")
+    injected_count = len(injected)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
 
@@ -824,10 +872,18 @@ def _run_torch_lora_finetune(
             cand_ids = _encode_ids(_candidate_label(item, k, opt_text), max_len=16)[:8] or [1]
             full_ids = prefix_ids + cand_ids
             inp = torch.tensor([full_ids], dtype=torch.long, device=device)
-            out = model(input_ids=inp)
+            keep_n = len(cand_ids) + 1
+            try:
+                out = model(input_ids=inp, use_cache=False, logits_to_keep=keep_n)
+            except TypeError:
+                out = model(input_ids=inp)
             logits = out.logits[0]
-            start_pos = len(prefix_ids) - 1
-            log_probs = F.log_softmax(logits[start_pos : start_pos + len(cand_ids)].float(), dim=-1)
+            if int(logits.shape[0]) == keep_n:
+                target_logits = logits[: len(cand_ids)]
+            else:
+                start_pos = len(prefix_ids) - 1
+                target_logits = logits[start_pos : start_pos + len(cand_ids)]
+            log_probs = F.log_softmax(target_logits.float(), dim=-1)
             target_toks = torch.tensor(cand_ids, dtype=torch.long, device=device)
             cand_score = log_probs.gather(-1, target_toks.unsqueeze(-1)).squeeze(-1).mean()
             scores.append(cand_score)
@@ -844,101 +900,131 @@ def _run_torch_lora_finetune(
             targets_all.append(list(it.target))
         return logits_all, targets_all
 
-    p_dev_logits_before, p_dev_targets = _eval_items(personal_dev)
-    a_dev_logits_before, a_dev_targets = _eval_items(anchor_dev)
-    personal_dev_ce_before = round(_mean_soft_ce(p_dev_logits_before, p_dev_targets), 6)
-    anchor_dev_ce_before = round(_mean_soft_ce(a_dev_logits_before, a_dev_targets), 6)
+    optimizer: Any = None
+    try:
+        p_dev_logits_before, p_dev_targets = _eval_items(personal_dev)
+        a_dev_logits_before, a_dev_targets = _eval_items(anchor_dev)
+        personal_dev_ce_before = round(_mean_soft_ce(p_dev_logits_before, p_dev_targets), 6)
+        anchor_dev_ce_before = round(_mean_soft_ce(a_dev_logits_before, a_dev_targets), 6)
 
-    effective_bs = min(batch_size, int((hardware or {}).get("recommended_micro_batch") or batch_size))
-    batches, mix_counts = sample_mixed_steps(
-        personal_train,
-        anchor_train,
-        num_steps=num_steps,
-        anchor_mix_ratio=anchor_mix_ratio,
-        batch_size=max(1, effective_bs),
-        seed=seed,
-    )
+        effective_bs = min(batch_size, int((hardware or {}).get("recommended_micro_batch") or batch_size))
+        batches, mix_counts = sample_mixed_steps(
+            personal_train,
+            anchor_train,
+            num_steps=num_steps,
+            anchor_mix_ratio=anchor_mix_ratio,
+            batch_size=max(1, effective_bs),
+            seed=seed,
+        )
 
-    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
-    step_losses: list[float] = []
-    model.train()
-    for batch in batches:
-        optimizer.zero_grad(set_to_none=True)
-        inv_bs = 1.0 / max(1, len(batch))
-        step_loss_val = 0.0
-        # 逐条反向传播做梯度累积：每条 item 完成后立刻释放计算图，避免 batch 级显存峰值放大
-        for item in batch:
-            scores = _score_item_tensor(item)
-            target_t = torch.tensor(item.target, dtype=torch.float32, device=device)
-            item_loss = -(target_t * F.log_softmax(scores, dim=-1)).sum()
-            step_loss_val += float(item_loss.detach().cpu().item()) * inv_bs
-            (item_loss * inv_bs).backward()
-        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-        optimizer.step()
-        step_losses.append(round(step_loss_val, 6))
+        optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
+        step_losses: list[float] = []
+        model.train()
+        for batch in batches:
+            optimizer.zero_grad(set_to_none=True)
+            inv_bs = 1.0 / max(1, len(batch))
+            step_loss_val = 0.0
+            # 逐条反向传播做梯度累积：每条 item 完成后立刻释放计算图，避免 batch 级显存峰值放大
+            for item in batch:
+                scores = _score_item_tensor(item)
+                target_t = torch.tensor(item.target, dtype=torch.float32, device=device)
+                item_loss = -(target_t * F.log_softmax(scores, dim=-1)).sum()
+                step_loss_val += float(item_loss.detach().cpu().item()) * inv_bs
+                (item_loss * inv_bs).backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            optimizer.step()
+            step_losses.append(round(step_loss_val, 6))
 
-    if corrupt_weights:
-        with torch.no_grad():
-            for _, _, lora_mod in injected:
-                lora_mod.lora_b.data.fill_(5.0)
+        if corrupt_weights:
+            with torch.no_grad():
+                for _, _, lora_mod in injected:
+                    lora_mod.lora_b.data.fill_(5.0)
 
-    # 1) 先在 calibration 分区拟合最优温度系数 T*
-    cal_items = [*personal_cal, *anchor_cal[: max(4, len(personal_cal) * 3)]]
-    cal_logits, cal_targets = _eval_items(cal_items)
-    best_temp, cal_ce_before, cal_ce_after = fit_temperature_1d(cal_logits, cal_targets)
+        # 1) 先在 calibration 分区拟合最优温度系数 T*
+        cal_items = [*personal_cal, *anchor_cal[: max(4, len(personal_cal) * 3)]]
+        cal_logits, cal_targets = _eval_items(cal_items)
+        best_temp, cal_ce_before, cal_ce_after = fit_temperature_1d(cal_logits, cal_targets)
 
-    # 2) 原地 merge_and_unload 合并 LoRA 权重
-    for parent_mod, child_name, lora_mod in injected:
-        setattr(parent_mod, child_name, lora_mod.merged_linear())
+        # 2) 原地 merge_and_unload 合并 LoRA 权重
+        for parent_mod, child_name, lora_mod in injected:
+            setattr(parent_mod, child_name, lora_mod.merged_linear())
 
-    # 3) 将 1/T* 烘焙进独立解绑的 lm_head.weight（严禁连带缩放共享的 embed_tokens！）
-    temperature_baked = False
-    lm_head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
-    if lm_head is not None and isinstance(lm_head, nn.Linear) and abs(best_temp - 1.0) > 1e-4:
-        orig_tie = bool(getattr(model.config, "tie_word_embeddings", False))
-        orig_weight = lm_head.weight
-        orig_bias = lm_head.bias
-        if orig_tie:
-            model.config.tie_word_embeddings = False
-        scaled_w = (orig_weight.detach().float() / float(best_temp)).to(orig_weight.dtype).clone()
-        lm_head.weight = nn.Parameter(scaled_w, requires_grad=False)
-        if orig_bias is not None:
-            scaled_b = (orig_bias.detach().float() / float(best_temp)).to(orig_bias.dtype).clone()
-            lm_head.bias = nn.Parameter(scaled_b, requires_grad=False)
-        # 复核烘焙后在 T=1.0 下 calibration 交叉熵是否确有改善（防多 token 候选因非共享 logsumexp 反而退化）
-        baked_cal_logits, _ = _eval_items(cal_items)
-        baked_cal_ce = round(_mean_soft_ce(baked_cal_logits, cal_targets, temperature=1.0), 6)
-        if baked_cal_ce <= cal_ce_before + 1e-6:
-            temperature_baked = True
-            cal_ce_after = baked_cal_ce
-        else:
-            lm_head.weight = orig_weight
-            lm_head.bias = orig_bias
+        # 3) 将 1/T* 烘焙进独立解绑的 lm_head.weight（严禁连带缩放共享的 embed_tokens！）
+        temperature_baked = False
+        lm_head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        if lm_head is not None and isinstance(lm_head, nn.Linear) and abs(best_temp - 1.0) > 1e-4:
+            orig_tie = bool(getattr(model.config, "tie_word_embeddings", False))
+            orig_weight = lm_head.weight
+            orig_bias = lm_head.bias
             if orig_tie:
-                model.config.tie_word_embeddings = True
-            best_temp = 1.0
-            cal_ce_after = cal_ce_before
+                model.config.tie_word_embeddings = False
+            scaled_w = (orig_weight.detach().float() / float(best_temp)).to(orig_weight.dtype).clone()
+            lm_head.weight = nn.Parameter(scaled_w, requires_grad=False)
+            if orig_bias is not None:
+                scaled_b = (orig_bias.detach().float() / float(best_temp)).to(orig_bias.dtype).clone()
+                lm_head.bias = nn.Parameter(scaled_b, requires_grad=False)
+            # 复核烘焙后在 T=1.0 下 calibration 交叉熵是否确有改善（防多 token 候选因非共享 logsumexp 反而退化）
+            baked_cal_logits, _ = _eval_items(cal_items)
+            baked_cal_ce = round(_mean_soft_ce(baked_cal_logits, cal_targets, temperature=1.0), 6)
+            if baked_cal_ce <= cal_ce_before + 1e-6:
+                temperature_baked = True
+                cal_ce_after = baked_cal_ce
+            else:
+                lm_head.weight = orig_weight
+                lm_head.bias = orig_bias
+                if orig_tie:
+                    model.config.tie_word_embeddings = True
+                best_temp = 1.0
+                cal_ce_after = cal_ce_before
 
-    # 4) 质量门禁严格在 T=1.0 下对真实待部署权重重算，保证门禁所验即线上所跑
-    p_dev_logits_after, _ = _eval_items(personal_dev)
-    a_dev_logits_after, _ = _eval_items(anchor_dev)
-    personal_dev_ce_after = round(_mean_soft_ce(p_dev_logits_after, p_dev_targets, temperature=1.0), 6)
-    anchor_dev_ce_after = round(_mean_soft_ce(a_dev_logits_after, a_dev_targets, temperature=1.0), 6)
+        # 4) 质量门禁严格在 T=1.0 下对真实待部署权重重算，保证门禁所验即线上所跑
+        p_dev_logits_after, _ = _eval_items(personal_dev)
+        a_dev_logits_after, _ = _eval_items(anchor_dev)
+        personal_dev_ce_after = round(_mean_soft_ce(p_dev_logits_after, p_dev_targets, temperature=1.0), 6)
+        anchor_dev_ce_after = round(_mean_soft_ce(a_dev_logits_after, a_dev_targets, temperature=1.0), 6)
 
-    candidate_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(candidate_dir, safe_serialization=True)
-    tokenizer.save_pretrained(candidate_dir)
-    (candidate_dir / "temperature.json").write_text(
-        json.dumps({"temperature": best_temp, "baked_into_lm_head": temperature_baked}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        candidate_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(candidate_dir, safe_serialization=True)
+        tokenizer.save_pretrained(candidate_dir)
+        (candidate_dir / "temperature.json").write_text(
+            json.dumps({"temperature": best_temp, "baked_into_lm_head": temperature_baked}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        peak_alloc_mib = (
+            round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0), 2)
+            if device.type == "cuda"
+            else None
+        )
+        peak_reserved_mib = (
+            round(float(torch.cuda.max_memory_reserved(device)) / (1024.0 * 1024.0), 2)
+            if device.type == "cuda"
+            else None
+        )
+    except torch.cuda.OutOfMemoryError as exc:
+        raise ValueError(
+            "GPU 剩余显存不足触发低显存保护（已自动释放临时显存，未影响 :30000 在途请求）："
+            "请等待主模型高并发请求结束后重试，或调小 --lora-rank / 调低 PENSIEVE_MAIN_MEM_FRACTION。"
+        ) from exc
+    finally:
+        # 必须在调用 :30001/update_weights_from_disk 前彻底释放本进程 PyTorch 缓存池，防止 40GB 卡双常驻热重载时显存撞顶
+        model = None
+        optimizer = None
+        trainable_params.clear()
+        injected.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     return {
         "backend": "torch_tiny" if tiny_model else "torch_lora",
         "device": str(device),
-        "lora_layers": len(injected),
+        "lora_layers": injected_count,
+        "effective_lora_rank": effective_lora_rank,
         "gradient_checkpointing": use_grad_ckpt,
         "temperature_baked": temperature_baked,
+        "cuda_cache_released": True,
+        "peak_cuda_allocated_mib": peak_alloc_mib,
+        "peak_cuda_reserved_mib": peak_reserved_mib,
         "mix_counts": mix_counts,
         "step_losses": step_losses,
         "temperature_before": 1.0,

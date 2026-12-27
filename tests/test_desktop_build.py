@@ -783,3 +783,372 @@ def test_desktop_and_web_icon_suite_formats_and_package_wiring():
     for doc in (master_svg, favicon_svg, index_html):
         assert "#2c55df" not in doc.lower()
     assert "M9 8v16h14v-5h-9V8z" not in favicon_svg
+
+
+def test_qwen4_sglang_launch_contracts_ple_parser_and_sm80_qsa():
+    """回归验证 SGLang 1.0+ Qwen4-35B-A3B 真机启动契约：
+    1. Qwen4 主模型必须携带 --trust-remote-code 与 --reasoning-parser qwen4（启用 Qwen4Tokenizer 与 ReasonerGrammarBackend 分离 </think> 特殊 token）；
+    2. <=96GB 显存（含 ROCm W7900D、Colab 40G/80G 模拟档、A100/RTX5090）必须显式附带 --ple-offload-embedding，防止 SGLang memory_hook 在 --ple-offload-backend file 或非 BF16 量化模型下报错/显存溢出；
+    3. SM80/SM86/SM89（如 A100 compute_cap=8.0）在 cuda-qwen4 档位自动规避仅支持 SM90+ 的 --qsa-indexer-dtype fp8_e4m3；
+    4. 40GB A100 跑 colab-w7900d-sim 时自动校准 :30001 mem_fraction=0.06、:30000 mem_fraction=0.74，预留 >=5GB 显存余量；
+    5. local-12g 与 qwen3-compat 平替档保持零污染（不带 --ple-offload-embedding 或 --reasoning-parser qwen4）。
+    """
+    bash_bin = _resolve_bash_bin()
+    script = Path(__file__).resolve().parents[1] / "scripts" / "start_local_sglang.sh"
+
+    # 1) Colab 40GB A100 (SM80) + colab-w7900d-sim
+    colab_a100_40g_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "40",
+        "PENSIEVE_CUDA_COMPUTE_CAP": "8.0",
+        "PENSIEVE_AVAIL_RAM_GB": "80",
+        "PENSIEVE_MAIN_MODEL": "/content/models/Tech2wild--Qwen4-35B-A3B-W4A16-FP8PLE",
+        "PENSIEVE_MAIN_SERVED_NAME": "Qwen4-35B-A3B",
+        "PENSIEVE_DECISION_MODEL": "/content/models/Qwen--Qwen3-0.6B",
+        "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    sim40 = subprocess.run(
+        [bash_bin, str(script), "--profile", "colab-w7900d-sim", "--dry-run"],
+        env=colab_a100_40g_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert sim40.returncode == 0, sim40.stderr
+    assert "--trust-remote-code" in sim40.stdout
+    assert "--reasoning-parser qwen4" in sim40.stdout
+    assert "--ple-offload-embedding" in sim40.stdout
+    assert "--no-ple-offload-embedding" not in sim40.stdout
+    assert "--attention-backend triton" in sim40.stdout
+    assert "--mem-fraction-static 0.06" in sim40.stdout
+    assert "--mem-fraction-static 0.88" in sim40.stdout
+    assert "--qsa-indexer-dtype" not in sim40.stdout
+
+    # 2) ROCm W7900D (RAM < 36GB)：--ple-offload-backend file 必须同时配对 --ple-offload-embedding
+    rocm_low_ram_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "rocm",
+        "PENSIEVE_AVAIL_RAM_GB": "28",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    rocm_res = subprocess.run(
+        [bash_bin, str(script), "--profile", "rocm-w7900d", "--dry-run"],
+        env=rocm_low_ram_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert rocm_res.returncode == 0, rocm_res.stderr
+    assert "--trust-remote-code" in rocm_res.stdout
+    assert "--reasoning-parser qwen4" in rocm_res.stdout
+    assert "--ple-offload-embedding" in rocm_res.stdout
+    assert "--ple-offload-backend file" in rocm_res.stdout
+
+    # 3) CUDA A100 80GB (SM80, auto -> cuda-qwen4)：不得注入 SM90+ 专属 --qsa-indexer-dtype fp8_e4m3
+    cuda_a100_80g_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "80",
+        "PENSIEVE_CUDA_COMPUTE_CAP": "8.0",
+        "PENSIEVE_AVAIL_RAM_GB": "80",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    cuda80 = subprocess.run(
+        [bash_bin, str(script), "--dry-run"],
+        env=cuda_a100_80g_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert cuda80.returncode == 0, cuda80.stderr
+    assert "--trust-remote-code" in cuda80.stdout
+    assert "--reasoning-parser qwen4" in cuda80.stdout
+    assert "--ple-offload-embedding" in cuda80.stdout
+    assert "--qsa-indexer-dtype fp8_e4m3" not in cuda80.stdout
+
+    # 4) local-12g 保持零污染
+    local12_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "12",
+        "PENSIEVE_CUDA_COMPUTE_CAP": "8.9",
+        "PENSIEVE_AVAIL_RAM_GB": "24",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    local12 = subprocess.run(
+        [bash_bin, str(script), "--profile", "local-12g", "--dry-run"],
+        env=local12_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert local12.returncode == 0, local12.stderr
+    assert "--reasoning-parser qwen3" in local12.stdout
+    assert "--reasoning-parser qwen4" not in local12.stdout
+    assert "--ple-offload-embedding" not in local12.stdout
+
+
+def test_qwen4_profile_caps_decision_gateway_cuda_graphs_and_enables_metrics(tmp_path):
+    """回归验证（40GB A100 真机冷启动超时缺陷修复）：
+    当主模型为 Qwen4-35B-A3B（colab-w7900d-sim 或 cuda-qwen4）且 SGLang 1.0+ 支持
+    --disable-prefill-cuda-graph 与 --cuda-graph-max-bs-decode 时，:30001 决策网关必须自动携带该两项参数，
+    防止 40GB+ 大显存下 :30001 捕获 bs=1..128 + prefill CUDA Graph 耗时 >180s 超时并多占 ~1.5GiB 显存；
+    同时 :30000 主模型自动开启 --enable-metrics 暴露 Prometheus 缓存与投机解码指标。
+    """
+    bash_bin = _resolve_bash_bin()
+    script = Path(__file__).resolve().parents[1] / "scripts" / "start_local_sglang.sh"
+
+    fake_py = tmp_path / "fake_sglang_py.sh"
+    fake_py.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$*\" == *\"--help\"* ]]; then\n"
+        "  echo \"usage: launch_server [--disable-decode-cuda-graph] [--disable-prefill-cuda-graph] [--cuda-graph-max-bs-decode N] [--enable-cache-report] [--enable-metrics] [--enable-strict-thinking] [--admin-api-key K]\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PENSIEVE_SGLANG_PYTHON": str(fake_py),
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "40",
+        "PENSIEVE_CUDA_COMPUTE_CAP": "8.0",
+        "PENSIEVE_AVAIL_RAM_GB": "80",
+        "PENSIEVE_MAIN_MODEL": "/content/models/Tech2wild--Qwen4-35B-A3B-W4A16-FP8PLE",
+        "PENSIEVE_MAIN_SERVED_NAME": "Qwen4-35B-A3B",
+        "PENSIEVE_DECISION_MODEL": "/content/models/Qwen--Qwen3-0.6B",
+        "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    res = subprocess.run(
+        [bash_bin, str(script), "--profile", "colab-w7900d-sim", "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert res.returncode == 0, res.stderr
+    dec_line = next(ln for ln in res.stdout.splitlines() if ln.startswith("[DRY-RUN] DECISION_CMD:"))
+    main_line = next(ln for ln in res.stdout.splitlines() if ln.startswith("[DRY-RUN] MAIN_CMD:"))
+    assert "--disable-prefill-cuda-graph" in dec_line
+    assert "--cuda-graph-max-bs-decode 8" in dec_line
+    assert "--enable-strict-thinking" not in dec_line
+    assert "--enable-metrics" in main_line
+    assert "--enable-strict-thinking" in main_line
+    # SGLang 1.0+ 已移除 --disable-cuda-graph，必须自动升级为 --disable-decode-cuda-graph + --disable-prefill-cuda-graph
+    assert "--disable-cuda-graph" not in main_line
+    assert "--disable-decode-cuda-graph" in main_line
+    assert "--disable-prefill-cuda-graph" in main_line
+    assert "--cuda-graph-max-bs-decode" not in main_line
+
+    # ROCm W7900D H0-d 开关 PENSIEVE_DISABLE_CUDA_GRAPH=1 在 SGLang 1.0+ 下同样必须升级为新双参数
+    rocm_sgl1_res = subprocess.run(
+        [bash_bin, str(script), "--profile", "rocm-w7900d", "--dry-run"],
+        env={
+            **os.environ,
+            "PENSIEVE_SGLANG_PYTHON": str(fake_py),
+            "PENSIEVE_GPU_BACKEND": "rocm",
+            "PENSIEVE_AVAIL_RAM_GB": "28",
+            "PENSIEVE_DISABLE_CUDA_GRAPH": "1",
+            "PENSIEVE_THINKING_MOCK": "0",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert rocm_sgl1_res.returncode == 0, rocm_sgl1_res.stderr
+    rocm_main = next(ln for ln in rocm_sgl1_res.stdout.splitlines() if ln.startswith("[DRY-RUN] MAIN_CMD:"))
+    assert "--disable-cuda-graph" not in rocm_main
+    assert "--disable-decode-cuda-graph" in rocm_main
+    assert "--disable-prefill-cuda-graph" in rocm_main
+
+
+def test_40gb_qwen4_mem_fraction_calibration_and_minimal_path_node_discovery(tmp_path, monkeypatch):
+    """回归验证（40GB A100 Mamba/KV 池启动 OOM 缺陷 + 极简 PATH 下 Pi Runtime Node 探测）：
+    1. 40GB 卡（<=42GB）运行 Qwen4-35B-A3B (23.62GB 主权重 + 2.33GB MTP 草稿层 + :30001 3.6GB) 时，
+       旧 0.74 静态显存比例仅剩 0.12GB 导致 max_mamba_cache_size=-3 启动崩溃；
+       校准后 colab-w7900d-sim 与 cuda-qwen4 在 <=42GB Qwen4 下必须输出 :30001 0.06 / :30000 0.88，
+       而 80GB/96GB/140GB 大卡及 Qwen3 兼容档保持原比例零退化。
+    2. 当非登录 SSH / 守护进程 PATH 不含 /tools/node/bin 时，resolve_node_bin 必须能回退命中可执行 node。
+    """
+    bash_bin = _resolve_bash_bin()
+    script = Path(__file__).resolve().parents[1] / "scripts" / "start_local_sglang.sh"
+
+    base_40g_env = {
+        **os.environ,
+        "PENSIEVE_GPU_BACKEND": "cuda",
+        "PENSIEVE_GPU_VRAM_GB": "40",
+        "PENSIEVE_CUDA_COMPUTE_CAP": "8.0",
+        "PENSIEVE_AVAIL_RAM_GB": "80",
+        "PENSIEVE_MAIN_MODEL": "/content/models/Tech2wild--Qwen4-35B-A3B-W4A16-FP8PLE",
+        "PENSIEVE_MAIN_SERVED_NAME": "Qwen4-35B-A3B",
+        "PENSIEVE_DECISION_MODEL": "/content/models/Qwen--Qwen3-0.6B",
+        "PENSIEVE_DECISION_SERVED_NAME": "Qwen/Qwen3-0.6B",
+        "PENSIEVE_THINKING_MOCK": "0",
+    }
+    for prof in ("colab-w7900d-sim", "cuda-qwen4"):
+        out = subprocess.run(
+            [bash_bin, str(script), "--profile", prof, "--dry-run"],
+            env=base_40g_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert out.returncode == 0, out.stderr
+        dec_line = next(ln for ln in out.stdout.splitlines() if ln.startswith("[DRY-RUN] DECISION_CMD:"))
+        main_line = next(ln for ln in out.stdout.splitlines() if ln.startswith("[DRY-RUN] MAIN_CMD:"))
+        assert "--mem-fraction-static 0.06" in dec_line, f"{prof} 40GB DECISION_CMD expected 0.06, got: {dec_line}"
+        assert "--mem-fraction-static 0.88" in main_line, f"{prof} 40GB MAIN_CMD expected 0.88, got: {main_line}"
+        if prof == "colab-w7900d-sim":
+            assert "--attention-backend triton" in dec_line, f"colab-w7900d-sim DECISION_CMD must also force triton (avoiding flashinfer ninja JIT): {dec_line}"
+
+    from server import agent_runtime
+
+    fake_node_dir = tmp_path / "colab_tools_node" / "bin"
+    fake_node_dir.mkdir(parents=True)
+    fake_node = fake_node_dir / "node"
+    fake_node.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_node.chmod(0o755)
+
+    monkeypatch.delenv("PENSIEVE_NODE_BIN", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty_bin"))
+    resolved = agent_runtime.resolve_node_bin(fallback_candidates=(str(fake_node),))
+    assert resolved == str(fake_node)
+
+
+def test_qwen4_fp8_ple_triton_shim_e4m3fn_256_bit_exact_and_arch_gate(tmp_path):
+    """回归验证（40GB A100 SM80 与 W7900D RDNA3 gfx1100 真机 FP8 PLE Triton 编译崩溃修复）：
+    sglang==1.0.1 的 qwen4_exp._gather_ple_embedding_from_pinned_kernel 硬编码 tl.float8e4nv，
+    在 SM80 (A100) 与 RDNA3 (W7900D) 上首次前向即报 CompilationError: type fp8e4nv not supported。
+    验证通用 uint8->bf16 解码全部 256 个字节逐位精确、架构门控准确且随 colab_rehearsal 打包分发。
+    """
+    import struct
+    import tarfile
+    import types
+    from scripts.sglang_compat import ple_fp8_shim
+
+    def ref_e4m3fn_to_bf16_bits(u: int) -> int:
+        sign = (u & 0x80) << 8
+        exp = (u >> 3) & 0x0F
+        mant = u & 0x07
+        if exp == 15 and mant == 7:
+            return sign | 0x7FC0
+        if exp == 0:
+            if mant == 0:
+                return sign
+            val = (mant / 8.0) * (2.0 ** -6)
+            f32_bits = struct.unpack(">I", struct.pack(">f", val))[0]
+            return sign | ((f32_bits >> 16) & 0x7FFF)
+        val = (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+        f32_bits = struct.unpack(">I", struct.pack(">f", val))[0]
+        return sign | ((f32_bits >> 16) & 0x7FFF)
+
+    for byte_val in range(256):
+        got = ple_fp8_shim.decode_e4m3fn_byte_to_bf16_bits(byte_val)
+        exp_bits = ref_e4m3fn_to_bf16_bits(byte_val)
+        assert got == exp_bits, f"byte 0x{byte_val:02X}: got 0x{got:04X} != expected 0x{exp_bits:04X}"
+
+    assert ple_fp8_shim.device_needs_fp8e4nv_ple_shim(cuda_cap=(8, 0), hip_version=None, force=False) is True
+    assert ple_fp8_shim.device_needs_fp8e4nv_ple_shim(cuda_cap=(8, 6), hip_version=None, force=False) is True
+    assert ple_fp8_shim.device_needs_fp8e4nv_ple_shim(cuda_cap=None, hip_version="6.3.42131", force=False) is True
+    assert ple_fp8_shim.device_needs_fp8e4nv_ple_shim(cuda_cap=(8, 9), hip_version=None, force=False) is False
+    assert ple_fp8_shim.device_needs_fp8e4nv_ple_shim(cuda_cap=(9, 0), hip_version=None, force=False) is False
+
+    sentinel_orig = object()
+    sentinel_univ = object()
+    fake_mod_sm80 = types.SimpleNamespace(_gather_ple_embedding_from_pinned_kernel=sentinel_orig)
+    patched = ple_fp8_shim.patch_qwen4_ple_fp8_kernel_if_needed(
+        fake_mod_sm80,
+        cuda_cap=(8, 0),
+        hip_version=None,
+        replacement_kernel=sentinel_univ,
+    )
+    assert patched is True
+    assert fake_mod_sm80._gather_ple_embedding_from_pinned_kernel is sentinel_univ
+
+    fake_mod_sm90 = types.SimpleNamespace(_gather_ple_embedding_from_pinned_kernel=sentinel_orig)
+    patched_sm90 = ple_fp8_shim.patch_qwen4_ple_fp8_kernel_if_needed(
+        fake_mod_sm90,
+        cuda_cap=(9, 0),
+        hip_version=None,
+        replacement_kernel=sentinel_univ,
+    )
+    assert patched_sm90 is False
+    assert fake_mod_sm90._gather_ple_embedding_from_pinned_kernel is sentinel_orig
+
+    # QSA sparse decode: SM80 无 flash_attn(FA2) 时必须回退至内置 sparse_gqa_packed_decode_triton，避免 FA4 CuTe DSL MLIRError
+    called_triton_args: list[tuple] = []
+
+    def fake_sparse_triton(q, k, v, rel_idx, cu_q, cu_k, valid_cnt, scale):
+        called_triton_args.append((q, k, v, scale))
+        return "TRITON_QSA_OK"
+
+    orig_resolver = lambda: (lambda **_kw: "CUTE_FA4_CRASH")
+    fake_qsa_sm80 = types.SimpleNamespace(
+        _resolve_flash_attn_varlen_func=orig_resolver,
+        sparse_gqa_packed_decode_triton=fake_sparse_triton,
+    )
+    assert (
+        ple_fp8_shim.patch_qwen_sparse_attn_triton_decode_if_needed(
+            fake_qsa_sm80,
+            cuda_cap=(8, 0),
+            has_fa2=False,
+            force_triton=False,
+        )
+        is True
+    )
+    fake_qsa_sm90 = types.SimpleNamespace(
+        _resolve_flash_attn_varlen_func=orig_resolver,
+        sparse_gqa_packed_decode_triton=fake_sparse_triton,
+    )
+    assert (
+        ple_fp8_shim.patch_qwen_sparse_attn_triton_decode_if_needed(
+            fake_qsa_sm90,
+            cuda_cap=(9, 0),
+            has_fa2=False,
+            force_triton=False,
+        )
+        is False
+    )
+    assert (
+        ple_fp8_shim.patch_qwen_sparse_attn_triton_decode_if_needed(
+            fake_qsa_sm90,
+            cuda_cap=(9, 0),
+            has_fa2=True,
+            force_triton=True,
+        )
+        is True
+    )
+
+    # colab_rehearsal bundle 必须包含 sglang_compat 垫片文件
+    bash_bin = _resolve_bash_bin()
+    rehearsal_script = Path(__file__).resolve().parents[1] / "scripts" / "colab_rehearsal.sh"
+    bundle_tar = tmp_path / "ple-shim-bundle.tar.gz"
+    res = subprocess.run(
+        [bash_bin, str(rehearsal_script), "bundle", "--output", str(bundle_tar)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert res.returncode == 0, res.stderr
+    with tarfile.open(bundle_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "scripts/sglang_compat/sitecustomize.py" in names
+    assert "scripts/sglang_compat/ple_fp8_shim.py" in names
+
+
+
+

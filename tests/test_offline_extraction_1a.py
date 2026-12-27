@@ -137,7 +137,22 @@ def test_judgment_processing_tolerates_fenced_and_think_wrapped_json(tmp_path, m
 def test_resolve_extract_timeout_clamps_bounds(monkeypatch):
     monkeypatch.delenv("PENSIEVE_EXTRACT_TIMEOUT", raising=False)
     monkeypatch.delenv("PENSIEVE_JOB_LEASE_TTL", raising=False)
+    monkeypatch.delenv("PENSIEVE_LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
     assert resolve_extract_timeout() == 120.0
+    # 即使未显式设置 PENSIEVE_EXTRACT_TIMEOUT，短租约下默认超时也必须严格受 lease_ttl - 15s 夹紧
+    monkeypatch.setenv("PENSIEVE_JOB_LEASE_TTL", "90")
+    assert resolve_extract_timeout() == 75.0
+    monkeypatch.delenv("PENSIEVE_JOB_LEASE_TTL", raising=False)
+
+    # Qwen4 35B 主模型（离线提取强制 reasoning_effort=low，实测单篇耗时 ~96s）默认提升至 240s（仍严格 < 300s 租约 - 15s）
+    monkeypatch.setenv("PENSIEVE_LLM_MODEL", "Qwen4-35B-A3B")
+    assert resolve_extract_timeout() == 240.0
+    monkeypatch.setenv("PENSIEVE_JOB_LEASE_TTL", "180")
+    assert resolve_extract_timeout() == 165.0
+    monkeypatch.delenv("PENSIEVE_JOB_LEASE_TTL", raising=False)
+    monkeypatch.delenv("PENSIEVE_LLM_MODEL", raising=False)
+
     monkeypatch.setenv("PENSIEVE_EXTRACT_TIMEOUT", "45")
     assert resolve_extract_timeout() == 45.0
     monkeypatch.setenv("PENSIEVE_EXTRACT_TIMEOUT", "1")
@@ -149,6 +164,7 @@ def test_resolve_extract_timeout_clamps_bounds(monkeypatch):
     assert resolve_extract_timeout() == 105.0
     for bad in ("invalid", "nan", "inf", "-inf"):
         monkeypatch.setenv("PENSIEVE_EXTRACT_TIMEOUT", bad)
+        monkeypatch.delenv("PENSIEVE_JOB_LEASE_TTL", raising=False)
         assert resolve_extract_timeout() == 120.0
 
 
@@ -191,3 +207,35 @@ def test_thinking_graph_proxy_and_offline_deep_client_alignment(monkeypatch):
     monkeypatch.setenv("PENSIEVE_DEEP_LLM_BASE_URL", "http://100.64.10.20:30002/v1")
     deep_client = build_deep_stream_client()
     assert deep_client is not None and deep_client.model == "deep-model"
+
+
+def test_agent_service_extract_json_object_strips_think_braces_and_orphan_close_tag():
+    """回归验证（35B 推理模型 <think> 内含花括号导致总结 JSON 提取失败与标签泄漏修复）：
+    当 <think> 或预置孤立 </think> 前的推理草稿包含 {"draft": ...} 花括号时，
+    _extract_json_object 必须先剥离思考块再提取真实 JSON，且不得破坏原本合法的含 <think> 引文 JSON。
+    """
+    from server.agent_service import _extract_json_object
+
+    with_think_braces = (
+        '<think>先草拟字段结构 {"title": "草稿", "bad": true} 再正式输出</think>\n'
+        '{"title": "正式总结", "executive_summary": "核心结论", "key_points": ["要点1"], "action_items": []}'
+    )
+    parsed1 = _extract_json_object(with_think_braces)
+    assert parsed1 is not None
+    assert parsed1["title"] == "正式总结"
+
+    orphan_close_braces = (
+        '推演 schema {"tmp": 1} 完毕</think>\n'
+        '```json\n{"title": "孤立闭标签总结", "executive_summary": "正常", "key_points": [], "action_items": []}\n```'
+    )
+    parsed2 = _extract_json_object(orphan_close_braces)
+    assert parsed2 is not None
+    assert parsed2["title"] == "孤立闭标签总结"
+
+    # 原文已是合法 JSON 且字符串内引用了 <think> 字样时，必须原样保留不误删
+    literal_json = '{"title": "剥离 <think> 标签实验", "executive_summary": "保留 </think> 字面量", "key_points": [], "action_items": []}'
+    parsed3 = _extract_json_object(literal_json)
+    assert parsed3 is not None
+    assert "<think>" in parsed3["title"]
+    assert "</think>" in parsed3["executive_summary"]
+

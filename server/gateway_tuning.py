@@ -327,6 +327,8 @@ def get_gateway_tuning_status(
             "transformers_available": bool(hw.get("transformers_available")),
             "strategy": str(hw.get("strategy") or "cpu_or_toy"),
             "vram_free_gb": hw.get("vram_free_gb"),
+            "recommended_lora_rank": hw.get("recommended_lora_rank"),
+            "degradation_hint": hw.get("degradation_hint"),
         },
         "latest_run": latest_run,
         "recent_runs": sanitized_runs,
