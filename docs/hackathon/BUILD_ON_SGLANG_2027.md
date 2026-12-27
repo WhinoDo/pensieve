@@ -1,6 +1,6 @@
 # Build on SGLang 2027 黑客松开源基线与离线评测指南
 
-本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**正式赛期 7 天（`2027-01-11` – `2027-01-17`）新增功能与 Commit 对照记录表**（赛前演练排期详见 [开发与分级测试推进计划](DEVELOPMENT_PLAN.md)，赛场单变量消融执行卡详见 [赛期实验假设清单](EXPERIMENT_HYPOTHESES.md)）。
+本文档用于明确 **Pensieve** 在参与「Build on SGLang」黑客松时的**赛前既有开源基线声明**、**AMD Radeon PRO W7900D (48GB) 离线一键评测流程**，以及**正式赛期 7 天（`2027-01-11` – `2027-01-17`）新增功能与 Commit 对照记录表**。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ### 1.2 赛前公开封版基线 Tag 声明（`2027-01-09` 锁定）
 
-在 `v0.1.0` 首个公开发行版之后、正式开赛（`2027-01-11`）之前，仓库在公开 `main` 主干上持续完成了桌面应用架构加固、个人路由软标签伴随采样底座、二期 **56 条零隐私思考图谱压测回放集**（`seed/thinking_benchmark_replay.jsonl`）、**四层观测与自动化消融门禁工具**（`tools/benchmark_thinking_sglang.py compare`）、**ROCm RDNA 3 环境变量开关预留**以及 **[赛期实验假设清单](EXPERIMENT_HYPOTHESES.md)**。
+在 `v0.1.0` 首个公开发行版之后、正式开赛（`2027-01-11`）之前，仓库在公开 `main` 主干上持续完成了桌面应用架构加固、个人路由软标签伴随采样底座、二期 **56 条零隐私思考图谱压测回放集**（`seed/thinking_benchmark_replay.jsonl`）、**四层观测与自动化消融门禁工具**（`tools/benchmark_thinking_sglang.py compare`）以及 **ROCm RDNA 3 环境变量开关预留**。
 
 为确保赛前准备与赛期 7 天真机冲刺成果边界 100% 透明可审计：
 
@@ -76,7 +76,7 @@ export PENSIEVE_BIND_HOST="0.0.0.0"                                     # 如需
 | **旁路向量检索** | CPU 进程内 | 自动探测 `data/models/bge-small-zh-v1.5-onnx` 或 `PENSIEVE_EMBEDDING_MODEL_PATH`（0 显存）；缺权重时自动退化词法检索，零报错 |
 | **Pensieve 服务** | `:8095` | 自动注入上述双端口地址并等待 `/api/health` 就绪，浏览器打开 `http://127.0.0.1:8095/write`（默认演示密码 `pensieve-demo`，可用 `PENSIEVE_AUTH_PASSWORD` 覆盖） |
 
-此外，`scripts/start_local_sglang.sh` 在 `rocm` 分支预留了 4 个默认零退化的 RDNA 3（`gfx1100`）单变量消融开关（`PENSIEVE_ROCM_DISABLE_AITER`、`PENSIEVE_ROCM_DISABLE_FUSED_MLA`、`PENSIEVE_ATTENTION_BACKEND`、`PENSIEVE_DISABLE_CUDA_GRAPH`），配合 `scripts/benchmark_sglang_profile.sh --compare` 可一键复现 [EXPERIMENT_HYPOTHESES.md](EXPERIMENT_HYPOTHESES.md) 中的 `H0–H4` 实验。
+此外，`scripts/start_local_sglang.sh` 在 `rocm` 分支预留了 4 个默认零退化的 RDNA 3（`gfx1100`）单变量消融开关（`PENSIEVE_ROCM_DISABLE_AITER`、`PENSIEVE_ROCM_DISABLE_FUSED_MLA`、`PENSIEVE_ATTENTION_BACKEND`、`PENSIEVE_DISABLE_CUDA_GRAPH`），配合 `scripts/benchmark_sglang_profile.sh --compare` 可在 W7900D 环境下复现单变量消融对比。
 
 ### 2.3 其他算力档位与无卡复核
 
@@ -104,10 +104,10 @@ export PENSIEVE_BIND_HOST="0.0.0.0"                                     # 如需
 
 | 日期 | Commit SHA | 涉及模块 | 新增特性 / SGLang 深度优化摘要 | 验证方式与实测指标 |
 | --- | --- | --- | --- | --- |
-| 2027-01-11 (Day 1) | _TBD_ | _TBD_ | _赛期填写（W7900D 首航、H0 RDNA 3 边界核验与 Baseline 锁定）_ | _TBD_ |
-| 2027-01-12 (Day 2) | _TBD_ | _TBD_ | _赛期填写（H1 XGrammar Schema 瘦身与 H2 RadixAttention 前缀消融）_ | _TBD_ |
-| 2027-01-13 (Day 3) | _TBD_ | _TBD_ | _赛期填写（H3 EAGLE 投机步数、1/4/8 并发吞吐与 RDNA 3 调度去空泡）_ | _TBD_ |
-| 2027-01-14 (Day 4) | _TBD_ | _TBD_ | _赛期填写（H4 48GB 余量 0.6B 后台微调与 <2s 零停机热重载闭环）_ | _TBD_ |
-| 2027-01-15 (Day 5) | _TBD_ | _TBD_ | _赛期填写（全链路消融总表收口与进化舱端到端联调）_ | _TBD_ |
-| 2027-01-16 (Day 6) | _TBD_ | _TBD_ | _赛期填写（纯净断网环境一键冷启动终验与 90s 实测演示录制）_ | _TBD_ |
-| 2027-01-17 (Day 7) | _TBD_ | _TBD_ | _赛期填写（最终文档 SHA 对账、作品打包提交与评审复核缓冲）_ | _TBD_ |
+| 2027-01-11 (Day 1) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-12 (Day 2) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-13 (Day 3) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-14 (Day 4) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-15 (Day 5) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-16 (Day 6) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |
+| 2027-01-17 (Day 7) | _TBD_ | _TBD_ | _赛期填写_ | _TBD_ |

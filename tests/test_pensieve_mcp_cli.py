@@ -795,6 +795,7 @@ def test_mcp_attach_reference_pdf_and_grounded_push_cards_with_backup(tmp_path):
 
 def test_offline_lite_store_auto_merges_into_desktop_on_startup(tmp_path, monkeypatch):
     """桌面端未启动时写入离线副库（含公式卡与暂存 PDF 文献源），下次桌面端启动自动静默合入主库且删除后不复活。"""
+    import time
     import httpx
     from server.lite_sync import sync_lite_stores_to_db
     from tests.test_desktop import desktop_env
@@ -917,6 +918,17 @@ def test_offline_lite_store_auto_merges_into_desktop_on_startup(tmp_path, monkey
             trust_env=False,
             headers={"x-pensieve-desktop-token": ready["token"]},
         ) as client:
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    health_resp = client.get("/api/health")
+                    health_resp.raise_for_status()
+                    break
+                except httpx.ConnectError:
+                    assert d_proc.poll() is None, d_proc.stderr.read()
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
             boards_resp = client.get("/api/thinking/boards")
             assert boards_resp.status_code == 200, boards_resp.text
             boards = boards_resp.json()["boards"]

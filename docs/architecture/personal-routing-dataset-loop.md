@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-16
 - **状态**：Draft（待评审实施）
-- **关联文档**：[实时辅助思考图谱 Spec](realtime-thinking-graph.md)、[节点发散与文献源深挖 Spec](node-divergent-thinking-graph.md)、[ADR 0001：冻结契约不作为重构对象](../adr/0001-frozen-contracts-are-not-refactor-targets.md)、[Build on SGLang 2027 指南](../hackathon/BUILD_ON_SGLANG_2027.md)、[赛前与赛期开发测试推进计划](../hackathon/DEVELOPMENT_PLAN.md)、[领域词表](../../GLOSSARY.md)
+- **关联文档**：[实时辅助思考图谱 Spec](realtime-thinking-graph.md)、[节点发散与文献源深挖 Spec](node-divergent-thinking-graph.md)、[ADR 0001：冻结契约不作为重构对象](../adr/0001-frozen-contracts-are-not-refactor-targets.md)、[Build on SGLang 2027 指南](../hackathon/BUILD_ON_SGLANG_2027.md)、[领域词表](../../GLOSSARY.md)
 
 ---
 

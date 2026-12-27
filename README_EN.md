@@ -298,7 +298,7 @@ npm run e2e --prefix frontend
 - [Personal Routing Dataset & 0.6B Cognitive Gateway Fine-Tuning Spec](docs/architecture/personal-routing-dataset-loop.md)
 - [Optional Self-Hosted Deployment Reference](deploy/README.md)
 - [Contributing & Branch Guidelines](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
-- [Build on SGLang 2027 Baseline & Offline W7900D Evaluation Guide](docs/hackathon/BUILD_ON_SGLANG_2027.md) · [Development & Tiered Testing Plan](docs/hackathon/DEVELOPMENT_PLAN.md)
+- [Build on SGLang 2027 Baseline & Offline W7900D Evaluation Guide](docs/hackathon/BUILD_ON_SGLANG_2027.md)
 
 ---
 

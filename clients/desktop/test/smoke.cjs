@@ -731,7 +731,9 @@ async function main() {
     await settings.screenshot({ path: path.join(os.tmpdir(), 'pensieve-model-settings-smoke.png') });
     await Promise.all([
       settings.waitForEvent('close'),
-      settings.getByRole('button', { name: '关闭', exact: true }).click(),
+      settings.getByRole('button', { name: '关闭', exact: true }).click({ noWaitAfter: true }).catch(err => {
+        if (!/Target page, context or browser has been closed/i.test(String(err))) throw err;
+      }),
     ]);
     const rememberedBounds = await app.evaluate(({ BrowserWindow }) => {
       // Page.close() may resolve before its BrowserWindow leaves the list.
@@ -762,7 +764,9 @@ async function main() {
     await assert.rejects(fs.access(path.join(userData, 'model-config.json')));
     await Promise.all([
       reopenSettings.waitForEvent('close'),
-      reopenSettings.getByRole('button', { name: '取消', exact: true }).click(),
+      reopenSettings.getByRole('button', { name: '取消', exact: true }).click({ noWaitAfter: true }).catch(err => {
+        if (!/Target page, context or browser has been closed/i.test(String(err))) throw err;
+      }),
     ]);
     console.log('PASS OS encrypted model settings, synthetic connection test, clear, window/diary restore and restart');
   } catch (error) {

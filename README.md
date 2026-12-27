@@ -241,7 +241,7 @@ npm run e2e --prefix frontend
 - [个人路由数据集与 0.6B 认知网关微调闭环 Spec](docs/architecture/personal-routing-dataset-loop.md)
 - [通用自托管部署参考](deploy/README.md)
 - [贡献指南与分支维护规范](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
-- [Build on SGLang 2027 黑客松基线与 W7900D 离线评测指南](docs/hackathon/BUILD_ON_SGLANG_2027.md) · [三支线并行开发与 GitHub 维护计划](docs/hackathon/DEVELOPMENT_PLAN.md)
+- [Build on SGLang 2027 黑客松基线与 W7900D 离线评测指南](docs/hackathon/BUILD_ON_SGLANG_2027.md)
 
 ---
 

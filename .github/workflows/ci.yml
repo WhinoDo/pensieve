@@ -51,8 +51,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-      - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python and Pi runtime dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          npm ci --prefix agent-runtime --ignore-scripts
       - name: Run full pytest suite
         run: python -m pytest -q
 

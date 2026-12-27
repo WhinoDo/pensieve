@@ -90,7 +90,7 @@ PENSIEVE_GPU_BACKEND=rocm ./scripts/start_local_sglang.sh --dry-run
 
 ### 单主干与三支线协作约定
 
-Pensieve 保持 **`main` 为唯一长期稳定主干**，不维护长期分叉的开源/赛事平行分支，按以下约定推进三条并行支线（详见 [三支线并行开发与 GitHub 维护计划](docs/hackathon/DEVELOPMENT_PLAN.md)）：
+Pensieve 保持 **`main` 为唯一长期稳定主干**，不维护长期分叉的开源/赛事平行分支，按以下约定推进并行开发：
 
 - **日常开源与功能支线**：从 `main` 切出短生命周期分支（`feat/*`、`fix/*`、`docs/oss-*`），验证通过合回 `main` 后立即删除旧分支。
 - **SGLang 性能演练支线**：赛前通用性能与压测脚本通过 `exp/sglang-*` 短分支合入 `main` 并在 `2027-01-10` 封版 `v0.2.0`；已发布 Tag（如 `v0.1.0`、`v0.2.0`）保持不可变。
