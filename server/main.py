@@ -125,7 +125,7 @@ def create_app(
     database = Database(db_path or DB_PATH)
     auth = AuthConfig(password=auth_password)
     limiter = LoginRateLimit()
-    app = FastAPI(title="Pensieve", version="0.2.9")
+    app = FastAPI(title="Pensieve", version="0.2.10")
     # 显式旁路全部 SSE 流式端点与 .woff2 字体，确保新旧 Starlette 环境下实时首帧零缓冲，静态资源与 JSON 传输缩减约 70%。
     app.add_middleware(_SSESafeGZipMiddleware, minimum_size=1024, compresslevel=6)
     if os.environ.get('PENSIEVE_MAINTENANCE') == '1':

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-27
+
+### Added
+
+- **MCP App Single-Call Streaming & IDE Plugin Rules (`frontend/src/mcp-app/`, `server/mcp_registry.py`, `plugins/{antigravity,codex}`)**:
+  - Upgraded `pensieve_open_board` to accept `ops`, `title`, `body`, `workspace_root`, and `replace_graph` directly for one-step progressive streaming card rendering (`ontoolinputpartial` / `streamingOps.ts`), added MCP tool capability `annotations`, refined `420px` narrow-sidebar clearance, and synced refreshed Antigravity & Codex plugin bundles and workspace rules.
+- **Shared Structured Document Renderer & Accessibility Primitives (`frontend/src/ui/`)**:
+  - Added `StructuredDocumentView.tsx` (Markdown, fenced code blocks, and KaTeX math rendering) for `/inbox` and `ReferenceReaderDrawer`, along with ref-counted `bodyScrollLock.ts`, multi-layer `focusTrap.ts`, and streaming hover spotlight stabilization (`cardHover.ts`).
+- **Qwen4-35B Cross-Architecture SGLang Compatibility & Low-VRAM Tuning Guards (`scripts/sglang_compat/`, `scripts/start_local_sglang.sh`, `tools/finetune_decision_gateway.py`)**:
+  - Added a bit-exact universal E4M3FN→BF16 Triton PLE FP8 gather shim (`ple_fp8_shim.py`, `sitecustomize.py`) and SM80 QSA Triton decode fallback for SGLang 1.0+ on Ampere/RDNA3, `cuda-qwen4` launch profile, Qwen4 thinking-budget & timeout calibration (`QWEN4_STREAM_TIMEOUT` / `QWEN4_EXTRACT_TIMEOUT`), and low-VRAM CPU-fallback protection with recommended LoRA rank hints.
+- **English Documentation, GPU-Free Full CI & Privacy Guard**:
+  - Added `README_EN.md`, unsigned macOS/Windows first-launch guides (`docs/clients.md`), verbatim Apache-2.0 `LICENSE` + `NOTICE`, `.github/workflows/ci.yml`, `tools/check_privacy_guard.py`, and upgraded the 56-case thinking replay benchmark suite.
+
+### Fixed
+
+- **Real-Time Thinking Graph & Multi-Root Forest Hardening (150+ TDD-Verified Extreme QA Fixes)**:
+  - Hardened `ClauseContinuationCoalescer` with `pro`/`con` polarity-flip and transition-conjunction guards, fixed overlap-prefix ghost-card retention and SLA upper-bound constraint polarity, and improved grounded fallback `conclusion` + `ai_review` generation.
+  - Restored degraded Unicode/slash formulas back to valid LaTeX, sanitized truncated/malformed macros (preventing raw `#cc0000` KaTeX errors), separated search-filter dimming from timeline archival preview states, and added 2D grid wrapping for multi-root forests.
+  - Protected IME `isComposing` sessions during thinking-cell / full-text mode switches, filtered pure-emoji/whitespace edit triggers, re-anchored `diary_body_snapshot` offsets after empty-cell deletion, and improved 8–10 card viewport fit around the floating editor pod.
+  - Preserved `[P0]`/`[P1]` prefixes, leading emojis, `latex`, `ai_review`, `dev_status`, `reference_link`, and multi-root structure across all 7 board import/export formats (`.md`/`.xmind`/`.canvas`/`.opml`/`.mmd`/`.dossier.md`/`.svg`).
+- **Five Core Workbenches Visual & Contrast Fixes**:
+  - Fixed `/atlas` direct-route auto-open, KaTeX rendering in the atlas inspector, and co-citation edge overlap; upgraded dark-theme contrast in `LiteConflictResolverModal` (`>13:1`) and tightened empty-state & keyboard navigation across `/inbox`, `/more` routing calibration, and MCP side-panel views.
+- **In-App Ed25519 Hot-Update Compatibility**:
+  - Kept `hotUpdate.minShellVersion` at `0.2.9` because the Electron shell is unchanged since `v0.2.9`, allowing existing `v0.2.9` desktop installs to hot-update in-app while fresh installs and earlier versions receive full tri-platform `v0.2.10` installers.
+
 ## [0.2.9] - 2026-12-26
 
 ### Added

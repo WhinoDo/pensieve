@@ -1,7 +1,7 @@
 {
   "name": "pensieve-frontend",
   "private": true,
-  "version": "0.2.9",
+  "version": "0.2.10",
   "type": "module",
   "license": "Apache-2.0",
   "description": "Pensieve Web 与桌面端 React 前端工程（Vite + TypeScript + React 19），经 /api 契约对接 FastAPI 服务。",

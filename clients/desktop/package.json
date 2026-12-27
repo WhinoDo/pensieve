@@ -1,7 +1,7 @@
 {
   "name": "pensieve-desktop",
   "productName": "Pensieve",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "Pensieve 本地优先实时思考图谱与可溯源个人判断数据集桌面客户端（Windows / macOS）",
   "main": "main.js",
   "private": true,
