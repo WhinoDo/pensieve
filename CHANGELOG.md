@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-28
+
+### Fixed
+
+- **Graph Pruning, 20-Second Tombstone Recovery & Non-Body Subtree Protection (`frontend/src/features/thinking/prune.ts`, `thinkingCells.ts`, `useThinkingSession.ts`)**:
+  - Restored full parent-child hierarchies and outgoing edges when cutting and pasting a shared-quote sentence back within 20 seconds (`reparentedChildren` tracking).
+  - Tightened short/medium quote retention (`>= 75%` contiguous coverage) with transient `detached_evidence_quote` tracking so inverted/deleted prose no longer leaves unprunable ghost cards, and persisted cleared-canvas checkpoints while scrubbing stale `diary_body` offsets from protected non-body cards.
+  - Preserved shared ancestor nodes when clearing a cell that still hosts protected `node_input` / `ai_diverged` children (`来源正文已清空（保留以承接下方子卡片）`), preventing child subtrees from flattening into orphan roots.
+- **Persistent Weighing Hydration, Reversal Visual States & Coordinated Clause Fidelity (`routingSampling.ts`, `IbisWeighingStrip.tsx`, `ThinkingCardNode.tsx`, `server/thinking_graph.py`, `server/thinking_service.py`)**:
+  - Hydrated saved `ibis_option_weighing` selections and rationale notes from backend `routing-cases` across page reloads.
+  - Added explicit `.tg-card--overturned` styling (muted dashed border + strikethrough label) for superseded conclusions after 180° decision reversals, blocked mis-parenting winning conclusions under rejected options, added live-text rebuild recovery when clearing duplicated first cells, and preserved explicit binary alternatives, multi-measure remediation items, and `且`-joined metric facts.
+- **Formula Anti-Hallucination Guards, Underscore Wrapping & Editor Sync (`server/thinking_graph.py`, `FormulaFieldEditor.tsx`, `NodeFocusBar.tsx`, `ThinkingCardNode.tsx`, `thinking-graph.css`)**:
+  - Guarded against degenerate/looping and hallucinated LaTeX outputs, restored bare `le`/`ge`/`ne` relation commands, auto-wrapped multi-word underscore identifiers so they render cleanly instead of malformed subscripts, and added inner horizontal scrollbars with overflow hints (`›`) for long formulas inside compact cards.
+  - Surfaced explicit syntax-error alerts for malformed macros (such as `E = \fr`) in `FormulaFieldEditor` and immediately synced `NodeFocusBar` out of formula mode when saving an emptied formula card as `fact`.
+- **Ghost Titles, Action Wheel Sync & Dark-Mode Polish (`server/thinking_graph.py`, `NodeFocusBar.tsx`, `WritePage.tsx`, `NodeActionWheel.tsx`, `thinking-graph.css`)**:
+  - Cleaned copied `insert_skeleton` wrappers (including trailing colons) out of `ghost_question` card titles while preserving the full insertion prompt.
+  - Synced `NodeFocusBar` diverge mode pills when launching divergence from `NodeActionWheel`, tightened `.tg-residual-banner button` height (`26px`), and raised dark-mode inactive wheel slice opacity for clear legibility.
+- **In-App Ed25519 Hot-Update Compatibility**:
+  - Kept `hotUpdate.minShellVersion` at `0.2.9` because the Electron desktop shell is unchanged; existing `v0.2.9` / `v0.2.10` installations can apply `v0.2.11` in-app without reinstalling while fresh installs receive updated `v0.2.11` installers.
+
 ## [0.2.10] - 2026-12-27
 
 ### Added
