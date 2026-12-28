@@ -1,8 +1,13 @@
 import {
+  collectProtectedAncestorIds,
   findNearestExactEvidenceSpan,
   findWsCollapsedEvidenceSpan,
+  getTrackedBodyQuote,
+  isDiaryBodyEvidence,
   isEvidenceQuoteSupported,
   isNonBodyOriginNode,
+  markBodyAncestorCleared,
+  sanitizeNonBodyEvidence,
   stripEdgeEmojiDecorators,
 } from '../thinking/prune.ts';
 import {
@@ -1032,7 +1037,22 @@ export function shiftGraphEvidenceForCellEdit(params: {
   let changed = false;
   let ownerMapChanged = false;
   const nextNodes = graph.nodes.map((node) => {
-    if (isNonBodyOriginNode(node) || !node.evidence || node.evidence.source_type === 'inbox_doc') {
+    if (!isDiaryBodyEvidence(node.evidence)) {
+      return node;
+    }
+    if (isNonBodyOriginNode(node)) {
+      const nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, 0, null);
+      if (!nextEv) {
+        return node;
+      }
+      if (
+        nextEv.start !== node.evidence.start ||
+        nextEv.end !== node.evidence.end ||
+        nextEv.quote !== node.evidence.quote
+      ) {
+        changed = true;
+        return { ...node, evidence: nextEv };
+      }
       return node;
     }
     const cid = resolveNodeCellId(node, prevSpans, nodesById, cellOwnerMap, prevAliveIds);
@@ -1122,7 +1142,7 @@ export function pruneGraphForCellChange(params: {
     if (ownerCellId !== changedCellId) continue;
 
     // 防止因陈旧 offset 误归属而误删其他未改动思考格中的原句卡片（逐字重复格因 targetPrevSpan 仍含 quote，不受影响）
-    const nodeQuote = node.evidence?.quote;
+    const nodeQuote = getTrackedBodyQuote(node);
     if (
       node.kind !== 'ghost_question' &&
       nodeQuote &&
@@ -1149,6 +1169,15 @@ export function pruneGraphForCellChange(params: {
     }
   }
 
+  // 清格时先挽救承接非文献源受保护子节点的最小结构祖先，防止 Pass 2 级联误删挂在保留祖先下的其他格盲点卡
+  const preservedAncestorIds =
+    action === 'clear' && removedIds.size > 0
+      ? collectProtectedAncestorIds(graph, removedIds)
+      : new Set<string>();
+  for (const aid of preservedAncestorIds) {
+    removedIds.delete(aid);
+  }
+
   // Pass 2：级联清理父节点已移除且自身无独立原文证据支撑的悬空 body 子节点 / 盲点卡
   let expanded = true;
   while (expanded) {
@@ -1156,7 +1185,7 @@ export function pruneGraphForCellChange(params: {
     for (const node of graph.nodes) {
       if (removedIds.has(node.id) || isNonBodyOriginNode(node)) continue;
       const hasIndependentEvidence =
-        node.kind !== 'ghost_question' && Boolean(node.evidence?.quote);
+        node.kind !== 'ghost_question' && Boolean(getTrackedBodyQuote(node));
       const directOwner = cellOwnerMap.get(node.id);
       const resolvedOwner = cellIdByNodeId.get(node.id);
       const ownedBySurvivingOtherCell =
@@ -1183,8 +1212,14 @@ export function pruneGraphForCellChange(params: {
     }
   }
 
+  let ownerMapChanged = false;
   for (const rid of removedIds) {
     nextOwnerMap.delete(rid);
+  }
+  for (const aid of preservedAncestorIds) {
+    if (nextOwnerMap.delete(aid)) {
+      ownerMapChanged = true;
+    }
   }
 
   const findSurvivingAncestor = (startParentId: string | null): string | null => {
@@ -1214,43 +1249,18 @@ export function pruneGraphForCellChange(params: {
     }
   }
 
-  let anyNodeMutated = removedIds.size > 0;
-  let ownerMapChanged = false;
-  const survivingIds = new Set<string>();
+  let anyNodeMutated = removedIds.size > 0 || preservedAncestorIds.size > 0;
+  const survivingIds = new Set<string>(
+    graph.nodes.filter((n) => !removedIds.has(n.id)).map((n) => n.id),
+  );
   const reparentPairs: Array<{ from: string; to: string }> = [];
   const nextNodes: ThinkingNode[] = [];
 
   for (const node of graph.nodes) {
     if (removedIds.has(node.id)) continue;
-    survivingIds.add(node.id);
     const oldCid = cellIdByNodeId.get(node.id) ?? null;
     const oldSpan = oldCid ? prevById.get(oldCid) ?? null : null;
     const nextSpan = oldCid ? nextById.get(oldCid) ?? null : null;
-
-    let nextEv: EvidenceSpan | undefined = node.evidence;
-    if (node.evidence && node.evidence.source_type !== 'inbox_doc' && !isNonBodyOriginNode(node)) {
-      const deltaForNode =
-        oldSpan && nextSpan
-          ? nextSpan.cpStart - oldSpan.cpStart
-          : oldSpan && oldSpan.index > targetPrevSpan.index
-            ? afterDeltaCp
-            : node.evidence.start >= targetPrevSpan.cpEnd
-              ? afterDeltaCp
-              : 0;
-      nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, deltaForNode, nextSpan);
-      if (!nextEv && oldCid && nextById.has(oldCid) && nextOwnerMap.get(node.id) !== oldCid) {
-        nextOwnerMap.set(node.id, oldCid);
-        ownerMapChanged = true;
-      }
-      if (
-        !nextEv ||
-        nextEv.start !== node.evidence.start ||
-        nextEv.end !== node.evidence.end ||
-        nextEv.quote !== node.evidence.quote
-      ) {
-        anyNodeMutated = true;
-      }
-    }
 
     let nextParentId = node.parent_id;
     if (nextParentId && removedIds.has(nextParentId)) {
@@ -1261,10 +1271,82 @@ export function pruneGraphForCellChange(params: {
       }
     }
 
-    if (nextParentId !== node.parent_id || nextEv !== node.evidence) {
-      const { evidence: _prevEv, ...restNode } = node;
+    if (preservedAncestorIds.has(node.id)) {
+      const baseNode = nextParentId !== node.parent_id ? { ...node, parent_id: nextParentId } : node;
+      nextNodes.push(markBodyAncestorCleared(baseNode));
+      anyNodeMutated = true;
+      continue;
+    }
+
+    if (isNonBodyOriginNode(node)) {
+      const baseNode = nextParentId !== node.parent_id ? { ...node, parent_id: nextParentId } : node;
+      const sanitized = sanitizeNonBodyEvidence(baseNode, nextBody, survivingIds, nextParentId);
+      if (sanitized.changed) {
+        anyNodeMutated = true;
+      }
+      nextNodes.push(sanitized.node);
+      continue;
+    }
+
+    let nextEv: EvidenceSpan | undefined = node.evidence;
+    let nextDetachedQuote: string | undefined = node.detached_evidence_quote;
+    if (node.evidence && isDiaryBodyEvidence(node.evidence)) {
+      const deltaForNode =
+        oldSpan && nextSpan
+          ? nextSpan.cpStart - oldSpan.cpStart
+          : oldSpan && oldSpan.index > targetPrevSpan.index
+            ? afterDeltaCp
+            : node.evidence.start >= targetPrevSpan.cpEnd
+              ? afterDeltaCp
+              : 0;
+      nextEv = shiftOrReanchorEvidence(nextBody, node.evidence, deltaForNode, nextSpan);
+      if (!nextEv) {
+        nextDetachedQuote = node.evidence.quote;
+        if (oldCid && nextById.has(oldCid) && nextOwnerMap.get(node.id) !== oldCid) {
+          nextOwnerMap.set(node.id, oldCid);
+          ownerMapChanged = true;
+        }
+      } else {
+        nextDetachedQuote = undefined;
+      }
+      if (
+        !nextEv ||
+        nextEv.start !== node.evidence.start ||
+        nextEv.end !== node.evidence.end ||
+        nextEv.quote !== node.evidence.quote
+      ) {
+        anyNodeMutated = true;
+      }
+    } else if (
+      !node.evidence &&
+      node.detached_evidence_quote &&
+      node.kind !== 'ghost_question'
+    ) {
+      const recovered = shiftOrReanchorEvidence(
+        nextBody,
+        { start: 0, end: 0, quote: node.detached_evidence_quote },
+        0,
+        nextSpan,
+      );
+      if (recovered) {
+        nextEv = recovered;
+        nextDetachedQuote = undefined;
+        anyNodeMutated = true;
+      }
+    }
+
+    if (
+      nextParentId !== node.parent_id ||
+      nextEv !== node.evidence ||
+      nextDetachedQuote !== node.detached_evidence_quote
+    ) {
+      const { evidence: _prevEv, detached_evidence_quote: _prevDetached, ...restNode } = node;
       const updated: ThinkingNode = { ...restNode, parent_id: nextParentId };
-      if (nextEv) updated.evidence = nextEv;
+      if (nextEv) {
+        updated.evidence = nextEv;
+      } else if (nextDetachedQuote) {
+        updated.detached_evidence_quote = nextDetachedQuote;
+      }
       nextNodes.push(updated);
     } else {
       nextNodes.push(node);

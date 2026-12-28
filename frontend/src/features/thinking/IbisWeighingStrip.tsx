@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import { patchRoutingCase } from './api';
@@ -62,8 +62,10 @@ export function IbisWeighingStrip({
   const [localAuthorized, setLocalAuthorized] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const userTouchedRef = useRef(false);
 
   useEffect(() => {
+    userTouchedRef.current = false;
     const validIds = new Set(context.options.map((o) => o.optionId));
     if (savedSelection && validIds.has(savedSelection.selectedOptionId)) {
       setSelectedOptionId(savedSelection.selectedOptionId);
@@ -82,6 +84,27 @@ export function IbisWeighingStrip({
     // 仅切换议题节点时重置反馈提示，避免点击「暂存待审」后父状态更新把成功反馈清掉
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.issueNode.id]);
+
+  // 刷新后若后端 routing-cases 水合晚于拍板条挂载，且用户尚未本地改选，则同步回显已落盘倾向
+  useEffect(() => {
+    if (!savedSelection || userTouchedRef.current || saving) return;
+    const validIds = new Set(context.options.map((o) => o.optionId));
+    if (!validIds.has(savedSelection.selectedOptionId)) return;
+    setSelectedOptionId(savedSelection.selectedOptionId);
+    setTier(savedSelection.confidenceTier);
+    if (savedSelection.rationaleNote) {
+      setRationale(savedSelection.rationaleNote);
+      setRationaleOpen(true);
+    }
+  }, [
+    savedSelection?.caseId,
+    savedSelection?.caseVersion,
+    savedSelection?.selectedOptionId,
+    savedSelection?.confidenceTier,
+    savedSelection?.rationaleNote,
+    context.options,
+    saving,
+  ]);
 
   useEffect(() => {
     const validIds = new Set(context.options.map((o) => o.optionId));
@@ -120,6 +143,7 @@ export function IbisWeighingStrip({
 
   const handleSave = async () => {
     if (saving) return;
+    userTouchedRef.current = true;
     setSaving(true);
     setError(null);
     setSavedFeedback(null);
@@ -207,6 +231,7 @@ export function IbisWeighingStrip({
               aria-checked={active}
               className={`tg-weigh-option${active ? ' is-selected' : ''}`}
               onClick={() => {
+                userTouchedRef.current = true;
                 setSelectedOptionId(opt.optionId);
                 setSavedFeedback(null);
               }}
@@ -239,7 +264,10 @@ export function IbisWeighingStrip({
             maxLength={140}
             value={rationale}
             placeholder="一句话记下为什么选它、放弃了什么（同步写入所选方案备注）…"
-            onChange={(e) => setRationale(e.target.value)}
+            onChange={(e) => {
+              userTouchedRef.current = true;
+              setRationale(e.target.value);
+            }}
             onCompositionStart={() => setRationaleComposing(true)}
             onCompositionEnd={() => setRationaleComposing(false)}
             onKeyDown={(e) => {
@@ -286,6 +314,7 @@ export function IbisWeighingStrip({
                 aria-pressed={active}
                 title={`${item.label}（主选 ${item.shortProb}）：${item.hint}`}
                 onClick={() => {
+                  userTouchedRef.current = true;
                   if (!active) playUiSound('pill');
                   setTier(item.tier);
                   setSavedFeedback(null);

@@ -69,6 +69,7 @@ from .thinking_graph import (
     build_conclusion_reversal_ops,
     build_default_thinking_engine,
     build_dropped_alternative_option_ops,
+    build_dropped_coordinated_measure_ops,
     build_heterogeneous_forest_split_ops,
     build_missing_conclusion_fallback_ops,
     build_missing_conclusion_review_ops,
@@ -77,6 +78,7 @@ from .thinking_graph import (
     build_node_divergence_messages,
     build_overturned_option_con_reparent_ops,
     build_prefix_aligned_messages,
+    build_rejected_option_conclusion_reparent_ops,
     build_sibling_option_evidence_trim_ops,
     collect_answered_ghost_spans,
     collect_inherited_ref_doc_ids,
@@ -91,6 +93,7 @@ from .thinking_graph import (
     extract_node_ancestor_path,
     find_verbatim_duplicate_source_cell,
     get_ancestor_chain,
+    has_live_body_cards,
     has_tradeoff_decision_signal,
     heal_incomplete_node_evidence_ops,
     is_action_breakdown_under_split,
@@ -99,10 +102,12 @@ from .thinking_graph import (
     is_incomplete_clause_text,
     is_incomplete_stream_node_evidence,
     is_incomplete_trailing_clause,
+    collect_protected_ancestor_ids,
     is_non_body_origin_node,
     is_unanswered_skeleton_only_text,
     is_ungrounded_candidate_conclusion,
     locate_paragraph_index,
+    needs_body_rebuild_from_live_text,
     node_has_distinctive_option_mention,
     normalize_graph_state,
     realign_graph_evidence_offsets,
@@ -110,6 +115,7 @@ from .thinking_graph import (
     recover_formula_fields_from_body,
     resolve_divergence_client,
     resolve_overturned_option_con_reparent,
+    resolve_rejected_option_conclusion_reparent,
     route_stream_op_for_answered_ghosts,
     sanitize_hallucinated_prompt_example_label,
     sanitize_thinking_input,
@@ -640,6 +646,7 @@ class _TurnSnapshot:
     pure_deletion: bool
     reconcile_candidates: list[dict[str, Any]]
     local_graph_changed: bool
+    needs_body_rebuild: bool = False
 
 
 def _prepare_turn_snapshot(db: Any, body: ThinkingStreamRequest) -> _TurnSnapshot:
@@ -686,6 +693,15 @@ def _prepare_turn_snapshot(db: Any, body: ThinkingStreamRequest) -> _TurnSnapsho
         and graph_structure_signature(initial_graph)
         != graph_structure_signature(ancestor_chain[-1].get("graph") or {})
     )
+    had_prior_body_context = (
+        has_initial_nodes
+        or body.pruned_locally
+        or force_deletion_reconcile
+        or any(has_live_body_cards(ckpt.get("graph")) for ckpt in ancestor_chain)
+    )
+    needs_body_rebuild = had_prior_body_context and needs_body_rebuild_from_live_text(
+        sanitized_body, initial_graph
+    )
     return _TurnSnapshot(
         initial_graph=initial_graph,
         ancestor_chain=ancestor_chain,
@@ -703,6 +719,7 @@ def _prepare_turn_snapshot(db: Any, body: ThinkingStreamRequest) -> _TurnSnapsho
         pure_deletion=pure_deletion,
         reconcile_candidates=reconcile_candidates,
         local_graph_changed=local_graph_changed,
+        needs_body_rebuild=needs_body_rebuild,
     )
 
 
@@ -836,7 +853,7 @@ async def _evaluate_gate_and_pre_reconcile(
             topology=gate.resolved_topology,
             topology_source=gate.topology_source,
         )
-    elif snap.answered_ghost_map and not gate.should_update:
+    elif (snap.answered_ghost_map or snap.needs_body_rebuild) and not gate.should_update:
         gate = GateDecision(
             should_update=True,
             thinking_move=gate.thinking_move,
@@ -944,13 +961,18 @@ def _has_verbatim_body_evidence(node: dict[str, Any], raw_body: str) -> bool:
     )
 
 
-def _can_reconcile_remove_node(target_node: dict[str, Any] | None, raw_body: str) -> bool:
-    """删减对账唯一删卡守卫：严禁移除非正文来源节点或仍持有逐字匹配正文证据的节点。"""
-    return (
-        target_node is not None
-        and not is_non_body_origin_node(target_node)
-        and not _has_verbatim_body_evidence(target_node, raw_body)
-    )
+def _can_reconcile_remove_node(
+    target_node: dict[str, Any] | None,
+    raw_body: str,
+    graph: dict[str, Any] | None = None,
+) -> bool:
+    """删减对账唯一删卡守卫：严禁移除非正文来源节点、仍承接非文献源受保护子节点的祖先或仍持有逐字匹配正文证据的节点。"""
+    if target_node is None or is_non_body_origin_node(target_node) or _has_verbatim_body_evidence(target_node, raw_body):
+        return False
+    target_id = str(target_node.get("id") or "")
+    if target_id and graph is not None and target_id in collect_protected_ancestor_ids(graph):
+        return False
+    return True
 
 
 @dataclass
@@ -967,7 +989,7 @@ class _StreamTurnState:
     dropped_incomplete_parents: dict[str, str | None] = field(default_factory=dict)
     dropped_hallucinated_ids: set[str] = field(default_factory=set)
     dropped_hallucinated_parents: dict[str, str | None] = field(default_factory=dict)
-    reparented_option_children: dict[str, tuple[str, str]] = field(default_factory=dict)
+    reparented_option_children: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     merged_conclusion_aliases: dict[str, str] = field(default_factory=dict)
     pending_ungrounded_ops: list[tuple[dict[str, Any], float]] = field(default_factory=list)
     pending_ungrounded_ids: set[str] = field(default_factory=set)
@@ -1140,8 +1162,10 @@ class _StreamTurnState:
             src_id = str(op.get("from") or "")
             dst_id = str(op.get("to") or "")
             remap = self.reparented_option_children.get(dst_id)
-            if remap and src_id == remap[0]:
+            if remap and src_id == remap[0] and op.get("edge_kind") != "reference_link":
                 target_parent = remap[1]
+                if target_parent is None:
+                    return None
                 edge_id = str(op.get("id") or "")
                 next_edge_id = (
                     f"e_{target_parent}_{dst_id}"[:MAX_EDGE_ID_CHARS]
@@ -1228,6 +1252,21 @@ class _StreamTurnState:
                 next_op["tag"] = "推翻原因"
                 next_op["icon"] = "↩️"
         return next_op
+
+    def _guard_rejected_option_conclusion_parent(self, op: dict[str, Any]) -> dict[str, Any]:
+        """防止模型把未推翻的胜出/改判 conclusion 重挂到「已否决」option 名下。"""
+        if op.get("op") != "upsert_node":
+            return op
+        needs_reparent, target_parent_id = resolve_rejected_option_conclusion_reparent(
+            op, self.working_graph, self.raw_body
+        )
+        if not needs_reparent:
+            return op
+        old_parent = str(op.get("parent_id") or "")
+        node_id = str(op.get("id") or "")
+        if node_id and old_parent:
+            self.reparented_option_children[node_id] = (old_parent, target_parent_id)
+        return {**op, "parent_id": target_parent_id}
 
     @staticmethod
     def _strip_arg_filler(text: str) -> str:
@@ -1536,7 +1575,10 @@ class _StreamTurnState:
         if pre_filtered is None:
             return None
         reparent_guarded = self._guard_cross_paragraph_option_parent(pre_filtered)
+        if reparent_guarded is None:
+            return None
         reparent_guarded = self._guard_overturned_option_con_parent(reparent_guarded)
+        reparent_guarded = self._guard_rejected_option_conclusion_parent(reparent_guarded)
         reparent_guarded = trim_sibling_option_evidence_against_existing(
             reparent_guarded,
             self.working_graph,
@@ -1585,7 +1627,7 @@ class _StreamTurnState:
                 allow_single = op_icon == "∑" or any(
                     tok in op_tag for tok in ("公式", "推导", "不等式", "方程", "表达式")
                 )
-                recovered_latex, recovered_ev, _span = recover_formula_fields_from_body(
+                recovered_latex, recovered_ev, recovered_span = recover_formula_fields_from_body(
                     str(op.get("label") or ""),
                     self.raw_body,
                     evidence=op_ev,
@@ -1594,11 +1636,23 @@ class _StreamTurnState:
                     symbol_hint=(op_latex_str if needs_symbol_upgrade else ""),
                 )
                 if recovered_latex:
+                    ev_covers = (
+                        isinstance(op_ev, dict)
+                        and recovered_span is not None
+                        and type(op_ev.get("start")) is int
+                        and type(op_ev.get("end")) is int
+                        and op_ev["start"] <= recovered_span[0]
+                        and recovered_span[1] <= op_ev["end"]
+                    )
                     op = {
                         **op,
                         "kind": "formula",
                         "latex": recovered_latex,
-                        **({"evidence": recovered_ev} if op_ev is None and recovered_ev is not None else {}),
+                        **(
+                            {"evidence": recovered_ev}
+                            if recovered_ev is not None and (op_ev is None or not ev_covers)
+                            else {}
+                        ),
                     }
         op = self._filter_incomplete_stream_op(op)
         if op is None:
@@ -1611,7 +1665,7 @@ class _StreamTurnState:
                 (n for n in self.working_graph["nodes"] if str(n.get("id") or "") == target_id),
                 None,
             )
-            if not _can_reconcile_remove_node(target_node, self.raw_body):
+            if not _can_reconcile_remove_node(target_node, self.raw_body, self.working_graph):
                 return None
             self.model_removed_any = True
         elif op.get("op") == "upsert_node":
@@ -1691,6 +1745,26 @@ async def iter_thinking_stream_events(
             op = {"op": "remove_node", "id": rid}
             working_empty = apply_graph_op(working_empty, op)
             clear_ops.append(op)
+        protected_empty_ancestors = collect_protected_ancestor_ids(working_empty)
+        empty_evidence_cleaned = False
+        cleaned_empty_nodes: list[dict[str, Any]] = []
+        cleared_note = "来源正文已清空（保留以承接下方子卡片）"
+        for node in working_empty["nodes"]:
+            updated_node = dict(node)
+            ev = updated_node.get("evidence")
+            if isinstance(ev, dict) and ev.get("source_type") not in ("inbox_doc", "node_note"):
+                updated_node.pop("evidence", None)
+                empty_evidence_cleaned = True
+            if str(updated_node.get("id") or "") in protected_empty_ancestors:
+                prev_note = str(updated_node.get("note") or "").strip()
+                if "来源正文已清空" not in prev_note:
+                    updated_node["note"] = (
+                        f"{prev_note}\n{cleared_note}" if prev_note else cleared_note
+                    )[:400]
+                    empty_evidence_cleaned = True
+            cleaned_empty_nodes.append(updated_node)
+        if empty_evidence_cleaned:
+            working_empty = {"nodes": cleaned_empty_nodes, "edges": working_empty["edges"]}
         empty_gate = GateDecision(
             should_update=bool(clear_ops),
             thinking_move="weighing",
@@ -1706,7 +1780,7 @@ async def iter_thinking_stream_events(
         for op in clear_ops:
             yield make_graph_op_event(seq=body.seq, op=op, tok_per_sec=0.0)
         saved_empty_ckpt: dict[str, Any] | None = None
-        if (clear_ops or snap.local_graph_changed) and len(working_empty["nodes"]) > 0:
+        if (clear_ops or snap.local_graph_changed or empty_evidence_cleaned) and len(working_empty["nodes"]) > 0:
             saved_empty_ckpt = await _save_pruned_checkpoint(
                 db,
                 body,
@@ -1824,11 +1898,12 @@ async def iter_thinking_stream_events(
         )
         return
 
-    # 快路径 A：纯删减且前端已剪净（剩余 body 卡片全部有有效原文证据）→ 0 模型推理，仅落轻量 Checkpoint 防刷新复活
+    # 快路径 A：纯删减且前端已剪净（剩余 body 卡片全部有有效原文证据，且画布仍有正文卡或正文已无实质内容）→ 0 模型推理，仅落轻量 Checkpoint 防刷新复活
     if (
         (snap.pure_deletion or (body.pruned_locally and not snap.deletion.added_text.strip()))
         and not snap.reconcile_candidates
         and not snap.answered_ghost_map
+        and not snap.needs_body_rebuild
     ):
         fast_gate = GateDecision(
             should_update=False,
@@ -1868,7 +1943,7 @@ async def iter_thinking_stream_events(
     # 快路径 B：纯删减且存在无 quote 归纳卡 / 失配卡 → 优先走 :30001 0.6B /v1/decisions 零输出逐卡判别（<30ms）
     gate_enabled = bool(getattr(engine.gate_client, "enabled", True))
     reconcile_fn = getattr(engine.gate_client, "reconcile_deletion_candidates", None)
-    if snap.pure_deletion and snap.reconcile_candidates and not snap.answered_ghost_map:
+    if snap.pure_deletion and snap.reconcile_candidates and not snap.answered_ghost_map and not snap.needs_body_rebuild:
         reconcile_res: ReconcileDecisionResult | None = None
         if callable(reconcile_fn):
             reconcile_res = await reconcile_fn(
@@ -1897,7 +1972,7 @@ async def iter_thinking_stream_events(
                     (n for n in working_fast["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if not _can_reconcile_remove_node(target_node, body.body):
+                if not _can_reconcile_remove_node(target_node, body.body, working_fast):
                     continue
                 op = {"op": "remove_node", "id": rid}
                 working_fast = apply_graph_op(working_fast, op)
@@ -2083,7 +2158,11 @@ async def iter_thinking_stream_events(
                 ],
             )
 
-        edit_focus_range = compute_edit_focus_range(snap.effective_prev_body, body.body)
+        edit_focus_range = (
+            None
+            if snap.needs_body_rebuild
+            else compute_edit_focus_range(snap.effective_prev_body, body.body)
+        )
         initial_node_ids = {str(n["id"]) for n in snap.initial_graph["nodes"] if n.get("id")}
         turn = _StreamTurnState(
             working_graph=normalize_graph_state(snap.initial_graph),
@@ -2113,7 +2192,7 @@ async def iter_thinking_stream_events(
                     (n for n in turn.working_graph["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if not _can_reconcile_remove_node(target_node, body.body):
+                if not _can_reconcile_remove_node(target_node, body.body, turn.working_graph):
                     continue
                 pre_op = {"op": "remove_node", "id": rid}
                 turn.record_direct_op(pre_op)
@@ -2121,20 +2200,22 @@ async def iter_thinking_stream_events(
 
         from .thinking_graph import resolve_default_prefix_segment_size
 
-        effective_chain = [] if body.refresh_profile else snap.ancestor_chain
+        effective_chain = [] if (body.refresh_profile or snap.needs_body_rebuild) else snap.ancestor_chain
+        stream_allow_remove = snap.force_deletion_reconcile and not snap.needs_body_rebuild
         messages = build_prefix_aligned_messages(
             effective_chain,
             current_body=snap.sanitized_body,
             current_graph=turn.working_graph,
-            prev_body=snap.sanitized_prev_body,
+            prev_body="" if snap.needs_body_rebuild else snap.sanitized_prev_body,
             thinking_move=gate.thinking_move,
             entry_mode=gate.entry_mode,
             topology=gate.resolved_topology,
-            deleted_text=snap.deletion.deleted_text if snap.force_deletion_reconcile else "",
+            deleted_text=snap.deletion.deleted_text if stream_allow_remove else "",
             profile_snapshot=session_profile_snapshot,
             kb_context_blocks=kb_context_blocks,
             ambient_meta=snap.ambient_meta or None,
             segment_size=resolve_default_prefix_segment_size(),
+            rebuild_from_live_body=snap.needs_body_rebuild,
         )
 
         from .routing_dataset import retract_recent_noise_prune_cases, sanitize_generator_model
@@ -2153,7 +2234,7 @@ async def iter_thinking_stream_events(
                 profile=gate.profile,
                 raw_text=body.body,
                 current_graph=turn.working_graph,
-                allow_remove=snap.force_deletion_reconcile,
+                allow_remove=stream_allow_remove,
             ):
                 if await is_disconnected():
                     client_disconnected = True
@@ -2161,10 +2242,10 @@ async def iter_thinking_stream_events(
                 op = turn.process_model_op(
                     raw_op,
                     tok_per_sec=tok_per_sec,
-                    allow_remove=snap.force_deletion_reconcile,
+                    allow_remove=stream_allow_remove,
                     allow_node_input_review=True,
                     stream_client=engine.stream_client,
-                    is_deletion_reconcile=snap.force_deletion_reconcile,
+                    is_deletion_reconcile=stream_allow_remove,
                     example_rewritten=bool(getattr(engine.stream_client, "last_op_example_rewritten", False)),
                 )
                 if op is None:
@@ -2225,8 +2306,14 @@ async def iter_thinking_stream_events(
             )
             return
 
-        # 行动拆解欠拆或截断自愈重试（复用同一操作处理器）
+        # 行动拆解欠拆、正文空图重建零产出或截断自愈重试（复用同一操作处理器）
         stream_finish_reason = getattr(engine.stream_client, "last_finish_reason", None)
+        should_retry_empty_rebuild = (
+            snap.needs_body_rebuild
+            and not has_live_body_cards(turn.working_graph)
+            and turn.ops_count == 0
+            and not isinstance(engine.stream_client, MockThinkingEngine)
+        )
         should_retry_action_split = (
             not snap.has_initial_nodes
             and not snap.force_deletion_reconcile
@@ -2242,15 +2329,18 @@ async def iter_thinking_stream_events(
                 )
             )
         )
-        if should_retry_action_split:
+        if should_retry_action_split or should_retry_empty_rebuild:
             retry_messages = list(messages)
+            retry_hint = (
+                "\n\n补充校验提示：上一轮返回空 ops，但当前画布仍无任何正文卡片且正文保留有效内容。"
+                "请直接基于当前完整正文提取核心议题（issue）与该格全部硬约束/要点（fact/option/conclusion），严禁返回空 ops=[]。"
+                if should_retry_empty_rebuild
+                else "\n\n补充校验提示：上一轮仅产出 1 张节点或输出被截断。"
+                "请保留已有根节点 id，并完整拆出正文中每一个时间段/并行行动（上午、下午、晚上、明天等）为独立的 action 子节点（心情/状态作 fact）。"
+            )
             retry_messages[-1] = {
                 "role": retry_messages[-1]["role"],
-                "content": (
-                    retry_messages[-1]["content"]
-                    + "\n\n补充校验提示：上一轮仅产出 1 张节点或输出被截断。"
-                    "请保留已有根节点 id，并完整拆出正文中每一个时间段/并行行动（上午、下午、晚上、明天等）为独立的 action 子节点（心情/状态作 fact）。"
-                ),
+                "content": retry_messages[-1]["content"] + retry_hint,
             }
             retry_profile = (
                 select_reasoning_profile(4, gate.label_mass)
@@ -2334,7 +2424,7 @@ async def iter_thinking_stream_events(
                     (n for n in turn.working_graph["nodes"] if str(n.get("id") or "") == rid),
                     None,
                 )
-                if not _can_reconcile_remove_node(target_node, body.body):
+                if not _can_reconcile_remove_node(target_node, body.body, turn.working_graph):
                     continue
                 fb_rm_op = {"op": "remove_node", "id": rid}
                 turn.record_direct_op(fb_rm_op, tok_per_sec=turn.latest_tps)
@@ -2390,6 +2480,13 @@ async def iter_thinking_stream_events(
                 yield make_graph_op_event(
                     seq=body.seq,
                     op=alt_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for coord_op in build_dropped_coordinated_measure_ops(turn.working_graph):
+                turn.record_direct_op(coord_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=coord_op,
                     tok_per_sec=round(turn.latest_tps, 1),
                 )
             for ov_op in build_conclusion_reversal_ops(
@@ -2460,12 +2557,19 @@ async def iter_thinking_stream_events(
                     tok_per_sec=round(turn.latest_tps, 1),
                 )
 
-        if not snap.pure_deletion and len(turn.working_graph["nodes"]) > 0:
+        if (not snap.pure_deletion or snap.needs_body_rebuild) and len(turn.working_graph["nodes"]) > 0:
             for rep_op in build_overturned_option_con_reparent_ops(body.body, turn.working_graph):
                 turn.record_direct_op(rep_op, tok_per_sec=turn.latest_tps)
                 yield make_graph_op_event(
                     seq=body.seq,
                     op=rep_op,
+                    tok_per_sec=round(turn.latest_tps, 1),
+                )
+            for rej_rep_op in build_rejected_option_conclusion_reparent_ops(body.body, turn.working_graph):
+                turn.record_direct_op(rej_rep_op, tok_per_sec=turn.latest_tps)
+                yield make_graph_op_event(
+                    seq=body.seq,
+                    op=rej_rep_op,
                     tok_per_sec=round(turn.latest_tps, 1),
                 )
             for trim_op in build_sibling_option_evidence_trim_ops(body.body, turn.working_graph):
@@ -2574,7 +2678,7 @@ async def iter_thinking_stream_events(
                 turn.stream_active_topic = raw_topic.strip()
 
         auto_board_title: str | None = None
-        if not snap.pure_deletion and len(turn.working_graph["nodes"]) > 0:
+        if (not snap.pure_deletion or snap.needs_body_rebuild) and len(turn.working_graph["nodes"]) > 0:
             auto_board_title = maybe_auto_title_board(
                 db,
                 body.diary_id,

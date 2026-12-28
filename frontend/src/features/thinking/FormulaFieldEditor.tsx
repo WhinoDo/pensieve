@@ -211,6 +211,7 @@ export function FormulaFieldEditor({
   };
 
   const normalizedPreview = normalizeLatexInput(value);
+  const hasInvalidLatex = Boolean(value.trim()) && !normalizedPreview;
 
   return (
     <div className="tg-formula-editor nodrag">
@@ -299,11 +300,17 @@ export function FormulaFieldEditor({
             onCompositionEnd={() => onComposingChange?.(false)}
           />
           <div className="tg-formula-source-preview">
-            <FormulaRenderer
-              latex={normalizedPreview}
-              displayMode
-              placeholder="输入 LaTeX 后在此实时预览"
-            />
+            {hasInvalidLatex ? (
+              <p className="tg-formula-source-error" role="alert">
+                公式语法不完整或含未知宏，请检查反斜杠与花括号
+              </p>
+            ) : (
+              <FormulaRenderer
+                latex={normalizedPreview}
+                displayMode
+                placeholder="输入 LaTeX 后在此实时预览"
+              />
+            )}
           </div>
         </div>
       )}

@@ -2,10 +2,32 @@ import {
   verifyCodePointEvidence,
   type CheckpointRecord,
   type EvidenceSpan,
+  type MirrorPrediction,
   type PreferenceTier,
+  type RoutingCaseItem,
+  type RoutingCaseStatus,
   type ThinkingGraphState,
   type ThinkingNode,
 } from './types.ts';
+
+export interface WeighedIssueSelection {
+  selectedOptionId: string;
+  confidenceTier: PreferenceTier;
+  primaryProb: number | null;
+  caseId?: string;
+  caseVersion?: number;
+  status?: RoutingCaseStatus;
+  trainingAuthorized?: boolean;
+  mirrorPrediction?: MirrorPrediction | null;
+  rationaleNote?: string;
+}
+
+const ACTIVE_WEIGHED_STATUSES: ReadonlySet<RoutingCaseStatus> = new Set([
+  'draft',
+  'needs_review',
+  'approved',
+]);
+const RATIONALE_LINE_PREFIX = '拍板理由：';
 
 export interface WeighableOptionInfo {
   optionId: string;
@@ -392,4 +414,110 @@ export function pruneWeighedIssueSelections<T extends { selectedOptionId: string
     }
   }
   return changed ? next : selections;
+}
+
+/** 从已选方案节点备注中提取最近一次拍板理由（供刷新水合与检查点对齐复用）。 */
+export function extractRationaleNoteFromGraph(
+  graph: ThinkingGraphState | null | undefined,
+  selectedOptionId: string,
+): string | undefined {
+  if (!graph || !selectedOptionId) return undefined;
+  const rawOptId = selectedOptionId.startsWith('opt_')
+    ? selectedOptionId.slice(4)
+    : selectedOptionId;
+  const chosenNode = graph.nodes.find(
+    (n) =>
+      n.id === selectedOptionId ||
+      n.id === rawOptId ||
+      `opt_${n.id}` === selectedOptionId,
+  );
+  const note = chosenNode?.note;
+  if (!note) return undefined;
+  for (const line of note.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(RATIONALE_LINE_PREFIX)) {
+      const value = trimmed.slice(RATIONALE_LINE_PREFIX.length).trim();
+      if (value) return value;
+    }
+  }
+  return undefined;
+}
+
+function resolveIssueNodeIdFromRoutingCase(item: RoutingCaseItem): string {
+  const metaIssue = item.context_meta?.issue_node_id;
+  if (typeof metaIssue === 'string' && metaIssue.trim()) {
+    return metaIssue.trim();
+  }
+  const prefix = `ibis:${item.diary_id}:`;
+  if (item.dedup_key && item.dedup_key.startsWith(prefix)) {
+    return item.dedup_key.slice(prefix.length).trim();
+  }
+  return '';
+}
+
+/**
+ * 将后端已持久化的 graph_choice / ibis_option_weighing 路由案例水合为会话拍板映射：
+ * - 仅采纳活跃状态（draft / needs_review / approved），忽略已驳回/撤销/失效记录；
+ * - 同一议题存在多条时保留 updated_at 最新的一条；
+ * - 传入 graph 时一并从所选方案 note 恢复「拍板理由：...」，传入 aliveNodeIds 时过滤已删节点。
+ */
+export function hydrateWeighedIssueSelections(
+  cases: readonly RoutingCaseItem[],
+  options?: {
+    graph?: ThinkingGraphState | null;
+    aliveNodeIds?: ReadonlySet<string>;
+  },
+): Record<string, WeighedIssueSelection> {
+  const latestUpdatedAt = new Map<string, string>();
+  const hydrated: Record<string, WeighedIssueSelection> = {};
+
+  for (const item of cases) {
+    if (item.signal_kind !== 'ibis_option_weighing') continue;
+    if (!ACTIVE_WEIGHED_STATUSES.has(item.status)) continue;
+
+    const issueNodeId = resolveIssueNodeIdFromRoutingCase(item);
+    const goldEntry = item.gold?.endorsed_option;
+    const selectedOptionId =
+      typeof goldEntry?.answer === 'string' ? goldEntry.answer.trim() : '';
+    if (!issueNodeId || !selectedOptionId) continue;
+
+    const prevUpdatedAt = latestUpdatedAt.get(issueNodeId);
+    const itemUpdatedAt = typeof item.updated_at === 'string' ? item.updated_at : '';
+    if (prevUpdatedAt !== undefined && itemUpdatedAt < prevUpdatedAt) {
+      continue;
+    }
+
+    const probs = goldEntry?.probabilities;
+    const rawProb = probs && typeof probs[selectedOptionId] === 'number'
+      ? probs[selectedOptionId]
+      : null;
+    const primaryProb =
+      typeof rawProb === 'number' && Number.isFinite(rawProb) ? rawProb : null;
+
+    const spec = item.questions?.endorsed_option;
+    const optionCount =
+      spec && spec.type === 'choice'
+        ? Math.max(2, Object.keys(spec.criteria).length)
+        : Math.max(2, Object.keys(probs ?? {}).length || 2);
+    const confidenceTier =
+      primaryProb !== null ? inferPreferenceTier(primaryProb, optionCount) : 'clear';
+    const rationaleNote = extractRationaleNoteFromGraph(options?.graph, selectedOptionId);
+
+    latestUpdatedAt.set(issueNodeId, itemUpdatedAt);
+    hydrated[issueNodeId] = {
+      selectedOptionId,
+      confidenceTier,
+      primaryProb,
+      caseId: item.case_id,
+      caseVersion: item.case_version,
+      status: item.status,
+      trainingAuthorized: Boolean(item.training_authorized),
+      ...(rationaleNote ? { rationaleNote } : {}),
+    };
+  }
+
+  if (options?.aliveNodeIds) {
+    return pruneWeighedIssueSelections(hydrated, options.aliveNodeIds);
+  }
+  return hydrated;
 }

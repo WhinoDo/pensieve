@@ -174,6 +174,8 @@ export interface ThinkingNode {
   label: string;
   parent_id: string | null;
   evidence?: EvidenceSpan;
+  /** 纯前端瞬态字段：evidence 因失配被暂清时保留原引文，供后续整句删净时仍可剪枝；wire 序列化时剥离。 */
+  detached_evidence_quote?: string;
   insert_skeleton?: string;
   pinned?: boolean;
   x?: number;
@@ -997,6 +999,19 @@ export function getCardMeta(kind: unknown): CardMeta {
   return CARD_META.fact;
 }
 
+const OVERTURNED_CONCLUSION_TAGS = new Set(['已被推翻', '已推翻', '已废弃', '已作废']);
+const OVERTURNED_CONCLUSION_ICON = '↩️';
+const OVERTURNED_ALLOWED_ICONS = new Set([OVERTURNED_CONCLUSION_ICON, '🚫']);
+
+/** 判断结论卡是否已被后序思考推翻/替代（供弱化配色、划线与回退图标共用）。 */
+export function isOverturnedConclusionNode(
+  node: Pick<ThinkingNode, 'kind' | 'tag'> | null | undefined,
+): boolean {
+  if (!node || node.kind !== 'conclusion') return false;
+  const tag = cleanCardTag(node.tag);
+  return Boolean(tag && OVERTURNED_CONCLUSION_TAGS.has(tag));
+}
+
 /**
  * 读取卡片面向用户展示的元信息：
  * 底层色系 accentVar 锚定在 kind 原型，图标与角色标签优先展示模型直出或用户自定义的 icon / tag，缺省平滑回退。
@@ -1008,9 +1023,15 @@ export function getCardDisplayMeta(
   if (!node) return base;
   const customIcon = cleanCardIcon(node.icon);
   const customTag = cleanCardTag(node.tag);
-  if (!customIcon && !customTag) return base;
+  const isOverturned = isOverturnedConclusionNode(node);
+  const resolvedIcon = isOverturned
+    ? OVERTURNED_ALLOWED_ICONS.has(customIcon)
+      ? customIcon
+      : OVERTURNED_CONCLUSION_ICON
+    : customIcon || base.icon;
+  if (!customIcon && !customTag && !isOverturned) return base;
   return {
-    icon: customIcon || base.icon,
+    icon: resolvedIcon,
     badge: customTag || base.badge,
     accentVar: base.accentVar,
   };
@@ -1655,7 +1676,20 @@ const BARE_LATEX_COMMANDS = [
   'Gamma', 'Delta', 'Theta', 'Lambda', 'Sigma', 'Upsilon', 'Phi', 'Psi', 'Omega',
   'alpha', 'gamma', 'delta', 'theta', 'kappa', 'sigma', 'omega',
   'beta', 'zeta', 'iota', 'upsilon', 'eta', 'rho', 'tau', 'phi', 'chi', 'psi', 'mu', 'nu', 'xi', 'pi',
+  'le', 'ge', 'ne',
 ] as const;
+
+const CONTEXTUAL_BARE_REL_COMMANDS: ReadonlySet<string> = new Set(['le', 'ge', 'ne']);
+const NON_OPERAND_LATEX_CMDS: ReadonlySet<string> = new Set([
+  'quad', 'qquad', 'enspace', 'thinspace', 'medspace', 'thickspace',
+  'frac', 'dfrac', 'tfrac', 'cfrac', 'sqrt',
+  'text', 'textrm', 'textbf', 'textit', 'texttt', 'operatorname',
+  'left', 'right', 'le', 'leq', 'ge', 'geq', 'ne', 'neq',
+  'approx', 'equiv', 'sim', 'simeq', 'propto',
+  'to', 'mapsto', 'rightarrow', 'leftarrow', 'Rightarrow', 'Leftarrow', 'implies', 'iff',
+  'in', 'notin', 'subset', 'subseteq', 'supset', 'supseteq',
+  'cdot', 'times', 'div', 'pm', 'mp', 'sum', 'prod', 'int', 'lim',
+]);
 
 const BARE_LATEX_CMD_RE = new RegExp(
   `(?<![\\\\A-Za-z])(${BARE_LATEX_COMMANDS.join('|')})(?![A-Za-z])`,
@@ -1664,7 +1698,11 @@ const BARE_LATEX_CMD_RE = new RegExp(
 const ASCII_MATH_OP_RE = /(?<!\\)\b(softmax|argmax|argmin)\s*\(/g;
 const LATEX_TEXT_SPAN_RE = /(\\(?:text|textrm|texttt|textbf|textit)\s*\{[^{}]*\})/;
 const LATEX_PROTECTED_SPAN_RE =
-  /(\\(?:text|textrm|texttt|textbf|textit|operatorname)\s*\{[^{}]*\})/;
+  /(\\(?:text|textrm|texttt|textbf|textit|mathrm|operatorname)\s*\{[^{}]*\})/;
+const LATEX_WRAPPED_CMD_RE =
+  /\\(?:text|textrm|texttt|textbf|textit|mathrm|operatorname|mathbf|mathit|mathsf|mathtt)\s*$/;
+const SNAKE_IDENT_TOKEN_RE =
+  /(?<![\\A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+(?![A-Za-z0-9_])/g;
 const BARE_UNIT_TOKEN_RE =
   /(?<![A-Za-z_])(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|TiB|PiB|GB\/s|MB\/s|KB\/s|tok\/s|GB|MB|KB|TB|PB|kHz|MHz|GHz|Hz|ms|us|ns|fps|QPS|TPS)(?![A-Za-z0-9_])/g;
 const BARE_ENGLISH_CONNECTOR_RE =
@@ -2096,27 +2134,146 @@ function convertUnicodeSqrt(seg: string): string {
   return out;
 }
 
+function isStandaloneBareRelOp(
+  beforeAll: string,
+  seg: string,
+  start: number,
+  end: number,
+  afterAll: string,
+): boolean {
+  const prevChar = start > 0 ? seg[start - 1] ?? '' : '';
+  if (prevChar === '_' || prevChar === '^') return false;
+  const nextChar = end < seg.length ? seg[end] ?? '' : '';
+  if (/[0-9_]/.test(nextChar)) return false;
+
+  const leftAll = (beforeAll + seg.slice(0, start)).trimEnd();
+  if (!leftAll) return false;
+  const lastCh = leftAll[leftAll.length - 1] ?? '';
+  if (!/[A-Za-z0-9}\])']/.test(lastCh)) return false;
+  const prevCmdMatch = /\\([A-Za-z]+)$/.exec(leftAll);
+  if (prevCmdMatch && prevCmdMatch[1] && NON_OPERAND_LATEX_CMDS.has(prevCmdMatch[1])) {
+    return false;
+  }
+
+  const rightAll = (seg.slice(end) + afterAll).trimStart();
+  if (!rightAll) return false;
+  const firstR = rightAll[0] ?? '';
+  return /[A-Za-z0-9\\({[+\-|√]/.test(firstR);
+}
+
+function replaceBareLatexCommands(beforeAll: string, seg: string, afterAll: string): string {
+  return seg.replace(BARE_LATEX_CMD_RE, (match, cmd: string, offset: number) => {
+    if (CONTEXTUAL_BARE_REL_COMMANDS.has(cmd)) {
+      if (!isStandaloneBareRelOp(beforeAll, seg, offset, offset + match.length, afterAll)) {
+        return cmd;
+      }
+    }
+    return `\\${cmd}`;
+  });
+}
+
+function isMultiWordUnderscoreIdentifier(token: string): boolean {
+  const parts = token.split('_');
+  if (parts.length < 2 || parts.some((p) => !p)) return false;
+  if (parts.length >= 3) {
+    const alphaMulti = parts.filter((p) => p.length >= 2 && /[A-Za-z]/.test(p)).length;
+    return alphaMulti >= 2;
+  }
+  const head = parts[0] ?? '';
+  const tail = parts[1] ?? '';
+  return (
+    head.length >= 2 &&
+    tail.length >= 2 &&
+    /[A-Za-z]/.test(head) &&
+    /[A-Za-z]/.test(tail)
+  );
+}
+
+/** 将裸露的多词下划线标识符包裹为 \text{...} 并转义 \_，跳过已有文本命令与上下标花括号组。 */
+function wrapUnderscoreIdentifiersOutsideProtected(expr: string): string {
+  if (!expr.includes('_')) return expr;
+  const out: string[] = [];
+  const n = expr.length;
+  let pos = 0;
+  let bufStart = 0;
+
+  const flushPlain = (endIdx: number) => {
+    if (endIdx <= bufStart) return;
+    const seg = expr.slice(bufStart, endIdx);
+    out.push(
+      seg.replace(SNAKE_IDENT_TOKEN_RE, (tok) =>
+        isMultiWordUnderscoreIdentifier(tok)
+          ? `\\text{${tok.replaceAll('_', '\\_')}}`
+          : tok,
+      ),
+    );
+  };
+
+  while (pos < n) {
+    const ch = expr[pos];
+    if ((ch === '_' || ch === '^') && pos + 1 < n && expr[pos + 1] === '{') {
+      const group = consumeBraceGroup(expr, pos + 1);
+      if (group !== null) {
+        flushPlain(pos);
+        out.push(expr.slice(pos, group.end));
+        pos = group.end;
+        bufStart = pos;
+        continue;
+      }
+    }
+    if (ch === '{') {
+      const prefix = expr.slice(Math.max(0, pos - 24), pos);
+      if (LATEX_WRAPPED_CMD_RE.test(prefix)) {
+        const group = consumeBraceGroup(expr, pos);
+        if (group !== null) {
+          flushPlain(pos);
+          out.push(expr.slice(pos, group.end));
+          pos = group.end;
+          bufStart = pos;
+          continue;
+        }
+      }
+    }
+    if (ch === '\\' && pos + 1 < n && expr[pos + 1] === '_') {
+      flushPlain(pos);
+      out.push('\\_');
+      pos += 2;
+      bufStart = pos;
+      continue;
+    }
+    pos += 1;
+  }
+  flushPlain(n);
+  return out.join('');
+}
+
 function normalizeAsciiMathOutsideText(expr: string): string {
   const withBraces = expr.replace(BARE_BRACE_CMD_RE, '\\$1{');
   const parts = withBraces.split(LATEX_PROTECTED_SPAN_RE);
-  return parts
-    .map((seg, idx) => {
-      if (idx % 2 === 1 || !seg) return seg;
-      let cur = replaceUnicodeMathChars(seg);
-      cur = convertUnicodeSqrt(cur);
-      cur = convertNestedAsciiSqrt(cur);
-      cur = cur.replace(ASCII_MATH_OP_RE, '\\operatorname{$1}(');
-      for (const [src, dst] of ASCII_REL_REPLACEMENTS) {
-        cur = cur.replaceAll(src, dst);
-      }
-      cur = cur.replace(BARE_ENGLISH_CONNECTOR_RE, (tok) =>
-        tok.includes(',') || tok.includes(';') ? '; \\quad ' : ' \\quad ',
-      );
-      cur = cur.replace(BARE_LATEX_CMD_RE, '\\$1');
-      cur = cur.replace(BARE_UNIT_TOKEN_RE, '$1\\text{ $2}');
-      return cur;
-    })
-    .join('');
+  const out: string[] = [];
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const seg = parts[idx] ?? '';
+    if (idx % 2 === 1 || !seg) {
+      out.push(seg);
+      continue;
+    }
+    let cur = replaceUnicodeMathChars(seg);
+    cur = convertUnicodeSqrt(cur);
+    cur = convertNestedAsciiSqrt(cur);
+    cur = cur.replace(ASCII_MATH_OP_RE, '\\operatorname{$1}(');
+    for (const [src, dst] of ASCII_REL_REPLACEMENTS) {
+      cur = cur.replaceAll(src, dst);
+    }
+    cur = cur.replace(BARE_ENGLISH_CONNECTOR_RE, (tok) =>
+      tok.includes(',') || tok.includes(';') ? '; \\quad ' : ' \\quad ',
+    );
+    const beforeAll = out.join('');
+    const afterAll = parts.slice(idx + 1).join('');
+    cur = replaceBareLatexCommands(beforeAll, cur, afterAll);
+    cur = cur.replace(BARE_UNIT_TOKEN_RE, '$1\\text{ $2}');
+    out.push(cur);
+  }
+  return wrapUnderscoreIdentifiersOutsideProtected(out.join(''));
 }
 
 /** 还原控制字符误转义、剥离单/多段定界符与中文混排、补全缺失反斜杠命令并按 Unicode Code Point 安全截断。 */

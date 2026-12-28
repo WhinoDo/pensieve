@@ -275,3 +275,129 @@ test('BUG-20a4e0-R1-8: pruneWeighedIssueSelections clears orphaned preferred opt
   assert.match(sessionTs, /pruneWeighedIssueSelections/);
   assert.match(sessionTs, /pruneWeighedSelectionsForAlive/);
 });
+
+test('BUG-176bba-R4-1: hydrateWeighedIssueSelections restores persisted graph_choice cases and syncs with session and IbisWeighingStrip', async () => {
+  const { readFileSync } = await import('node:fs');
+  const mod = (await import('./routingSampling.ts')) as Record<string, unknown>;
+  assert.equal(
+    typeof mod.hydrateWeighedIssueSelections,
+    'function',
+    'missing hydrateWeighedIssueSelections export',
+  );
+
+  const hydrateWeighedIssueSelections = mod.hydrateWeighedIssueSelections as (
+    cases: readonly Record<string, unknown>[],
+    options?: {
+      graph?: ThinkingGraphState;
+      aliveNodeIds?: ReadonlySet<string>;
+    },
+  ) => Record<
+    string,
+    {
+      selectedOptionId: string;
+      confidenceTier: string;
+      primaryProb: number | null;
+      caseId?: string;
+      caseVersion?: number;
+      status?: string;
+      trainingAuthorized?: boolean;
+      rationaleNote?: string;
+    }
+  >;
+
+  const makeCase = (overrides: Record<string, unknown>) => ({
+    case_id: 'rcase-c4c9ee826f3a442b',
+    owner_id: 'default',
+    diary_id: 'diary-2026-10-06',
+    revision_id: null,
+    ckpt_id: 'ckpt-1',
+    group_id: 'diary-diary-2026-10-06',
+    dedup_key: 'ibis:diary-2026-10-06:n1',
+    workflow: 'graph_choice',
+    signal_kind: 'ibis_option_weighing',
+    title: '方案权衡：搜索服务缓存架构升级',
+    source_node_ids: ['n1', 'n2', 'n_manual'],
+    evidence: [],
+    state: {},
+    questions: {
+      endorsed_option: {
+        type: 'choice',
+        instructions: '选择认可方案',
+        criteria: { opt_n2: 'Redis 集群', opt_n_manual: '本地 Caffeine 缓存' },
+      },
+    },
+    gold: {
+      endorsed_option: {
+        answer: 'opt_n2',
+        probabilities: { opt_n2: 0.85, opt_n_manual: 0.15 },
+      },
+    },
+    gate_prediction: null,
+    generator_model: null,
+    generator_tier: 'unknown',
+    review_mode: 'standard',
+    default_batch_selected: true,
+    retract_reason: null,
+    prune_resolution: null,
+    context_meta: { issue_node_id: 'n1' },
+    disagreement_score: 0.3,
+    status: 'needs_review',
+    training_authorized: false,
+    case_version: 2,
+    created_at: '2026-12-27T09:00:00Z',
+    updated_at: '2026-12-27T09:05:00Z',
+    ...overrides,
+  });
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '搜索服务缓存架构升级', parent_id: null, origin: 'body' },
+      { id: 'n2', kind: 'option', label: 'Redis 集群', parent_id: 'n1', origin: 'body', note: '共享集群\n拍板理由：多实例缓存一致性更好' },
+      { id: 'n_manual', kind: 'option', label: '本地 Caffeine 缓存', parent_id: 'n1', origin: 'node_input' },
+    ],
+    edges: [],
+  };
+
+  const hydrated = hydrateWeighedIssueSelections(
+    [
+      makeCase({ case_id: 'rcase-old', updated_at: '2026-12-27T09:01:00Z', case_version: 1, gold: { endorsed_option: { answer: 'opt_n_manual', probabilities: { opt_n2: 0.3, opt_n_manual: 0.7 } } } }),
+      makeCase({}),
+      makeCase({ case_id: 'rcase-approved', dedup_key: 'ibis:diary-2026-10-06:n10', context_meta: { issue_node_id: 'n10' }, status: 'approved', training_authorized: true, gold: { endorsed_option: { answer: 'opt_a', probabilities: { opt_a: 0.95, opt_b: 0.05 } } } }),
+      makeCase({ case_id: 'rcase-rejected', dedup_key: 'ibis:diary-2026-10-06:n11', context_meta: { issue_node_id: 'n11' }, status: 'rejected' }),
+      makeCase({ case_id: 'rcase-revoked', dedup_key: 'ibis:diary-2026-10-06:n12', context_meta: { issue_node_id: 'n12' }, status: 'revoked' }),
+      makeCase({ case_id: 'rcase-stale', dedup_key: 'ibis:diary-2026-10-06:n13', context_meta: { issue_node_id: 'n13' }, status: 'source_stale' }),
+      makeCase({ case_id: 'rcase-prune', signal_kind: 'wheel_noise_prune', context_meta: { issue_node_id: 'n14' } }),
+      makeCase({ case_id: 'rcase-fallback-key', dedup_key: 'ibis:diary-2026-10-06:n20', context_meta: {}, status: 'draft', gold: { endorsed_option: { answer: 'opt_21', probabilities: { opt_21: 0.54, opt_22: 0.46 } } } }),
+    ],
+    { graph },
+  );
+
+  assert.deepEqual(Object.keys(hydrated).sort(), ['n1', 'n10', 'n20']);
+  assert.deepEqual(hydrated['n1'], {
+    selectedOptionId: 'opt_n2',
+    confidenceTier: 'clear',
+    primaryProb: 0.85,
+    caseId: 'rcase-c4c9ee826f3a442b',
+    caseVersion: 2,
+    status: 'needs_review',
+    trainingAuthorized: false,
+    rationaleNote: '多实例缓存一致性更好',
+  });
+  assert.equal(hydrated['n10']?.confidenceTier, 'decisive');
+  assert.equal(hydrated['n10']?.trainingAuthorized, true);
+  assert.equal(hydrated['n20']?.confidenceTier, 'close_call');
+
+  const pruned = hydrateWeighedIssueSelections(
+    [makeCase({}), makeCase({ case_id: 'rcase-approved', dedup_key: 'ibis:diary-2026-10-06:n10', context_meta: { issue_node_id: 'n10' }, status: 'approved' })],
+    { graph, aliveNodeIds: new Set(['n1', 'n2', 'n_manual']) },
+  );
+  assert.deepEqual(Object.keys(pruned), ['n1']);
+
+  const sessionTs = readFileSync(new URL('./useThinkingSession.ts', import.meta.url), 'utf8');
+  assert.match(sessionTs, /fetchRoutingCases\(\{\s*diaryId,\s*workflow:\s*'graph_choice'\s*\}/);
+  assert.match(sessionTs, /hydrateWeighedIssueSelections\(/);
+  assert.match(sessionTs, /touchedWeighedIssuesRef/);
+
+  const stripTsx = readFileSync(new URL('./IbisWeighingStrip.tsx', import.meta.url), 'utf8');
+  assert.match(stripTsx, /userTouchedRef/);
+});

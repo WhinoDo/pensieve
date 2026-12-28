@@ -7577,6 +7577,18 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   color: var(--tg-ink-secondary);
 }
 
+.tg-focus-formula-error-hint,
+.tg-formula-source-error {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--tg-danger);
+}
+
+.tg-formula-source-error {
+  margin: 0;
+}
+
 .tg-focus-card-btns {
   display: inline-flex;
   align-items: center;
@@ -10195,13 +10207,15 @@ button.tg-ref-outline-chip.is-active {
 
 .tg-residual-banner button {
   flex-shrink: 0;
-  padding: 3px 9px;
+  min-height: 26px;
+  padding: 4px 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
   border-radius: 999px;
   background: var(--bg);
   color: var(--accent);
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.25;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -11171,25 +11185,41 @@ button.tg-ref-outline-chip.is-active {
    ========================================================================== */
 
 .tg-card-formula {
+  position: relative;
   margin-top: 6px;
   padding: 6px 8px;
   border-radius: 8px;
   border: 1px solid rgba(15, 118, 110, 0.16);
   background: rgba(15, 118, 110, 0.045);
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
+  overflow: hidden;
   max-height: 76px;
-  scrollbar-width: thin;
 }
 
 .tg-card-formula.is-expanded {
   max-height: none;
 }
 
-.tg-card-formula.is-overflowing:not(.is-expanded) {
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+.tg-card-formula.is-overflowing:not(.is-expanded) .tg-formula-view {
+  padding-bottom: 3px;
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+}
+
+.tg-card-formula.is-overflowing:not(.is-expanded) .tg-formula-view.is-display .katex-display {
+  text-align: left;
+}
+
+.tg-card-formula-scroll-hint {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--tg-formula);
+  opacity: 0.78;
+  pointer-events: none;
+  user-select: none;
 }
 
 [data-theme='dark'] .tg-card-formula {
@@ -11200,6 +11230,33 @@ button.tg-ref-outline-chip.is-active {
 .tg-formula-view {
   color: var(--tg-ink);
   min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(15, 118, 110, 0.38) transparent;
+}
+
+.tg-formula-view::-webkit-scrollbar {
+  height: 4px;
+}
+
+.tg-formula-view::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tg-formula-view::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(15, 118, 110, 0.34);
+}
+
+[data-theme='dark'] .tg-formula-view {
+  scrollbar-color: rgba(45, 212, 191, 0.42) transparent;
+}
+
+[data-theme='dark'] .tg-formula-view::-webkit-scrollbar-thumb {
+  background: rgba(45, 212, 191, 0.38);
 }
 
 .tg-formula-view.is-display .katex-display {
@@ -13137,6 +13194,39 @@ button.tg-ref-outline-chip.is-active {
 
 .tg-card.tg-card--weighed-unselected:not(.tg-card--selected):not(.tg-card--hovered) {
   border-style: dashed;
+}
+
+/* 已被推翻的历史结论卡：中性灰化、虚线边界、标题划线，避免与新拍板结论混淆 */
+.tg-card.tg-card--overturned {
+  --tg-rail-color: var(--tg-ink-tertiary);
+  border-style: dashed;
+  border-color: rgba(120, 126, 120, 0.42);
+}
+
+[data-theme='dark'] .tg-card.tg-card--overturned {
+  border-color: rgba(168, 174, 170, 0.34);
+}
+
+.tg-card.tg-card--overturned .tg-card-rail {
+  background-color: var(--tg-ink-tertiary);
+  opacity: 0.72;
+}
+
+.tg-card-kind.tg-card-kind--overturned {
+  background: rgba(120, 126, 120, 0.14);
+  color: var(--tg-ink-secondary);
+}
+
+[data-theme='dark'] .tg-card-kind.tg-card-kind--overturned {
+  background: rgba(168, 174, 170, 0.16);
+  color: var(--tg-ink-secondary);
+}
+
+.tg-card.tg-card--overturned .tg-card-label {
+  text-decoration: line-through;
+  text-decoration-color: var(--tg-ink-tertiary);
+  color: var(--tg-ink-secondary);
+  font-weight: 500;
 }
 
 /* 外部资料参考节点显式围栏 */

@@ -2987,10 +2987,15 @@ def test_no_decision_gate_lexical_reconcile_and_empty_body_fast_path(tmp_path):
         ev_empty = _parse_sse(r_empty.text)
         empty_ops = [d["op"] for n, d in ev_empty if n == "graph_op"]
         removed_ids = {o["id"] for o in empty_ops if o["op"] == "remove_node"}
-        # g_stale 随父节点 n_stale_cloud 的 remove_node 在后端与前端均自动级联清理，不重复下发冗余操作
-        assert removed_ids == {"n1", "n_stale_cloud"}
+        # g_stale 随父节点 n_stale_cloud 自动级联清理；n1 承接非文献源受保护子节点 n_manual_keep，
+        # 按 BUG-176bba-R4-3 保留为降级结构祖先占位并剥离正文 evidence
+        assert removed_ids == {"n_stale_cloud"}
         ckpt_empty = next(d["checkpoint"] for n, d in ev_empty if n == "checkpoint")
-        assert [n["id"] for n in ckpt_empty["graph"]["nodes"]] == ["n_manual_keep"]
+        by_id_empty = {n["id"]: n for n in ckpt_empty["graph"]["nodes"]}
+        assert set(by_id_empty.keys()) == {"n1", "n_manual_keep"}
+        assert by_id_empty["n1"].get("evidence") is None
+        assert "来源正文已清空" in (by_id_empty["n1"].get("note") or "")
+        assert by_id_empty["n_manual_keep"]["parent_id"] == "n1"
 
 
 def test_topology_routing_prefix_invariance_fanout_guard_and_override(tmp_path):

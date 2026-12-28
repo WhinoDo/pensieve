@@ -28,6 +28,7 @@ import {
   formatPortAddAriaLabel,
   getCardDisplayMeta,
   getCardMeta,
+  isOverturnedConclusionNode,
   extractGhostSkeletonPrefix,
   computeCompactFormulaScale,
   shouldIsolateFormulaWheel,
@@ -236,6 +237,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   const isGhost = node.kind === 'ghost_question';
   const isSource = node.kind === 'source';
   const isFormula = node.kind === 'formula';
+  const isOverturned = isOverturnedConclusionNode(node);
   const hasLatex = Boolean(node.latex && node.latex.trim());
   const isCandidate = node.stage === 'candidate';
   const isRefEvidence = node.evidence?.source_type === 'inbox_doc' && Boolean(node.evidence.source_id);
@@ -284,14 +286,15 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     if (isMacroLod) return;
     const checkOverflow = () => {
       const formulaEl = formulaRef.current;
-      if (formulaEl && !isExpanded) {
+      const formulaScrollEl = formulaEl?.querySelector<HTMLElement>('.tg-formula-view') ?? formulaEl;
+      if (formulaScrollEl && !isExpanded) {
         const currentScale = formulaScaleRef.current > 0 ? formulaScaleRef.current : 1;
-        const style = window.getComputedStyle(formulaEl);
+        const style = window.getComputedStyle(formulaScrollEl);
         const padX =
           (Number.parseFloat(style.paddingLeft) || 0) +
           (Number.parseFloat(style.paddingRight) || 0);
-        const availWidth = Math.max(0, formulaEl.clientWidth - padX);
-        const katexHtml = formulaEl.querySelector<HTMLElement>(
+        const availWidth = Math.max(0, formulaScrollEl.clientWidth - padX);
+        const katexHtml = formulaScrollEl.querySelector<HTMLElement>(
           '.katex-display > .katex > .katex-html',
         );
         const hasTag = Boolean(katexHtml?.querySelector(':scope > .katex-tag'));
@@ -299,8 +302,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         if (availWidth > 0 && katexHtml && !hasTag && katexHtml.offsetWidth > 0) {
           const naturalWidth = katexHtml.offsetWidth / currentScale;
           nextScale = computeCompactFormulaScale(naturalWidth, availWidth);
-        } else if (availWidth > 0 && formulaEl.scrollWidth > formulaEl.clientWidth + 1) {
-          const naturalWidth = Math.max(0, formulaEl.scrollWidth - padX) / currentScale;
+        } else if (availWidth > 0 && formulaScrollEl.scrollWidth > formulaScrollEl.clientWidth + 1) {
+          const naturalWidth = Math.max(0, formulaScrollEl.scrollWidth - padX) / currentScale;
           nextScale = computeCompactFormulaScale(naturalWidth, availWidth);
         } else if (availWidth > 0 && !katexHtml) {
           nextScale = 1;
@@ -318,9 +321,10 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       }
 
       const formulaOverflows = Boolean(
-        formulaEl &&
-          (formulaEl.scrollWidth > formulaEl.clientWidth + 1 ||
-            formulaEl.scrollHeight > formulaEl.clientHeight + 1),
+        formulaScrollEl &&
+          (formulaScrollEl.scrollWidth > formulaScrollEl.clientWidth + 1 ||
+            formulaScrollEl.scrollHeight > formulaScrollEl.clientHeight + 1 ||
+            (formulaEl ? formulaEl.scrollHeight > formulaEl.clientHeight + 1 : false)),
       );
       setFormulaOverflowing((prev) => (prev === formulaOverflows ? prev : formulaOverflows));
       if (isExpanded) return;
@@ -376,12 +380,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     const el = formulaRef.current;
     if (!el || isMacroLod || (!isFormula && !hasLatex)) return;
     const handleWheelCapture = (event: WheelEvent) => {
+      const scrollEl = el.querySelector<HTMLElement>('.tg-formula-view') ?? el;
       const isolate = shouldIsolateFormulaWheel(
         {
-          scrollWidth: el.scrollWidth,
-          clientWidth: el.clientWidth,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
+          scrollWidth: scrollEl.scrollWidth,
+          clientWidth: scrollEl.clientWidth,
+          scrollHeight: scrollEl.scrollHeight,
+          clientHeight: scrollEl.clientHeight,
         },
         event,
       );
@@ -560,7 +565,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           ? 0.34
           : isWeighedUnselected && !isInteractiveActive
             ? 0.58
-            : 1;
+            : isOverturned && !isInteractiveActive
+              ? 0.72
+              : 1;
 
   return (
     /* 严禁在外框开启 Motion layout：坐标位移由 rAF 阻尼插值器统一驱动，杜绝缩放矩阵冲突 */
@@ -574,6 +581,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       data-spine={isSpineCard ? 'true' : 'false'}
       data-weighed-selected={isWeighedSelected ? 'true' : undefined}
       data-weighed-unselected={isWeighedUnselected ? 'true' : undefined}
+      data-overturned={isOverturned ? 'true' : undefined}
       data-external-ref={isExternalReference ? 'true' : undefined}
       data-root={isRootNode ? 'true' : 'false'}
       data-selected={isSelected ? 'true' : 'false'}
@@ -616,7 +624,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         role={isGhost ? 'button' : 'article'}
         aria-label={cardAriaLabel}
         tabIndex={isFoldingOut ? -1 : 0}
-        className={`tg-card tg-card--${node.kind}${isSpineCard ? ' tg-card--spine' : !isGhost ? ' tg-card--support' : ''}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExternalReference ? ' tg-card--external-ref' : ''}${isWeighedSelected ? ' tg-card--weighed-selected' : ''}${isWeighedUnselected ? ' tg-card--weighed-unselected' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isFilterDimmed ? ' tg-card--filter-dimmed' : ''}${isFilterTarget ? ' tg-card--filter-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
+        className={`tg-card tg-card--${node.kind}${isOverturned ? ' tg-card--overturned' : ''}${isSpineCard ? ' tg-card--spine' : !isGhost ? ' tg-card--support' : ''}${effectiveLod !== 'detail' ? ` tg-card--lod-${effectiveLod}` : ''}${isRootNode ? ' tg-card--root' : ''}${isGhost && isGhostSeeded ? ' tg-card--ghost-seeded' : ''}${isCandidate ? ' tg-card--candidate' : ''}${isExternalReference ? ' tg-card--external-ref' : ''}${isWeighedSelected ? ' tg-card--weighed-selected' : ''}${isWeighedUnselected ? ' tg-card--weighed-unselected' : ''}${isExpanded ? ' tg-card--expanded' : ''}${isGeneratingTarget ? ' tg-card--generating-focus' : ''}${isSelected ? ' tg-card--selected' : ''}${isFocused ? ' tg-card--focused' : ''}${isTourFocus ? ' tg-card--tour-focus' : ''}${isPeekTarget ? ' tg-card--peek-target' : ''}${isWheelTarget ? ' tg-card--wheel-target' : ''}${bornBloom && !reducedMotion && active ? ' tg-card--born' : ''}${isHovered ? ' tg-card--hovered' : ''}${isCursorLinked ? ' tg-card--cursor-linked' : ''}${isPreviewDimmed ? ' tg-card--dimmed' : ''}${isPreviewTarget ? ' tg-card--preview-target' : ''}${isFilterDimmed ? ' tg-card--filter-dimmed' : ''}${isFilterTarget ? ' tg-card--filter-target' : ''}${branchDiff ? ` tg-card--diff-${branchDiff.status}` : ''}${isDeletePreview ? ' tg-card--delete-preview' : ''}${isDeleteBranchPreview ? ' tg-card--delete-branch-preview' : ''}${isPromotePreview ? ' tg-card--promote-preview' : ''}`}
         data-lod={effectiveLod}
         data-branch-diff={branchDiff?.status}
         data-cursor-linked={isCursorLinked ? 'true' : 'false'}
@@ -661,7 +669,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         <span className="tg-card-rail" aria-hidden="true" />
 
         <div className="tg-card-header">
-          <span className={`tg-card-kind tg-card-kind--${node.kind}`} title={meta.badge}>
+          <span className={`tg-card-kind tg-card-kind--${node.kind}${isOverturned ? ' tg-card-kind--overturned' : ''}`} title={meta.badge}>
             {!hideEmojiIcons ? (
               <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
             ) : null}
@@ -869,11 +877,13 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
             }
             onMouseDownCapture={(event) => {
               const el = event.currentTarget;
-              el.classList.toggle('nodrag', el.scrollWidth > el.clientWidth + 2);
+              const scrollEl = el.querySelector<HTMLElement>('.tg-formula-view') ?? el;
+              el.classList.toggle('nodrag', scrollEl.scrollWidth > scrollEl.clientWidth + 2);
             }}
             onPointerDownCapture={(event) => {
               const el = event.currentTarget;
-              const overflows = el.scrollWidth > el.clientWidth + 2;
+              const scrollEl = el.querySelector<HTMLElement>('.tg-formula-view') ?? el;
+              const overflows = scrollEl.scrollWidth > scrollEl.clientWidth + 2;
               el.classList.toggle('nodrag', overflows);
               if (overflows) {
                 event.stopPropagation();
@@ -886,6 +896,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
               compact={!isExpanded}
               placeholder="双击补充 LaTeX 公式"
             />
+            {formulaOverflowing && !isExpanded ? (
+              <span className="tg-card-formula-scroll-hint" aria-hidden="true">›</span>
+            ) : null}
           </div>
         ) : null}
 

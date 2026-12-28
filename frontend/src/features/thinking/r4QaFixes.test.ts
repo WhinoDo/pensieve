@@ -10,6 +10,7 @@ import {
 import { reanchorGraphEvidenceForTextEdit } from './prune.ts';
 import { resolveSpatialNeighbor } from './treeNavigation.ts';
 import {
+  getCardDisplayMeta,
   verifyCodePointEvidence,
   type Point2D,
   type ThinkingGraphState,
@@ -499,4 +500,81 @@ test('BUG-36f765-R4-1: view mode toggle blocks IME composition switch, prevents 
   // 6) Both cell list and full prose textarea route composition events through shared handlers
   assert.match(writePage, /onCompositionStart=\{handleCompositionStart\}/);
   assert.match(writePage, /onCompositionEnd=\{handleCompositionEnd\}/);
+});
+
+test('BUG-176bba-R2-4: overturned conclusion card clears active checkmark and renders muted historical style', () => {
+  const overturnedWithCheck = getCardDisplayMeta({
+    kind: 'conclusion',
+    tag: '已被推翻',
+    icon: '✅',
+  });
+  assert.equal(overturnedWithCheck.badge, '已被推翻');
+  assert.equal(overturnedWithCheck.icon, '↩️');
+
+  const overturnedWithVetoIcon = getCardDisplayMeta({
+    kind: 'conclusion',
+    tag: '已废弃',
+    icon: '🚫',
+  });
+  assert.equal(overturnedWithVetoIcon.badge, '已废弃');
+  assert.equal(overturnedWithVetoIcon.icon, '🚫');
+
+  const activeConclusion = getCardDisplayMeta({
+    kind: 'conclusion',
+    tag: '改判决策',
+    icon: '✅',
+  });
+  assert.equal(activeConclusion.badge, '改判决策');
+  assert.equal(activeConclusion.icon, '✅');
+
+  const activeOptionWithOverturnedTag = getCardDisplayMeta({
+    kind: 'option',
+    tag: '已否决',
+    icon: '🚫',
+  });
+  assert.equal(activeOptionWithOverturnedTag.icon, '🚫');
+
+  const cardNodeSrc = fs.readFileSync(new URL('./ThinkingCardNode.tsx', import.meta.url), 'utf8');
+  assert.match(cardNodeSrc, /isOverturnedConclusionNode\(node\)/);
+  assert.match(cardNodeSrc, /data-overturned=\{isOverturned \? 'true' : undefined\}/);
+  assert.match(cardNodeSrc, /tg-card--overturned/);
+  assert.match(cardNodeSrc, /tg-card-kind--overturned/);
+
+  const css = fs.readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const overturnedCardCss = extractDeclarationsForSelector(
+    css,
+    /^\.tg-card\.tg-card--overturned$/,
+  ).join('\n');
+  assert.match(overturnedCardCss, /border-style:\s*dashed\s*;/);
+
+  const overturnedLabelCss = extractDeclarationsForSelector(
+    css,
+    /^\.tg-card\.tg-card--overturned\s+\.tg-card-label$/,
+  ).join('\n');
+  assert.match(overturnedLabelCss, /text-decoration:\s*line-through\s*;/);
+
+  const overturnedKindCss = extractDeclarationsForSelector(
+    css,
+    /^\.tg-card-kind\.tg-card-kind--overturned$/,
+  ).join('\n');
+  assert.match(overturnedKindCss, /background\s*:/);
+});
+
+test('轮盘触发发散同步左侧模式胶囊、归档清空按钮紧凑高度与深色轮盘可读性 (BUG-176bba-R4-6/R4-7)', () => {
+  const focusBarSrc = fs.readFileSync(new URL('./NodeFocusBar.tsx', import.meta.url), 'utf8');
+  assert.match(focusBarSrc, /initialDivergeMode\?:\s*DivergeMode/);
+  assert.match(focusBarSrc, /resolveEffectiveDivergeMode/);
+
+  const writePageSrc = fs.readFileSync(new URL('../writing/WritePage.tsx', import.meta.url), 'utf8');
+  assert.match(writePageSrc, /initialDivergeMode=\{focusEntry\.divergeMode\}/);
+
+  const wheelSrc = fs.readFileSync(new URL('./NodeActionWheel.tsx', import.meta.url), 'utf8');
+  assert.match(wheelSrc, /hasSelection\s*\?\s*0\.5[5-9]\s*:\s*1\.0/);
+
+  const css = fs.readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const residualBtnCss = extractDeclarationsForSelector(
+    css,
+    /^\.tg-residual-banner\s+button$/,
+  ).join('\n');
+  assert.match(residualBtnCss, /min-height:\s*26px\s*;/);
 });

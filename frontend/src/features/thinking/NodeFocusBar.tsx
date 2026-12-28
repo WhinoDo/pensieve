@@ -67,6 +67,7 @@ export interface NodeFocusBarProps {
   lastDivergeMeta: DivergeMetaPayload | null;
   focusTarget?: 'edit' | 'diverge' | 'none';
   focusNonce?: number;
+  initialDivergeMode?: DivergeMode;
   candidateDrafts?: Map<string, CardEditDraft>;
   onUpdateNode?: (options: {
     nodeId: string;
@@ -130,6 +131,7 @@ export function NodeFocusBar({
   lastDivergeMeta,
   focusTarget = 'diverge',
   focusNonce = 0,
+  initialDivergeMode,
   candidateDrafts,
   onUpdateNode,
   onDeriveChildFormula,
@@ -178,7 +180,20 @@ export function NodeFocusBar({
     };
   };
 
-  const [mode, setMode] = useState<DivergeMode>(() => focusConfig.defaultMode);
+  const resolveEffectiveDivergeMode = useCallback(
+    (kind: CardKind, requested?: DivergeMode): DivergeMode => {
+      const cfg = resolveFocusNodeKindConfig(kind);
+      if (requested && cfg.modeChips.some((chip) => chip.mode === requested)) {
+        return requested;
+      }
+      return cfg.defaultMode;
+    },
+    [],
+  );
+
+  const [mode, setMode] = useState<DivergeMode>(() =>
+    resolveEffectiveDivergeMode(focusedNode.kind, initialDivergeMode),
+  );
   const [promptOpen, setPromptOpen] = useState(false);
   const [prompt, setPrompt] = useState('');
   const modeCapsule = useSlidingCapsule(mode);
@@ -195,7 +210,7 @@ export function NodeFocusBar({
   const [editComposing, setEditComposing] = useState(false);
   const [divergeComposing, setDivergeComposing] = useState(false);
   const [savingCard, setSavingCard] = useState(false);
-  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saved' | 'empty'>('idle');
+  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saved' | 'empty' | 'invalid_formula'>('idle');
   const [parentFormulaEquiv, setParentFormulaEquiv] = useState<FormulaEquivalenceStatus | undefined>(undefined);
   const [splitPanelOpen, setSplitPanelOpen] = useState(false);
   const [aiReviewOpen, setAiReviewOpen] = useState(false);
@@ -221,9 +236,12 @@ export function NodeFocusBar({
   onUpdateNodeRef.current = onUpdateNode;
   const prevNodeIdRef = useRef<string>(focusedNode.id);
   const prevStageRef = useRef<NodeStage>(focusedNode.stage ?? 'committed');
+  const pendingSaveSyncRef = useRef<string | null>(null);
 
   const renderedForCurrentNode = prevNodeIdRef.current === focusedNode.id;
   const normalizedEditLatex = normalizeLatexInput(editLatex);
+  const hasRawEditLatex = Boolean(editLatex.trim());
+  const hasInvalidEditLatex = hasRawEditLatex && !normalizedEditLatex;
   const normalizedSavedLatex = normalizeLatexInput(focusedNode.latex ?? '');
   const normalizedEditTag = cleanCardTag(editTag);
   const normalizedSavedTag = cleanCardTag(focusedNode.tag);
@@ -233,6 +251,7 @@ export function NodeFocusBar({
     renderedForCurrentNode &&
     (editLabel.trim() !== focusedNode.label.trim() ||
       editNote.trim() !== (focusedNode.note ?? '').trim() ||
+      hasInvalidEditLatex ||
       normalizedEditLatex !== normalizedSavedLatex ||
       normalizedEditTag !== normalizedSavedTag ||
       normalizedEditIcon !== normalizedSavedIcon ||
@@ -261,8 +280,9 @@ export function NodeFocusBar({
     icon: editIcon,
     dirty: isDirty,
   });
-  // 切换卡片的过渡渲染帧严禁把上一张卡的本地草稿误写到新卡 nodeId 上
-  if (renderedForCurrentNode) {
+  // 切换卡片的过渡渲染帧严禁把上一张卡的本地草稿误写到新卡 nodeId 上；
+  // 保存落盘等待新 focusedNode 同步期间也不得用旧本地状态把 dirty 覆写回 true。
+  if (renderedForCurrentNode && pendingSaveSyncRef.current !== focusedNode.id) {
     draftRef.current = {
       nodeId: focusedNode.id,
       stage: focusedNode.stage ?? 'committed',
@@ -298,12 +318,14 @@ export function NodeFocusBar({
     }
     const cleanLabel = snap.label.trim();
     if (!cleanLabel || !onUpdateNodeRef.current) return;
+    const cleanedLatex = normalizeLatexInput(snap.latex);
+    const hasInvalidNonEmptyLatex = Boolean(snap.latex.trim()) && !cleanedLatex;
     snap.dirty = false;
     void onUpdateNodeRef.current({
       nodeId: snap.nodeId,
       label: cleanLabel,
       note: snap.note,
-      latex: normalizeLatexInput(snap.latex) || null,
+      latex: hasInvalidNonEmptyLatex ? undefined : (cleanedLatex || null),
       kind: snap.kindLocked ? undefined : snap.kind,
       tag: cleanCardTag(snap.tag) || null,
       icon: cleanCardIcon(snap.icon) || null,
@@ -331,6 +353,7 @@ export function NodeFocusBar({
 
     if (nodeChanged) {
       flushDraftOnLeave();
+      pendingSaveSyncRef.current = null;
       prevNodeIdRef.current = focusedNode.id;
       prevStageRef.current = nextStage;
       const savedDraft = nextStage === 'candidate' ? draftsMapRef.current.get(focusedNode.id) : undefined;
@@ -375,11 +398,12 @@ export function NodeFocusBar({
       setSplitReplacePortal(true);
       setSplitError('');
       setSaveFeedback('idle');
-      setMode(resolveFocusNodeKindConfig(focusedNode.kind).defaultMode);
+      setMode(resolveEffectiveDivergeMode(focusedNode.kind, initialDivergeMode));
       return;
     }
 
     if (stagePromoted) {
+      pendingSaveSyncRef.current = null;
       prevStageRef.current = nextStage;
       draftsMapRef.current.delete(focusedNode.id);
       draftRef.current = {
@@ -405,14 +429,31 @@ export function NodeFocusBar({
       return;
     }
 
+    const justSaved = pendingSaveSyncRef.current === focusedNode.id;
     prevStageRef.current = nextStage;
-    if (!draftRef.current.dirty) {
+    if (justSaved || !draftRef.current.dirty) {
+      pendingSaveSyncRef.current = null;
+      draftRef.current = {
+        nodeId: focusedNode.id,
+        stage: nextStage,
+        kindLocked: focusedNode.kind === 'source' || focusedNode.kind === 'ghost_question',
+        label: focusedNode.label,
+        note: focusedNode.note ?? '',
+        latex: focusedNode.latex ?? '',
+        kind: focusedNode.kind,
+        tag: focusedNode.tag ?? '',
+        icon: focusedNode.icon ?? '',
+        dirty: false,
+      };
       setEditLabel(focusedNode.label);
       setEditNote(focusedNode.note ?? '');
       setEditLatex(focusedNode.latex ?? '');
       setEditKind(focusedNode.kind);
       setEditTag(focusedNode.tag ?? '');
       setEditIcon(focusedNode.icon ?? '');
+      if (justSaved) {
+        setKindPickerOpen(false);
+      }
       if (focusedNode.note) setNoteOpen(true);
     }
   }, [
@@ -425,7 +466,15 @@ export function NodeFocusBar({
     focusedNode.latex,
     focusedNode.stage,
     flushDraftOnLeave,
+    initialDivergeMode,
+    resolveEffectiveDivergeMode,
   ]);
+
+  // 从节点轮盘子扇区发起局部发散时，同步切换左侧发散模式胶囊（含当前已聚焦同一节点时）
+  useEffect(() => {
+    if (!initialDivergeMode) return;
+    setMode(resolveEffectiveDivergeMode(focusedNode.kind, initialDivergeMode));
+  }, [initialDivergeMode, focusNonce, focusedNode.kind, resolveEffectiveDivergeMode]);
 
   // 点击外部或按 Esc 收起「更多卡片操作」弹层
   useEffect(() => {
@@ -510,6 +559,10 @@ export function NodeFocusBar({
 
   const handleSaveCard = useCallback(async () => {
     if (!onUpdateNode || savingCard) return;
+    if (hasInvalidEditLatex) {
+      setSaveFeedback('invalid_formula');
+      return;
+    }
     const cleanLabel = editLabel.trim();
     if (!cleanLabel) {
       setSaveFeedback('empty');
@@ -518,10 +571,11 @@ export function NodeFocusBar({
     }
     draftRef.current.dirty = false;
     draftsMapRef.current.delete(focusedNode.id);
+    pendingSaveSyncRef.current = focusedNode.id;
     setSavingCard(true);
     setSaveFeedback('idle');
     try {
-      await onUpdateNode({
+      const result = await onUpdateNode({
         nodeId: focusedNode.id,
         label: cleanLabel,
         note: editNote,
@@ -531,6 +585,9 @@ export function NodeFocusBar({
         icon: cleanCardIcon(editIcon) || null,
         adoptIfCandidate: isCandidate,
       });
+      if (result && !result.updated) {
+        pendingSaveSyncRef.current = null;
+      }
       if (!isCandidate) {
         setSaveFeedback('saved');
         if (savedTimerRef.current !== null) {
@@ -541,12 +598,16 @@ export function NodeFocusBar({
           savedTimerRef.current = null;
         }, 1600);
       }
+    } catch (err) {
+      pendingSaveSyncRef.current = null;
+      throw err;
     } finally {
       setSavingCard(false);
     }
-  }, [onUpdateNode, savingCard, editLabel, editNote, normalizedEditLatex, editKind, editTag, editIcon, kindLocked, isCandidate, focusedNode.id]);
+  }, [onUpdateNode, savingCard, hasInvalidEditLatex, editLabel, editNote, normalizedEditLatex, editKind, editTag, editIcon, kindLocked, isCandidate, focusedNode.id]);
 
   const handleRevertCard = useCallback(() => {
+    pendingSaveSyncRef.current = null;
     draftsMapRef.current.delete(focusedNode.id);
     draftRef.current.dirty = false;
     setEditLabel(focusedNode.label);
@@ -856,6 +917,8 @@ export function NodeFocusBar({
               <span className="tg-focus-saved-tag" role="status">已保存</span>
             ) : saveFeedback === 'empty' ? (
               <span className="tg-focus-error-tag" role="alert">内容不能为空</span>
+            ) : saveFeedback === 'invalid_formula' ? (
+              <span className="tg-focus-error-tag" role="alert">公式语法不完整</span>
             ) : null}
           </div>
 
@@ -1112,6 +1175,7 @@ export function NodeFocusBar({
                           setEditIcon('');
                         }
                       }
+                      pendingSaveSyncRef.current = null;
                       setEditKind(opt.kind);
                       setSaveFeedback('idle');
                     }}
@@ -1131,6 +1195,7 @@ export function NodeFocusBar({
                 placeholder={activeMeta.icon}
                 title="输入单个 Emoji 或学科符号（留空回退默认图标）"
                 onChange={(e) => {
+                  pendingSaveSyncRef.current = null;
                   setEditIcon(e.target.value);
                   if (saveFeedback !== 'idle') setSaveFeedback('idle');
                 }}
@@ -1145,6 +1210,7 @@ export function NodeFocusBar({
                 value={editTag}
                 placeholder={`主题标签（默认：${activeMeta.badge}）`}
                 onChange={(e) => {
+                  pendingSaveSyncRef.current = null;
                   setEditTag(e.target.value);
                   if (saveFeedback !== 'idle') setSaveFeedback('idle');
                 }}
@@ -1157,6 +1223,7 @@ export function NodeFocusBar({
                   className="tg-focus-tag-reset"
                   title="清空自定义图标与标签，恢复默认徽标"
                   onClick={() => {
+                    pendingSaveSyncRef.current = null;
                     setEditIcon('');
                     setEditTag('');
                     if (saveFeedback !== 'idle') setSaveFeedback('idle');
@@ -1179,6 +1246,7 @@ export function NodeFocusBar({
             value={editLabel}
             placeholder={activeKind === 'formula' ? '输入公式短标题（如「缩放点积注意力」）…' : '输入卡片核心内容…'}
             onChange={(e) => {
+              pendingSaveSyncRef.current = null;
               setEditLabel(e.target.value);
               if (saveFeedback !== 'idle') setSaveFeedback('idle');
             }}
@@ -1195,17 +1263,22 @@ export function NodeFocusBar({
               value={editLatex}
               disabled={savingCard}
               onChange={(next) => {
+                pendingSaveSyncRef.current = null;
                 setEditLatex(next);
                 if (saveFeedback !== 'idle') setSaveFeedback('idle');
               }}
               onSaveShortcut={() => void handleSaveCard()}
               onComposingChange={setEditComposing}
             />
-            {!kindLocked &&
-            focusedNode.kind === 'formula' &&
-            Boolean(normalizedSavedLatex) &&
-            !normalizedEditLatex &&
-            activeKind === 'formula' ? (
+            {hasInvalidEditLatex ? (
+              <p className="tg-focus-formula-error-hint" role="alert">
+                公式语法不完整，暂无法保存；请修正后重试或清空转为「事实」卡片
+              </p>
+            ) : !kindLocked &&
+              focusedNode.kind === 'formula' &&
+              Boolean(normalizedSavedLatex) &&
+              !hasRawEditLatex &&
+              activeKind === 'formula' ? (
               <p className="tg-focus-formula-downgrade-hint" role="status">
                 公式已清空，保存后将自动转为「事实」卡片
               </p>
@@ -1243,6 +1316,7 @@ export function NodeFocusBar({
             value={editNote}
             placeholder="补充说明或出处备注（留空保存可清空备注）…"
             onChange={(e) => {
+              pendingSaveSyncRef.current = null;
               setEditNote(e.target.value);
               if (saveFeedback === 'saved') setSaveFeedback('idle');
             }}
@@ -1337,7 +1411,7 @@ export function NodeFocusBar({
                 <button
                   type="button"
                   className="tg-focus-card-save-btn is-adopt"
-                  disabled={savingCard || !editLabel.trim()}
+                  disabled={savingCard || !editLabel.trim() || hasInvalidEditLatex}
                   onClick={() => void handleSaveCard()}
                 >
                   {savingCard ? '采纳中…' : '✓ 保存并采纳'}
@@ -1346,7 +1420,7 @@ export function NodeFocusBar({
                 <button
                   type="button"
                   className="tg-focus-card-save-btn"
-                  disabled={savingCard || !editLabel.trim()}
+                  disabled={savingCard || !editLabel.trim() || hasInvalidEditLatex}
                   onClick={() => void handleSaveCard()}
                 >
                   {savingCard ? '保存中…' : '保存修改'}

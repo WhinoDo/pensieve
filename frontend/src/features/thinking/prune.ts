@@ -12,6 +12,8 @@ import {
 
 export const TOMBSTONE_TTL_MS = 20_000;
 export const MAX_TOMBSTONES = 64;
+export const CLEARED_ANCESTOR_NOTE = '来源正文已清空（保留以承接下方子卡片）';
+const MAX_NODE_NOTE_CODE_POINTS = 400;
 
 export interface PruneGraphResult {
   graph: ThinkingGraphState;
@@ -41,12 +43,20 @@ export interface PrunedCascadedNode {
   edges: ThinkingEdge[];
 }
 
+export interface PrunedReparentRecord {
+  childId: string;
+  prevParentId: string;
+  tempParentId: string | null;
+}
+
 export interface PrunedNodeTombstone {
   node: ThinkingNode;
   pinnedPos?: Point2D;
   collapsed?: boolean;
   edges: ThinkingEdge[];
   cascadedNodes: PrunedCascadedNode[];
+  /** 剪枝时被临时改挂 parent_id 的存活直接子节点记录，供原节点复活时精确恢复拓扑与清除临时跳过边 */
+  reparentedChildren?: PrunedReparentRecord[];
   /** 剪枝前正文的归一化文本（用于精准识别 Cmd+Z 撤销与剪切挪段） */
   sourceBodyNorm: string;
   /** 剪枝后正文的归一化文本（防止清格/删格后紧随的同步拿未恢复正文误复活墓碑） */
@@ -469,13 +479,10 @@ export function isEvidenceQuoteSupported(rawText: string, quote: string): boolea
       return true;
     }
   } else if (qLen >= 6) {
-    // 短中引文核心连续子串保留检测：避免通用前缀（如 4 字“备选方案”）跨句误匹配
-    const coreLen = Math.min(8, Math.max(5, Math.ceil(qLen * 0.5)));
-    for (let i = 0; i <= qLen - coreLen; i += 1) {
-      const slice = qChars.slice(i, i + coreLen).join('');
-      if (normText.includes(slice)) {
-        return true;
-      }
+    // 短中引文要求高覆盖率（>= 75%）连续匹配，避免反向改写凭半程子串（如 6/12）误保为幽灵卡
+    const minRunLen = Math.min(8, Math.max(5, Math.ceil(qLen * 0.5)));
+    if (measureMatchedQuoteCoverage(normText, qChars, minRunLen) >= 0.75) {
+      return true;
     }
   }
 
@@ -653,7 +660,28 @@ function reanchorEvidenceSpan(
   return undefined;
 }
 
-/** 对存量正文节点仅执行偏移重锚与失配 evidence 清除（不删除节点），供纯句中插入等非删减场景复用。 */
+/** 读取正文节点用于剪枝与重锚跟踪的引文（优先有效 evidence.quote，其次暂存的 detached_evidence_quote）。 */
+export function getTrackedBodyQuote(node: ThinkingNode): string | undefined {
+  return node.evidence?.quote ?? node.detached_evidence_quote;
+}
+
+/** 不可变地更新节点 evidence 与瞬态 detached_evidence_quote（失配剥离 evidence 时留存原引文，恢复锚点后自动清除）。 */
+function withReanchoredEvidence(
+  node: ThinkingNode,
+  prevQuote: string | undefined,
+  nextEv: EvidenceSpan | undefined,
+): ThinkingNode {
+  const { evidence: _oldEv, detached_evidence_quote: _oldDetached, ...rest } = node;
+  if (nextEv) {
+    return { ...rest, evidence: nextEv };
+  }
+  if (prevQuote) {
+    return { ...rest, detached_evidence_quote: prevQuote };
+  }
+  return rest;
+}
+
+/** 对存量节点执行偏移重锚与失配 diary_body evidence 清除（不删除节点）；非正文节点仅维护失效 diary_body 证据与悬空 source_id。 */
 export function reanchorGraphEvidenceForText(
   graph: ThinkingGraphState,
   rawText: string,
@@ -661,21 +689,38 @@ export function reanchorGraphEvidenceForText(
   if (!rawText || graph.nodes.length === 0) {
     return { graph, changed: false };
   }
+  const survivingIds = new Set(graph.nodes.map((n) => n.id));
   let changed = false;
   const nextNodes = graph.nodes.map((node) => {
-    if (!node.evidence || isNonBodyOriginNode(node) || node.kind === 'ghost_question') {
+    if (isNonBodyOriginNode(node)) {
+      const sanitized = sanitizeNonBodyEvidence(node, rawText, survivingIds, node.parent_id);
+      if (sanitized.changed) changed = true;
+      return sanitized.node;
+    }
+    if (node.kind === 'ghost_question') {
       return node;
     }
-    const nextEv = reanchorEvidenceSpan(rawText, node.evidence, node.label);
-    if (nextEv === node.evidence) {
-      return node;
+    if (node.evidence) {
+      const nextEv = reanchorEvidenceSpan(rawText, node.evidence, node.label);
+      if (nextEv === node.evidence) {
+        return node;
+      }
+      changed = true;
+      return withReanchoredEvidence(node, node.evidence.quote, nextEv);
     }
-    changed = true;
-    if (!nextEv) {
-      const { evidence: _removed, ...rest } = node;
-      return rest;
+    if (node.detached_evidence_quote) {
+      const recovered = reanchorEvidenceSpan(
+        rawText,
+        { start: 0, end: 0, quote: node.detached_evidence_quote },
+        node.label,
+      );
+      if (!recovered) {
+        return node;
+      }
+      changed = true;
+      return withReanchoredEvidence(node, undefined, recovered);
     }
-    return { ...node, evidence: nextEv };
+    return node;
   });
   return changed ? { graph: { nodes: nextNodes, edges: graph.edges }, changed: true } : { graph, changed: false };
 }
@@ -740,13 +785,12 @@ export function reanchorGraphEvidenceForTextEdit(
     const evidence = node.evidence;
     if (
       !evidence ||
-      isNonBodyOriginNode(node) ||
       node.kind === 'ghost_question' ||
-      evidence.source_type === 'inbox_doc' ||
-      evidence.source_type === 'node_note'
+      !isDiaryBodyEvidence(evidence)
     ) {
       return node;
     }
+    const isNonBody = isNonBodyOriginNode(node);
 
     let nextEv: EvidenceSpan | undefined;
     if (evidence.end <= cpStart) {
@@ -791,11 +835,7 @@ export function reanchorGraphEvidenceForTextEdit(
       return node;
     }
     changed = true;
-    if (!nextEv) {
-      const { evidence: _removed, ...rest } = node;
-      return rest;
-    }
-    return { ...node, evidence: nextEv };
+    return withReanchoredEvidence(node, isNonBody ? undefined : evidence.quote, nextEv);
   });
 
   return changed ? { graph: { nodes: nextNodes, edges: graph.edges }, changed: true } : { graph, changed: false };
@@ -844,6 +884,11 @@ export function needsWhitespaceReanchorPersist(params: {
   return false;
 }
 
+/** 判断 evidence 是否引用主正文（diary_body 或未显式标记 source_type），文献与节点笔记均返回 false。 */
+export function isDiaryBodyEvidence(evidence: EvidenceSpan | undefined): evidence is EvidenceSpan {
+  return Boolean(evidence && evidence.source_type !== 'inbox_doc' && evidence.source_type !== 'node_note');
+}
+
 /** 判断节点是否由非主正文来源产生（节点发散、文献源或文献派生卡），受不变量 #1 保护免被正文剪枝误删。 */
 export function isNonBodyOriginNode(node: ThinkingNode): boolean {
   if (node.kind === 'source') return true;
@@ -854,8 +899,100 @@ export function isNonBodyOriginNode(node: ThinkingNode): boolean {
 }
 
 /**
+ * 收集承接非文献源（non-source）受保护子节点的最小结构祖先集合：
+ * - 遇到 `kind === 'source'` 独立文献源节点即停止上溯，防止文献子树误绑死已清空正文议题。
+ */
+export function collectProtectedAncestorIds(
+  graph: ThinkingGraphState,
+  candidateRemovedIds: ReadonlySet<string>,
+): Set<string> {
+  const byId = new Map<string, ThinkingNode>(graph.nodes.map((n) => [n.id, n]));
+  const ancestors = new Set<string>();
+  for (const node of graph.nodes) {
+    if (candidateRemovedIds.has(node.id)) continue;
+    if (!isNonBodyOriginNode(node) || node.kind === 'source') continue;
+    let cursor = node.parent_id;
+    const seen = new Set<string>([node.id]);
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const parent = byId.get(cursor);
+      if (!parent || parent.kind === 'source') break;
+      if (candidateRemovedIds.has(cursor)) {
+        ancestors.add(cursor);
+      }
+      cursor = parent.parent_id;
+    }
+  }
+  return ancestors;
+}
+
+/** 降级保留承接子树的 body 祖先：剥离正文 evidence/瞬态引文，并幂等标注「来源正文已清空」。 */
+export function markBodyAncestorCleared(node: ThinkingNode): ThinkingNode {
+  const { evidence: prevEv, detached_evidence_quote: _detached, ...rest } = node;
+  const keepEv = prevEv && !isDiaryBodyEvidence(prevEv) ? prevEv : undefined;
+  const prevNote = (node.note ?? '').trim();
+  const nextNote = prevNote.includes('来源正文已清空')
+    ? prevNote
+    : Array.from(prevNote ? `${prevNote}\n${CLEARED_ANCESTOR_NOTE}` : CLEARED_ANCESTOR_NOTE)
+        .slice(0, MAX_NODE_NOTE_CODE_POINTS)
+        .join('');
+  return {
+    ...rest,
+    ...(keepEv ? { evidence: keepEv } : {}),
+    note: nextNote,
+  };
+}
+
+/**
+ * 维护受保护非正文节点的 diary_body 证据不变量（绝不删除节点本身、绝不触碰 inbox_doc / node_note）：
+ * - 正文为空或引文已失配时彻底剥离失效 evidence（不留 detached_evidence_quote）；
+ * - 引文仍存活时修正偏移，并清理/重指已删除节点的悬空 source_id。
+ */
+export function sanitizeNonBodyEvidence(
+  node: ThinkingNode,
+  rawText: string,
+  survivingIds: ReadonlySet<string>,
+  fallbackParentId: string | null,
+): { node: ThinkingNode; changed: boolean } {
+  const ev = node.evidence;
+  if (!isDiaryBodyEvidence(ev)) {
+    return { node, changed: false };
+  }
+  if (!rawText.trim()) {
+    const { evidence: _removed, detached_evidence_quote: _detached, ...rest } = node;
+    return { node: rest, changed: true };
+  }
+  const reanchored = reanchorEvidenceSpan(rawText, ev, node.label);
+  if (!reanchored) {
+    const { evidence: _removed, detached_evidence_quote: _detached, ...rest } = node;
+    return { node: rest, changed: true };
+  }
+  let nextSourceId = reanchored.source_id;
+  if (nextSourceId && !survivingIds.has(nextSourceId)) {
+    nextSourceId = fallbackParentId && survivingIds.has(fallbackParentId) ? fallbackParentId : undefined;
+  }
+  const finalEv: EvidenceSpan = nextSourceId
+    ? { ...reanchored, source_id: nextSourceId }
+    : (() => {
+        const { source_id: _droppedSid, ...evRest } = reanchored;
+        return evRest;
+      })();
+  const evChanged =
+    finalEv.start !== ev.start ||
+    finalEv.end !== ev.end ||
+    finalEv.quote !== ev.quote ||
+    finalEv.source_id !== ev.source_id;
+  if (!evChanged) {
+    return { node, changed: false };
+  }
+  const { evidence: _prevEv, detached_evidence_quote: _detached, ...rest } = node;
+  return { node: { ...rest, evidence: finalEv }, changed: true };
+}
+
+/**
  * 本地零延迟剪枝：
- * - 正文清空时清空源自正文的卡片，保留从节点发散或挂载文献生成的独立子树（不变量 #1）；
+ * - 正文清空时清空源自正文的卡片，保留非正文独立子树及承接非文献源子节点的最小结构祖先（不变量 #1）；
+ * - 同步清理存活非正文节点上失效的 diary_body 偏移与悬空 source_id，保障 raw.slice(start, end) === quote；
  * - 部分删除时仅移除源自正文且引用片段及核心子串已完全消失的卡片，级联移除其连线与无独立支撑的悬空子节点；
  * - 对仍被正文支撑的保留节点自动修正偏移，并在父节点被删时平滑重挂到最近存活祖先。
  */
@@ -875,15 +1012,41 @@ export function pruneGraphForText(
         changed: true,
       };
     }
-    const keptIds = new Set(protectedNodes.map((n) => n.id));
+    const bodyCandidateIds = new Set(
+      graph.nodes.filter((n) => !isNonBodyOriginNode(n)).map((n) => n.id),
+    );
+    const preservedAncestorIds = collectProtectedAncestorIds(graph, bodyCandidateIds);
+    const keptIds = new Set<string>([
+      ...protectedNodes.map((n) => n.id),
+      ...preservedAncestorIds,
+    ]);
     const removedIds = graph.nodes.filter((n) => !keptIds.has(n.id)).map((n) => n.id);
-    if (removedIds.length === 0) {
+    let nodeMutated = removedIds.length > 0;
+    const nextNodes = graph.nodes
+      .filter((n) => keptIds.has(n.id))
+      .map((n) => {
+        const nextParentId = n.parent_id && !keptIds.has(n.parent_id) ? null : n.parent_id;
+        if (nextParentId !== n.parent_id) nodeMutated = true;
+        const baseNode = nextParentId !== n.parent_id ? { ...n, parent_id: nextParentId } : n;
+        if (preservedAncestorIds.has(n.id)) {
+          const marked = markBodyAncestorCleared(baseNode);
+          if (
+            marked.evidence !== baseNode.evidence ||
+            marked.detached_evidence_quote !== baseNode.detached_evidence_quote ||
+            marked.note !== baseNode.note
+          ) {
+            nodeMutated = true;
+          }
+          return marked;
+        }
+        const sanitized = sanitizeNonBodyEvidence(baseNode, '', keptIds, nextParentId);
+        if (sanitized.changed) nodeMutated = true;
+        return sanitized.node;
+      });
+    const nextEdges = graph.edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to));
+    if (!nodeMutated && nextEdges.length === graph.edges.length) {
       return { graph, removedNodeIds: [], changed: false };
     }
-    const nextNodes = protectedNodes.map((n) =>
-      n.parent_id && !keptIds.has(n.parent_id) ? { ...n, parent_id: null } : n,
-    );
-    const nextEdges = graph.edges.filter((e) => keptIds.has(e.from) && keptIds.has(e.to));
     return {
       graph: { nodes: nextNodes, edges: nextEdges },
       removedNodeIds: removedIds,
@@ -906,10 +1069,10 @@ export function pruneGraphForText(
   }
 
   const removedIds = new Set<string>();
-  // Pass 1：仅检查源自正文（body）且带正文 evidence.quote 的卡片；非正文来源节点免误删
+  // Pass 1：仅检查源自正文（body）且带跟踪引文（含失配暂存 detached_evidence_quote）的卡片；非正文来源节点免误删
   for (const node of graph.nodes) {
     if (isNonBodyOriginNode(node)) continue;
-    const quote = node.evidence?.quote;
+    const quote = getTrackedBodyQuote(node);
     if (
       quote &&
       !isEvidenceQuoteSupported(rawText, quote) &&
@@ -919,7 +1082,7 @@ export function pruneGraphForText(
     }
   }
 
-  // 若没有任何卡片被移除，仅在偏移漂移时静默重锚或清除失配 evidence
+  // 若没有任何卡片被移除，仅在偏移漂移时静默重锚或清除失配 evidence（保留 detached_evidence_quote 防后续删净漏剪）
   if (removedIds.size === 0) {
     const realigned = reanchorGraphEvidenceForText(graph, rawText);
     return { graph: realigned.graph, removedNodeIds: [], changed: realigned.changed };
@@ -933,7 +1096,7 @@ export function pruneGraphForText(
       if (removedIds.has(node.id)) continue;
       if (isNonBodyOriginNode(node)) continue;
       const hasIndependentEvidence =
-        node.kind !== 'ghost_question' && Boolean(node.evidence?.quote);
+        node.kind !== 'ghost_question' && Boolean(getTrackedBodyQuote(node));
       if (hasIndependentEvidence) continue;
 
       const parentRemoved = Boolean(node.parent_id && removedIds.has(node.parent_id));
@@ -963,16 +1126,13 @@ export function pruneGraphForText(
     return null;
   };
 
-  const survivingIds = new Set<string>();
+  const survivingIds = new Set<string>(
+    graph.nodes.filter((node) => !removedIds.has(node.id)).map((node) => node.id),
+  );
   const reparentPairs: Array<{ from: string; to: string }> = [];
   const nextNodes: ThinkingNode[] = [];
   for (const node of graph.nodes) {
     if (removedIds.has(node.id)) continue;
-    survivingIds.add(node.id);
-    const nextEvidence =
-      node.evidence && !isNonBodyOriginNode(node) && node.kind !== 'ghost_question'
-        ? reanchorEvidenceSpan(rawText, node.evidence, node.label)
-        : node.evidence;
     let nextParentId = node.parent_id;
     if (nextParentId && removedIds.has(nextParentId)) {
       nextParentId = findSurvivingAncestor(nextParentId);
@@ -980,15 +1140,36 @@ export function pruneGraphForText(
         reparentPairs.push({ from: nextParentId, to: node.id });
       }
     }
-    const { evidence: _prevEv, ...restNode } = node;
-    const updated: ThinkingNode = {
-      ...restNode,
-      parent_id: nextParentId,
-    };
-    if (nextEvidence) {
-      updated.evidence = nextEvidence;
+    const baseNode = nextParentId !== node.parent_id ? { ...node, parent_id: nextParentId } : node;
+    if (isNonBodyOriginNode(node)) {
+      nextNodes.push(
+        sanitizeNonBodyEvidence(baseNode, rawText, survivingIds, nextParentId).node,
+      );
+      continue;
     }
-    nextNodes.push(updated);
+    if (node.kind !== 'ghost_question') {
+      if (node.evidence) {
+        const nextEvidence = reanchorEvidenceSpan(rawText, node.evidence, node.label);
+        nextNodes.push(
+          nextEvidence === node.evidence
+            ? baseNode
+            : withReanchoredEvidence(baseNode, node.evidence.quote, nextEvidence),
+        );
+        continue;
+      }
+      if (node.detached_evidence_quote) {
+        const recovered = reanchorEvidenceSpan(
+          rawText,
+          { start: 0, end: 0, quote: node.detached_evidence_quote },
+          node.label,
+        );
+        nextNodes.push(
+          recovered ? withReanchoredEvidence(baseNode, undefined, recovered) : baseNode,
+        );
+        continue;
+      }
+    }
+    nextNodes.push(baseNode);
   }
 
   const nextEdges: ThinkingEdge[] = graph.edges.filter(
@@ -1152,6 +1333,33 @@ export function capturePrunedTombstones(params: {
     }
   }
 
+  const findSurvivingAncestorInPrev = (startParentId: string | null): string | null => {
+    let cursor = startParentId;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      if (!removedSet.has(cursor) && byId.has(cursor)) {
+        return cursor;
+      }
+      cursor = byId.get(cursor)?.parent_id ?? null;
+    }
+    return null;
+  };
+
+  const collectReparentedChildren = (removedNodeId: string): PrunedReparentRecord[] => {
+    const records: PrunedReparentRecord[] = [];
+    for (const candidate of params.prevGraph.nodes) {
+      if (removedSet.has(candidate.id)) continue;
+      if (candidate.parent_id !== removedNodeId) continue;
+      records.push({
+        childId: candidate.id,
+        prevParentId: removedNodeId,
+        tempParentId: findSurvivingAncestorInPrev(removedNodeId),
+      });
+    }
+    return records;
+  };
+
   const createdEntries: PrunedNodeTombstone[] = [];
   for (const id of primaryIds) {
     const node = byId.get(id);
@@ -1164,6 +1372,10 @@ export function capturePrunedTombstones(params: {
       collapsed: params.prevCollapsed.has(child.id) || undefined,
       edges: params.prevGraph.edges.filter((e) => e.from === child.id || e.to === child.id),
     }));
+    const reparentedChildren = [
+      ...collectReparentedChildren(id),
+      ...cascadedRaw.flatMap((child) => collectReparentedChildren(child.id)),
+    ];
     const quote = node.evidence?.quote;
     const postPruneQuoteCount =
       params.postBody !== undefined && quote
@@ -1175,6 +1387,7 @@ export function capturePrunedTombstones(params: {
       collapsed: params.prevCollapsed.has(id) || undefined,
       edges: relatedEdges,
       cascadedNodes,
+      ...(reparentedChildren.length > 0 ? { reparentedChildren } : {}),
       sourceBodyNorm,
       ...(postPruneBodyNorm !== undefined ? { postPruneBodyNorm } : {}),
       ...(postPruneQuoteCount !== undefined ? { postPruneQuoteCount } : {}),
@@ -1266,28 +1479,36 @@ export function restoreGraphFromTombstones(params: {
     }
   }
 
-  const matched: Array<{ entry: PrunedNodeTombstone; resolvedEv?: EvidenceSpan }> = [];
-  const remaining: PrunedNodeTombstone[] = [];
+  const matchedSet = new Set<PrunedNodeTombstone>();
+  const resolvedByEntry = new Map<PrunedNodeTombstone, EvidenceSpan | undefined>();
+  // 仅允许同一剪枝批次共享同一 quote 一并复活（如父子卡共享整句），并优先保留最新批次以防旧批次重复叠加
+  const claimedBatchByQuote = new Map<string, string>();
+  const newestFirstIndices = active
+    .map((_, idx) => idx)
+    .sort((a, b) => active[b]!.prunedAt - active[a]!.prunedAt);
 
-  for (const entry of active) {
+  for (const idx of newestFirstIndices) {
+    const entry = active[idx]!;
     if (existingIds.has(entry.node.id)) {
       continue;
     }
+    const batchKey = `${entry.prunedAt}:${entry.sourceBodyNorm}`;
     if (entry.clearAllBatch) {
       if (areNormalizedTextsCharEquivalent(currNorm, entry.sourceBodyNorm)) {
         const resolvedEv = entry.node.evidence
           ? reanchorEvidenceSpan(params.rawText, entry.node.evidence, entry.node.label)
           : undefined;
-        matched.push({ entry, resolvedEv });
+        matchedSet.add(entry);
+        resolvedByEntry.set(entry, resolvedEv);
         const normQ = resolvedEv?.quote ? normalizeForEvidenceMatch(resolvedEv.quote) : '';
-        if (normQ) existingBodyNormQuotes.add(normQ);
+        if (normQ && !claimedBatchByQuote.has(normQ)) {
+          claimedBatchByQuote.set(normQ, batchKey);
+        }
         continue;
       }
-      remaining.push(entry);
       continue;
     }
     if (entry.postPruneBodyNorm !== undefined && currNorm === entry.postPruneBodyNorm) {
-      remaining.push(entry);
       continue;
     }
     const resolvedEv = resolveRestorableTombstoneEvidence(
@@ -1296,16 +1517,36 @@ export function restoreGraphFromTombstones(params: {
       existingBodyNormQuotes,
     );
     if (resolvedEv !== undefined) {
-      matched.push({ entry, resolvedEv });
       const normQ = normalizeForEvidenceMatch(resolvedEv.quote);
-      if (normQ) existingBodyNormQuotes.add(normQ);
       const normOrig = entry.node.evidence?.quote
         ? normalizeForEvidenceMatch(entry.node.evidence.quote)
         : '';
-      if (normOrig) existingBodyNormQuotes.add(normOrig);
+      const claimedQ = normQ ? claimedBatchByQuote.get(normQ) : undefined;
+      const claimedOrig = normOrig ? claimedBatchByQuote.get(normOrig) : undefined;
+      if (
+        (claimedQ && claimedQ !== batchKey) ||
+        (claimedOrig && claimedOrig !== batchKey)
+      ) {
+        continue;
+      }
+      matchedSet.add(entry);
+      resolvedByEntry.set(entry, resolvedEv);
+      if (normQ) claimedBatchByQuote.set(normQ, batchKey);
+      if (normOrig) claimedBatchByQuote.set(normOrig, batchKey);
+    }
+  }
+
+  const matched: Array<{ entry: PrunedNodeTombstone; resolvedEv?: EvidenceSpan }> = [];
+  const remaining: PrunedNodeTombstone[] = [];
+  for (const entry of active) {
+    if (existingIds.has(entry.node.id)) {
       continue;
     }
-    remaining.push(entry);
+    if (matchedSet.has(entry)) {
+      matched.push({ entry, resolvedEv: resolvedByEntry.get(entry) });
+    } else {
+      remaining.push(entry);
+    }
   }
 
   if (matched.length === 0) {
@@ -1321,14 +1562,22 @@ export function restoreGraphFromTombstones(params: {
   }
 
   const nextNodes: ThinkingNode[] = params.graph.nodes.map((node) => {
-    if (!node.evidence || isNonBodyOriginNode(node) || node.kind === 'ghost_question') return node;
-    const reanchored = reanchorEvidenceSpan(params.rawText, node.evidence, node.label);
-    if (reanchored === node.evidence) return node;
-    if (!reanchored) {
-      const { evidence: _removed, ...rest } = node;
-      return rest;
+    if (isNonBodyOriginNode(node) || node.kind === 'ghost_question') return node;
+    if (node.evidence) {
+      const reanchored = reanchorEvidenceSpan(params.rawText, node.evidence, node.label);
+      if (reanchored === node.evidence) return node;
+      return withReanchoredEvidence(node, node.evidence.quote, reanchored);
     }
-    return { ...node, evidence: reanchored };
+    if (node.detached_evidence_quote) {
+      const recovered = reanchorEvidenceSpan(
+        params.rawText,
+        { start: 0, end: 0, quote: node.detached_evidence_quote },
+        node.label,
+      );
+      if (!recovered) return node;
+      return withReanchoredEvidence(node, undefined, recovered);
+    }
+    return node;
   });
   const nextPinned: PinnedPositionMap = { ...params.pinnedPositions };
   const nextCollapsed = new Set<string>(params.collapsedNodeIds);
@@ -1338,11 +1587,10 @@ export function restoreGraphFromTombstones(params: {
 
   for (const { entry, resolvedEv } of matched) {
     if (!addedNodeIdSet.has(entry.node.id)) {
-      const nextEv = resolvedEv;
-      const { evidence: _oldEv, ...restEntryNode } = entry.node;
+      const { evidence: _oldEv, detached_evidence_quote: _oldDetached, ...restEntryNode } = entry.node;
       nextNodes.push({
         ...restEntryNode,
-        ...(nextEv ? { evidence: nextEv } : {}),
+        ...(resolvedEv ? { evidence: resolvedEv } : {}),
         bornAt: nowMs,
       });
       addedNodeIdSet.add(entry.node.id);
@@ -1370,15 +1618,104 @@ export function restoreGraphFromTombstones(params: {
     }
   }
 
-  // 修正 parent_id（若原父节点也在画布或同批复活则保留，否则回落为 null）
-  const normalizedNodes = nextNodes.map((node) => {
+  // 先修复复活节点自身的悬空 parent_id，再把剪枝时临时拔根/重挂的存活子节点挂回原父节点
+  const restoredIdSet = new Set<string>(restoredNodeIds);
+  const parentFixedNodes = nextNodes.map((node) => {
     if (node.parent_id && !addedNodeIdSet.has(node.parent_id)) {
       return { ...node, parent_id: null };
     }
     return node;
   });
+  const parentById = new Map<string, string | null>(
+    parentFixedNodes.map((node) => [node.id, node.parent_id]),
+  );
+  const isAncestor = (ancestorId: string, nodeId: string): boolean => {
+    let cursor = parentById.get(nodeId) ?? null;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === ancestorId) return true;
+      seen.add(cursor);
+      cursor = parentById.get(cursor) ?? null;
+    }
+    return false;
+  };
 
-  const nextEdges: ThinkingEdge[] = [...params.graph.edges];
+  interface ReattachCandidate {
+    prevParentId: string;
+    tempParentId: string | null;
+    prunedAt: number;
+  }
+  const reattachByChild = new Map<string, ReattachCandidate[]>();
+  const recordReattach = (childId: string, cand: ReattachCandidate) => {
+    if (!existingIds.has(childId) || !restoredIdSet.has(cand.prevParentId)) return;
+    if (childId === cand.prevParentId || isAncestor(childId, cand.prevParentId)) return;
+    const currParent = parentById.get(childId) ?? null;
+    if (currParent !== cand.tempParentId && currParent !== cand.prevParentId) return;
+    const bucket = reattachByChild.get(childId) ?? [];
+    bucket.push(cand);
+    reattachByChild.set(childId, bucket);
+  };
+
+  for (const { entry } of matched) {
+    if (entry.reparentedChildren && entry.reparentedChildren.length > 0) {
+      for (const rec of entry.reparentedChildren) {
+        recordReattach(rec.childId, {
+          prevParentId: rec.prevParentId,
+          tempParentId: rec.tempParentId,
+          prunedAt: entry.prunedAt,
+        });
+      }
+      continue;
+    }
+    // 兼容未携带 reparentedChildren 的历史/手造墓碑：允许将已被拔根的存活子节点按原始树边挂回
+    const entryEdges = [
+      ...entry.edges,
+      ...entry.cascadedNodes.flatMap((c) => c.edges),
+    ];
+    for (const edge of entryEdges) {
+      if (edge.edge_kind === 'reference_link') continue;
+      if (!restoredIdSet.has(edge.from) || !existingIds.has(edge.to)) continue;
+      recordReattach(edge.to, {
+        prevParentId: edge.from,
+        tempParentId: null,
+        prunedAt: entry.prunedAt,
+      });
+    }
+  }
+
+  const chosenParentByChild = new Map<string, string>();
+  const tempSkipEdgeKeys = new Set<string>();
+  for (const [childId, candidates] of reattachByChild.entries()) {
+    let best = candidates[0]!;
+    for (let i = 1; i < candidates.length; i += 1) {
+      const next = candidates[i]!;
+      if (isAncestor(best.prevParentId, next.prevParentId)) {
+        best = next;
+      } else if (
+        !isAncestor(next.prevParentId, best.prevParentId) &&
+        next.prunedAt > best.prunedAt
+      ) {
+        best = next;
+      }
+    }
+    chosenParentByChild.set(childId, best.prevParentId);
+    if (best.tempParentId && best.tempParentId !== best.prevParentId) {
+      tempSkipEdgeKeys.add(`${best.tempParentId}\0${childId}\0e_${best.tempParentId}_${childId}`);
+    }
+  }
+
+  const normalizedNodes = parentFixedNodes.map((node) => {
+    const targetParent = chosenParentByChild.get(node.id);
+    if (targetParent !== undefined && node.parent_id !== targetParent) {
+      return { ...node, parent_id: targetParent };
+    }
+    return node;
+  });
+
+  const nextEdges: ThinkingEdge[] = params.graph.edges.filter((edge) => {
+    if (edge.edge_kind === 'reference_link' || edge.relation) return true;
+    return !tempSkipEdgeKeys.has(`${edge.from}\0${edge.to}\0${edge.id}`);
+  });
   const hasEdge = (from: string, to: string, edgeKind?: string): boolean =>
     nextEdges.some(
       (e) =>
@@ -1399,7 +1736,7 @@ export function restoreGraphFromTombstones(params: {
   }
   for (const node of normalizedNodes) {
     if (
-      restoredNodeIds.includes(node.id) &&
+      restoredIdSet.has(node.id) &&
       node.parent_id &&
       addedNodeIdSet.has(node.parent_id) &&
       !hasEdge(node.parent_id, node.id, 'tree')

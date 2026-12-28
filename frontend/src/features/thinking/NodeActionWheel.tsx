@@ -452,7 +452,7 @@ export function NodeActionWheel({
                 : 3.2
               : 0;
 
-          const targetOpacity = isSelected ? 1.0 : inSubRing ? 0.2 : hasSelection ? 0.34 : 1.0;
+          const targetOpacity = isSelected ? 1.0 : inSubRing ? 0.34 : hasSelection ? 0.56 : 1.0;
 
           stepSpring(sl.scale, targetScale, FOCUS_K, FOCUS_C, FOCUS_MASS, subDt, reduced);
           stepSpring(sl.popShift, targetPop, FOCUS_K, FOCUS_C, FOCUS_MASS, subDt, reduced);

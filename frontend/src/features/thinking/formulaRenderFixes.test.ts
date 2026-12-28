@@ -288,3 +288,110 @@ test('BUG-36f765-R3-1 & R3-2: normalizeLatexInput converts Unicode math, rejects
   assert.match(rendererTsx, /throwOnError\s*:\s*true/);
   assert.match(rendererTsx, /#cc0000/);
 });
+
+test('BUG-176bba-R3-2: normalizeLatexInput restores bare le/ge/ne only within standalone math boundaries', () => {
+  const n10 = String.raw`L le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}} ; \quad \alpha = \frac{1}{\sqrt{d_k}} ; \quad M_{total} = \frac{2 b s h l}{1024^3} + \sqrt{d_k \cdot \epsilon} le 48\text{ GB}`;
+  const cleaned = normalizeLatexInput(n10);
+  assert.match(cleaned, /L \\le \\sqrt\{/);
+  assert.match(cleaned, /\\epsilon\} \\le 48\\text\{ GB\}/);
+  assert.equal(cleaned.includes(' le '), false);
+
+  const html = katex.renderToString(cleaned, {
+    displayMode: true,
+    throwOnError: true,
+    strict: 'ignore',
+    trust: false,
+    output: 'htmlAndMathml',
+    maxSize: 12,
+    maxExpand: 200,
+  });
+  assert.equal(html.includes('katex-error'), false);
+
+  assert.equal(normalizeLatexInput(String.raw`W_q ge 0, a ne b, x_{i} le 10`), String.raw`W_q \ge 0, a \ne b, x_{i} \le 10`);
+  assert.equal(normalizeLatexInput(String.raw`M_{le} = 1, x_ge = 2, y_{ne} = 3`), String.raw`M_{le} = 1, x_ge = 2, y_{ne} = 3`);
+  assert.equal(normalizeLatexInput(String.raw`y = \text{a le b ge c ne d}`), String.raw`y = \text{a le b ge c ne d}`);
+  assert.equal(normalizeLatexInput('file = age + one'), 'file = age + one');
+  assert.equal(normalizeLatexInput('x = le + 1'), 'x = le + 1');
+  assert.equal(normalizeLatexInput('le_1 = 2, ge2 = 3'), 'le_1 = 2, ge2 = 3');
+});
+
+test('BUG-176bba-R3-3: invalid non-empty macro reports syntax error instead of cleared formula, and empty-save downgrade resyncs NodeFocusBar', () => {
+  const editorTsx = fs.readFileSync(new URL('./FormulaFieldEditor.tsx', import.meta.url), 'utf8');
+  const focusBarTsx = fs.readFileSync(new URL('./NodeFocusBar.tsx', import.meta.url), 'utf8');
+
+  // FormulaFieldEditor 须对「非空但归一化为空」的非法/未完结 LaTeX 提示语法错误，而非展示空占位符
+  assert.match(editorTsx, /hasInvalidLatex/);
+  assert.match(editorTsx, /公式语法不完整/);
+
+  // NodeFocusBar 须区分「真正清空 (!hasRawEditLatex)」与「非空语法非法 (hasInvalidEditLatex)」
+  assert.match(focusBarTsx, /hasRawEditLatex/);
+  assert.match(focusBarTsx, /hasInvalidEditLatex/);
+  assert.match(focusBarTsx, /!hasRawEditLatex[\s\S]{0,180}公式已清空，保存后将自动转为「事实」卡片/);
+  assert.match(focusBarTsx, /if\s*\(\s*hasInvalidEditLatex\s*\)\s*\{\s*setSaveFeedback\('invalid_formula'\);\s*return;\s*\}/);
+  assert.match(focusBarTsx, /disabled=\{savingCard\s*\|\|\s*!editLabel\.trim\(\)\s*\|\|\s*hasInvalidEditLatex\}/);
+  // 切走自动保存不得把非空非法公式草稿静默抹成 null 降级为事实卡
+  assert.match(focusBarTsx, /hasInvalidNonEmptyLatex\s*\?\s*undefined\s*:/);
+
+  // 保存触发自动降级为 fact 时，NodeFocusBar 必须避免 render 阶段把 dirty 覆写回 true，从而同步新 kind/tag/icon/latex
+  assert.match(focusBarTsx, /pendingSaveSyncRef/);
+  assert.match(focusBarTsx, /pendingSaveSyncRef\.current\s*!==\s*focusedNode\.id/);
+});
+
+test('BUG-176bba-R4-5: normalizeLatexInput wraps multi-word underscore identifiers and .tg-formula-view enables horizontal scroll with fade cue', () => {
+  const raw = String.raw`final_order_success = P(deduct_ok) \times P(event_delivery)`;
+  const cleaned = normalizeLatexInput(raw);
+  assert.equal(
+    cleaned,
+    String.raw`\text{final\_order\_success} = P(\text{deduct\_ok}) \times P(\text{event\_delivery})`,
+  );
+
+  // 幂等性
+  assert.equal(normalizeLatexInput(cleaned), cleaned);
+
+  // KaTeX 渲染零报错且不把下划线解析为单字母下标
+  const html = katex.renderToString(cleaned, {
+    displayMode: true,
+    throwOnError: true,
+    strict: 'ignore',
+    trust: false,
+    output: 'htmlAndMathml',
+    maxSize: 12,
+    maxExpand: 200,
+  });
+  assert.equal(html.includes('katex-error'), false);
+  assert.equal(html.includes('#cc0000'), false);
+  assert.match(html, /final_order_success/);
+  assert.match(html, /deduct_ok/);
+  assert.match(html, /event_delivery/);
+
+  // 常规数学下标与已包裹命令保持原样、不双重包裹
+  const preservedCases = [
+    String.raw`d_k = 64, \quad M_{kv} = 2 b s h l`,
+    String.raw`L \le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}}`,
+    String.raw`T_p99 \le 30\text{ ms}, \quad \sigma_s^2 + x_1 + a_i`,
+    String.raw`\text{final\_order\_success} = \mathrm{deduct\_ok}`,
+    String.raw`M_{foo_bar} = \operatorname{my_op}(x_i)`,
+    String.raw`step_2 = step_1 + 1`,
+  ];
+  for (const expr of preservedCases) {
+    assert.equal(normalizeLatexInput(expr), expr, `unexpected rewrite for ${expr}`);
+  }
+
+  // .tg-formula-view 本身须开启横向滚动与防链式回弹，并保留渐隐溢出提示而不裁掉外框边框
+  const css = fs.readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const viewDecls = readCssDeclarations(css, /^\.tg-formula-view$/);
+  assert.match(viewDecls, /overflow-x\s*:\s*auto\b/);
+  assert.match(viewDecls, /overscroll-behavior-x\s*:\s*contain\b/);
+  assert.match(viewDecls, /scrollbar-width\s*:\s*thin\b/);
+
+  const overflowingViewDecls = readCssDeclarations(
+    css,
+    /^\.tg-card-formula\.is-overflowing:not\(\.is-expanded\)\s+\.tg-formula-view$/,
+  );
+  assert.match(overflowingViewDecls, /mask-image\s*:\s*linear-gradient\(/);
+
+  // ThinkingCardNode 须读取实际滚动容器 .tg-formula-view 的 scrollWidth / clientWidth
+  const cardTsx = fs.readFileSync(new URL('./ThinkingCardNode.tsx', import.meta.url), 'utf8');
+  assert.match(cardTsx, /querySelector<HTMLElement>\('\.tg-formula-view'\)/);
+});
+

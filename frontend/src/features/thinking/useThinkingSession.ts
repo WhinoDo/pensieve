@@ -7,6 +7,7 @@ import {
   fetchCheckpointDetail,
   fetchCheckpoints,
   fetchNodeReferences,
+  fetchRoutingCases,
   fetchThinkingCapabilities,
   patchRoutingCase,
   pinSidecarReference,
@@ -68,12 +69,15 @@ import {
 } from './prune';
 import {
   buildCompactGraphSummary,
+  extractRationaleNoteFromGraph,
   findWeighableIssueContext,
+  hydrateWeighedIssueSelections,
   isNoisePruneEligibleNode,
   isPersonalEligibleNode,
   pruneWeighedIssueSelections,
   resolveBodyEvidenceForQuote,
   resolveRootIssueId,
+  type WeighedIssueSelection,
 } from './routingSampling';
 import {
   applyGraphOpClient,
@@ -91,7 +95,6 @@ import {
   type EngineTier,
   type GenerationFocusState,
   type LayoutMode,
-  type MirrorPrediction,
   type NodeReferenceItem,
   type PinnedPositionMap,
   type Point2D,
@@ -100,7 +103,6 @@ import {
   type RagHintItem,
   type RagRelation,
   type RoutingCaseItem,
-  type RoutingCaseStatus,
   type SynthesizeResponse,
   type ThinkingCapabilities,
   type ThinkingGraphState,
@@ -158,17 +160,7 @@ interface RecentCapturedPrune {
   capturedAt: number;
 }
 
-export interface WeighedIssueSelection {
-  selectedOptionId: string;
-  confidenceTier: PreferenceTier;
-  primaryProb: number | null;
-  caseId?: string;
-  caseVersion?: number;
-  status?: RoutingCaseStatus;
-  trainingAuthorized?: boolean;
-  mirrorPrediction?: MirrorPrediction | null;
-  rationaleNote?: string;
-}
+export type { WeighedIssueSelection };
 
 const INITIAL_TELEMETRY: ThinkingTelemetry = {
   phase: 'idle',
@@ -302,6 +294,7 @@ export function useThinkingSession({
   const generatorModelRef = useRef<string | null>(null);
   const pendingPrunesRef = useRef<PendingNoisePrune[]>([]);
   const recentCapturedPrunesRef = useRef<RecentCapturedPrune[]>([]);
+  const touchedWeighedIssuesRef = useRef<Set<string>>(new Set());
   /** 最近一次删卡的反向差异：供「撤销删除」使用，只保留最新一次。 */
   const lastDeletionRef = useRef<{
     token: number;
@@ -383,6 +376,60 @@ export function useThinkingSession({
   const pruneWeighedSelectionsForAlive = useCallback((aliveIds: ReadonlySet<string>) => {
     setWeighedIssueSelections((prev) => pruneWeighedIssueSelections(prev, aliveIds));
   }, []);
+
+  /** 串行持久化轻量剪枝或偏移重锚检查点，防止连续清格→删格或归档竞态覆盖较新快照。 */
+  const persistPrunedCheckpoint = useCallback(
+    (targetBody: string, targetGraph: ThinkingGraphState, afterPromise?: Promise<void>) => {
+      if (!isApiAvailable() || !diaryId || targetGraph.nodes.length === 0) return;
+      const targetDiaryId = diaryId;
+      const nodeSig = targetGraph.nodes.map((n) => n.id).join(',');
+      const persistKey = `${targetDiaryId}\0${targetBody}\0${nodeSig}`;
+      if (pendingPrunePersistKeyRef.current === persistKey) return;
+      pendingPrunePersistKeyRef.current = persistKey;
+      const wire = serializeGraphForWire(targetGraph, pinnedRef.current);
+      const runSave = async () => {
+        if (afterPromise) {
+          await afterPromise;
+        }
+        if (diaryIdRef.current !== targetDiaryId) return;
+        const parentCkptId = activeCkptRef.current;
+        try {
+          const created = await saveManualCheckpoint({
+            diary_id: targetDiaryId,
+            parent_ckpt_id: parentCkptId,
+            diary_body_snapshot: targetBody,
+            graph: wire,
+            metrics: {
+              effort: 'off',
+              thinking_move: 'weighing',
+              cache_hit: Boolean(parentCkptId),
+              ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
+            },
+          });
+          if (diaryIdRef.current !== targetDiaryId) return;
+          activeCkptRef.current = created.ckpt_id;
+          setActiveCkptId(created.ckpt_id);
+          setCheckpoints((prev) => {
+            const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
+            return [...filtered, created];
+          });
+          if (textRef.current === targetBody) {
+            lastStreamedBodyRef.current = targetBody;
+            lastSyncedBodyRef.current = targetBody;
+            setSyncedBody(targetBody);
+          }
+        } catch {
+          // 轻量剪枝/重锚落库失败不阻断本地编辑交互
+        } finally {
+          if (pendingPrunePersistKeyRef.current === persistKey) {
+            pendingPrunePersistKeyRef.current = null;
+          }
+        }
+      };
+      prunePersistChainRef.current = prunePersistChainRef.current.then(runSave, runSave);
+    },
+    [diaryId],
+  );
 
   const clearPendingPrunes = useCallback(() => {
     for (const item of pendingPrunesRef.current) {
@@ -504,6 +551,7 @@ export function useThinkingSession({
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
           clearCellOwnerMap(targetDiaryId);
+          pruneWeighedSelectionsForAlive(new Set());
           return;
         }
         const emptyAliveIds = new Set(reconciledEmpty.graph.nodes.map((n) => n.id));
@@ -511,6 +559,7 @@ export function useThinkingSession({
         if (prunedEmptyOwners) {
           commitCellOwnerMap(prunedEmptyOwners, targetDiaryId);
         }
+        pruneWeighedSelectionsForAlive(emptyAliveIds);
         graphRef.current = reconciledEmpty.graph;
         setGraph(reconciledEmpty.graph);
         restorePinnedFromLoadedGraph(reconciledEmpty.graph, targetDiaryId);
@@ -522,6 +571,9 @@ export function useThinkingSession({
         lastStreamedBodyRef.current = '';
         lastSyncedBodyRef.current = '';
         setSyncedBody('');
+        if (reconciledEmpty.changed || active.diary_body_snapshot.trim().length > 0) {
+          persistPrunedCheckpoint('', reconciledEmpty.graph);
+        }
         setTelemetry((prev) => ({
           ...prev,
           phase: 'ready',
@@ -567,6 +619,7 @@ export function useThinkingSession({
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
           clearCellOwnerMap(targetDiaryId);
+          pruneWeighedSelectionsForAlive(new Set());
           return;
         }
       }
@@ -578,6 +631,23 @@ export function useThinkingSession({
       if (prunedRestoredOwners) {
         commitCellOwnerMap(prunedRestoredOwners, targetDiaryId);
       }
+      setWeighedIssueSelections((prev) => {
+        const prunedSel = pruneWeighedIssueSelections(prev, restoredAliveIds);
+        let patched = false;
+        const next: Record<string, WeighedIssueSelection> = {};
+        for (const [k, sel] of Object.entries(prunedSel)) {
+          if (!sel.rationaleNote) {
+            const note = extractRationaleNoteFromGraph(restoredGraph, sel.selectedOptionId);
+            if (note) {
+              next[k] = { ...sel, rationaleNote: note };
+              patched = true;
+              continue;
+            }
+          }
+          next[k] = sel;
+        }
+        return patched ? next : prunedSel;
+      });
       graphRef.current = restoredGraph;
       setGraph(restoredGraph);
       restorePinnedFromLoadedGraph(restoredGraph, targetDiaryId);
@@ -614,7 +684,13 @@ export function useThinkingSession({
       }));
       setFitViewNonce((v) => v + 1);
     },
-    [restorePinnedFromLoadedGraph, clearCellOwnerMap, commitCellOwnerMap],
+    [
+      restorePinnedFromLoadedGraph,
+      clearCellOwnerMap,
+      commitCellOwnerMap,
+      pruneWeighedSelectionsForAlive,
+      persistPrunedCheckpoint,
+    ],
   );
 
   // 切换日记时加载已有 Checkpoint 分支历史、节点文献绑定与引擎能力状态
@@ -638,6 +714,7 @@ export function useThinkingSession({
     const restoredOwners = readStoredCellOwnerMap(diaryId);
     cellOwnerMapRef.current = restoredOwners;
     setCellOwnerMap(new Map(restoredOwners));
+    touchedWeighedIssuesRef.current.clear();
     setWeighedIssueSelections({});
     if (!diaryId || !isApiAvailable()) return;
     const controller = new AbortController();
@@ -652,6 +729,35 @@ export function useThinkingSession({
     void fetchNodeReferences(diaryId, controller.signal)
       .then((res) => {
         if (!controller.signal.aborted) setNodeReferences(res.references);
+      })
+      .catch(() => {});
+    void fetchRoutingCases({ diaryId, workflow: 'graph_choice' }, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || diaryIdRef.current !== diaryId) return;
+        const hydrated = hydrateWeighedIssueSelections(res.cases, {
+          graph: graphRef.current,
+        });
+        if (Object.keys(hydrated).length === 0) return;
+        setWeighedIssueSelections((prev) => {
+          const merged: Record<string, WeighedIssueSelection> = { ...hydrated };
+          for (const key of touchedWeighedIssuesRef.current) {
+            if (Object.hasOwn(prev, key)) {
+              merged[key] = prev[key]!;
+            } else {
+              delete merged[key];
+            }
+          }
+          for (const [key, sel] of Object.entries(prev)) {
+            merged[key] = sel;
+          }
+          if (appliedInitCkptDiaryRef.current === diaryId) {
+            return pruneWeighedIssueSelections(
+              merged,
+              new Set(graphRef.current.nodes.map((n) => n.id)),
+            );
+          }
+          return merged;
+        });
       })
       .catch(() => {});
     void fetchCheckpoints(diaryId, controller.signal, { summaryOnly: true })
@@ -671,7 +777,9 @@ export function useThinkingSession({
             graphRef.current.nodes.length === 0 &&
             !abortRef.current
           ) {
+            appliedInitCkptDiaryRef.current = diaryId;
             clearCellOwnerMap(diaryId);
+            pruneWeighedSelectionsForAlive(new Set());
           }
           return;
         }
@@ -688,7 +796,14 @@ export function useThinkingSession({
       controller.abort();
       clearPendingPrunes();
     };
-  }, [diaryId, clearPendingPrunes, clearCellOwnerMap, reconcileInitialCheckpoint, commitPinnedByLayout]);
+  }, [
+    diaryId,
+    clearPendingPrunes,
+    clearCellOwnerMap,
+    pruneWeighedSelectionsForAlive,
+    reconcileInitialCheckpoint,
+    commitPinnedByLayout,
+  ]);
 
   // 等草稿读取 ready=true 后再对齐初始 Checkpoint，彻底消除空框先返回后复活旧卡的竞态
   useEffect(() => {
@@ -753,8 +868,14 @@ export function useThinkingSession({
 
   /** 清空或整篇重写前，若画布或正文相对当前检查点仍有未落库变动，静默补存一份归档检查点（带去重防刷屏）。 */
   const archiveSnapshotSilently = useCallback(
-    (snapshotBody: string, snapshotGraph: ThinkingGraphState, snapshotPinned: PinnedPositionMap) => {
-      if (!isApiAvailable() || !diaryId || snapshotGraph.nodes.length === 0) return;
+    (
+      snapshotBody: string,
+      snapshotGraph: ThinkingGraphState,
+      snapshotPinned: PinnedPositionMap,
+    ): Promise<void> => {
+      if (!isApiAvailable() || !diaryId || snapshotGraph.nodes.length === 0) {
+        return Promise.resolve();
+      }
       const sig = computeArchiveSnapshotSignature(snapshotBody, snapshotGraph);
       const activeCkpt = checkpointsRef.current.find((c) => c.ckpt_id === activeCkptRef.current);
       if (
@@ -766,13 +887,13 @@ export function useThinkingSession({
         })
       ) {
         lastClearArchiveSigRef.current = sig;
-        return;
+        return Promise.resolve();
       }
       lastClearArchiveSigRef.current = sig;
       const targetDiaryId = diaryId;
       const parentCkptId = activeCkptRef.current;
       const wire = serializeGraphForWire(snapshotGraph, snapshotPinned);
-      void saveManualCheckpoint({
+      return saveManualCheckpoint({
         diary_id: targetDiaryId,
         parent_ckpt_id: parentCkptId,
         diary_body_snapshot: snapshotBody,
@@ -869,9 +990,10 @@ export function useThinkingSession({
         return;
       }
 
-      if (preClearBody.trim()) {
-        archiveSnapshotSilently(preClearBody, prePruneGraph, prePrunePinned);
-      }
+      const preActiveCkpt = checkpointsRef.current.find((c) => c.ckpt_id === preClearCkptId);
+      const archivePromise = preClearBody.trim()
+        ? archiveSnapshotSilently(preClearBody, prePruneGraph, prePrunePinned)
+        : Promise.resolve();
       const pruned = pruneGraphForText(prePruneGraph, '');
       if (pruned.changed) {
         if (pruned.removedNodeIds.length > 0) {
@@ -899,11 +1021,18 @@ export function useThinkingSession({
           lastClearedCkptIdRef.current = preClearCkptId;
           activeCkptRef.current = null;
           setActiveCkptId(null);
-        } else if (pruned.removedNodeIds.length > 0) {
-          cleanupMetadataForRemovedNodes(pruned.removedNodeIds, prePrunePinned, prePruneCollapsed);
+        } else {
+          if (pruned.removedNodeIds.length > 0) {
+            cleanupMetadataForRemovedNodes(pruned.removedNodeIds, prePrunePinned, prePruneCollapsed);
+          }
+          persistPrunedCheckpoint('', pruned.graph, archivePromise);
         }
-      } else if (prePruneGraph.nodes.every((n) => n.kind === 'source')) {
-        // 仅剩文献源节点时不做误删
+      } else if (
+        pruned.graph.nodes.length > 0 &&
+        preActiveCkpt &&
+        preActiveCkpt.diary_body_snapshot.trim().length > 0
+      ) {
+        persistPrunedCheckpoint('', pruned.graph, archivePromise);
       }
       lastStreamedBodyRef.current = '';
       lastSyncedBodyRef.current = '';
@@ -914,7 +1043,14 @@ export function useThinkingSession({
           : resetTelemetryToIdle(prev),
       );
     },
-    [archiveSnapshotSilently, cleanupMetadataForRemovedNodes, clearCellOwnerMap, commitPinnedByLayout, pruneWeighedSelectionsForAlive],
+    [
+      archiveSnapshotSilently,
+      cleanupMetadataForRemovedNodes,
+      clearCellOwnerMap,
+      commitPinnedByLayout,
+      persistPrunedCheckpoint,
+      pruneWeighedSelectionsForAlive,
+    ],
   );
 
   /** 核心同步执行器：既供自动伴写防抖调用，也供 Jupyter 手动运行 / Shift+Enter / Cmd+Enter 立即触发。 */
@@ -1449,56 +1585,6 @@ export function useThinkingSession({
       });
     },
     [enabled, composing, preemptInFlight, executeStreamSync],
-  );
-
-  /** 串行持久化轻量剪枝或偏移重锚检查点，防止连续清格→删格竞态覆盖较新快照。 */
-  const persistPrunedCheckpoint = useCallback(
-    (targetBody: string, targetGraph: ThinkingGraphState) => {
-      if (!isApiAvailable() || !diaryId || targetGraph.nodes.length === 0) return;
-      const targetDiaryId = diaryId;
-      const persistKey = `${targetDiaryId}\0${targetBody}`;
-      if (pendingPrunePersistKeyRef.current === persistKey) return;
-      pendingPrunePersistKeyRef.current = persistKey;
-      const wire = serializeGraphForWire(targetGraph, pinnedRef.current);
-      const runSave = async () => {
-        if (diaryIdRef.current !== targetDiaryId) return;
-        const parentCkptId = activeCkptRef.current;
-        try {
-          const created = await saveManualCheckpoint({
-            diary_id: targetDiaryId,
-            parent_ckpt_id: parentCkptId,
-            diary_body_snapshot: targetBody,
-            graph: wire,
-            metrics: {
-              effort: 'off',
-              thinking_move: 'weighing',
-              cache_hit: Boolean(parentCkptId),
-              ...(generatorModelRef.current ? { generator_model: generatorModelRef.current } : {}),
-            },
-          });
-          if (diaryIdRef.current !== targetDiaryId) return;
-          activeCkptRef.current = created.ckpt_id;
-          setActiveCkptId(created.ckpt_id);
-          setCheckpoints((prev) => {
-            const filtered = prev.filter((item) => item.ckpt_id !== created.ckpt_id);
-            return [...filtered, created];
-          });
-          if (textRef.current === targetBody) {
-            lastStreamedBodyRef.current = targetBody;
-            lastSyncedBodyRef.current = targetBody;
-            setSyncedBody(targetBody);
-          }
-        } catch {
-          // 轻量剪枝/重锚落库失败不阻断本地编辑交互
-        } finally {
-          if (pendingPrunePersistKeyRef.current === persistKey) {
-            pendingPrunePersistKeyRef.current = null;
-          }
-        }
-      };
-      prunePersistChainRef.current = prunePersistChainRef.current.then(runSave, runSave);
-    },
-    [diaryId],
   );
 
   /** 按思考格区间 0ms 确定性剪枝（清格 / 删格 / 单格大幅覆盖重写）并写入 20 秒本地墓碑。 */
@@ -3337,6 +3423,7 @@ export function useThinkingSession({
       const saved = res.cases[0] ?? null;
       if (saved) {
         playUiSound('weigh_capture');
+        touchedWeighedIssuesRef.current.add(ctx.issueNode.id);
         setWeighedIssueSelections((prev) => ({
           ...prev,
           [ctx.issueNode.id]: {
@@ -3369,6 +3456,7 @@ export function useThinkingSession({
         training_authorized: true,
       });
       playUiSound('pill');
+      touchedWeighedIssuesRef.current.add(issueNodeId);
       setWeighedIssueSelections((prev) => {
         const cur = prev[issueNodeId];
         if (!cur) return prev;
@@ -3407,6 +3495,7 @@ export function useThinkingSession({
         (existing.selectedOptionId === optionId || existing.selectedOptionId === target.id);
 
       if (options?.toggle && alreadySelected) {
+        touchedWeighedIssuesRef.current.add(issueKey);
         setWeighedIssueSelections((prev) => {
           const next = { ...prev };
           delete next[issueKey];
@@ -3416,6 +3505,7 @@ export function useThinkingSession({
       }
 
       const tier = options?.confidenceTier ?? existing?.confidenceTier ?? 'clear';
+      touchedWeighedIssuesRef.current.add(issueKey);
       setWeighedIssueSelections((prev) => ({
         ...prev,
         [issueKey]: {

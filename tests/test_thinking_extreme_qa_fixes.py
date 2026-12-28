@@ -8405,6 +8405,2030 @@ def test_r4_final_drain_5_prepending_zwj_emoji_and_keycap_newlines_skips_gate_an
     asyncio.run(_run())
 
 
+def test_bug_176bba_r1_2_coalescer_preserves_independent_facts_joined_by_unpunctuated_conjunction() -> None:
+    """BUG-176bba-R1-2: 无标点「且/并且/而且/同时」连接的独立 fact 子句不得原位覆写吞掉量化指标卡。"""
+    from server.thinking_graph import ClauseContinuationCoalescer, apply_graph_op
+
+    raw_text = (
+        "彻底推翻此前评估 CockroachDB 和 Vitess 分片的错误方案。"
+        "我们改为采用单机 PostgreSQL 配合本地 NVMe 与连接池优化，"
+        "因为当前订单写入 P99 延迟低于 4ms 且无需跨机房分布式事务。"
+    )
+    q11 = "订单写入 P99 延迟低于 4ms"
+    q12_tail = "且无需跨机房分布式事务"
+    q12_full = "订单写入 P99 延迟低于 4ms 且无需跨机房分布式事务"
+    s11 = raw_text.index(q11)
+    e11 = s11 + len(q11)
+    s12_tail = raw_text.index(q12_tail)
+    e12 = s12_tail + len(q12_tail)
+
+    # 1) overlapping_extension: n11 先入图，后发 n12 覆盖整句
+    g1: dict[str, Any] = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "conclusion",
+                "tag": "路线拍板",
+                "label": "留在单机 PostgreSQL 加本地 NVMe",
+                "parent_id": None,
+                "evidence": {"start": 0, "end": 28, "quote": raw_text[:28]},
+            },
+            {
+                "id": "n11",
+                "kind": "fact",
+                "tag": "性能实测",
+                "label": "订单写入 P99 低于 4ms",
+                "parent_id": "n1",
+                "evidence": {"start": s11, "end": e11, "quote": q11},
+            },
+        ],
+        "edges": [{"id": "e_n1_n11", "from": "n1", "to": "n11", "relation": ""}],
+    }
+    coal1 = ClauseContinuationCoalescer(raw_text)
+    op_n12 = coal1.process(
+        {
+            "op": "upsert_node",
+            "id": "n12",
+            "kind": "fact",
+            "tag": "需求前提",
+            "label": "无需跨机房分布式事务",
+            "parent_id": "n1",
+            "evidence": {"start": s11, "end": e12, "quote": q12_full},
+        },
+        g1,
+    )
+    assert op_n12 is not None
+    assert op_n12["id"] == "n12"
+    assert op_n12["evidence"] == {"start": s12_tail, "end": e12, "quote": q12_tail}
+    assert raw_text[op_n12["evidence"]["start"] : op_n12["evidence"]["end"]] == q12_tail
+    g1 = apply_graph_op(g1, op_n12)
+    nodes_by_id = {n["id"]: n for n in g1["nodes"]}
+    assert nodes_by_id["n11"]["tag"] == "性能实测"
+    assert nodes_by_id["n11"]["label"] == "订单写入 P99 低于 4ms"
+    assert nodes_by_id["n11"]["evidence"] == {"start": s11, "end": e11, "quote": q11}
+    assert nodes_by_id["n12"]["tag"] == "需求前提"
+    assert nodes_by_id["n12"]["label"] == "无需跨机房分布式事务"
+    edge_n12 = coal1.process({"op": "upsert_edge", "id": "e_n1_n12", "from": "n1", "to": "n12", "relation": ""}, g1)
+    assert edge_n12 is not None and edge_n12["to"] == "n12"
+
+    # 2) adjacent_continuation: 后发 n12 仅指向「且无需跨机房分布式事务」同样独立保留
+    coal2 = ClauseContinuationCoalescer(raw_text)
+    op_adj = coal2.process(
+        {
+            "op": "upsert_node",
+            "id": "n12",
+            "kind": "fact",
+            "tag": "需求前提",
+            "label": "无需跨机房分布式事务",
+            "parent_id": "n1",
+            "evidence": {"start": s12_tail, "end": e12, "quote": q12_tail},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n11",
+                    "kind": "fact",
+                    "tag": "性能实测",
+                    "label": "订单写入 P99 低于 4ms",
+                    "parent_id": "n1",
+                    "evidence": {"start": s11, "end": e11, "quote": q11},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_adj is not None and op_adj["id"] == "n12"
+
+    # 3) 对称逆序: n12 先入图，后发 n11 覆盖整句
+    coal3 = ClauseContinuationCoalescer(raw_text)
+    op_rev = coal3.process(
+        {
+            "op": "upsert_node",
+            "id": "n11",
+            "kind": "fact",
+            "tag": "性能实测",
+            "label": "订单写入 P99 低于 4ms",
+            "parent_id": "n1",
+            "evidence": {"start": s11, "end": e12, "quote": q12_full},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n12",
+                    "kind": "fact",
+                    "tag": "需求前提",
+                    "label": "无需跨机房分布式事务",
+                    "parent_id": "n1",
+                    "evidence": {"start": s12_tail, "end": e12, "quote": q12_tail},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_rev is not None and op_rev["id"] == "n11"
+    assert op_rev["evidence"] == {"start": s11, "end": e11, "quote": q11}
+
+    # 4) 其他并列连词（并且/而且/同时）同样拦截独立 fact 覆盖
+    for conj in ("并且", "而且", "同时"):
+        t_alt = f"因为当前订单写入 P99 延迟低于 4ms {conj}无需跨机房分布式事务。"
+        a_s = t_alt.index("订单写入 P99 延迟低于 4ms")
+        a_e = a_s + len("订单写入 P99 延迟低于 4ms")
+        b_s = t_alt.index(conj)
+        b_e = b_s + len(f"{conj}无需跨机房分布式事务")
+        coal_alt = ClauseContinuationCoalescer(t_alt)
+        op_alt = coal_alt.process(
+            {
+                "op": "upsert_node",
+                "id": "n2",
+                "kind": "fact",
+                "tag": "需求前提",
+                "label": "无需跨机房分布式事务",
+                "parent_id": "n1",
+                "evidence": {"start": a_s, "end": b_e, "quote": t_alt[a_s:b_e]},
+            },
+            {
+                "nodes": [
+                    {
+                        "id": "n1_f",
+                        "kind": "fact",
+                        "tag": "性能实测",
+                        "label": "订单写入 P99 低于 4ms",
+                        "parent_id": "n1",
+                        "evidence": {"start": a_s, "end": a_e, "quote": t_alt[a_s:a_e]},
+                    }
+                ],
+                "edges": [],
+            },
+        )
+        assert op_alt is not None and op_alt["id"] == "n2", f"conj={conj} should not coalesce"
+        assert op_alt["evidence"] == {"start": b_s, "end": b_e, "quote": t_alt[b_s:b_e]}
+
+    # 5) 负向对照 A: 悬空「且」结尾的前卡续写仍正常合并
+    dangling_q = "订单写入 P99 延迟低于 4ms 且"
+    d_s = raw_text.index(dangling_q)
+    d_e = d_s + len(dangling_q)
+    coal_dangling = ClauseContinuationCoalescer(raw_text)
+    op_d = coal_dangling.process(
+        {
+            "op": "upsert_node",
+            "id": "n12",
+            "kind": "fact",
+            "label": "订单写入 P99 低于 4ms 且无需跨机房事务",
+            "parent_id": "n1",
+            "evidence": {"start": d_e, "end": e12, "quote": raw_text[d_e:e12]},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n11",
+                    "kind": "fact",
+                    "label": "订单写入 P99 低于 4ms",
+                    "parent_id": "n1",
+                    "evidence": {"start": d_s, "end": d_e, "quote": dangling_q},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_d is not None and op_d["id"] == "n11"
+
+    # 6) 负向对照 B: 同一卡的流式标题扩展（新标题包含旧标题）仍正常合并
+    coal_refine = ClauseContinuationCoalescer(raw_text)
+    op_r = coal_refine.process(
+        {
+            "op": "upsert_node",
+            "id": "n12",
+            "kind": "fact",
+            "tag": "性能实测",
+            "label": "订单写入 P99 低于 4ms 且无需跨机房事务",
+            "parent_id": "n1",
+            "evidence": {"start": s11, "end": e12, "quote": q12_full},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n11",
+                    "kind": "fact",
+                    "tag": "性能实测",
+                    "label": "订单写入 P99 低于 4ms",
+                    "parent_id": "n1",
+                    "evidence": {"start": s11, "end": e11, "quote": q11},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_r is not None and op_r["id"] == "n11"
+
+    # 7) 负向对照 C: 含「暂且/并发/合并」等非并列连词词汇不得误拦截
+    t_false_pos = "先暂且保留单机 PostgreSQL 连接池方案以支撑高并发写入。"
+    fp_s1 = t_false_pos.index("先暂且保留")
+    fp_e1 = fp_s1 + len("先暂且保留")
+    fp_e2 = t_false_pos.index("。")
+    coal_fp = ClauseContinuationCoalescer(t_false_pos)
+    op_fp = coal_fp.process(
+        {
+            "op": "upsert_node",
+            "id": "n2",
+            "kind": "option",
+            "label": "保留单机 PG 连接池",
+            "parent_id": "n1",
+            "evidence": {"start": fp_s1, "end": fp_e2, "quote": t_false_pos[fp_s1:fp_e2]},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n1_opt",
+                    "kind": "option",
+                    "label": "保留单机 PG",
+                    "parent_id": "n1",
+                    "evidence": {"start": fp_s1, "end": fp_e1, "quote": t_false_pos[fp_s1:fp_e1]},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_fp is not None and op_fp["id"] == "n1_opt"
+
+
+class _CapturingScriptedStreamClient(_ScriptedStreamClient):
+    def __init__(self, raw_ndjson_lines: list[dict[str, Any]]) -> None:
+        super().__init__(raw_ndjson_lines)
+        self.captured_messages: list[list[dict[str, str]]] = []
+        self.captured_allow_remove: list[bool] = []
+
+    async def stream_graph_ops(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        raw_text: str,
+        current_graph: dict[str, Any],
+        allow_remove: bool = False,
+        **kwargs: Any,
+    ):
+        self.captured_messages.append(messages)
+        self.captured_allow_remove.append(allow_remove)
+        async for op, tps in super().stream_graph_ops(
+            messages=messages,
+            raw_text=raw_text,
+            current_graph=current_graph,
+            allow_remove=allow_remove,
+            **kwargs,
+        ):
+            yield op, tps
+
+
+class _SkipGateClient:
+    enabled = True
+
+    async def evaluate_turn(self, **_kwargs: Any) -> GateDecision:
+        return GateDecision(
+            should_update=False,
+            thinking_move="weighing",
+            complexity=1,
+            label_mass=0.9,
+            need_rag=False,
+            profile=select_reasoning_profile(1, 0.9),
+            gate_ms=5.0,
+            fallback=False,
+            entry_mode="decision",
+            topology="tradeoff_decision",
+            topology_source="sglang_gate",
+        )
+
+
+def test_r2_1_clear_first_cell_with_remaining_live_body_rebuilds_cards(tmp_path):
+    """BUG-176bba-R2-1：清空首格后仅剩非正文卡但仍有 173 字活正文时，自动流与手动 ▶ 均须以完整活正文重建而非返回 ops_count=0。"""
+    from server.thinking_graph import build_prefix_aligned_messages, create_checkpoint
+
+    c1 = "核心议题：订单服务高并发写入选哪种消息队列？约束条件：端到端延迟上限严格控制在 50 毫秒以内，绝不允许消息静默丢失。"
+    c2 = "关键讨论：下单链路峰值流量落库采用哪款异步队列组件？硬性要求：从投递到消费的耗时必须低于 50ms，且须保障零丢包投递。"
+    full_body = f"{c1}\n\n{c1}\n\n{c2}\n\n{c1}"
+    remaining_body = f"\n\n{c1}\n\n{c2}\n\n{c1}"
+
+    non_body_nodes = [
+        {
+            "id": "n_manual_1",
+            "kind": "option",
+            "origin": "node_input",
+            "label": "人工补录：非正文来源测试卡",
+            "parent_id": None,
+        },
+        {
+            "id": "d_b42b54_1",
+            "kind": "fact",
+            "origin": "ai_diverged",
+            "tag": "延迟分段",
+            "label": "50 毫秒需拆解为生产、broker、消费三段预算",
+            "parent_id": None,
+        },
+    ]
+    ckpt_graph_before = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "tag": "核心议题",
+                "label": "订单高并发写入 MQ 选型",
+                "parent_id": None,
+                "evidence": {"start": 0, "end": 22, "quote": "核心议题：订单服务高并发写入选哪种消息队列？"},
+            },
+            *non_body_nodes,
+        ],
+        "edges": [],
+    }
+    pruned_graph = {"nodes": non_body_nodes, "edges": []}
+
+    # 1) build_prefix_aligned_messages：当图谱无正文卡且 delta 为空（如手动 ▶ 再次触发）时，不得发送空正文增量或重复跳过提示
+    msgs = build_prefix_aligned_messages(
+        [{"ckpt_id": "ckpt-e90a", "diary_body_snapshot": remaining_body, "graph": pruned_graph}],
+        current_body=remaining_body,
+        current_graph=pruned_graph,
+        prev_body=remaining_body,
+        thinking_move="concluding",
+        entry_mode="decision",
+        topology="tradeoff_decision",
+    )
+    live_prompt = msgs[-1]["content"]
+    assert "核心议题：订单服务高并发写入选哪种消息队列？" in live_prompt
+    assert "端到端延迟上限严格控制在 50 毫秒以内" in live_prompt
+    assert "无新增信息时直接输出空 ops=[]" not in live_prompt
+    assert "正文重建模式" in live_prompt
+    assert "首个有效思考格" in live_prompt
+
+    async def _run() -> None:
+        db = Database(tmp_path / "r2_1_rebuild.db")
+        try:
+            ckpt_prev = create_checkpoint(
+                db,
+                diary_id="diary-r2-1",
+                parent_ckpt_id=None,
+                diary_body_snapshot=full_body,
+                graph=ckpt_graph_before,
+            )
+
+            # 2) 子场景 A：清空首格（prev_body=243 -> body=184），前端已剪净正文卡仅剩非正文卡 → 不得走快路径 A 返回 ops_count=0
+            stream_a = _CapturingScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "r1",
+                        "kind": "issue",
+                        "tag": "核心议题",
+                        "icon": "🎯",
+                        "label": "订单高并发写入 MQ 选型",
+                        "parent_id": None,
+                        "quote": "核心议题：订单服务高并发写入选哪种消息队列？",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "r2",
+                        "kind": "fact",
+                        "tag": "约束事实",
+                        "icon": "📌",
+                        "label": "端到端延迟上限 50ms",
+                        "parent_id": "r1",
+                        "quote": "端到端延迟上限严格控制在 50 毫秒以内",
+                    },
+                ]
+            )
+            bundle_a = ThinkingEngineBundle(gate_client=_SkipGateClient(), stream_client=stream_a)  # type: ignore[arg-type]
+            req_a = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "diary-r2-1",
+                    "seq": 16,
+                    "parent_ckpt_id": ckpt_prev["ckpt_id"],
+                    "body": remaining_body,
+                    "prev_body": full_body,
+                    "current_graph": pruned_graph,
+                    "pruned_locally": True,
+                    "auto_checkpoint": True,
+                }
+            )
+            events_a = [ev async for ev in iter_thinking_stream_events(db, bundle_a, req_a)]
+            done_a = next(ev.data for ev in events_a if ev.event == "done")
+            assert done_a["skipped"] is False
+            assert done_a["ops_count"] >= 2
+            assert len(stream_a.captured_messages) == 1
+            assert stream_a.captured_allow_remove[0] is False
+            # 祖先链中已剪枝的 n1 不得出现在重建消息前缀里
+            assert all(m["role"] != "assistant" for m in stream_a.captured_messages[0])
+            sent_live_a = stream_a.captured_messages[0][-1]["content"]
+            assert "mode=deletion_reconcile" not in sent_live_a
+            assert "核心议题：订单服务高并发写入选哪种消息队列？" in sent_live_a
+
+            # 3) 子场景 B：模拟前序已落盘空正文检查点 ckpt-e90a，手动点击格 2 ▶（prev_body == body == 184）且门控返回 should_update=False
+            ckpt_empty = create_checkpoint(
+                db,
+                diary_id="diary-r2-1",
+                parent_ckpt_id=ckpt_prev["ckpt_id"],
+                diary_body_snapshot=remaining_body,
+                graph=pruned_graph,
+            )
+            stream_b = _CapturingScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "r1",
+                        "kind": "issue",
+                        "tag": "核心议题",
+                        "icon": "🎯",
+                        "label": "订单高并发写入 MQ 选型",
+                        "parent_id": None,
+                        "quote": "核心议题：订单服务高并发写入选哪种消息队列？",
+                    },
+                ]
+            )
+            bundle_b = ThinkingEngineBundle(gate_client=_SkipGateClient(), stream_client=stream_b)  # type: ignore[arg-type]
+            req_b = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "diary-r2-1",
+                    "seq": 17,
+                    "parent_ckpt_id": ckpt_empty["ckpt_id"],
+                    "body": remaining_body,
+                    "prev_body": remaining_body,
+                    "current_graph": pruned_graph,
+                    "auto_checkpoint": True,
+                }
+            )
+            events_b = [ev async for ev in iter_thinking_stream_events(db, bundle_b, req_b)]
+            done_b = next(ev.data for ev in events_b if ev.event == "done")
+            assert done_b["skipped"] is False
+            assert done_b["ops_count"] >= 1
+            assert len(stream_b.captured_messages) == 1
+            sent_live_b = stream_b.captured_messages[0][-1]["content"]
+            assert "核心议题：订单服务高并发写入选哪种消息队列？" in sent_live_b
+            assert "端到端延迟上限严格控制在 50 毫秒以内" in sent_live_b
+        finally:
+            db.close()
+
+    asyncio.run(_run())
+
+
+def test_r2_2_rejected_option_cannot_parent_winning_conclusion(tmp_path):
+    """BUG-176bba-R2-2：已否决 option（n5）绝不可成为未推翻胜出结论（n3_t1）的 parent_id，且需保护子约束 n7 随 n3_t1 归属。"""
+    from server.thinking_graph import (
+        build_prefix_aligned_messages,
+        build_rejected_option_conclusion_reparent_ops,
+    )
+
+    cell1 = "推翻刚才决定：Consul 跨机房集群维护成本过高且缺乏原生灰度发布，现正式否决 Consul，改为拍板使用 Nacos 作为唯一配置中心方案。"
+    cell2 = "补充核验：改为拍板使用 Nacos 作为唯一配置中心方案，同时新增双活容灾要求：主备切换耗时不得超过 5 秒。"
+    curr_body = f"{cell1}\n\n{cell2}"
+
+    q_n3 = "改为拍板使用 Nacos 作为唯一配置中心方案"
+    q_n5 = "现正式否决 Consul"
+    q_n6 = "Consul 跨机房集群维护成本过高且缺乏原生灰度发布"
+    q_n7 = "主备切换耗时不得超过 5 秒"
+
+    initial_graph = {
+        "nodes": [
+            {
+                "id": "n3_t1",
+                "kind": "conclusion",
+                "tag": "改判决策",
+                "label": "改拍板 Nacos 为唯一方案",
+                "parent_id": None,
+                "evidence": {"start": cell1.index(q_n3), "end": cell1.index(q_n3) + len(q_n3), "quote": q_n3},
+            },
+            {
+                "id": "n5",
+                "kind": "option",
+                "tag": "已否决",
+                "label": "Consul（已正式否决）",
+                "parent_id": None,
+                "evidence": {"start": cell1.index(q_n5), "end": cell1.index(q_n5) + len(q_n5), "quote": q_n5},
+            },
+            {
+                "id": "n6",
+                "kind": "con",
+                "tag": "推翻原因",
+                "label": "缺乏原生灰度发布",
+                "parent_id": "n5",
+                "evidence": {"start": cell1.index(q_n6), "end": cell1.index(q_n6) + len(q_n6), "quote": q_n6},
+            },
+        ],
+        "edges": [{"id": "e_n5_n6", "from": "n5", "to": "n6", "relation": ""}],
+    }
+
+    msgs = build_prefix_aligned_messages(
+        [],
+        current_body=curr_body,
+        current_graph=initial_graph,
+        prev_body=cell1,
+        thinking_move="concluding",
+        entry_mode="decision",
+        topology="tradeoff_decision",
+    )
+    assert "已否决方案" in msgs[-1]["content"]
+    assert "严禁把改判采纳的胜出 conclusion" in msgs[-1]["content"]
+
+    async def _run() -> None:
+        db = Database(tmp_path / "r2_2_rejected_parent.db")
+        try:
+            stream_client = _ScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "n3_t1",
+                        "kind": "conclusion",
+                        "tag": "改判决策",
+                        "icon": "💡",
+                        "label": "改拍板 Nacos 为唯一方案",
+                        "parent_id": "n5",
+                        "quote": q_n3,
+                        "ai_review": "切换配置中心可以补齐原生灰度能力，但需提前验证双活同步链路与存量服务迁移动态回滚。",
+                    },
+                    {"op": "upsert_edge", "id": "e_n5_n3_t1", "from": "n5", "to": "n3_t1", "relation": ""},
+                    {
+                        "op": "upsert_node",
+                        "id": "n7",
+                        "kind": "fact",
+                        "tag": "约束事实",
+                        "icon": "📌",
+                        "label": "主备切换耗时不超 5 秒",
+                        "parent_id": "n3_t1",
+                        "quote": q_n7,
+                    },
+                    {"op": "upsert_edge", "id": "e_n3_t1_n7", "from": "n3_t1", "to": "n7", "relation": ""},
+                    # 允许合法的跨边 reference_link（推翻并替代），不得被误删
+                    {
+                        "op": "upsert_edge",
+                        "id": "e_ref_n3_t1_n5",
+                        "from": "n3_t1",
+                        "to": "n5",
+                        "relation": "推翻并替代",
+                        "edge_kind": "reference_link",
+                    },
+                ]
+            )
+            bundle = ThinkingEngineBundle(gate_client=_StubGateClient(), stream_client=stream_client)  # type: ignore[arg-type]
+            req = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "diary-r2-2",
+                    "seq": 4,
+                    "body": curr_body,
+                    "prev_body": cell1,
+                    "current_graph": initial_graph,
+                    "auto_checkpoint": True,
+                }
+            )
+            final_ckpt: dict[str, Any] | None = None
+            async for ev in iter_thinking_stream_events(db, bundle, req):
+                if ev.event == "checkpoint":
+                    final_ckpt = ev.data["checkpoint"]
+
+            assert final_ckpt is not None
+            by_id = {n["id"]: n for n in final_ckpt["graph"]["nodes"]}
+            edges = final_ckpt["graph"]["edges"]
+            assert by_id["n3_t1"]["parent_id"] is None
+            assert by_id["n7"]["parent_id"] == "n3_t1"
+            assert by_id["n6"]["parent_id"] == "n5"
+            assert not any(
+                e.get("from") == "n5" and e.get("to") == "n3_t1" and e.get("edge_kind") != "reference_link"
+                for e in edges
+            )
+            assert any(
+                e.get("from") == "n3_t1" and e.get("to") == "n5" and e.get("edge_kind") == "reference_link"
+                for e in edges
+            )
+        finally:
+            db.close()
+
+    asyncio.run(_run())
+
+    # 反向顺序后置修补：若模型先挂 n3_t1 后将 n5 标为「已否决」，且 n5 挂在父 issue n1 下 → 回挂至 n1；
+    # 负例：n5 下的 con/fact 与手动 node_input 结论保持不动。
+    nested_graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "配置中心选型", "parent_id": None},
+            {
+                "id": "n5",
+                "kind": "option",
+                "tag": "已否决",
+                "label": "Consul（已正式否决）",
+                "parent_id": "n1",
+                "evidence": {"start": cell1.index(q_n5), "end": cell1.index(q_n5) + len(q_n5), "quote": q_n5},
+            },
+            {
+                "id": "n3_new",
+                "kind": "conclusion",
+                "tag": "改判决策",
+                "label": "改拍板 Nacos 为唯一方案",
+                "parent_id": "n5",
+                "evidence": {"start": cell1.index(q_n3), "end": cell1.index(q_n3) + len(q_n3), "quote": q_n3},
+            },
+            {
+                "id": "n6",
+                "kind": "con",
+                "tag": "推翻原因",
+                "label": "缺乏原生灰度发布",
+                "parent_id": "n5",
+            },
+            {
+                "id": "n_user_conc",
+                "kind": "conclusion",
+                "origin": "node_input",
+                "label": "用户手动挂在 Consul 下的备注结论",
+                "parent_id": "n5",
+            },
+        ],
+        "edges": [
+            {"id": "e_n1_n5", "from": "n1", "to": "n5", "relation": ""},
+            {"id": "e_n5_n3_new", "from": "n5", "to": "n3_new", "relation": ""},
+            {"id": "e_n5_n6", "from": "n5", "to": "n6", "relation": ""},
+            {"id": "e_n5_n_user_conc", "from": "n5", "to": "n_user_conc", "relation": ""},
+        ],
+    }
+    rep_ops = build_rejected_option_conclusion_reparent_ops(curr_body, nested_graph)
+    assert any(op["op"] == "upsert_node" and op["id"] == "n3_new" and op["parent_id"] == "n1" for op in rep_ops)
+    assert not any(op["op"] == "upsert_node" and op["id"] in ("n6", "n_user_conc") for op in rep_ops)
+
+
+def test_r2_3_open_selection_question_not_downgraded_to_background_fact():
+    """BUG-176bba-R2-3：疑问选型句不得被降级标为 fact（场景背景），且普通约束事实保持 fact。"""
+    from server.thinking_graph import parse_and_validate_graph_op
+
+    c1 = "核心议题：订单服务高并发写入选哪种消息队列？约束条件：端到端延迟上限严格控制在 50 毫秒以内，绝不允许消息静默丢失。"
+    c2 = "关键讨论：下单链路峰值流量落库采用哪款异步队列组件？硬性要求：从投递到消费的耗时必须低于 50ms，且须保障零丢包投递。"
+    raw_text = f"\n\n{c1}\n\n{c2}\n\n{c1}"
+
+    op_q_child = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "r4",
+                "kind": "fact",
+                "tag": "场景背景",
+                "icon": "📌",
+                "label": "下单链路峰值流量落库场景",
+                "parent_id": "r1",
+                "quote": "下单链路峰值流量落库采用哪款异步队列组件？",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op_q_child is not None
+    assert op_q_child["kind"] == "issue"
+    assert op_q_child["tag"] == "关联议题"
+
+    op_q_root = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "r0",
+                "kind": "fact",
+                "tag": "场景背景",
+                "label": "异步队列组件选型",
+                "parent_id": None,
+                "quote": "下单链路峰值流量落库采用哪款异步队列组件？",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op_q_root is not None
+    assert op_q_root["kind"] == "issue"
+    assert op_q_root["tag"] == "核心议题"
+
+    # 负例：约束条件与普通背景事实不得被误升为 issue
+    op_constraint = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "r2",
+                "kind": "fact",
+                "tag": "约束事实",
+                "label": "投递到消费耗时须低于 50ms",
+                "parent_id": "r1",
+                "quote": "从投递到消费的耗时必须低于 50ms",
+            },
+            ensure_ascii=False,
+        ),
+        raw_text,
+        existing_ghost_ids=set(),
+    )
+    assert op_constraint is not None
+    assert op_constraint["kind"] == "fact"
+    assert op_constraint["tag"] == "约束事实"
+
+
+def test_bug_176bba_r2_4_consul_nacos_reversal_marks_old_conclusion(tmp_path: Path) -> None:
+    """BUG-176bba-R2-4: 推翻刚才决定/正式否决旧方案并改判新方案时，旧结论须标记「已被推翻」并移除 ✅ 与建立替代边。"""
+    from server.thinking_graph import apply_graph_op, build_conclusion_reversal_ops
+
+    cell1 = "分布式配置中心选型讨论：当前团队运维人力紧张，最终拍板采用 Consul 作为唯一配置中心方案。"
+    cell2 = "推翻刚才决定：Consul 跨机房集群维护成本过高且缺乏原生灰度发布，现正式否决 Consul，改为拍板使用 Nacos 作为唯一配置中心方案。"
+    body = f"{cell1}\n\n{cell2}"
+
+    q_issue = "分布式配置中心选型讨论"
+    q_fact = "当前团队运维人力紧张"
+    q_old = "最终拍板采用 Consul 作为唯一配置中心方案"
+    q_veto = "现正式否决 Consul"
+    q_reason = "Consul 跨机房集群维护成本过高且缺乏原生灰度发布"
+    q_new = "改为拍板使用 Nacos 作为唯一配置中心方案"
+
+    initial_graph = {
+        "nodes": [
+            {
+                "id": "n1",
+                "kind": "issue",
+                "tag": "选型议题",
+                "icon": "🧭",
+                "label": "分布式配置中心选型",
+                "parent_id": None,
+                "evidence": {"start": body.index(q_issue), "end": body.index(q_issue) + len(q_issue), "quote": q_issue},
+            },
+            {
+                "id": "n2",
+                "kind": "fact",
+                "tag": "约束背景",
+                "icon": "🧱",
+                "label": "团队运维人力紧张",
+                "parent_id": "n1",
+                "evidence": {"start": body.index(q_fact), "end": body.index(q_fact) + len(q_fact), "quote": q_fact},
+            },
+            {
+                "id": "n3",
+                "kind": "conclusion",
+                "tag": "拍板决策",
+                "icon": "✅",
+                "label": "确定 Consul 为唯一方案",
+                "parent_id": "n1",
+                "evidence": {"start": body.index(q_old), "end": body.index(q_old) + len(q_old), "quote": q_old},
+                "ai_review": "运维成本低，但需评估跨机房稳定性。",
+            },
+        ],
+        "edges": [
+            {"id": "e_n1_n2", "from": "n1", "to": "n2", "relation": ""},
+            {"id": "e_n1_n3", "from": "n1", "to": "n3", "relation": ""},
+        ],
+    }
+
+    async def _run() -> None:
+        db = Database(tmp_path / "r2_4_consul_nacos.db")
+        try:
+            stream_client = _ScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "n3",
+                        "kind": "conclusion",
+                        "tag": "改判决策",
+                        "icon": "✅",
+                        "label": "改拍板 Nacos 为唯一方案",
+                        "parent_id": "n1",
+                        "quote": q_new,
+                        "ai_review": "灰度能力更好，但需关注注册表内存与集群治理。",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "n5",
+                        "kind": "con",
+                        "tag": "已否决",
+                        "icon": "🚫",
+                        "label": "Consul（已正式否决）",
+                        "parent_id": "n1",
+                        "quote": q_veto,
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "n6",
+                        "kind": "con",
+                        "tag": "推翻原因",
+                        "icon": "⚡",
+                        "label": "缺乏原生灰度发布",
+                        "parent_id": "n5",
+                        "quote": q_reason,
+                    },
+                    {"op": "upsert_edge", "id": "e_n1_n5", "from": "n1", "to": "n5", "relation": ""},
+                    {"op": "upsert_edge", "id": "e_n5_n6", "from": "n5", "to": "n6", "relation": ""},
+                ]
+            )
+            bundle = ThinkingEngineBundle(gate_client=_StubGateClient(), stream_client=stream_client)  # type: ignore[arg-type]
+            req = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "d-r2-4-consul-nacos",
+                    "seq": 7,
+                    "body": body,
+                    "prev_body": cell1,
+                    "current_graph": initial_graph,
+                    "auto_checkpoint": True,
+                }
+            )
+            evs = [ev async for ev in iter_thinking_stream_events(db, bundle, req)]
+            ckpt = next(ev.data["checkpoint"] for ev in evs if ev.event == "checkpoint")
+            by_id = {n["id"]: n for n in ckpt["graph"]["nodes"]}
+            edges = ckpt["graph"]["edges"]
+
+            new_c = next(
+                n for n in ckpt["graph"]["nodes"] if n["id"] != "n3" and n["kind"] == "conclusion"
+            )
+            assert new_c["tag"] == "改判决策"
+
+            # 旧结论 n3 不得保留绿色 ✅ 与「拍板决策」，必须标记「已被推翻」并替换评价
+            assert by_id["n3"]["tag"] == "已被推翻"
+            assert by_id["n3"]["icon"] == "↩️"
+            assert "已被" in str(by_id["n3"].get("ai_review") or "")
+            assert "推翻" in str(by_id["n3"].get("ai_review") or "")
+
+            # 新结论 -> 旧结论 建立 reference_link 替代边
+            assert any(
+                e["from"] == new_c["id"]
+                and e["to"] == "n3"
+                and e.get("edge_kind") == "reference_link"
+                and "替代" in str(e.get("relation") or "")
+                for e in edges
+            )
+
+            # 否决卡 n5 归挂到被推翻旧结论 n3 下且关系为「推翻」；其子原因 n6 仍挂在 n5 下
+            assert by_id["n5"]["parent_id"] == "n3"
+            assert by_id["n6"]["parent_id"] == "n5"
+            assert any(
+                e["from"] == "n3" and e["to"] == "n5" and e.get("edge_kind") != "reference_link" and "推翻" in str(e.get("relation") or "")
+                for e in edges
+            )
+
+            # 幂等校验
+            assert build_conclusion_reversal_ops(body, ckpt["graph"], prev_node_ids={"n1", "n2", "n3"}) == []
+        finally:
+            db.close()
+
+    asyncio.run(_run())
+
+    # 无「推翻」字样、仅「现正式否决 A，改为拍板 B」也能识别改判并更新旧结论
+    veto_cell2 = "Consul 跨机房集群维护成本过高，现正式否决 Consul，改为拍板使用 Nacos 作为唯一配置中心方案。"
+    veto_body = f"{cell1}\n\n{veto_cell2}"
+    veto_new_q = "改为拍板使用 Nacos 作为唯一配置中心方案"
+    veto_graph = {
+        "nodes": [
+            *initial_graph["nodes"],
+            {
+                "id": "n4",
+                "kind": "conclusion",
+                "tag": "改判决策",
+                "icon": "✅",
+                "label": "改拍板 Nacos 为唯一方案",
+                "parent_id": "n1",
+                "evidence": {
+                    "start": veto_body.index(veto_new_q),
+                    "end": veto_body.index(veto_new_q) + len(veto_new_q),
+                    "quote": veto_new_q,
+                },
+                "ai_review": "灰度能力更强。",
+            },
+        ],
+        "edges": [*initial_graph["edges"], {"id": "e_n1_n4", "from": "n1", "to": "n4", "relation": ""}],
+    }
+    veto_ops = build_conclusion_reversal_ops(veto_body, veto_graph, prev_node_ids={"n1", "n2", "n3"})
+    veto_old = next(op for op in veto_ops if op.get("op") == "upsert_node" and op.get("id") == "n3")
+    assert veto_old["tag"] == "已被推翻"
+    assert veto_old["icon"] == "↩️"
+
+    # 链式改判（A -> B -> C）：B（tag="改判决策"）在第三格被推翻时同样转为「已被推翻」
+    chain_cell2 = "推翻刚才决定：现正式否决 Consul，改为拍板使用 Nacos。"
+    chain_cell3 = "推翻刚才决定：现正式否决 Nacos，改为拍板使用 Apollo。"
+    chain_body = f"{cell1}\n\n{chain_cell2}\n\n{chain_cell3}"
+    q_b = "改为拍板使用 Nacos"
+    q_c = "改为拍板使用 Apollo"
+    chain_graph = {
+        "nodes": [
+            initial_graph["nodes"][0],
+            {**initial_graph["nodes"][2], "tag": "已被推翻", "icon": "↩️"},
+            {
+                "id": "n_b",
+                "kind": "conclusion",
+                "tag": "改判决策",
+                "icon": "✅",
+                "label": "改拍板 Nacos",
+                "parent_id": "n1",
+                "evidence": {"start": chain_body.index(q_b), "end": chain_body.index(q_b) + len(q_b), "quote": q_b},
+                "ai_review": "临时改判方案。",
+            },
+            {
+                "id": "n_c",
+                "kind": "conclusion",
+                "tag": "改判决策",
+                "icon": "✅",
+                "label": "改拍板 Apollo",
+                "parent_id": "n1",
+                "evidence": {"start": chain_body.index(q_c), "end": chain_body.index(q_c) + len(q_c), "quote": q_c},
+                "ai_review": "最终改判方案。",
+            },
+        ],
+        "edges": [],
+    }
+    chain_ops = build_conclusion_reversal_ops(chain_body, chain_graph, prev_node_ids={"n1", "n3", "n_b"})
+    chain_after = chain_graph
+    for op in chain_ops:
+        chain_after = apply_graph_op(chain_after, op)
+    chain_by_id = {n["id"]: n for n in chain_after["nodes"]}
+    assert chain_by_id["n_b"]["tag"] == "已被推翻"
+    assert chain_by_id["n_b"]["icon"] == "↩️"
+    assert chain_by_id["n_c"]["tag"] == "改判决策"
+    assert chain_by_id["n_c"]["icon"] == "✅"
+
+    # 负向对照：无推翻语义的普通第二格不得误改首格「拍板决策」
+    normal_body = f"{cell1}\n\n补充约束：上线前需完成多活容灾演练。"
+    assert build_conclusion_reversal_ops(normal_body, initial_graph, prev_node_ids={"n1", "n2", "n3"}) == []
+
+
+def test_r3_bug2_bare_le_ge_ne_restored_and_dedup_prevents_duplicates():
+    """BUG-176bba-R3-2: _BARE_LATEX_COMMANDS 补回独立数学边界的 le/ge/ne，渲染 <=/>=/!= 且防止重复生成 f_formula_*。"""
+    from server.thinking_graph import (
+        build_missing_formula_fallback_ops,
+        clean_latex_expression,
+        parse_and_validate_graph_op,
+    )
+
+    body_1003 = (
+        "推导 KV Cache 显存上界与注意力缩放因子："
+        r"当序列长度满足 $L \le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}}$ 且缩放系数 "
+        r"$\alpha = \frac{1}{\sqrt{d_k}}$ 时，总显存占用 "
+        r"$M_{total} = \frac{2 b s h l}{1024^3} + \sqrt{d_k \cdot \epsilon} \le 48\text{ GB}$。"
+    )
+    bare_le_n10 = (
+        r"L le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}} ; \quad "
+        r"\alpha = \frac{1}{\sqrt{d_k}} ; \quad "
+        r"M_{total} = \frac{2 b s h l}{1024^3} + \sqrt{d_k \cdot \epsilon} le 48\text{ GB}"
+    )
+
+    cleaned = clean_latex_expression(bare_le_n10)
+    assert r"L \le \sqrt{" in cleaned
+    assert r"\epsilon} \le 48\text{ GB}" in cleaned
+    assert " le " not in cleaned
+
+    # ge / ne 同样在独立数学边界内还原，而不误改变量下标、单词或 \text{} 内文本
+    assert clean_latex_expression(r"W_q ge 0, a ne b, x_{i} le 10") == r"W_q \ge 0, a \ne b, x_{i} \le 10"
+    assert clean_latex_expression(r"M_{le} = 1, x_ge = 2, y_{ne} = 3") == r"M_{le} = 1, x_ge = 2, y_{ne} = 3"
+    assert clean_latex_expression(r"y = \text{a le b ge c ne d}") == r"y = \text{a le b ge c ne d}"
+    assert clean_latex_expression(r"file = age + one") == r"file = age + one"
+    assert clean_latex_expression(r"x = le + 1") == r"x = le + 1"
+    assert clean_latex_expression(r"le_1 = 2, ge2 = 3") == r"le_1 = 2, ge2 = 3"
+
+    # 解析 n10 后不仅修复 \le，还恢复覆盖公式本体的 evidence，且不产生重复 f_formula_*
+    op_n10 = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n10",
+                "kind": "formula",
+                "tag": "显存约束",
+                "icon": "∑",
+                "label": "显存上界与缩放因子",
+                "parent_id": "n8",
+                "quote": None,
+                "latex": bare_le_n10,
+            },
+            ensure_ascii=False,
+        ),
+        body_1003,
+        existing_ghost_ids=set(),
+    )
+    assert op_n10 is not None and op_n10["kind"] == "formula"
+    assert r"L \le \sqrt{" in op_n10["latex"]
+    assert r"\le 48\text{ GB}" in op_n10["latex"]
+    assert isinstance(op_n10.get("evidence"), dict)
+
+    # 即使工作图中存留裸 le 的旧 n10，build_missing_formula_fallback_ops 也应精确去重而不重复生成 f_formula_*
+    legacy_graph = {
+        "nodes": [
+            {"id": "n8", "kind": "issue", "tag": "机制推导", "label": "KV Cache 显存上界推导", "parent_id": None},
+            {
+                "id": "n10",
+                "kind": "formula",
+                "tag": "显存约束",
+                "label": "显存上界与缩放因子",
+                "parent_id": "n8",
+                "latex": bare_le_n10,
+            },
+        ],
+        "edges": [],
+    }
+    assert build_missing_formula_fallback_ops(body_1003, legacy_graph, focus_delta=body_1003) == []
+
+
+def test_r3_bug1_rejects_hallucinated_degenerate_formulas_and_fixes_truncated_evidence():
+    """BUG-176bba-R3-1: 拒收幻觉变量/归零/599字符退化循环 formula 卡，修复截断 quote 压制兜底公式与悬停不含公式本体。"""
+    from server.thinking_graph import (
+        build_missing_formula_fallback_ops,
+        clean_latex_expression,
+        heal_incomplete_node_evidence_ops,
+        parse_and_validate_graph_op,
+    )
+
+    # 1) 2026-10-04 n21：T_{p99} = 0 ; T_{p99} = 0 + 截断在未闭合 $ 内的 evidence
+    body_1004 = (
+        "推导 Transformer 注意力方差与延迟上界："
+        r"总尾延迟满足 $T_{p99} \le \frac{L^2 \cdot d_h}{\sqrt{B \cdot \eta}} + \sqrt{\frac{2 \sigma^2}{k}} \le 12.5\text{ ms}$。"
+    )
+    bad_n21_latex = "T_{p99} = 0 ; T_{p99} = 0"
+    assert clean_latex_expression(bad_n21_latex) == ""
+    assert (
+        parse_and_validate_graph_op(
+            json.dumps(
+                {
+                    "op": "upsert_node",
+                    "id": "n21",
+                    "kind": "formula",
+                    "tag": "核心公式",
+                    "icon": "∑",
+                    "label": "尾延迟上界推导式",
+                    "parent_id": "n19",
+                    "quote": "总尾延迟满足 $T_{p99}",
+                    "latex": bad_n21_latex,
+                },
+                ensure_ascii=False,
+            ),
+            body_1004,
+            existing_ghost_ids=set(),
+        )
+        is None
+    )
+    # 非重复的单一归零幻觉同样因无法对齐正文显式公式而被拒收
+    assert (
+        parse_and_validate_graph_op(
+            json.dumps(
+                {
+                    "op": "upsert_node",
+                    "id": "n21b",
+                    "kind": "formula",
+                    "tag": "核心公式",
+                    "icon": "∑",
+                    "label": "尾延迟上界推导式",
+                    "parent_id": "n19",
+                    "quote": "总尾延迟满足 $T_{p99}",
+                    "latex": "T_{p99} = 0",
+                },
+                ensure_ascii=False,
+            ),
+            body_1004,
+            existing_ghost_ids=set(),
+        )
+        is None
+    )
+    # 若旧图中已存留截断于未闭合 $ 的 n21（[start, end) 仅部分重叠），build_missing_formula_fallback_ops 不得吞掉真实公式
+    truncated_q = "总尾延迟满足 $T_{p99}"
+    t_start = body_1004.index(truncated_q)
+    stale_1004 = {
+        "nodes": [
+            {"id": "n19", "kind": "issue", "tag": "机制推导", "label": "注意力方差与尾延迟上界", "parent_id": None},
+            {
+                "id": "n21",
+                "kind": "formula",
+                "tag": "核心公式",
+                "label": "尾延迟上界推导式",
+                "parent_id": "n19",
+                "latex": bad_n21_latex,
+                "evidence": {"start": t_start, "end": t_start + len(truncated_q), "quote": truncated_q},
+            },
+        ],
+        "edges": [],
+    }
+    fb_1004 = build_missing_formula_fallback_ops(body_1004, stale_1004, focus_delta=body_1004)
+    assert len(fb_1004) == 1
+    assert r"\frac{L^2 \cdot d_h}{\sqrt{B \cdot \eta}}" in fb_1004[0]["latex"]
+    assert "$T_{p99}" in fb_1004[0]["evidence"]["quote"]
+    assert r"12.5\text{ ms}$" in fb_1004[0]["evidence"]["quote"]
+
+    # 2) 2026-11-15 n8/n9：捏造正文不存在的 \phi 变量
+    body_1115 = (
+        "推导队列尾延迟与并发上限："
+        r"若到达率满足 $\lambda \le \frac{\mu \cdot c}{1+\sqrt{\rho}}$ 且安全余量 "
+        r"$\delta = 1/\sqrt{n} \ge 0.05$，则系统平均排队时延上界 "
+        r"$W_q = \frac{\rho}{\mu(1-\rho)} \cdot \sqrt{\frac{c_a^2 + c_s^2}{2}} \le 15\text{ ms}$。"
+    )
+    for nid, bad_latex in (
+        ("n8", r"\lambda \le \phi \cdot \sqrt{\rho} \cdot c ; \delta = 1/\sqrt{n} \ge 0.05"),
+        ("n9", r"W_q = \phi \cdot \sqrt{\rho}/(\mu(1-\rho)) \cdot \sqrt{(c_a^2+c_s^2)/2} \le 15\text{ ms}"),
+    ):
+        assert (
+            parse_and_validate_graph_op(
+                json.dumps(
+                    {
+                        "op": "upsert_node",
+                        "id": nid,
+                        "kind": "formula",
+                        "tag": "准入条件",
+                        "icon": "∑",
+                        "label": "到达率与排队时延约束",
+                        "parent_id": "n7",
+                        "quote": None,
+                        "latex": bad_latex,
+                    },
+                    ensure_ascii=False,
+                ),
+                body_1115,
+                existing_ghost_ids=set(),
+            )
+            is None
+        )
+
+    # 3) 2026-11-16 n10：599 字符退化循环 B; =; B_{max} = ; B; =; B ; B = B ; ...
+    body_1116 = (
+        "另外校验批处理显存与缩放约束："
+        r"当 batch_size 满足 $B \le \frac{M_{avail}}{2 \cdot L \cdot d_h}$ 时，"
+        r"注意力缩放系数 $\alpha = \frac{1}{\sqrt{d_k}}$。"
+    )
+    loop_latex = ("B; =; B_{max} = ; B; =; B ; B = B ; " * 20)[:596] + "B ="
+    assert len(loop_latex) == 599
+    assert clean_latex_expression(loop_latex) == ""
+    assert (
+        parse_and_validate_graph_op(
+            json.dumps(
+                {
+                    "op": "upsert_node",
+                    "id": "n10",
+                    "kind": "formula",
+                    "tag": "核心公式",
+                    "icon": "∑",
+                    "label": "批大小与缩放开销约束",
+                    "parent_id": "n8",
+                    "quote": "当 batch_size 满足",
+                    "latex": loop_latex,
+                },
+                ensure_ascii=False,
+            ),
+            body_1116,
+            existing_ghost_ids=set(),
+        )
+        is None
+    )
+    assert clean_latex_expression("B = B = B = B = B") == ""
+
+    # 4) 2026-10-10 n21：合法 latex 但 evidence.quote 仅截导语「则总误差满足」，必须自动扩展包含公式本体
+    body_1010 = (
+        "推导注意力矩阵误差与显存上界："
+        r"若温度系数满足 $\tau = \frac{1}{\sqrt{d_k}}$ 且残差缩放 "
+        r"$\gamma \le \sqrt{\frac{2}{L \cdot d_m}}$，则总误差满足 "
+        r"$E = \sum_{i=1}^{N} \frac{\alpha_i \cdot \beta_i \cdot \sqrt{x_i^2 + y_i^2 + z_i^2}}{\sqrt{1 + \gamma_i^2 \cdot \sigma_i^2}} + \frac{a_1 + a_2 + a_3 + a_4 + a_5 + a_6}{b_1 + b_2 + b_3 + b_4 + b_5 + b_6} \le \sqrt{M_{total} \cdot \delta_{max}}$。"
+    )
+    n21_latex_1010 = r"E = \sum_{i=1}^{N} \frac{\alpha_i \cdot \beta_i \cdot \sqrt{x_i^2 + y_i^2 + z_i^2}}{\sqrt{1 + \gamma_i^2 \cdot \sigma_i^2}} + \frac{a_1 + a_2 + a_3 + a_4 + a_5 + a_6}{b_1 + b_2 + b_3 + b_4 + b_5 + b_6} \le \sqrt{M_{total} \cdot \delta_{max}}"
+    op_1010 = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n21",
+                "kind": "formula",
+                "tag": "核心定义",
+                "icon": "∑",
+                "label": "总误差上界公式",
+                "parent_id": "n18",
+                "quote": "则总误差满足",
+                "latex": n21_latex_1010,
+            },
+            ensure_ascii=False,
+        ),
+        body_1010,
+        existing_ghost_ids=set(),
+    )
+    assert op_1010 is not None and op_1010["kind"] == "formula"
+    ev_1010 = op_1010["evidence"]
+    assert body_1010[ev_1010["start"] : ev_1010["end"]] == ev_1010["quote"]
+    assert "$E = " in ev_1010["quote"]
+    assert r"\delta_{max}}$" in ev_1010["quote"]
+
+    # heal_incomplete_node_evidence_ops 亦能将已存留的导语-only 公式引文原位扩展至包含公式本体
+    lead_q = "则总误差满足"
+    lead_s = body_1010.index(lead_q)
+    healed = heal_incomplete_node_evidence_ops(
+        body_1010,
+        {
+            "nodes": [
+                {
+                    "id": "n21",
+                    "kind": "formula",
+                    "label": "总误差上界公式",
+                    "parent_id": "n18",
+                    "latex": n21_latex_1010,
+                    "evidence": {"start": lead_s, "end": lead_s + len(lead_q), "quote": lead_q},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert len(healed) == 1
+    assert "$E = " in healed[0]["evidence"]["quote"]
+    assert r"\delta_{max}}$" in healed[0]["evidence"]["quote"]
+    assert healed[0]["latex"] == n21_latex_1010
+
+
+def test_r3_4_coordinated_measures_not_silently_dropped_from_label_or_review(tmp_path):
+    """BUG-176bba-R3-4: 单句含多项并列治理/止损措施时，Prompt 与流后对账须避免压缩为单卡并静默丢弃前序操作项。"""
+    from server.thinking_graph import (
+        THINKING_SYSTEM_PROMPT,
+        build_dropped_coordinated_measure_ops,
+        build_prefix_aligned_messages,
+        serialize_prefix_bytes,
+    )
+
+    body_1004 = (
+        "Raft 节点磁盘抖动复盘："
+        "需要把 WAL 目录迁移到独立 NVMe 分区并收紧 election-timeout 与 compaction 限速。"
+    )
+    quote_1004 = "需要把 WAL 目录迁移到独立 NVMe 分区并收紧 election-timeout 与 compaction 限速"
+    q1004_s = body_1004.index(quote_1004)
+
+    body_1115 = (
+        "线上 Kafka 分区 ISR 频繁抖动导致消费端 Rebalance 风暴："
+        "Broker 因 PageCache 刷盘停顿 3.8 秒被踢出 ISR，随后消费者组连续触发 14 轮全量重平衡，延迟 P99 飙升至 9.2 秒。"
+        "建议调大 replica.lag.time.max.ms 并为消费端启用 CooperativeStickyAssignor 渐进式重平衡。"
+    )
+    quote_1115 = "建议调大 replica.lag.time.max.ms 并为消费端启用 CooperativeStickyAssignor 渐进式重平衡"
+    q1115_s = body_1115.index(quote_1115)
+
+    # 1) 系统提示词保持领域无关且明确要求并列治理/参数调整措施不可静默丢弃前序操作项
+    for forbidden in ("WAL", "election-timeout", "replica.lag.time.max.ms", "CooperativeStickyAssignor", "Kafka"):
+        assert forbidden not in THINKING_SYSTEM_PROMPT
+    assert "并列" in THINKING_SYSTEM_PROMPT and "前序" in THINKING_SYSTEM_PROMPT
+
+    # 2) 前缀对齐消息：两处场景均在末尾 [LIVE_TURN] 注入并列措施完整性提示，单措施句不注入
+    msgs_1004 = build_prefix_aligned_messages(
+        [],
+        current_body=body_1004,
+        current_graph={"nodes": [], "edges": []},
+        topology="free_reflection",
+    )
+    assert "并列措施完整性提示" in msgs_1004[-1]["content"]
+
+    msgs_1115 = build_prefix_aligned_messages(
+        [],
+        current_body=body_1115,
+        current_graph={"nodes": [], "edges": []},
+        topology="free_reflection",
+    )
+    assert "并列措施完整性提示" in msgs_1115[-1]["content"]
+
+    msgs_single = build_prefix_aligned_messages(
+        [],
+        current_body="建议将客户端拓扑刷新周期收紧到 200ms。",
+        current_graph={"nodes": [], "edges": []},
+        topology="free_reflection",
+    )
+    assert "并列措施完整性提示" not in msgs_single[-1]["content"]
+
+    # RadixAttention 固化前缀不受影响
+    assert serialize_prefix_bytes([]) == serialize_prefix_bytes([])
+
+    # 3) 2026-10-04 n14 (action): 丢弃 WAL 迁移与 election-timeout 时须补全
+    graph_1004 = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "Raft 磁盘抖动复盘", "parent_id": None},
+            {
+                "id": "n14",
+                "kind": "action",
+                "tag": "治理措施",
+                "icon": "🛠️",
+                "label": "收紧 compaction 限速",
+                "parent_id": "n1",
+                "evidence": {
+                    "start": q1004_s,
+                    "end": q1004_s + len(quote_1004),
+                    "quote": quote_1004,
+                    "source_type": "diary_body",
+                },
+            },
+        ],
+        "edges": [{"id": "e_n1_n14", "from": "n1", "to": "n14", "relation": ""}],
+    }
+    ops_1004 = build_dropped_coordinated_measure_ops(graph_1004)
+    assert len(ops_1004) == 1
+    assert ops_1004[0]["id"] == "n14"
+    assert ops_1004[0]["kind"] == "action"
+    for term in ("WAL", "NVMe", "迁移", "election-timeout", "compaction", "限速"):
+        assert term in ops_1004[0]["label"], f"missing {term} in {ops_1004[0]['label']}"
+    assert ops_1004[0]["evidence"] == graph_1004["nodes"][1]["evidence"]
+
+    # 幂等性校验
+    repaired_1004 = {
+        "nodes": [graph_1004["nodes"][0], {**graph_1004["nodes"][1], "label": ops_1004[0]["label"]}],
+        "edges": graph_1004["edges"],
+    }
+    assert build_dropped_coordinated_measure_ops(repaired_1004) == []
+
+    # 3b) 仅丢弃 seg2 内「与」连接的 election-timeout 亦须捕获
+    graph_1004_partial = {
+        "nodes": [
+            graph_1004["nodes"][0],
+            {**graph_1004["nodes"][1], "label": "把 WAL 目录迁移到独立 NVMe 分区并收紧 compaction 限速"},
+        ],
+        "edges": graph_1004["edges"],
+    }
+    ops_1004_partial = build_dropped_coordinated_measure_ops(graph_1004_partial)
+    assert len(ops_1004_partial) == 1
+    assert "election-timeout" in ops_1004_partial[0]["label"]
+
+    # 3c) 若同父节点下已有 sibling action 覆盖 WAL 迁移，n14 仅需补齐自身 seg2 漏掉的 election-timeout，不重复吞并 WAL
+    graph_1004_sibling_partial = {
+        "nodes": [
+            graph_1004["nodes"][0],
+            {
+                "id": "n13",
+                "kind": "action",
+                "tag": "治理措施",
+                "icon": "🛠️",
+                "label": "把 WAL 目录迁移到独立 NVMe 分区",
+                "parent_id": "n1",
+                "evidence": graph_1004["nodes"][1]["evidence"],
+            },
+            graph_1004["nodes"][1],
+        ],
+        "edges": [
+            {"id": "e_n1_n13", "from": "n1", "to": "n13", "relation": ""},
+            *graph_1004["edges"],
+        ],
+    }
+    ops_sib_partial = build_dropped_coordinated_measure_ops(graph_1004_sibling_partial)
+    assert len(ops_sib_partial) == 1
+    assert ops_sib_partial[0]["id"] == "n14"
+    assert "election-timeout" in ops_sib_partial[0]["label"]
+    assert "WAL" not in ops_sib_partial[0]["label"]
+
+    # 3d) 若 sibling action 已完整覆盖 WAL + election-timeout，则彻底 no-op
+    graph_1004_split_ok = {
+        "nodes": [
+            graph_1004["nodes"][0],
+            {
+                "id": "n13",
+                "kind": "action",
+                "tag": "治理措施",
+                "icon": "🛠️",
+                "label": "把 WAL 目录迁移到独立 NVMe 分区",
+                "parent_id": "n1",
+                "evidence": graph_1004["nodes"][1]["evidence"],
+            },
+            {
+                "id": "n14",
+                "kind": "action",
+                "tag": "治理措施",
+                "icon": "🛠️",
+                "label": "收紧 election-timeout 与 compaction 限速",
+                "parent_id": "n1",
+                "evidence": graph_1004["nodes"][1]["evidence"],
+            },
+        ],
+        "edges": [
+            {"id": "e_n1_n13", "from": "n1", "to": "n13", "relation": ""},
+            *graph_1004["edges"],
+        ],
+    }
+    assert build_dropped_coordinated_measure_ops(graph_1004_split_ok) == []
+
+    # 3e) sibling fact 仅提及 WAL 背景不得误抑制被丢弃的 action 迁移操作
+    graph_fact_not_suppress = {
+        "nodes": [
+            graph_1004["nodes"][0],
+            {
+                "id": "f_wal",
+                "kind": "fact",
+                "tag": "故障现象",
+                "icon": "🩺",
+                "label": "WAL 写入延迟飙升",
+                "parent_id": "n1",
+                "evidence": {"start": 0, "end": 10, "quote": "Raft 节点磁盘抖", "source_type": "diary_body"},
+            },
+            graph_1004["nodes"][1],
+        ],
+        "edges": graph_1004["edges"],
+    }
+    assert len(build_dropped_coordinated_measure_ops(graph_fact_not_suppress)) == 1
+
+    # 4) 2026-11-15 n6 (conclusion): 同步补齐 label 与 ai_review 中的 replica.lag.time.max.ms
+    graph_1115 = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "ISR 抖动引发 Rebalance 风暴", "parent_id": None},
+            {
+                "id": "n6",
+                "kind": "conclusion",
+                "tag": "止损建议",
+                "icon": "💡",
+                "label": "启用协作式渐进重平衡",
+                "parent_id": "n1",
+                "ai_review": "渐进式重平衡可减轻消费端全量抖动，但需核验旧版客户端兼容性与收敛耗时。",
+                "evidence": {
+                    "start": q1115_s,
+                    "end": q1115_s + len(quote_1115),
+                    "quote": quote_1115,
+                    "source_type": "diary_body",
+                },
+            },
+        ],
+        "edges": [{"id": "e_n1_n6", "from": "n1", "to": "n6", "relation": ""}],
+    }
+    ops_1115 = build_dropped_coordinated_measure_ops(graph_1115)
+    assert len(ops_1115) == 1
+    assert ops_1115[0]["id"] == "n6"
+    assert "replica.lag.time.max.ms" in ops_1115[0]["label"]
+    assert "CooperativeStickyAssignor" in ops_1115[0]["label"]
+    assert "replica.lag.time.max.ms" in ops_1115[0]["ai_review"]
+    assert "渐进式重平衡可减轻消费端全量抖动" in ops_1115[0]["ai_review"]
+
+    # 幂等性校验
+    repaired_1115 = {
+        "nodes": [
+            graph_1115["nodes"][0],
+            {
+                **graph_1115["nodes"][1],
+                "label": ops_1115[0]["label"],
+                "ai_review": ops_1115[0]["ai_review"],
+            },
+        ],
+        "edges": graph_1115["edges"],
+    }
+    assert build_dropped_coordinated_measure_ops(repaired_1115) == []
+
+    # 4b) label 已包含两项措施但 ai_review 遗漏 replica.lag.time.max.ms 时仅补齐 ai_review
+    graph_1115_review_only = {
+        "nodes": [
+            graph_1115["nodes"][0],
+            {
+                **graph_1115["nodes"][1],
+                "label": "调大 replica.lag.time.max.ms 并启用 CooperativeStickyAssignor 渐进式重平衡",
+            },
+        ],
+        "edges": graph_1115["edges"],
+    }
+    ops_rev_only = build_dropped_coordinated_measure_ops(graph_1115_review_only)
+    assert len(ops_rev_only) == 1
+    assert ops_rev_only[0]["label"] == graph_1115_review_only["nodes"][1]["label"]
+    assert "replica.lag.time.max.ms" in ops_rev_only[0]["ai_review"]
+
+    # 4c) ai_review 为空时亦应生成含缺失参数的评价
+    graph_1115_no_review = {
+        "nodes": [
+            graph_1115["nodes"][0],
+            {k: v for k, v in graph_1115["nodes"][1].items() if k != "ai_review"},
+        ],
+        "edges": graph_1115["edges"],
+    }
+    ops_no_rev = build_dropped_coordinated_measure_ops(graph_1115_no_review)
+    assert len(ops_no_rev) == 1
+    assert "replica.lag.time.max.ms" in ops_no_rev[0]["ai_review"]
+
+    # 5) 负向对照与边界校验
+    neg_cases = [
+        # 单措施句
+        ("action", "客户端拓扑刷新优化", "建议将客户端拓扑刷新周期收紧到 200ms"),
+        # 含「合并/并发」复合词，不可误切
+        ("action", "合并分片", "建议合并分片"),
+        ("action", "开启并发限制", "建议开启并发限制"),
+        # 非 action / conclusion 类型不可修改
+        ("fact", "槽位表未同步", "从节点提升后未及时同步分片槽位表并触发连接池重试"),
+        # 抽象改写（零命中）不强行替换
+        ("action", "提升系统性能", "建议优化吞吐与延迟"),
+    ]
+    for kind, lbl, qt in neg_cases:
+        g = {
+            "nodes": [
+                {
+                    "id": "x1",
+                    "kind": kind,
+                    "label": lbl,
+                    "parent_id": None,
+                    "evidence": {"start": 0, "end": len(qt), "quote": qt, "source_type": "diary_body"},
+                }
+            ],
+            "edges": [],
+        }
+        assert build_dropped_coordinated_measure_ops(g) == [], f"unexpected op for {(kind, lbl, qt)}"
+
+    # 非正文来源节点不可改写
+    g_non_body = {
+        "nodes": [
+            {
+                **graph_1004["nodes"][1],
+                "origin": "node_input",
+            }
+        ],
+        "edges": [],
+    }
+    assert build_dropped_coordinated_measure_ops(g_non_body) == []
+
+    # 共享通用动词/名词但参数标识符不同，以及词边界 Config vs ConfigV2 必须捕获
+    g_shared_prefix = {
+        "nodes": [
+            {
+                "id": "p1",
+                "kind": "conclusion",
+                "label": "调整参数 session.timeout.ms",
+                "parent_id": None,
+                "ai_review": "调大 session.timeout.ms 可降低误踢概率，但延长故障感知窗口。",
+                "evidence": {
+                    "start": 0,
+                    "end": len("建议调整参数 replica.lag.time.max.ms 并调整参数 session.timeout.ms"),
+                    "quote": "建议调整参数 replica.lag.time.max.ms 并调整参数 session.timeout.ms",
+                    "source_type": "diary_body",
+                },
+            }
+        ],
+        "edges": [],
+    }
+    ops_shared = build_dropped_coordinated_measure_ops(g_shared_prefix)
+    assert len(ops_shared) == 1
+    assert "replica.lag.time.max.ms" in ops_shared[0]["label"]
+    assert "replica.lag.time.max.ms" in ops_shared[0]["ai_review"]
+
+    g_word_boundary = {
+        "nodes": [
+            {
+                "id": "p2",
+                "kind": "action",
+                "label": "优化 ConfigV2",
+                "parent_id": None,
+                "evidence": {
+                    "start": 0,
+                    "end": len("建议优化 Config 与 ConfigV2"),
+                    "quote": "建议优化 Config 与 ConfigV2",
+                    "source_type": "diary_body",
+                },
+            }
+        ],
+        "edges": [],
+    }
+    ops_wb = build_dropped_coordinated_measure_ops(g_word_boundary)
+    assert len(ops_wb) == 1
+    assert "Config" in ops_wb[0]["label"] and "ConfigV2" in ops_wb[0]["label"]
+
+    # 多句 quote 包含并列建议句同样应被识别
+    multi_sent_q = "broker 停顿 3.8 秒。建议调大 replica.lag.time.max.ms 并为消费端启用 CooperativeStickyAssignor 渐进式重平衡"
+    g_multi_sent = {
+        "nodes": [
+            {
+                "id": "p3",
+                "kind": "conclusion",
+                "label": "启用协作式渐进重平衡",
+                "parent_id": None,
+                "ai_review": "渐进式重平衡能减少停顿抖动。",
+                "evidence": {
+                    "start": 0,
+                    "end": len(multi_sent_q),
+                    "quote": multi_sent_q,
+                    "source_type": "diary_body",
+                },
+            }
+        ],
+        "edges": [],
+    }
+    ops_multi = build_dropped_coordinated_measure_ops(g_multi_sent)
+    assert len(ops_multi) == 1
+    assert "replica.lag.time.max.ms" in ops_multi[0]["label"]
+    assert "replica.lag.time.max.ms" in ops_multi[0]["ai_review"]
+
+    # 6) 端到端通过 iter_thinking_stream_events 验证落盘 checkpoint 修复 n14 与 n6
+    async def _run() -> None:
+        db = Database(tmp_path / "r3_4_coordinated.db")
+        try:
+            stream_client = _ScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "n1",
+                        "kind": "issue",
+                        "tag": "故障复盘",
+                        "icon": "🩺",
+                        "label": "ISR 抖动引发 Rebalance 风暴",
+                        "parent_id": None,
+                        "quote": "线上 Kafka 分区 ISR 频繁抖动导致消费端 Rebalance 风暴",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "n6",
+                        "kind": "conclusion",
+                        "tag": "止损建议",
+                        "icon": "💡",
+                        "label": "启用协作式渐进重平衡",
+                        "parent_id": "n1",
+                        "quote": quote_1115,
+                        "ai_review": "渐进式重平衡可减轻消费端全量抖动，但需核验旧版客户端兼容性与收敛耗时。",
+                    },
+                    {"op": "upsert_edge", "id": "e1", "from": "n1", "to": "n6", "relation": ""},
+                ]
+            )
+            req = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "diary-2026-11-15",
+                    "seq": 1,
+                    "body": body_1115,
+                    "prev_body": "",
+                    "current_graph": {"nodes": [], "edges": []},
+                    "auto_checkpoint": True,
+                }
+            )
+            evs = [
+                ev
+                async for ev in iter_thinking_stream_events(
+                    db,
+                    ThinkingEngineBundle(gate_client=_StubGateClient(), stream_client=stream_client),  # type: ignore[arg-type]
+                    req,
+                )
+            ]
+            ckpt = next(ev.data["checkpoint"] for ev in evs if ev.event == "checkpoint")
+            by_id = {n["id"]: n for n in ckpt["graph"]["nodes"]}
+            n6 = by_id["n6"]
+            assert "replica.lag.time.max.ms" in n6["label"]
+            assert "CooperativeStickyAssignor" in n6["label"]
+            assert "replica.lag.time.max.ms" in n6["ai_review"]
+            ev6 = n6["evidence"]
+            assert body_1115[ev6["start"] : ev6["end"]] == ev6["quote"]
+
+            stream_client_1004 = _ScriptedStreamClient(
+                [
+                    {
+                        "op": "upsert_node",
+                        "id": "n1",
+                        "kind": "issue",
+                        "tag": "故障复盘",
+                        "icon": "🩺",
+                        "label": "Raft 磁盘抖动复盘",
+                        "parent_id": None,
+                        "quote": "Raft 节点磁盘抖动复盘",
+                    },
+                    {
+                        "op": "upsert_node",
+                        "id": "n14",
+                        "kind": "action",
+                        "tag": "治理措施",
+                        "icon": "🛠️",
+                        "label": "收紧 compaction 限速",
+                        "parent_id": "n1",
+                        "quote": quote_1004,
+                    },
+                    {"op": "upsert_edge", "id": "e14", "from": "n1", "to": "n14", "relation": ""},
+                ]
+            )
+            req_1004 = ThinkingStreamRequest.model_validate(
+                {
+                    "diary_id": "diary-2026-10-04",
+                    "seq": 1,
+                    "body": body_1004,
+                    "prev_body": "",
+                    "current_graph": {"nodes": [], "edges": []},
+                    "auto_checkpoint": True,
+                }
+            )
+            evs_1004 = [
+                ev
+                async for ev in iter_thinking_stream_events(
+                    db,
+                    ThinkingEngineBundle(gate_client=_StubGateClient(), stream_client=stream_client_1004),  # type: ignore[arg-type]
+                    req_1004,
+                )
+            ]
+            ckpt_1004 = next(ev.data["checkpoint"] for ev in evs_1004 if ev.event == "checkpoint")
+            by_id_1004 = {n["id"]: n for n in ckpt_1004["graph"]["nodes"]}
+            n14 = by_id_1004["n14"]
+            for term in ("WAL", "NVMe", "迁移", "election-timeout", "compaction", "限速"):
+                assert term in n14["label"], f"missing {term} in {n14['label']}"
+            ev14 = n14["evidence"]
+            assert body_1004[ev14["start"] : ev14["end"]] == ev14["quote"]
+        finally:
+            db.close()
+
+    asyncio.run(_run())
+
+
+def test_bug_176bba_r4_3_backend_protects_ancestors_of_non_source_protected_nodes() -> None:
+    from server.thinking_graph import collect_protected_ancestor_ids, reconcile_deletion_lexical
+    from server.thinking_service import _can_reconcile_remove_node
+
+    graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "单库扩展", "parent_id": None, "origin": "body"},
+            {"id": "n2", "kind": "option", "label": "垂直升级", "parent_id": "n1", "origin": "body"},
+            {"id": "n3", "kind": "option", "label": "双微服务", "parent_id": "n1", "origin": "body"},
+            {"id": "d1", "kind": "pro", "label": "独立扩容", "parent_id": "n3", "origin": "ai_diverged", "stage": "committed"},
+            {"id": "m1", "kind": "fact", "label": "Lua 预扣", "parent_id": "n3", "origin": "node_input", "stage": "committed"},
+            {"id": "r1", "kind": "issue", "label": "独立文献议题", "parent_id": None, "origin": "body"},
+            {"id": "s1", "kind": "source", "label": "外部论文", "parent_id": "r1", "origin": "reference"},
+            {"id": "sf1", "kind": "fact", "label": "文献摘录", "parent_id": "s1", "origin": "reference"},
+        ],
+        "edges": [],
+    }
+    ancestors = collect_protected_ancestor_ids(graph)
+    assert ancestors == {"n1", "n3"}
+
+    remove_ids = reconcile_deletion_lexical(graph, raw_text="", deleted_text="单库扩展")
+    assert set(remove_ids) == {"n2", "r1"}
+
+    by_id = {n["id"]: n for n in graph["nodes"]}
+    assert _can_reconcile_remove_node(by_id["n1"], "无关正文", graph) is False
+    assert _can_reconcile_remove_node(by_id["n3"], "无关正文", graph) is False
+    assert _can_reconcile_remove_node(by_id["n2"], "无关正文", graph) is True
+    assert _can_reconcile_remove_node(by_id["r1"], "无关正文", graph) is True
+
+
+def test_bug_176bba_r4_4_preserves_explicit_options_and_pending_items_in_coalescer_and_prompts(
+    tmp_path,
+) -> None:
+    """BUG-176bba-R4-4: 显式「备选方案是 A 和 B」与并列待决项「X 和 Y 还没摸清」不得被静默归并丢卡或跳号。"""
+    from server.thinking_graph import (
+        THINKING_SYSTEM_PROMPT,
+        ClauseContinuationCoalescer,
+        apply_graph_op,
+        build_dropped_alternative_option_ops,
+        build_prefix_aligned_messages,
+        parse_and_validate_graph_op,
+    )
+
+    body = (
+        "我们准备给搜索服务做缓存架构升级，备选方案是本地 Caffeine 缓存和 Redis 集群。"
+        "目前 P99 延迟 180ms，目标降到 30ms 以内，但热点 Key 分布和内存预算上限还没摸清。"
+        "如果单机故障导致缓存雪崩该怎么降级？"
+    )
+    opt_full = "备选方案是本地 Caffeine 缓存和 Redis 集群"
+    opt_a = "备选方案是本地 Caffeine 缓存"
+    opt_a_short = "本地 Caffeine 缓存"
+    opt_b = "Redis 集群"
+    pend_full = "热点 Key 分布和内存预算上限还没摸清"
+    pend_a = "热点 Key 分布"
+    pend_b = "内存预算上限还没摸清"
+
+    # 1) 系统提示词保持领域无关，且末尾 [LIVE_TURN] 对并行备选与并列待决项给出提示
+    for forbidden in ("Caffeine", "热点 Key", "内存预算上限"):
+        assert forbidden not in THINKING_SYSTEM_PROMPT
+    msgs = build_prefix_aligned_messages(
+        [],
+        current_body=body,
+        current_graph={"nodes": [], "edges": []},
+        topology="tradeoff_decision",
+    )
+    assert "备选" in msgs[-1]["content"] and ("和" in msgs[-1]["content"] or "并列" in msgs[-1]["content"])
+    assert "待决" in msgs[-1]["content"]
+
+    def _run_sequence(raw_ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        coal = ClauseContinuationCoalescer(body)
+        wg: dict[str, Any] = {"nodes": [], "edges": []}
+        for raw in raw_ops:
+            parsed = parse_and_validate_graph_op(
+                json.dumps(raw, ensure_ascii=False),
+                body,
+                existing_ghost_ids=set(),
+            )
+            assert parsed is not None, f"unexpected parse drop: {raw}"
+            out = coal.process(parsed, wg)
+            if out is not None:
+                wg = apply_graph_op(wg, out)
+        return wg["nodes"]
+
+    base_head = [
+        {"op": "upsert_node", "id": "n1", "kind": "issue", "tag": "架构选型", "icon": "🧭", "label": "搜索服务缓存架构升级", "parent_id": None, "quote": "我们准备给搜索服务做缓存架构升级"},
+    ]
+    base_mid = [
+        {"op": "upsert_node", "id": "n4", "kind": "fact", "tag": "性能基线", "icon": "📊", "label": "P99 延迟 180ms", "parent_id": "n1", "quote": "目前 P99 延迟 180ms"},
+        {"op": "upsert_node", "id": "n5", "kind": "fact", "tag": "目标红线", "icon": "🎯", "label": "目标降到 30ms 以内", "parent_id": "n1", "quote": "目标降到 30ms 以内"},
+    ]
+    base_tail = [
+        {"op": "upsert_node", "id": "n8", "kind": "ghost_question", "tag": "盲点追问", "icon": "❓", "label": "缓存雪崩的降级策略", "parent_id": "n1", "insert_skeleton": "关于缓存雪崩降级，我的判断是："},
+    ]
+
+    # Case A: 紧邻切分（复现 real_sglang 跳号缺 n3/n7）
+    nodes_adj = _run_sequence([
+        *base_head,
+        {"op": "upsert_node", "id": "n2", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "本地 Caffeine 缓存", "parent_id": "n1", "quote": opt_a},
+        {"op": "upsert_node", "id": "n3", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "Redis 集群", "parent_id": "n1", "quote": opt_b},
+        *base_mid,
+        {"op": "upsert_node", "id": "n6", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "热点 Key 分布待摸清", "parent_id": "n1", "quote": pend_a},
+        {"op": "upsert_node", "id": "n7", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "内存预算上限待定", "parent_id": "n1", "quote": pend_b},
+        *base_tail,
+    ])
+    assert [n["id"] for n in nodes_adj] == ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]
+    by_id_adj = {n["id"]: n for n in nodes_adj}
+    assert by_id_adj["n2"]["label"] == "本地 Caffeine 缓存"
+    assert by_id_adj["n3"]["label"] == "Redis 集群"
+    assert by_id_adj["n6"]["label"] == "热点 Key 分布待摸清"
+    assert by_id_adj["n7"]["label"] == "内存预算上限待定"
+
+    # Case B: 重叠扩展（先短后全句）
+    nodes_ext = _run_sequence([
+        *base_head,
+        {"op": "upsert_node", "id": "n2", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "本地 Caffeine 缓存", "parent_id": "n1", "quote": opt_a},
+        {"op": "upsert_node", "id": "n3", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "Redis 集群", "parent_id": "n1", "quote": opt_full},
+        *base_mid,
+        {"op": "upsert_node", "id": "n6", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "热点 Key 分布待摸清", "parent_id": "n1", "quote": pend_a},
+        {"op": "upsert_node", "id": "n7", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "内存预算上限待定", "parent_id": "n1", "quote": pend_full},
+        *base_tail,
+    ])
+    assert [n["id"] for n in nodes_ext] == ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]
+    for nid in ("n2", "n3", "n6", "n7"):
+        ev = next(n["evidence"] for n in nodes_ext if n["id"] == nid)
+        assert body[ev["start"] : ev["end"]] == ev["quote"]
+
+    # Case C: 反向包含（先全句后子切片）
+    nodes_rev = _run_sequence([
+        *base_head,
+        {"op": "upsert_node", "id": "n2", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "Redis 集群", "parent_id": "n1", "quote": opt_full},
+        {"op": "upsert_node", "id": "n3", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "本地 Caffeine 缓存", "parent_id": "n1", "quote": opt_a_short},
+        *base_mid,
+        {"op": "upsert_node", "id": "n6", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "内存预算上限待定", "parent_id": "n1", "quote": pend_full},
+        {"op": "upsert_node", "id": "n7", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "热点 Key 分布待摸清", "parent_id": "n1", "quote": pend_a},
+        *base_tail,
+    ])
+    assert [n["id"] for n in nodes_rev] == ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]
+
+    # Case D: 共享整句引文（同 span 不同并列项）
+    nodes_same = _run_sequence([
+        *base_head,
+        {"op": "upsert_node", "id": "n2", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "Redis 集群", "parent_id": "n1", "quote": opt_full},
+        {"op": "upsert_node", "id": "n3", "kind": "option", "tag": "候选路线", "icon": "⚡", "label": "本地 Caffeine 缓存", "parent_id": "n1", "quote": opt_full},
+        *base_mid,
+        {"op": "upsert_node", "id": "n6", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "内存预算上限待定", "parent_id": "n1", "quote": pend_full},
+        {"op": "upsert_node", "id": "n7", "kind": "fact", "tag": "待决事项", "icon": "⏳", "label": "热点 Key 分布待摸清", "parent_id": "n1", "quote": pend_full},
+        *base_tail,
+    ])
+    assert [n["id"] for n in nodes_same] == ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"]
+
+    # Case E: 兜底——若模型仍仅产出单个 option 且 quote 为「备选方案是 A 和 B」，应幂等补全双方名称
+    q_s = body.index(opt_full)
+    single_opt_graph = {
+        "nodes": [
+            {"id": "n1", "kind": "issue", "label": "搜索服务缓存架构升级", "parent_id": None},
+            {
+                "id": "n2",
+                "kind": "option",
+                "tag": "候选路线",
+                "icon": "⚡",
+                "label": "Redis 集群",
+                "parent_id": "n1",
+                "evidence": {"start": q_s, "end": q_s + len(opt_full), "quote": opt_full},
+            },
+        ],
+        "edges": [{"id": "e_n1_n2", "from": "n1", "to": "n2", "relation": ""}],
+    }
+    alt_ops = build_dropped_alternative_option_ops(single_opt_graph)
+    assert len(alt_ops) == 1
+    assert alt_ops[0]["id"] == "n2"
+    assert "本地 Caffeine 缓存" in alt_ops[0]["label"] and "Redis 集群" in alt_ops[0]["label"]
+    both_opt_graph = {
+        "nodes": [
+            *single_opt_graph["nodes"],
+            {
+                "id": "n3",
+                "kind": "option",
+                "tag": "候选路线",
+                "icon": "⚡",
+                "label": "本地 Caffeine 缓存",
+                "parent_id": "n1",
+                "evidence": {"start": body.index(opt_a_short), "end": body.index(opt_a_short) + len(opt_a_short), "quote": opt_a_short},
+            },
+        ],
+        "edges": single_opt_graph["edges"],
+    }
+    assert build_dropped_alternative_option_ops(both_opt_graph) == []
+
+    # Case F: 负向对照——悬空「和」结尾续写与同义扩展仍正常归并；含「饱和/参与/及时」词内单字不得误拆
+    dangling_p = "热点 Key 分布和"
+    ds = body.index(dangling_p)
+    de = ds + len(dangling_p)
+    coal_d = ClauseContinuationCoalescer(body)
+    op_d = coal_d.process(
+        {
+            "op": "upsert_node",
+            "id": "n7",
+            "kind": "fact",
+            "label": "热点 Key 与内存预算上限待定",
+            "parent_id": "n1",
+            "evidence": {"start": de, "end": body.index(pend_b) + len(pend_b), "quote": pend_b},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n6",
+                    "kind": "fact",
+                    "label": "热点 Key 分布待摸清",
+                    "parent_id": "n1",
+                    "evidence": {"start": ds, "end": de, "quote": dangling_p},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_d is not None and op_d["id"] == "n6"
+
+    # 词内「饱和」不得误判为并列连接词「和」
+    lex_body = "系统处于高饱和状态需要持续观察。"
+    ls1 = lex_body.index("系统处于高")
+    le1 = ls1 + len("系统处于高")
+    le2 = lex_body.index("。")
+    coal_lex = ClauseContinuationCoalescer(lex_body)
+    op_lex = coal_lex.process(
+        {
+            "op": "upsert_node",
+            "id": "n2",
+            "kind": "fact",
+            "label": "饱和状态持续观察",
+            "parent_id": "n1",
+            "evidence": {"start": le1, "end": le2, "quote": lex_body[le1:le2]},
+        },
+        {
+            "nodes": [
+                {
+                    "id": "n1_f",
+                    "kind": "fact",
+                    "label": "系统处于高负载",
+                    "parent_id": "n1",
+                    "evidence": {"start": ls1, "end": le1, "quote": lex_body[ls1:le1]},
+                }
+            ],
+            "edges": [],
+        },
+    )
+    assert op_lex is not None and op_lex["id"] == "n1_f"
+
+
+def test_bug_176bba_r4_5_clean_latex_wraps_underscore_identifiers_and_divergence_prompt() -> None:
+    """BUG-176bba-R4-5: 多词下划线英文标识符须规范包裹 \\text{...} 并保持常规数学下标零退化。"""
+    from server.thinking_graph import (
+        DIVERGENCE_SYSTEM_PROMPT,
+        _has_unknown_latex_command,
+        _is_valid_formula_latex,
+        clean_latex_expression,
+    )
+
+    # 1) 发散 Prompt 需引导多词下划线标识符使用 \text{...}，但禁止硬编码缺陷样本词
+    assert r"\text{" in DIVERGENCE_SYSTEM_PROMPT
+    assert "下划线" in DIVERGENCE_SYSTEM_PROMPT
+    for sample_tok in ("final_order_success", "deduct_ok", "event_delivery"):
+        assert sample_tok not in DIVERGENCE_SYSTEM_PROMPT
+
+    # 2) 多词下划线标识符规范化包裹并转义 \_
+    raw = r"final_order_success = P(deduct_ok) \times P(event_delivery)"
+    cleaned = clean_latex_expression(raw)
+    assert cleaned == r"\text{final\_order\_success} = P(\text{deduct\_ok}) \times P(\text{event\_delivery})"
+    assert _has_unknown_latex_command(cleaned) is False
+    assert _is_valid_formula_latex(cleaned) is True
+
+    # 3) 幂等性与常规下标/已包裹 span 零误伤
+    assert clean_latex_expression(cleaned) == cleaned
+    preserved_cases = [
+        r"d_k = 64, \quad M_{kv} = 2 b s h l",
+        r"L \le \sqrt{\frac{2 M_{kv}}{d_h \cdot n_{layers}}}",
+        r"T_p99 \le 30\text{ ms}, \quad \sigma_s^2 + x_1 + a_i",
+        r"\text{final\_order\_success} = \mathrm{deduct\_ok}",
+        r"M_{foo_bar} = \operatorname{my_op}(x_i)",
+        r"step_2 = step_1 + 1",
+    ]
+    for expr in preserved_cases:
+        assert clean_latex_expression(expr) == expr, f"unexpected rewrite: {expr} -> {clean_latex_expression(expr)}"
+
+
+def test_ghost_question_label_strips_copied_insert_skeleton_colon() -> None:
+    """BUG-176bba-R2-5: 模型把 insert_skeleton 原样写进 label 时自动还原干净标题，保留完整续写骨架。"""
+    import json
+    from server.thinking_graph import parse_and_validate_graph_op
+
+    raw_body = "核心议题：订单服务高并发写入选哪种消息队列？约束条件：端到端延迟上限严格控制在 50 毫秒以内。"
+    op = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n4",
+                "kind": "ghost_question",
+                "tag": "待决选型",
+                "icon": "❓",
+                "label": "关于「候选消息队列如何取舍」，我的判断是：",
+                "parent_id": "n1",
+                "insert_skeleton": "关于「候选消息队列如何取舍」，我的判断是：",
+            },
+            ensure_ascii=False,
+        ),
+        raw_body,
+        existing_ghost_ids=set(),
+    )
+    assert op is not None
+    assert op["label"] == "候选消息队列如何取舍"
+    assert not op["label"].endswith(("：", ":"))
+    assert op["insert_skeleton"] == "关于「候选消息队列如何取舍」，我的判断是："
+
+    # 正常问题标题保持原样，不误裁切
+    normal_op = parse_and_validate_graph_op(
+        json.dumps(
+            {
+                "op": "upsert_node",
+                "id": "n5",
+                "kind": "ghost_question",
+                "label": "灰度切换失败时如何快速回滚？",
+                "parent_id": "n1",
+                "insert_skeleton": "关于「灰度切换失败时如何快速回滚」，我的判断是：",
+            },
+            ensure_ascii=False,
+        ),
+        raw_body,
+        existing_ghost_ids=set(),
+    )
+    assert normal_op is not None
+    assert normal_op["label"] == "灰度切换失败时如何快速回滚？"
+    assert normal_op["insert_skeleton"] == "关于「灰度切换失败时如何快速回滚」，我的判断是："
+
+
+
+
+
+
+
+
 
 
 

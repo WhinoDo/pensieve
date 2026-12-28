@@ -117,6 +117,7 @@ import {
   utf16OffsetToCodePoint,
   verifyCodePointEvidence,
   type CardChatMessage,
+  type DivergeMode,
   type EditorSpotlightSpan,
   type EngineTier,
   type LayoutMode,
@@ -477,7 +478,11 @@ function Editor({
   const [dockFitNonce, setDockFitNonce] = useState(0);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [focusEntry, setFocusEntry] = useState<{ target: 'edit' | 'diverge' | 'none'; nonce: number }>({
+  const [focusEntry, setFocusEntry] = useState<{
+    target: 'edit' | 'diverge' | 'none';
+    nonce: number;
+    divergeMode?: DivergeMode;
+  }>({
     target: 'diverge',
     nonce: 0,
   });
@@ -2577,9 +2582,9 @@ function Editor({
   );
 
   const handleQuickDivergeNode = useCallback(
-    (node: ThinkingNode, mode: 'free_prompt' | 'drill_down' | 'challenge' | 'actionize' | 'broad_explore') => {
+    (node: ThinkingNode, mode: DivergeMode) => {
       setSelectedNodeId(node.id);
-      setFocusEntry((prev) => ({ target: 'diverge', nonce: prev.nonce + 1 }));
+      setFocusEntry((prev) => ({ target: 'diverge', nonce: prev.nonce + 1, divergeMode: mode }));
       thinking.setFocusedNodeId(node.id);
       void thinking.divergeNode({
         targetNodeId: node.id,
@@ -4359,6 +4364,7 @@ function Editor({
                 lastDivergeMeta={thinking.lastDivergeMeta}
                 focusTarget={focusEntry.target}
                 focusNonce={focusEntry.nonce}
+                initialDivergeMode={focusEntry.divergeMode}
                 candidateDrafts={candidateDraftsRef.current}
                 onUpdateNode={(params) => {
                   markEdited();

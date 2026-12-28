@@ -26,6 +26,7 @@ import {
   extractGhostSkeletonPrefix,
   resolveGhostInputSlots,
   resolveGhostPromptInBody,
+  serializeGraphForWire,
   updateNodeFieldsClient,
   type PinnedPositionMap,
   type ThinkingGraphState,
@@ -1106,6 +1107,466 @@ test('BUG-36f765-R2-1: clearing then deleting an empty first or middle cell pers
     /if\s*\(!manualModeRef\.current\s*&&\s*pruned\.removedNodeIds\.length === 0\)\s*\{\s*preemptInFlight\(\);/,
     'expected empty-cell delete in auto mode to abort stale in-flight stream before persisting',
   );
+});
+
+test('BUG-176bba-R1-1: cutting and pasting sentence shared by parent-child nodes restores both nodes and full tree topology', () => {
+  const shared = '彻底推翻此前引入 TiDB 分布式数据库和 PgBouncer 连接池的错误方案';
+  const rest = '。我的判断是：本期坚决留在单机 PostgreSQL 加只读副本架构，彻底放弃 TiDB 迁移和 PgBouncer 中间件。';
+  const q4 = '我们改为保留单机 PostgreSQL 并配合本地只读副本与异步消息削峰';
+  const q3 = '因为当前 QPS 远低于单机上限';
+  const q6 = '跨机房延迟反而拖垮核心交易';
+  const tail = `${rest}${q4}，${q3}，${q6}。`;
+  const fullBody = `${shared}${tail}`;
+  const afterCutBody = tail.slice(1); // 剪去首句及其句号
+  const pastedAtStartBody = `${shared}${afterCutBody}`;
+
+  const makeEv = (text: string, quote: string) => {
+    const start = Array.from(text.slice(0, text.indexOf(quote))).length;
+    return { start, end: start + Array.from(quote).length, quote };
+  };
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '数据库架构方案取舍', parent_id: null, evidence: makeEv(fullBody, shared) },
+      { id: 'n2', kind: 'option', label: 'TiDB 分布式 + PgBouncer 连接池', parent_id: 'n1', evidence: makeEv(fullBody, shared) },
+      { id: 'n3', kind: 'fact', label: '当前 QPS 远低于单机上限', parent_id: 'n2', evidence: makeEv(fullBody, q3) },
+      { id: 'n4', kind: 'option', label: '单机 PG + 只读副本 + 异步削峰', parent_id: 'n1', evidence: makeEv(fullBody, q4) },
+      {
+        id: 'n5',
+        kind: 'conclusion',
+        label: '留在单机 PG 加只读副本架构',
+        parent_id: 'n4',
+        evidence: makeEv(fullBody, '本期坚决留在单机 PostgreSQL 加只读副本架构'),
+      },
+      { id: 'n6', kind: 'con', label: '跨机房延迟拖垮核心交易', parent_id: 'n1', evidence: makeEv(fullBody, q6) },
+    ],
+    edges: [
+      { id: 'e_n1_n2', from: 'n1', to: 'n2', relation: '弃用' },
+      { id: 'e_n1_n4', from: 'n1', to: 'n4', relation: '采纳' },
+      { id: 'e_n1_n6', from: 'n1', to: 'n6', relation: '原因' },
+      { id: 'e_n2_n3', from: 'n2', to: 'n3', relation: '容量' },
+      { id: 'e_n4_n5', from: 'n4', to: 'n5', relation: '拍板' },
+    ],
+  };
+
+  const pruned = pruneGraphForText(graph, afterCutBody);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(new Set(pruned.removedNodeIds), new Set(['n1', 'n2']));
+  assert.deepEqual(
+    new Set(pruned.graph.nodes.map((n) => n.id)),
+    new Set(['n3', 'n4', 'n5', 'n6']),
+  );
+
+  const t0 = 100_000;
+  const tombstones = capturePrunedTombstones({
+    existing: [],
+    prevGraph: graph,
+    prevPinned: { n1: { x: 100, y: 50 }, n2: { x: 240, y: 180 } },
+    prevCollapsed: new Set(['n2']),
+    removedNodeIds: pruned.removedNodeIds,
+    prevBody: fullBody,
+    postBody: afterCutBody,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+
+  const restored = restoreGraphFromTombstones({
+    graph: pruned.graph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: pastedAtStartBody,
+    tombstones,
+    nowMs: t0 + 3_000,
+  });
+  assert.equal(restored.changed, true);
+  assert.equal(restored.fullyCovered, true);
+  assert.deepEqual(new Set(restored.restoredNodeIds), new Set(['n1', 'n2']));
+  assert.deepEqual(restored.pinnedPositions.n2, { x: 240, y: 180 });
+  assert.equal(restored.collapsedNodeIds.has('n2'), true);
+
+  const byId = new Map(restored.graph.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get('n1')?.parent_id, null);
+  assert.equal(byId.get('n2')?.parent_id, 'n1');
+  assert.equal(byId.get('n3')?.parent_id, 'n2');
+  assert.equal(byId.get('n4')?.parent_id, 'n1');
+  assert.equal(byId.get('n5')?.parent_id, 'n4');
+  assert.equal(byId.get('n6')?.parent_id, 'n1');
+
+  const roots = restored.graph.nodes.filter((n) => n.parent_id === null);
+  assert.deepEqual(roots.map((n) => n.id), ['n1']);
+
+  const edgeIds = new Set(restored.graph.edges.map((e) => `${e.from}->${e.to}`));
+  assert.deepEqual(
+    edgeIds,
+    new Set(['n1->n2', 'n1->n4', 'n1->n6', 'n2->n3', 'n4->n5']),
+  );
+
+  // 对照：中间节点被剪枝并触发临时重挂祖先 e_n0_n4 后再粘回，应恢复 e_n1_n4 并清理临时跳过边 e_n0_n4
+  const midS0 = '核心议题：支付网关架构选型。';
+  const midS1 = '中间评估：先引入网关限流中间件做削峰。';
+  const midS2 = '子方案：按租户维度的动态令牌桶限流。';
+  const midFull = `${midS0}${midS1}${midS2}`;
+  const midCut = `${midS0}${midS2}`;
+  const midGraph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n0', kind: 'issue', label: '支付网关选型', parent_id: null, evidence: makeEv(midFull, midS0) },
+      { id: 'n1', kind: 'option', label: '网关限流中间件', parent_id: 'n0', evidence: makeEv(midFull, midS1) },
+      { id: 'n4', kind: 'fact', label: '动态令牌桶限流', parent_id: 'n1', evidence: makeEv(midFull, midS2) },
+    ],
+    edges: [
+      { id: 'e_n0_n1', from: 'n0', to: 'n1', relation: '方案' },
+      { id: 'e_n1_n4', from: 'n1', to: 'n4', relation: '细节' },
+    ],
+  };
+  const midPruned = pruneGraphForText(midGraph, midCut);
+  assert.deepEqual(midPruned.removedNodeIds, ['n1']);
+  assert.equal(midPruned.graph.nodes.find((n) => n.id === 'n4')?.parent_id, 'n0');
+  assert.equal(midPruned.graph.edges.some((e) => e.from === 'n0' && e.to === 'n4'), true);
+  const midTombs = capturePrunedTombstones({
+    existing: [],
+    prevGraph: midGraph,
+    prevPinned: {},
+    prevCollapsed: new Set(),
+    removedNodeIds: midPruned.removedNodeIds,
+    prevBody: midFull,
+    postBody: midCut,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+  const midRestored = restoreGraphFromTombstones({
+    graph: midPruned.graph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: `${midS1}${midS0}${midS2}`,
+    tombstones: midTombs,
+    nowMs: t0 + 1_500,
+  });
+  assert.equal(midRestored.graph.nodes.find((n) => n.id === 'n4')?.parent_id, 'n1');
+  assert.deepEqual(
+    new Set(midRestored.graph.edges.map((e) => `${e.from}->${e.to}`)),
+    new Set(['n0->n1', 'n1->n4']),
+  );
+});
+
+test('BUG-176bba-R1-3: short-quote semantic reversal prunes immediately and detached quotes never create unprunable zombies', () => {
+  const quote15 = '此外还需补充两项监控指标';
+  const bodyOriginal = `结论：保留单机 PostgreSQL 方案。${quote15}：第一是连接池等待耗时告警。`;
+  const bodyReversed = '结论：保留单机 PostgreSQL 方案。彻底取消上述两项监控指标：第一是连接池等待耗时告警。';
+  const bodyDeleted = '结论：保留单机 PostgreSQL 方案。第一是连接池等待耗时告警。';
+  const bodyMinorEdit = '结论：保留单机 PostgreSQL 方案。此外还需取消两项监控指标：第一是连接池等待耗时告警。';
+
+  // 1) 中短引文（<=16字）仅剩半程子串「两项监控指标」（6/12 = 50%）时不得误判仍受支撑
+  assert.equal(isEvidenceQuoteSupported(bodyReversed, quote15), false);
+  assert.equal(isEvidenceQuoteSupported('改为采用单机 PostgreSQL 配合 Vitess', 'Vitess 分片方案'), false);
+  // 2) 允许 1-2 个错字级别编辑及末尾保留 >= 75% 的短引文
+  assert.equal(isEvidenceQuoteSupported('此外还需补充两项监空指标', quote15), true);
+  assert.equal(isEvidenceQuoteSupported('此外还需补充两项监控', quote15), true);
+
+  const makeEv = (text: string, quote: string) => {
+    const start = Array.from(text.slice(0, text.indexOf(quote))).length;
+    return { start, end: start + Array.from(quote).length, quote };
+  };
+  const graph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n1',
+        kind: 'conclusion',
+        label: '保留单机 PG',
+        parent_id: null,
+        evidence: makeEv(bodyOriginal, '保留单机 PostgreSQL 方案'),
+      },
+      {
+        id: 'n15',
+        kind: 'action',
+        label: '补充三项监控指标',
+        parent_id: 'n1',
+        evidence: makeEv(bodyOriginal, quote15),
+      },
+    ],
+    edges: [{ id: 'e_n1_n15', from: 'n1', to: 'n15', relation: '待办' }],
+  };
+
+  // 3) 反向改写后立即剪枝 n15（不剥离 evidence 留下空引文卡），删净后不残留，且 20s 墓碑可撤回恢复
+  const afterReverse = pruneGraphForText(graph, bodyReversed);
+  assert.equal(afterReverse.changed, true);
+  assert.deepEqual(afterReverse.removedNodeIds, ['n15']);
+  assert.equal(afterReverse.graph.nodes.some((n) => n.id === 'n15'), false);
+  const afterDelete = pruneGraphForText(afterReverse.graph, bodyDeleted);
+  assert.equal(afterDelete.graph.nodes.some((n) => n.id === 'n15'), false);
+
+  const t0 = 200_000;
+  const tombs = capturePrunedTombstones({
+    existing: [],
+    prevGraph: graph,
+    prevPinned: {},
+    prevCollapsed: new Set(),
+    removedNodeIds: afterReverse.removedNodeIds,
+    prevBody: bodyOriginal,
+    postBody: bodyReversed,
+    clearAllBatch: false,
+    nowMs: t0,
+  });
+  const undone = restoreGraphFromTombstones({
+    graph: afterReverse.graph,
+    pinnedPositions: {},
+    collapsedNodeIds: new Set(),
+    rawText: bodyOriginal,
+    tombstones: tombs,
+    nowMs: t0 + 2_000,
+  });
+  assert.equal(undone.changed, true);
+  assert.equal(undone.restoredNodeIds.includes('n15'), true);
+  assert.equal(undone.graph.nodes.find((n) => n.id === 'n15')?.parent_id, 'n1');
+
+  // 4) 极端 2 字编辑暂保场景：第 1 步清空 evidence 防错位高亮且 wire 序列化不泄露瞬态字段；第 2 步删净整句后必须清除 n15
+  const afterMinor = pruneGraphForText(graph, bodyMinorEdit);
+  assert.deepEqual(afterMinor.removedNodeIds, []);
+  const minorN15 = afterMinor.graph.nodes.find((n) => n.id === 'n15');
+  assert.ok(minorN15);
+  assert.equal(minorN15.evidence, undefined);
+  const wire = serializeGraphForWire(afterMinor.graph, {});
+  assert.equal('detached_evidence_quote' in (wire.nodes.find((n) => n.id === 'n15') ?? {}), false);
+
+  const afterMinorThenDelete = pruneGraphForText(afterMinor.graph, bodyDeleted);
+  assert.deepEqual(afterMinorThenDelete.removedNodeIds, ['n15']);
+  assert.equal(afterMinorThenDelete.graph.nodes.some((n) => n.id === 'n15'), false);
+
+  // 5) 极端 2 字编辑后直接 Cmd+Z 改回原文：自动恢复 n15.evidence 偏移
+  const afterMinorThenUndo = pruneGraphForText(afterMinor.graph, bodyOriginal);
+  assert.deepEqual(afterMinorThenUndo.removedNodeIds, []);
+  const restoredEv = afterMinorThenUndo.graph.nodes.find((n) => n.id === 'n15')?.evidence;
+  assert.deepEqual(restoredEv, makeEv(bodyOriginal, quote15));
+});
+
+test('BUG-176bba-R4-2: empty-body clear strips stale diary_body evidence/source_id on non-body nodes and persists checkpoint', () => {
+  const staleNonBodyGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n4',
+        kind: 'fact',
+        label: '日均订单约 8 万（含大促预估）',
+        parent_id: null,
+        origin: 'node_input',
+        stage: 'committed',
+        evidence: {
+          start: 44,
+          end: 55,
+          quote: '目前日均订单约 8 万',
+          source_type: 'diary_body',
+        },
+      },
+      {
+        id: 'd_0cf5bf_2',
+        kind: 'con',
+        label: '分布式事务失败致超卖与状态悬挂',
+        parent_id: null,
+        origin: 'ai_diverged',
+        stage: 'candidate',
+        evidence: {
+          start: 30,
+          end: 43,
+          quote: '拆分为订单与库存两个微服务',
+          source_type: 'diary_body',
+          source_id: 'n1',
+        },
+      },
+      {
+        id: 'ref_fact',
+        kind: 'fact',
+        label: '外部文献引文保留',
+        parent_id: null,
+        origin: 'reference',
+        stage: 'committed',
+        evidence: {
+          start: 0,
+          end: 8,
+          quote: '文献原文片段保留',
+          source_type: 'inbox_doc',
+          source_id: 'doc-1',
+        },
+      },
+    ],
+    edges: [],
+  };
+
+  // Even when removedNodeIds is empty, clearing to '' must strip stale diary_body evidence and report changed=true
+  const cleared = pruneGraphForText(staleNonBodyGraph, '');
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(cleared.removedNodeIds, []);
+  const n4After = cleared.graph.nodes.find((n) => n.id === 'n4');
+  const d2After = cleared.graph.nodes.find((n) => n.id === 'd_0cf5bf_2');
+  const refAfter = cleared.graph.nodes.find((n) => n.id === 'ref_fact');
+  assert.ok(n4After && d2After && refAfter);
+  assert.equal(n4After.evidence, undefined);
+  assert.equal(d2After.evidence, undefined);
+  assert.equal(d2After.detached_evidence_quote, undefined);
+  assert.equal(refAfter.evidence?.source_type, 'inbox_doc');
+  assert.equal(refAfter.evidence?.source_id, 'doc-1');
+
+  // Partial non-empty text: surviving non-body node whose quote remains gets reanchored and dangling source_id cleared
+  const partialText = '保留下来的原句：订单与库存隔离。';
+  const partialGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'n_gone',
+        kind: 'issue',
+        label: '已删除议题',
+        parent_id: null,
+        origin: 'body',
+        evidence: { start: 0, end: 8, quote: '已删除的旧首句内容' },
+      },
+      {
+        id: 'd_keep',
+        kind: 'pro',
+        label: '故障隔离',
+        parent_id: null,
+        origin: 'ai_diverged',
+        stage: 'committed',
+        evidence: {
+          start: 99,
+          end: 106,
+          quote: '订单与库存隔离',
+          source_type: 'diary_body',
+          source_id: 'n_gone',
+        },
+      },
+      {
+        id: 'n_stale',
+        kind: 'fact',
+        label: '旧事实',
+        parent_id: null,
+        origin: 'node_input',
+        stage: 'committed',
+        evidence: {
+          start: 0,
+          end: 9,
+          quote: '已删除的旧首句内容',
+          source_type: 'diary_body',
+        },
+      },
+    ],
+    edges: [],
+  };
+  const partialPruned = pruneGraphForText(partialGraph, partialText);
+  assert.equal(partialPruned.changed, true);
+  assert.deepEqual(partialPruned.removedNodeIds, ['n_gone']);
+  const dKeep = partialPruned.graph.nodes.find((n) => n.id === 'd_keep');
+  assert.ok(dKeep?.evidence);
+  assert.equal(
+    Array.from(partialText).slice(dKeep.evidence.start, dKeep.evidence.end).join(''),
+    '订单与库存隔离',
+  );
+  assert.equal(dKeep.evidence.source_id, undefined);
+  assert.equal(partialPruned.graph.nodes.find((n) => n.id === 'n_stale')?.evidence, undefined);
+
+  const sessionSource = fs.readFileSync(
+    new URL('./useThinkingSession.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    sessionSource,
+    /const\s+clearBodyNodesImmediately\s*=\s*useCallback\([\s\S]*?persistPrunedCheckpoint\('',\s*pruned\.graph,\s*archivePromise\)/,
+    'expected clearBodyNodesImmediately to persist empty-body checkpoint chained after archivePromise',
+  );
+});
+
+test('BUG-176bba-R4-3: clearing cell 1 preserves minimal structural ancestors for non-source protected children and cleans stale evidence', () => {
+  const c1 = createThinkingCell(
+    '核心议题：半年订单涨到 50 万时单库如何扩展？目前日均订单约 8 万，方案 A：拆分为订单与库存两个微服务。',
+    'cell-1',
+  );
+  const c2 = createThinkingCell(
+    '关于「半年订单涨到 50 万时单库如何扩展」，我的判断是：通过读写分离与按月分区表先扛到 50 万。',
+    'cell-2',
+  );
+  const prevCells = [c1, c2];
+  const prevBody = serializeCells(prevCells);
+  const prevSpans = computeCellSpans(prevCells);
+  const makeEv = (text: string, quote: string, sourceId?: string) => {
+    const start = Array.from(text.slice(0, text.indexOf(quote))).length;
+    return {
+      start,
+      end: start + Array.from(quote).length,
+      quote,
+      source_type: 'diary_body' as const,
+      ...(sourceId ? { source_id: sourceId } : {}),
+    };
+  };
+
+  const graph: ThinkingGraphState = {
+    nodes: [
+      { id: 'n1', kind: 'issue', label: '半年订单涨到 50 万单库扩展', parent_id: null, origin: 'body', evidence: makeEv(prevBody, '半年订单涨到 50 万时单库如何扩展？') },
+      { id: 'n2', kind: 'option', label: '单库垂直升级', parent_id: 'n1', origin: 'body', evidence: makeEv(prevBody, '核心议题：半年订单涨到 50 万时') },
+      { id: 'n3', kind: 'option', label: '订单与库存双微服务', parent_id: 'n1', origin: 'body', evidence: makeEv(prevBody, '拆分为订单与库存两个微服务') },
+      { id: 'n4', kind: 'fact', label: '日均订单约 8 万（含大促预估）', parent_id: 'n1', origin: 'node_input', stage: 'committed', evidence: { start: 44, end: 55, quote: '目前日均订单约 8 万', source_type: 'diary_body' } },
+      { id: 'd_0cf5bf_1', kind: 'pro', label: '订单与库存独立扩容与故障隔离', parent_id: 'n3', origin: 'ai_diverged', stage: 'committed' },
+      { id: 'd_0cf5bf_2', kind: 'con', label: '分布式事务失败致超卖', parent_id: 'n3', origin: 'ai_diverged', stage: 'candidate', evidence: { start: 30, end: 43, quote: '拆分为订单与库存两个微服务', source_type: 'diary_body', source_id: 'n1' } },
+      { id: 'd_0cf5bf_3', kind: 'action', label: '跨服务扣减依赖事件驱动', parent_id: 'n3', origin: 'ai_diverged', stage: 'candidate' },
+      { id: 'n_manual_my5oloay_yira', kind: 'fact', label: '库存扣减使用 Redis Lua 预扣', parent_id: 'n3', origin: 'node_input', stage: 'committed' },
+      { id: 'n9', kind: 'ghost_question', label: '待思考边界', parent_id: 'n1', origin: 'body' },
+      { id: 'n10', kind: 'conclusion', label: '读写分离与按月分区表先扛到 50 万', parent_id: 'n1', origin: 'body', evidence: makeEv(prevBody, '通过读写分离与按月分区表先扛到 50 万') },
+    ],
+    edges: [
+      { id: 'e_n1_n2', from: 'n1', to: 'n2', relation: '方案' },
+      { id: 'e_n1_n3', from: 'n1', to: 'n3', relation: '方案' },
+      { id: 'e_n1_n4', from: 'n1', to: 'n4', relation: '事实' },
+      { id: 'e_n3_d1', from: 'n3', to: 'd_0cf5bf_1', relation: '优势' },
+      { id: 'e_n3_d2', from: 'n3', to: 'd_0cf5bf_2', relation: '风险' },
+      { id: 'e_n3_d3', from: 'n3', to: 'd_0cf5bf_3', relation: '行动' },
+      { id: 'e_n3_m', from: 'n3', to: 'n_manual_my5oloay_yira', relation: '补充' },
+      { id: 'e_n1_n9', from: 'n1', to: 'n9', relation: '盲点' },
+      { id: 'e_n1_n10', from: 'n1', to: 'n10', relation: '结论' },
+    ],
+  };
+
+  const owners = new Map<string, string>([
+    ['n1', 'cell-1'],
+    ['n2', 'cell-1'],
+    ['n3', 'cell-1'],
+    ['n9', 'cell-2'],
+    ['n10', 'cell-2'],
+  ]);
+
+  const afterC1Cells = [{ ...c1, text: '' }, c2];
+  const afterC1Body = serializeCells(afterC1Cells);
+  const res = pruneGraphForCellChange({
+    graph,
+    prevSpans,
+    nextSpans: computeCellSpans(afterC1Cells),
+    nextBody: afterC1Body,
+    changedCellId: 'cell-1',
+    action: 'clear',
+    cellOwnerMap: owners,
+  });
+
+  // Leaf body sibling n2 is removed; structural ancestors n1 and n3 stay intact for protected children
+  assert.deepEqual(res.removedNodeIds, ['n2']);
+  assert.equal(res.nextOwnerMap.has('n1'), false);
+  assert.equal(res.nextOwnerMap.has('n3'), false);
+
+  const byId = new Map(res.graph.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get('n1')?.parent_id, null);
+  assert.equal(byId.get('n1')?.evidence, undefined);
+  assert.match(byId.get('n1')?.note ?? '', /来源正文已清空/);
+  assert.equal(byId.get('n3')?.parent_id, 'n1');
+  assert.equal(byId.get('n3')?.evidence, undefined);
+  assert.match(byId.get('n3')?.note ?? '', /来源正文已清空/);
+  assert.equal(byId.get('n4')?.parent_id, 'n1');
+  assert.equal(byId.get('n4')?.evidence, undefined);
+  assert.equal(byId.get('d_0cf5bf_2')?.evidence, undefined);
+  for (const childId of ['d_0cf5bf_1', 'd_0cf5bf_2', 'd_0cf5bf_3', 'n_manual_my5oloay_yira']) {
+    assert.equal(byId.get(childId)?.parent_id, 'n3', `expected ${childId} to remain under n3`);
+  }
+
+  // Clearing cell 2 afterwards removes n9/n10, keeps n1 -> n3 -> 4 children and n1 -> n4 intact
+  const afterBoth = pruneGraphForText(res.graph, '');
+  assert.deepEqual(new Set(afterBoth.removedNodeIds), new Set(['n9', 'n10']));
+  const byIdBoth = new Map(afterBoth.graph.nodes.map((n) => [n.id, n]));
+  assert.equal(byIdBoth.get('n3')?.parent_id, 'n1');
+  assert.equal(byIdBoth.get('n4')?.parent_id, 'n1');
+  for (const childId of ['d_0cf5bf_1', 'd_0cf5bf_2', 'd_0cf5bf_3', 'n_manual_my5oloay_yira']) {
+    assert.equal(byIdBoth.get(childId)?.parent_id, 'n3');
+  }
 });
 
 
