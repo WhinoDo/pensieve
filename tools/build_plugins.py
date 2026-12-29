@@ -12,17 +12,13 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#4F46E5"/>
-  <circle cx="32" cy="18" r="6" fill="#FFFFFF"/>
-  <circle cx="18" cy="44" r="6" fill="#A5B4FC"/>
-  <circle cx="46" cy="44" r="6" fill="#6EE7B7"/>
-  <path d="M29 23L21 39M35 23L43 39M24 44H40" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
-</svg>
-"""
+from tools.build_icons import PLUGIN_LOGO_SVG as LOGO_SVG
 
 PLUGIN_RULES_MD = """# Pensieve 右侧栏流式思考画板协同规则
 

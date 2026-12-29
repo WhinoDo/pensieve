@@ -26,8 +26,42 @@ function sanitizeUpdateState(raw) {
   return clean;
 }
 
+const ALLOWED_ICON_PREFERENCES = new Set(['auto', 'dark', 'light']);
+const ALLOWED_ICON_TONES = new Set(['dark', 'light']);
+
+function sanitizeIconPreferenceState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!ALLOWED_ICON_PREFERENCES.has(raw.preference) || !ALLOWED_ICON_TONES.has(raw.resolved)) return null;
+  return { preference: raw.preference, resolved: raw.resolved };
+}
+
+const ALLOWED_THEME_MODES = new Set(['light', 'dark', 'system']);
+
 contextBridge.exposeInMainWorld('pensieveWorkspace', {
-  setTheme: theme => ipcRenderer.send('pensieve:theme', theme),
+  setTheme: (theme, mode) => {
+    if (ALLOWED_THEME_MODES.has(mode)) ipcRenderer.send('pensieve:theme', theme, mode);
+    else ipcRenderer.send('pensieve:theme', theme);
+  },
+  getIconPreference: () => ipcRenderer.invoke('pensieve:get-icon-preference').then(sanitizeIconPreferenceState),
+  setIconPreference: preference => {
+    if (!ALLOWED_ICON_PREFERENCES.has(preference)) return Promise.resolve(null);
+    return ipcRenderer.invoke('pensieve:set-icon-preference', preference).then(sanitizeIconPreferenceState);
+  },
+  revealIconAsset: tone => {
+    if (!ALLOWED_ICON_TONES.has(tone)) return Promise.resolve({ ok: false, error: '无效的图标风格' });
+    return ipcRenderer.invoke('pensieve:reveal-icon-asset', tone).then(res => ({
+      ok: Boolean(res && res.ok),
+      error: res && typeof res.error === 'string' ? res.error : undefined,
+    }));
+  },
+  onIconPreference: callback => {
+    const listener = (_event, raw) => {
+      const clean = sanitizeIconPreferenceState(raw);
+      if (clean) callback(clean);
+    };
+    ipcRenderer.on('pensieve:icon-preference', listener);
+    return () => ipcRenderer.removeListener('pensieve:icon-preference', listener);
+  },
   openModelSettings: () => ipcRenderer.send('pensieve:open-model-settings'),
   getUpdateState: () => ipcRenderer.invoke('pensieve:get-update-state').then(sanitizeUpdateState),
   checkForUpdates: () => ipcRenderer.invoke('pensieve:check-updates').then(sanitizeUpdateState),

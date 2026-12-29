@@ -82,6 +82,22 @@
         "to": "icons/icon.ico"
       },
       {
+        "from": "build/icon.icns",
+        "to": "icons/icon.icns"
+      },
+      {
+        "from": "build/icon-light.png",
+        "to": "icons/icon-light.png"
+      },
+      {
+        "from": "build/icon-light.ico",
+        "to": "icons/icon-light.ico"
+      },
+      {
+        "from": "build/icon-light.icns",
+        "to": "icons/icon-light.icns"
+      },
+      {
         "from": "resources/update-mirror.json",
         "to": "update-mirror.json"
       }

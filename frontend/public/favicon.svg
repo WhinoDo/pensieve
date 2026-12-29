@@ -1,23 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <defs>
-    <linearGradient id="bg" x1="12%" y1="8%" x2="88%" y2="94%">
-      <stop offset="0%" stop-color="#3B3178"/>
-      <stop offset="55%" stop-color="#231E4B"/>
-      <stop offset="100%" stop-color="#15132D"/>
+    <linearGradient id="ps-bg" x1="14%" y1="8%" x2="86%" y2="94%">
+      <stop offset="0%" stop-color="#282E2C"/>
+      <stop offset="54%" stop-color="#191E1D"/>
+      <stop offset="100%" stop-color="#101413"/>
     </linearGradient>
-    <linearGradient id="br" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#F5F3FF"/>
-      <stop offset="100%" stop-color="#67F3E0"/>
+    <radialGradient id="ps-crown" cx="45%" cy="22%" r="38%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#282E2C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ps-rbr" x1="16" y1="16.7" x2="21.89" y2="7.86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6F5EF"/>
+      <stop offset="11%" stop-color="#F6F5EF"/>
+      <stop offset="36%" stop-color="#38E8D5"/>
+      <stop offset="100%" stop-color="#38E8D5"/>
     </linearGradient>
   </defs>
-  <rect width="32" height="32" rx="7.5" fill="url(#bg)"/>
-  <path d="M7.2 20.6C10.5 24.8 21.5 24.8 24.8 20.6" fill="none" stroke="#E6E1FF" stroke-width="2.1" stroke-linecap="round"/>
-  <path d="M10.4 19.3C13.2 21.6 18.8 21.6 21.6 19.3" fill="none" stroke="#72F6E4" stroke-width="1.35" stroke-linecap="round" opacity="0.78"/>
-  <path d="M16 18.2C15.7 15.2 11.7 14.3 9.4 12" fill="none" stroke="#DCD6FF" stroke-width="1.85" stroke-linecap="round"/>
-  <path d="M16 18.2C16.3 15.2 20.3 14.3 22.6 12" fill="none" stroke="url(#br)" stroke-width="1.85" stroke-linecap="round"/>
-  <path d="M16 18.2V8.2" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
-  <circle cx="16" cy="18.2" r="2.1" fill="#FFFFFF"/>
-  <circle cx="16" cy="8.2" r="2.35" fill="#FFFFFF"/>
-  <circle cx="9.4" cy="12" r="1.95" fill="#DAD4FF"/>
-  <circle cx="22.6" cy="12" r="1.95" fill="#72F6E4"/>
+  <rect width="32" height="32" rx="7.5" fill="url(#ps-bg)"/>
+  <rect width="32" height="32" rx="7.5" fill="url(#ps-crown)"/>
+  <path d="M5.89 23.44C8.56 24.84 12.21 25.54 16 25.54C19.79 25.54 23.44 24.84 26.11 23.44C26.78 23.09 27.3 23.75 26.84 24.39C24.42 27.44 20.49 28.35 16 28.35C11.51 28.35 7.58 27.44 5.16 24.39C4.7 23.75 5.22 23.09 5.89 23.44Z" fill="#ECEAE2"/>
+  <path d="M9.54 22.04C11.51 22.62 13.75 22.85 16 22.85C18.25 22.85 20.49 22.62 22.46 22.04C22.91 21.89 23.16 22.37 22.74 22.65C20.63 23.55 18.39 23.86 16 23.86C13.61 23.86 11.37 23.55 9.26 22.65C8.84 22.37 9.09 21.89 9.54 22.04Z" fill="#2DD4BF"/>
+  <path d="M18.95 13.92C21.33 14.11 23.58 13.54 25.26 11.93" fill="none" stroke="#38E8D5" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M16.21 16.63C17.4 15.3 18.95 13.96 20.49 12.56Q21.75 11.37 21.75 9.54L21.75 7.44" fill="none" stroke="url(#ps-rbr)" stroke-width="1.42" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M15.79 18.46C14.6 17.33 12.77 16.35 9.82 14.6Q7.72 13.33 7.72 11.37L7.72 10.11" fill="none" stroke="#F6F5EF" stroke-width="1.39" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M15.16 16L14.87 20.56C14.84 20.91 15.12 21.08 16 21.08C16.88 21.08 17.16 20.91 17.13 20.56L16.84 16Z" fill="#F6F5EF"/>
+  <path d="M16 16.84L16 14.6C16 12.63 14.04 11.51 14.04 9.26L14.04 5.75" fill="none" stroke="#F6F5EF" stroke-width="1.68" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="7.72" cy="10.11" r="1.61" fill="#FAF9F5"/>
+  <circle cx="21.75" cy="7.44" r="1.71" fill="#4EEADB"/>
+  <circle cx="25.26" cy="11.93" r="1.29" fill="#4EEADB"/>
+  <circle cx="14.04" cy="5.75" r="2.1" fill="#FBBF24"/>
 </svg>

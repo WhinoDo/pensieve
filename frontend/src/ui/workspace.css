@@ -67,25 +67,155 @@
   --ps-action-soft: rgba(96, 165, 250, 0.13);
 }
 
-/* 品牌几何图标 */
+/* 品牌图标（「盆中思绪树」暖曜石深色 / 暖亚麻浅色双版徽标，桌面端 / Web / MCP App 统一） */
 .ps-brand-mark {
-  display: inline-grid;
-  place-items: center;
-  border-radius: 8px;
-  background: var(--accent, #5d50a5);
-  color: #ffffff;
+  position: relative;
+  display: inline-block;
+  border-radius: 23.5%;
+  overflow: hidden;
   flex: 0 0 auto;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  box-shadow: 0 1px 2.5px rgba(16, 20, 19, 0.16);
+}
+
+.ps-brand-mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(246, 245, 239, 0.14);
+}
+
+.ps-brand-mark[data-tone='light']::after {
+  box-shadow: inset 0 0 0 1px rgba(29, 35, 33, 0.14);
 }
 
 [data-theme='dark'] .ps-brand-mark {
-  color: #161522;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
+}
+
+[data-theme='dark'] .ps-brand-mark::after {
+  box-shadow: inset 0 0 0 1px rgba(246, 245, 240, 0.22);
+}
+
+[data-theme='dark'] .ps-brand-mark[data-tone='light']::after {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34);
 }
 
 .ps-brand-mark svg {
-  width: 68%;
-  height: 68%;
+  width: 100%;
+  height: 100%;
   display: block;
+}
+
+/* 外观设置：双色应用图标选择网格 */
+.ps-icon-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 720px) {
+  .ps-icon-picker-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ps-icon-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface-muted);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.ps-icon-choice:hover {
+  border-color: var(--ps-border-strong);
+  background: var(--ps-surface);
+}
+
+.ps-icon-choice.is-active {
+  border-color: var(--accent, #5d50a5);
+  background: var(--ps-surface);
+  box-shadow: var(--ps-card-shadow-hover);
+}
+
+.ps-icon-choice-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 76px;
+  border-radius: 10px;
+  background: var(--ps-surface-subtle);
+  border: 1px solid var(--ps-border);
+}
+
+.ps-icon-choice-dual {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ps-icon-choice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ps-icon-choice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps-icon-choice-head strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ps-icon-choice-body p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.ps-icon-static-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.ps-icon-static-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.ps-icon-static-copy strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 3px;
+}
+
+.ps-icon-static-copy p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
 }
 
 /* 主舞台容器 */

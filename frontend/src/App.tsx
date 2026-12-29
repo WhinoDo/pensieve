@@ -12,6 +12,7 @@ import {
 } from './features/writing/storageKeys';
 import { isLocalDesktop } from './api/base';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
+import { installDesktopIconSync, syncIconWithUiTheme } from './ui/iconPreference';
 import {
   installSoundGestureUnlock,
   isSoundEnabled,
@@ -81,7 +82,8 @@ function useTheme() {
     const apply = () => {
       const resolved = resolveTheme(theme);
       document.documentElement.dataset.theme = resolved;
-      if (isLocalDesktop) window.pensieveWorkspace?.setTheme(resolved);
+      syncIconWithUiTheme(resolved);
+      if (isLocalDesktop) window.pensieveWorkspace?.setTheme(resolved, theme);
     };
     apply();
     writeStorage(localStorage, 'pensieve-theme', theme);
@@ -90,6 +92,8 @@ function useTheme() {
     media.addEventListener('change', apply);
     return () => media.removeEventListener('change', apply);
   }, [theme]);
+
+  useEffect(() => installDesktopIconSync(), []);
 
   const cycle = useCallback(() => {
     setTheme((prev) => NEXT_THEME[prev]);

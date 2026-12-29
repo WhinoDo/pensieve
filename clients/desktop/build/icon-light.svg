@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="ps-bg" x1="14%" y1="8%" x2="86%" y2="94%">
+      <stop offset="0%" stop-color="#FDFBF6"/>
+      <stop offset="54%" stop-color="#F4EFE3"/>
+      <stop offset="100%" stop-color="#E7E0CE"/>
+    </linearGradient>
+    <radialGradient id="ps-crown" cx="45%" cy="22%" r="38%">
+      <stop offset="0%" stop-color="#D97706" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FDFBF6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ps-rim" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#1E2422" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="ps-rbr" x1="512" y1="530" x2="663.2" y2="303.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D2321"/>
+      <stop offset="11%" stop-color="#1D2321"/>
+      <stop offset="36%" stop-color="#0D9488"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <clipPath id="ps-bclip"><path d="M260 690.2C324.8 726.2 414.8 742.4 512 742.4C609.2 742.4 699.2 726.2 764 690.2C780.2 681.2 794.24 696.32 782 712.16C722.6 787.76 625.4 810.8 512 810.8C398.6 810.8 301.4 787.76 242 712.16C229.76 696.32 243.8 681.2 260 690.2Z"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ps-bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ps-crown)"/>
+  <rect x="103.60" y="103.60" width="816.80" height="816.80" rx="181.40" fill="none" stroke="url(#ps-rim)" stroke-width="7.2"/>
+  <path d="M260 690.2C324.8 726.2 414.8 742.4 512 742.4C609.2 742.4 699.2 726.2 764 690.2C780.2 681.2 794.24 696.32 782 712.16C722.6 787.76 625.4 810.8 512 810.8C398.6 810.8 301.4 787.76 242 712.16C229.76 696.32 243.8 681.2 260 690.2Z" fill="#232A28"/>
+  <path d="M274.4 698.48C339.2 732.32 422 747.08 512 747.08C602 747.08 684.8 732.32 749.6 698.48" clip-path="url(#ps-bclip)" fill="none" stroke="#3F4B47" stroke-opacity="0.42" stroke-width="5.76" stroke-linecap="round"/>
+  <path d="M346.4 667.52C396.8 684.08 454.4 689.84 512 689.84C569.6 689.84 627.2 684.08 677.6 667.52C687.68 664.28 693.44 674.72 684.08 680.84C630.8 703.52 573.2 711.44 512 711.44C450.8 711.44 393.2 703.52 339.92 680.84C330.56 674.72 336.32 664.28 346.4 667.52Z" fill="#0D9488"/>
+  <path d="M587.6 458.72C648.8 463.4 706.4 449 749.6 407.6" fill="none" stroke="#0D9488" stroke-width="24.48" stroke-linecap="round"/>
+  <path d="M517.4 528.2C548 494 587.6 459.8 627.2 423.8Q659.6 393.2 659.6 346.4L659.6 292.4" fill="none" stroke="url(#ps-rbr)" stroke-width="31.68" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M506.6 575C476 546.2 429.2 521 353.6 476Q299.6 443.6 299.6 393.2L299.6 360.8" fill="none" stroke="#1D2321" stroke-width="30.96" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M493.28 512L486.8 645.2C486.08 654.56 493.28 658.88 512 658.88C530.72 658.88 537.92 654.56 537.2 645.2L530.72 512Z" fill="#1D2321"/>
+  <path d="M512 533.6L512 476C512 425.6 461.6 396.8 461.6 339.2L461.6 249.2" fill="none" stroke="#1D2321" stroke-width="37.44" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="299.6" cy="360.8" r="36" fill="#1D2321"/>
+  <circle cx="659.6" cy="292.4" r="38.16" fill="#0D9488"/>
+  <circle cx="749.6" cy="407.6" r="28.8" fill="#0D9488"/>
+  <circle cx="461.6" cy="249.2" r="46.8" fill="#D97706"/>
+</svg>

@@ -32,10 +32,22 @@ export interface DesktopApplyUpdateResult {
   state: DesktopUpdateState | null;
 }
 
+export type DesktopIconPreference = 'auto' | 'dark' | 'light';
+export type DesktopIconTone = 'dark' | 'light';
+
+export interface DesktopIconPreferenceState {
+  preference: DesktopIconPreference;
+  resolved: DesktopIconTone;
+}
+
 declare global {
   interface Window {
     pensieveWorkspace?: {
-      setTheme(theme: 'light' | 'dark'): void;
+      setTheme(theme: 'light' | 'dark', mode?: 'light' | 'dark' | 'system'): void;
+      getIconPreference?: () => Promise<DesktopIconPreferenceState | null>;
+      setIconPreference?: (preference: DesktopIconPreference) => Promise<DesktopIconPreferenceState | null>;
+      revealIconAsset?: (tone: DesktopIconTone) => Promise<{ ok: boolean; error?: string }>;
+      onIconPreference?: (callback: (state: DesktopIconPreferenceState) => void) => () => void;
       openModelSettings?: () => void;
       getUpdateState?: () => Promise<DesktopUpdateState | null>;
       checkForUpdates?: () => Promise<DesktopUpdateState | null>;

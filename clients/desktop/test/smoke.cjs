@@ -227,8 +227,22 @@ async function main() {
     })), { online: false, secure: true, node: 'undefined', bridge: 'undefined', authenticated: 200 });
     assert.deepEqual(
       await page.evaluate(() => Object.keys(window.pensieveWorkspace).sort()),
-      ['applyUpdate', 'checkForUpdates', 'getUpdateState', 'onCommand', 'onUpdateState', 'openModelSettings', 'setTheme'],
+      [
+        'applyUpdate',
+        'checkForUpdates',
+        'getIconPreference',
+        'getUpdateState',
+        'onCommand',
+        'onIconPreference',
+        'onUpdateState',
+        'openModelSettings',
+        'revealIconAsset',
+        'setIconPreference',
+        'setTheme',
+      ],
     );
+    const initialIconPref = await page.evaluate(() => window.pensieveWorkspace.getIconPreference());
+    assert.deepEqual(initialIconPref, { preference: 'dark', resolved: 'dark' });
     const initialUpdateState = await page.evaluate(() => window.pensieveWorkspace.getUpdateState());
     assert.equal(initialUpdateState.phase, 'idle');
     assert.equal(initialUpdateState.hotUpdated, false);

@@ -17,7 +17,7 @@ function harness(platform = 'win32', options = {}) {
   const windows = [];
   const handlers = new Map();
   const listeners = new Map();
-  const calls = { load: 0, save: [], test: [], removed: [], writes: [], relaunch: 0, quit: 0,
+  const calls = { load: 0, save: [], test: [], removed: [], writes: [], revealed: [], relaunch: 0, quit: 0,
     dialogs: [], timeline: [], stops: 0, captureStops: 0, captureEnv: null, exited: 0, reloads: 0, serviceAlive: false };
   const config = { baseUrl: 'https://models.example/v1', model: 'test-model', apiKey: 'private-test-key', source: 'saved' };
   let menu;
@@ -67,6 +67,7 @@ function harness(platform = 'win32', options = {}) {
       });
       this.normalBounds = { x: settings.x, y: settings.y, width: settings.width, height: settings.height };
       this.overlays = [];
+      this.icons = [];
       windows.push(this);
     }
     async loadURL(url) { this.webContents.mainFrame.url = url; await options.onLoad?.(this, api); }
@@ -106,6 +107,7 @@ function harness(platform = 'win32', options = {}) {
     maximize() { this.maximized = true; }
     getNormalBounds() { return this.normalBounds; }
     setTitleBarOverlay(value) { this.overlays.push(plain(value)); }
+    setIcon(value) { this.icons.push(value); }
     static getAllWindows() { return windows.filter(win => !win.destroyed); }
     static fromWebContents(contents) { return windows.find(win => win.webContents === contents); }
   }
@@ -133,6 +135,7 @@ function harness(platform = 'win32', options = {}) {
     screen: { getAllDisplays: () => options.displays || [{ workArea: { x: 0, y: 24, width: 1920, height: 1056 } }] },
     Menu: { buildFromTemplate: value => value, setApplicationMenu: value => { menu = value; } },
     safeStorage: { isAsyncEncryptionAvailable: async () => true, encryptStringAsync: async () => Buffer.from('encrypted'), decryptStringAsync: async () => ({ result: config.apiKey }) },
+    shell: { showItemInFolder: file => { calls.revealed.push(file); }, openPath: async () => '', openExternal: async () => {} },
     dialog: { showErrorBox() {}, showMessageBoxSync(window, settings) {
       calls.dialogs.push({ window, ...plain(settings) });
       return choice;
@@ -354,6 +357,12 @@ test('workspace preload exposes no model or generic IPC access and filters comma
         state: { phase: 'applied', currentVersion: '0.2.5', shellVersion: '0.2.4', hotUpdated: true, secret: 'stripped' },
       };
     }
+    if (channel === 'pensieve:get-icon-preference' || channel === 'pensieve:set-icon-preference') {
+      return { preference: 'light', resolved: 'light', secret: 'stripped' };
+    }
+    if (channel === 'pensieve:reveal-icon-asset') {
+      return { ok: true, internalPath: '/secret/icon-light.icns' };
+    }
     return {
       phase: 'available',
       currentVersion: '0.2.4',
@@ -373,7 +382,19 @@ test('workspace preload exposes no model or generic IPC access and filters comma
   });
   assert.deepEqual(
     Object.keys(bridge).sort(),
-    ['applyUpdate', 'checkForUpdates', 'getUpdateState', 'onCommand', 'onUpdateState', 'openModelSettings', 'setTheme'],
+    [
+      'applyUpdate',
+      'checkForUpdates',
+      'getIconPreference',
+      'getUpdateState',
+      'onCommand',
+      'onIconPreference',
+      'onUpdateState',
+      'openModelSettings',
+      'revealIconAsset',
+      'setIconPreference',
+      'setTheme',
+    ],
   );
   bridge.setTheme('dark');
   bridge.openModelSettings('ignored-arg');
@@ -395,6 +416,21 @@ test('workspace preload exposes no model or generic IPC access and filters comma
   assert.equal('internalPath' in applied, false);
   assert.equal('secret' in applied.state, false);
   assert.deepEqual(invokes, [['pensieve:get-update-state'], ['pensieve:apply-update']]);
+
+  assert.deepEqual(plain(await bridge.getIconPreference()), { preference: 'light', resolved: 'light' });
+  assert.equal(await bridge.setIconPreference('invalid-value'), null);
+  assert.deepEqual(plain(await bridge.setIconPreference('light')), { preference: 'light', resolved: 'light' });
+  assert.equal((await bridge.revealIconAsset('../etc/passwd')).ok, false);
+  const revealedIcon = plain(await bridge.revealIconAsset('light'));
+  assert.equal(revealedIcon.ok, true);
+  assert.equal('internalPath' in revealedIcon, false);
+  const iconEvents = [];
+  const offIcon = bridge.onIconPreference(val => iconEvents.push(val));
+  ipc.emit('pensieve:icon-preference', { sender: 'hidden' }, { preference: 'auto', resolved: 'dark', extra: true });
+  ipc.emit('pensieve:icon-preference', { sender: 'hidden' }, { preference: 'bad', resolved: 'dark' });
+  assert.deepEqual(plain(iconEvents), [{ preference: 'auto', resolved: 'dark' }]);
+  offIcon();
+  assert.equal(ipc.listenerCount('pensieve:icon-preference'), 0);
 
   const updateEvents = [];
   const offUpdate = bridge.onUpdateState(val => updateEvents.push(val));
@@ -626,4 +662,65 @@ test('desktop windows attach platform icons and macOS dev mode sets Dock icon sa
   await macApp.ready();
   assert.equal(macApp.windows[0].options.icon, undefined);
   assert.equal(path.basename(dockIcon), 'icon.png');
+});
+
+test('desktop icon preference switches Dock/window icons, follows theme in auto mode, and rejects untrusted frames', async () => {
+  // 1) macOS: IPC switch, auto theme tracking, menu broadcast, static .icns reveal, untrusted rejection
+  const mac = harness('darwin', { lifecycle: true });
+  const dockIcons = [];
+  mac.nativeApp.dock = { setIcon(file) { dockIcons.push(path.basename(file)); } };
+  await mac.ready();
+  const macWin = mac.currentWindow();
+  assert.deepEqual(dockIcons, ['icon.png']);
+
+  const setPref = mac.handlers.get('pensieve:set-icon-preference');
+  const getPref = mac.handlers.get('pensieve:get-icon-preference');
+  const reveal = mac.handlers.get('pensieve:reveal-icon-asset');
+  const onTheme = mac.listeners.get('pensieve:theme');
+
+  assert.deepEqual(plain(await getPref(mac.event(macWin))), { preference: 'dark', resolved: 'dark' });
+  assert.deepEqual(plain(await setPref(mac.event(macWin), 'light')), { preference: 'light', resolved: 'light' });
+  assert.equal(mac.getState().iconPreference, 'light');
+  assert.equal(dockIcons.at(-1), 'icon-light.png');
+
+  // Auto mode tracks UI theme changes
+  assert.deepEqual(plain(await setPref(mac.event(macWin), 'auto')), { preference: 'auto', resolved: 'light' });
+  onTheme(mac.event(macWin), 'dark');
+  assert.equal(dockIcons.at(-1), 'icon.png');
+  onTheme(mac.event(macWin), 'light');
+  assert.equal(dockIcons.at(-1), 'icon-light.png');
+
+  // Native menu radio switches icon and notifies renderer
+  const fileMenu = mac.menu.find(item => item.label === '文件');
+  const iconMenu = fileMenu.submenu.find(item => item.label === '应用图标');
+  iconMenu.submenu.find(item => item.label === '深色 · 曜石青玉').click();
+  assert.equal(dockIcons.at(-1), 'icon.png');
+  assert.deepEqual(plain(macWin.webContents.sent.at(-1)), ['pensieve:icon-preference', { preference: 'dark', resolved: 'dark' }]);
+
+  // Reveal static .icns asset
+  const revealed = await reveal(mac.event(macWin), 'light');
+  assert.equal(revealed.ok, true);
+  assert.equal(path.basename(mac.calls.revealed.at(-1)), 'icon-light.icns');
+
+  // Untrusted subframe / remote window must be rejected
+  assert.equal(await setPref({ sender: macWin.webContents, senderFrame: { url: 'pensieve://app/' } }, 'light'), null);
+  await mac.createMainWindow('https://example.com/pensieve/');
+  const remoteWin = mac.currentWindow();
+  assert.equal(await getPref(mac.event(remoteWin)), null);
+  assert.equal(await setPref(mac.event(remoteWin), 'light'), null);
+  assert.equal((await reveal(mac.event(remoteWin), 'light')).ok, false);
+
+  // 2) Windows: open windows receive setIcon() immediately and newly opened windows inherit active .ico
+  const winApp = harness('win32');
+  await winApp.createMainWindow('pensieve://app/');
+  const mainWin = winApp.currentWindow();
+  assert.equal(path.basename(mainWin.options.icon), 'icon.ico');
+  const res = await winApp.handlers.get('pensieve:set-icon-preference')(winApp.event(mainWin), 'light');
+  assert.deepEqual(plain(res), { preference: 'light', resolved: 'light' });
+  assert.equal(path.basename(mainWin.icons.at(-1)), 'icon-light.ico');
+  winApp.createModelWindow();
+  assert.equal(path.basename(winApp.windows.at(-1).options.icon), 'icon-light.ico');
+  const winReveal = await winApp.handlers.get('pensieve:reveal-icon-asset')(winApp.event(mainWin), 'light');
+  assert.equal(winReveal.ok, true);
+  assert.equal(path.basename(winApp.calls.revealed.at(-1)), 'icon-light.ico');
 });

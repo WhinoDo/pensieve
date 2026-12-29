@@ -36,13 +36,94 @@ const MODEL_URL = pathToFileURL(MODEL_FILE).href;
 function resolveDesktopIconFile(filename) {
   if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
     const packagedCandidate = path.join(process.resourcesPath, 'icons', filename);
-    if (fs.existsSync(packagedCandidate)) return packagedCandidate;
+    if (typeof fs.existsSync === 'function' && fs.existsSync(packagedCandidate)) return packagedCandidate;
   }
   return path.join(__dirname, 'build', filename);
 }
 
-const DOCK_ICON_FILE = resolveDesktopIconFile('icon.png');
-const WINDOW_ICON_FILE = resolveDesktopIconFile(process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+const ALLOWED_ICON_PREFERENCES = new Set(['auto', 'dark', 'light']);
+let dockIconApplied = false;
+
+function normalizeIconPreference(value) {
+  return ALLOWED_ICON_PREFERENCES.has(value) ? value : 'dark';
+}
+
+function resolveIconTone(preference = workspaceState.iconPreference) {
+  const normalized = normalizeIconPreference(preference);
+  if (normalized === 'light' || normalized === 'dark') return normalized;
+  if (workspaceState.themeMode === 'system') {
+    return Boolean(nativeTheme && nativeTheme.shouldUseDarkColors) ? 'dark' : 'light';
+  }
+  if (workspaceState.theme === 'light') return 'light';
+  if (workspaceState.theme === 'dark') return 'dark';
+  return Boolean(nativeTheme && nativeTheme.shouldUseDarkColors) ? 'dark' : 'light';
+}
+
+function resolveDesktopIconVariant(kind, tone = resolveIconTone()) {
+  const suffix = tone === 'light' ? '-light' : '';
+  if (kind === 'dock') return resolveDesktopIconFile(`icon${suffix}.png`);
+  if (kind === 'static') {
+    return resolveDesktopIconFile(process.platform === 'darwin' ? `icon${suffix}.icns` : `icon${suffix}.ico`);
+  }
+  return resolveDesktopIconFile(process.platform === 'win32' ? `icon${suffix}.ico` : `icon${suffix}.png`);
+}
+
+function getPublicIconPreference() {
+  const preference = normalizeIconPreference(workspaceState.iconPreference);
+  return { preference, resolved: resolveIconTone(preference) };
+}
+
+function applyDesktopIcon() {
+  const state = getPublicIconPreference();
+  if (process.platform === 'darwin') {
+    if (
+      app.dock &&
+      typeof app.dock.setIcon === 'function' &&
+      (!app.isPackaged || state.resolved === 'light' || dockIconApplied)
+    ) {
+      try {
+        app.dock.setIcon(resolveDesktopIconVariant('dock', state.resolved));
+        dockIconApplied = true;
+      } catch { /* Dock icon updates must not prevent startup or window operations. */ }
+    }
+    return state;
+  }
+  const winIcon = resolveDesktopIconVariant('window', state.resolved);
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win && !win.isDestroyed() && typeof win.setIcon === 'function') {
+      try { win.setIcon(winIcon); } catch { /* Ignore unsupported window icon updates. */ }
+    }
+  }
+  return state;
+}
+
+function broadcastIconPreference() {
+  if (!mainWindow || mainWindow.isDestroyed() || activeURL !== LOCAL_URL) return;
+  mainWindow.webContents.send('pensieve:icon-preference', getPublicIconPreference());
+}
+
+function updateIconPreference(next, { notifyRenderer = false } = {}) {
+  if (!ALLOWED_ICON_PREFERENCES.has(next)) return null;
+  workspaceState.iconPreference = next;
+  saveWorkspaceState(true);
+  const state = applyDesktopIcon();
+  buildMenu();
+  if (notifyRenderer) broadcastIconPreference();
+  return state;
+}
+
+function revealStaticIconAsset(tone) {
+  if (tone !== 'dark' && tone !== 'light') return { ok: false, error: '无效的图标风格' };
+  const file = resolveDesktopIconVariant('static', tone);
+  if (typeof fs.existsSync === 'function' && !fs.existsSync(file)) {
+    return { ok: false, error: '未找到对应的静态图标文件' };
+  }
+  if (shell && typeof shell.showItemInFolder === 'function') {
+    shell.showItemInFolder(file);
+    return { ok: true };
+  }
+  return { ok: false, error: '当前环境不支持打开图标所在目录' };
+}
 if (process.env.PENSIEVE_USER_DATA) app.setPath('userData', path.resolve(process.env.PENSIEVE_USER_DATA));
 protocol.registerSchemesAsPrivileged([{ scheme: 'pensieve', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 
@@ -146,7 +227,7 @@ function createModelWindow() {
     minHeight: Math.min(560, height),
     ...position,
     title: 'Pensieve · 模型设置',
-    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
+    ...(process.platform !== 'darwin' ? { icon: resolveDesktopIconVariant('window') } : {}),
     frame: false,
     roundedCorners: false,
     hasShadow: true,
@@ -216,7 +297,7 @@ function createSetupWindow(error = '') {
   setupWindow = new BrowserWindow({
     width: 520, height: 610, minWidth: 440, minHeight: 540,
     title: 'Pensieve · 数据位置', backgroundColor: dark ? '#1d201f' : '#f7f8f6',
-    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
+    ...(process.platform !== 'darwin' ? { icon: resolveDesktopIconVariant('window') } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   setupWindow.setMenuBarVisibility(false);
@@ -330,7 +411,7 @@ async function createMainWindow(url, commit = () => {}) {
   const win = new BrowserWindow({
     ...bounds, minWidth: Math.min(620, bounds.width), minHeight: Math.min(480, bounds.height), show: false,
     title: local ? 'Pensieve · 本机数据' : 'Pensieve · 服务器数据', backgroundColor: local ? (dark ? '#282b29' : '#f4f4f3') : '#f5f7fa',
-    ...(process.platform !== 'darwin' ? { icon: WINDOW_ICON_FILE } : {}),
+    ...(process.platform !== 'darwin' ? { icon: resolveDesktopIconVariant('window') } : {}),
     // Only the bundled workspace reserves space for native window controls.
     ...(local && process.platform === 'darwin' ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 14, y: 15 } } : {}),
     ...(local && process.platform === 'win32' ? { titleBarStyle: 'hidden', titleBarOverlay: { height: 44, color: dark ? '#282b29' : '#f4f4f3', symbolColor: dark ? '#e4e6e3' : '#303432' } } : {}),
@@ -728,6 +809,44 @@ function buildMenu() {
       { label: '切换专注模式', accelerator: 'CmdOrCtrl+Shift+F', click: () => command('focus') },
       { type: 'separator' },
       { label: '模型设置…', accelerator: 'CmdOrCtrl+,', click: createModelWindow },
+      {
+        label: '应用图标',
+        submenu: [
+          {
+            label: '深色 · 曜石青玉',
+            type: 'radio',
+            checked: normalizeIconPreference(workspaceState.iconPreference) === 'dark',
+            click: () => updateIconPreference('dark', { notifyRenderer: true }),
+          },
+          {
+            label: '浅色 · 暖亚麻墨玉',
+            type: 'radio',
+            checked: normalizeIconPreference(workspaceState.iconPreference) === 'light',
+            click: () => updateIconPreference('light', { notifyRenderer: true }),
+          },
+          {
+            label: '跟随界面主题',
+            type: 'radio',
+            checked: normalizeIconPreference(workspaceState.iconPreference) === 'auto',
+            click: () => updateIconPreference('auto', { notifyRenderer: true }),
+          },
+          { type: 'separator' },
+          {
+            label: process.platform === 'darwin' ? '在访达中显示浅色图标 (.icns)…' : '在文件夹中显示浅色图标 (.ico)…',
+            click: () => {
+              const res = revealStaticIconAsset('light');
+              if (!res.ok && res.error) dialog.showErrorBox('无法打开图标文件', res.error);
+            },
+          },
+          {
+            label: process.platform === 'darwin' ? '在访达中显示深色图标 (.icns)…' : '在文件夹中显示深色图标 (.ico)…',
+            click: () => {
+              const res = revealStaticIconAsset('dark');
+              if (!res.ok && res.error) dialog.showErrorBox('无法打开图标文件', res.error);
+            },
+          },
+        ],
+      },
       { label: '选择本机或服务器…', accelerator: 'CmdOrCtrl+U', click: () => createSetupWindow() },
       { label: '检查更新…', click: () => void runUpdateCheck({ interactive: true }) },
       { label: '打开本机数据文件夹', click: async () => {
@@ -746,15 +865,34 @@ function trustedSetup(event) {
   return trustedWindow(event, setupWindow, SETUP_URL);
 }
 
-ipcMain.on('pensieve:theme', (event, theme) => {
+ipcMain.on('pensieve:theme', (event, theme, mode) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed() || !localWindows.has(win) ||
       event.senderFrame !== event.sender.mainFrame || !sameAppURL(event.senderFrame.url, LOCAL_URL) || !['light', 'dark'].includes(theme)) return;
   workspaceState.theme = theme;
+  workspaceState.themeMode = ['light', 'dark', 'system'].includes(mode) ? mode : theme;
   saveWorkspaceState();
+  if (normalizeIconPreference(workspaceState.iconPreference) === 'auto') {
+    applyDesktopIcon();
+  }
   if (process.platform === 'win32') win.setTitleBarOverlay({
     height: 44, color: theme === 'dark' ? '#282b29' : '#f4f4f3', symbolColor: theme === 'dark' ? '#e4e6e3' : '#303432',
   });
+});
+
+ipcMain.handle('pensieve:get-icon-preference', event => {
+  if (!trustedLocalWorkspace(event)) return null;
+  return getPublicIconPreference();
+});
+
+ipcMain.handle('pensieve:set-icon-preference', (event, preference) => {
+  if (!trustedLocalWorkspace(event)) return null;
+  return updateIconPreference(preference, { notifyRenderer: false });
+});
+
+ipcMain.handle('pensieve:reveal-icon-asset', (event, tone) => {
+  if (!trustedLocalWorkspace(event)) return { ok: false, error: '图标操作来源不受信任' };
+  return revealStaticIconAsset(tone);
 });
 
 ipcMain.on('pensieve:open-model-settings', event => {
@@ -869,13 +1007,19 @@ else {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(() => {
-    if (process.platform === 'darwin' && !app.isPackaged && app.dock && typeof app.dock.setIcon === 'function') {
-      try { app.dock.setIcon(DOCK_ICON_FILE); } catch { /* Development Dock icon must not prevent startup. */ }
-    }
     try {
       const saved = JSON.parse(fs.readFileSync(workspaceStatePath(), 'utf8'));
       if (saved && typeof saved === 'object' && !Array.isArray(saved)) workspaceState = saved;
     } catch { /* New or damaged layout preferences use visible defaults. */ }
+    applyDesktopIcon();
+    if (nativeTheme && typeof nativeTheme.on === 'function') {
+      nativeTheme.on('updated', () => {
+        if (normalizeIconPreference(workspaceState.iconPreference) === 'auto') {
+          applyDesktopIcon();
+          broadcastIconPreference();
+        }
+      });
+    }
     for (const partition of ['persist:pensieve', 'persist:pensieve-local']) denyPermissions(session.fromPartition(partition));
     denyPermissions(session.defaultSession);
     session.fromPartition('persist:pensieve-local').protocol.handle('pensieve', async request => {

@@ -734,55 +734,133 @@ def test_desktop_and_web_icon_suite_formats_and_package_wiring():
     extra_targets = {item["to"]: item["from"] for item in pkg["build"]["extraResources"]}
     assert extra_targets.get("icons/icon.png") == "build/icon.png"
     assert extra_targets.get("icons/icon.ico") == "build/icon.ico"
+    assert extra_targets.get("icons/icon.icns") == "build/icon.icns"
+    assert extra_targets.get("icons/icon-light.png") == "build/icon-light.png"
+    assert extra_targets.get("icons/icon-light.ico") == "build/icon-light.ico"
+    assert extra_targets.get("icons/icon-light.icns") == "build/icon-light.icns"
 
-    # 1) 1024x1024 32-bit RGBA PNG master
-    png_bytes = (build_dir / "icon.png").read_bytes()
-    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    assert png_bytes[12:16] == b"IHDR"
-    width, height, bit_depth, color_type = struct.unpack(">IIBB", png_bytes[16:26])
-    assert (width, height, bit_depth, color_type) == (1024, 1024, 8, 6)
+    # 1) 1024x1024 32-bit RGBA PNG masters (dark default + light variant)
+    for png_name in ("icon.png", "icon-light.png"):
+        png_data = (build_dir / png_name).read_bytes()
+        assert png_data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert png_data[12:16] == b"IHDR"
+        width, height, bit_depth, color_type = struct.unpack(">IIBB", png_data[16:26])
+        assert (width, height, bit_depth, color_type) == (1024, 1024, 8, 6)
 
-    # 2) Apple .icns multi-resolution container (16x16 through 512x512@2x)
-    icns_bytes = (build_dir / "icon.icns").read_bytes()
-    assert icns_bytes[:4] == b"icns"
-    total_len = struct.unpack(">I", icns_bytes[4:8])[0]
-    assert total_len == len(icns_bytes)
-    offset = 8
-    chunk_tags: set[bytes] = set()
-    while offset < total_len:
-        tag = icns_bytes[offset : offset + 4]
-        clen = struct.unpack(">I", icns_bytes[offset + 4 : offset + 8])[0]
-        payload = icns_bytes[offset + 8 : offset + clen]
-        assert payload[:8] == b"\x89PNG\r\n\x1a\n"
-        chunk_tags.add(tag)
-        offset += clen
-    assert {"icp4", "ic11", "icp5", "ic12", "ic07", "ic13", "ic08", "ic14", "ic09", "ic10"} <= {
-        t.decode("ascii") for t in chunk_tags
-    }
+    # 2) Apple .icns multi-resolution containers (16x16 through 512x512@2x)
+    for icns_name in ("icon.icns", "icon-light.icns"):
+        icns_bytes = (build_dir / icns_name).read_bytes()
+        assert icns_bytes[:4] == b"icns"
+        total_len = struct.unpack(">I", icns_bytes[4:8])[0]
+        assert total_len == len(icns_bytes)
+        offset = 8
+        chunk_tags: set[bytes] = set()
+        while offset < total_len:
+            tag = icns_bytes[offset : offset + 4]
+            clen = struct.unpack(">I", icns_bytes[offset + 4 : offset + 8])[0]
+            payload = icns_bytes[offset + 8 : offset + clen]
+            assert payload[:8] == b"\x89PNG\r\n\x1a\n"
+            chunk_tags.add(tag)
+            offset += clen
+        assert {"icp4", "ic11", "icp5", "ic12", "ic07", "ic13", "ic08", "ic14", "ic09", "ic10"} <= {
+            t.decode("ascii") for t in chunk_tags
+        }
 
-    # 3) Windows .ico multi-resolution container (16, 24, 32, 48, 64, 128, 256)
-    ico_bytes = (build_dir / "icon.ico").read_bytes()
-    reserved, ico_type, count = struct.unpack("<HHH", ico_bytes[:6])
-    assert (reserved, ico_type, count) == (0, 1, 7)
-    seen_dims: list[int] = []
-    for idx in range(count):
-        entry = ico_bytes[6 + idx * 16 : 6 + (idx + 1) * 16]
-        w_byte, h_byte, _pal, _res, _planes, bpp, size_bytes, data_offset = struct.unpack("<BBBBHHII", entry)
-        dim = 256 if w_byte == 0 else w_byte
-        assert (256 if h_byte == 0 else h_byte) == dim
-        assert bpp == 32
-        frame = ico_bytes[data_offset : data_offset + size_bytes]
-        assert frame[:8] == b"\x89PNG\r\n\x1a\n"
-        seen_dims.append(dim)
-    assert seen_dims == [16, 24, 32, 48, 64, 128, 256]
+    # 3) Windows .ico multi-resolution containers (16, 24, 32, 48, 64, 128, 256)
+    for ico_name in ("icon.ico", "icon-light.ico"):
+        ico_bytes = (build_dir / ico_name).read_bytes()
+        reserved, ico_type, count = struct.unpack("<HHH", ico_bytes[:6])
+        assert (reserved, ico_type, count) == (0, 1, 7)
+        seen_dims: list[int] = []
+        for idx in range(count):
+            entry = ico_bytes[6 + idx * 16 : 6 + (idx + 1) * 16]
+            w_byte, h_byte, _pal, _res, _planes, bpp, size_bytes, data_offset = struct.unpack("<BBBBHHII", entry)
+            dim = 256 if w_byte == 0 else w_byte
+            assert (256 if h_byte == 0 else h_byte) == dim
+            assert bpp == 32
+            frame = ico_bytes[data_offset : data_offset + size_bytes]
+            assert frame[:8] == b"\x89PNG\r\n\x1a\n"
+            seen_dims.append(dim)
+        assert seen_dims == [16, 24, 32, 48, 64, 128, 256]
 
-    # 4) Master SVG, Favicon SVG, and index.html free of legacy Laya '#2c55df' / 'L' glyph
+    # 4) Dark + Light Master SVGs, Favicon SVGs, Plugin Logo SVGs, and index.html single-source checks
+    from tools import build_icons
+
     master_svg = (build_dir / "icon.svg").read_text(encoding="utf-8")
+    master_light_svg = (build_dir / "icon-light.svg").read_text(encoding="utf-8")
     favicon_svg = (root / "frontend" / "public" / "favicon.svg").read_text(encoding="utf-8")
+    favicon_light_svg = (root / "frontend" / "public" / "favicon-light.svg").read_text(encoding="utf-8")
     index_html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
-    for doc in (master_svg, favicon_svg, index_html):
+    agy_logo = (root / "plugins" / "antigravity" / "assets" / "logo.svg").read_text(encoding="utf-8")
+    codex_logo = (root / "plugins" / "codex" / "assets" / "logo.svg").read_text(encoding="utf-8")
+    assert master_svg == build_icons.MASTER_ICON_SVG
+    assert master_light_svg == build_icons.MASTER_ICON_LIGHT_SVG
+    assert favicon_svg == build_icons.FAVICON_SVG
+    assert favicon_light_svg == build_icons.FAVICON_LIGHT_SVG
+    assert agy_logo == build_icons.PLUGIN_LOGO_SVG
+    assert codex_logo == build_icons.PLUGIN_LOGO_SVG
+    for doc in (master_svg, master_light_svg, favicon_svg, favicon_light_svg, agy_logo, codex_logo, index_html):
         assert "#2c55df" not in doc.lower()
+        assert "#362d6e" not in doc.lower()
+        assert "#4f46e5" not in doc.lower()
+    for svg_doc in (master_svg, favicon_svg, agy_logo, codex_logo):
+        assert "#2dd4bf" in svg_doc.lower()  # pure solid jade liquid meniscus (dark)
+        assert "#fbbf24" in svg_doc.lower()  # warm amber apex node (dark)
+    for light_svg in (master_light_svg, favicon_light_svg):
+        assert "#0d9488" in light_svg.lower()  # pure solid jade liquid meniscus (light)
+        assert "#d97706" in light_svg.lower()  # warm amber apex node (light)
+        assert "#fdfbf6" in light_svg.lower()  # warm linen background
     assert "M9 8v16h14v-5h-9V8z" not in favicon_svg
+
+    # 5) Pixel-level non-overlap verification on BOTH dark & light 1024x1024 PNGs along x=512:
+    #    Trunk -> clean background gap -> Pure Solid Jade Meniscus -> clean background gap -> Basin
+    import zlib as _zlib
+
+    def decode_pixel_at_512(png_raw: bytes, y_row: int) -> tuple[int, int, int, int]:
+        idat_chunks: list[bytes] = []
+        p_off = 8
+        while p_off < len(png_raw):
+            c_len = struct.unpack(">I", png_raw[p_off : p_off + 4])[0]
+            c_tag = png_raw[p_off + 4 : p_off + 8]
+            if c_tag == b"IDAT":
+                idat_chunks.append(png_raw[p_off + 8 : p_off + 8 + c_len])
+            p_off += 12 + c_len
+        raw_scanlines = _zlib.decompress(b"".join(idat_chunks))
+        row_stride = 1 + 1024 * 4  # filter_type=0 + RGBA
+        assert raw_scanlines[y_row * row_stride] == 0, "expected filter type 0 scanline"
+        base = y_row * row_stride + 1 + 512 * 4
+        return (
+            raw_scanlines[base],
+            raw_scanlines[base + 1],
+            raw_scanlines[base + 2],
+            raw_scanlines[base + 3],
+        )
+
+    # Dark icon.png: ivory trunk -> dark gap -> bright jade meniscus -> dark gap -> ivory basin
+    dark_png = (build_dir / "icon.png").read_bytes()
+    tr_r, tr_g, tr_b, tr_a = decode_pixel_at_512(dark_png, 640)
+    g1_r, g1_g, g1_b, g1_a = decode_pixel_at_512(dark_png, 674)
+    lq_r, lq_g, lq_b, lq_a = decode_pixel_at_512(dark_png, 700)
+    g2_r, g2_g, g2_b, g2_a = decode_pixel_at_512(dark_png, 727)
+    bs_r, bs_g, bs_b, bs_a = decode_pixel_at_512(dark_png, 775)
+    assert tr_a == 255 and tr_r > 235 and tr_g > 235 and tr_b > 225
+    assert g1_a == 255 and g1_r < 35 and g1_g < 40 and g1_b < 40
+    assert lq_a == 255 and lq_r < 60 and lq_g > 200 and lq_b > 180
+    assert g2_a == 255 and g2_r < 35 and g2_g < 40 and g2_b < 40
+    assert bs_a == 255 and bs_r > 225 and bs_g > 225 and bs_b > 215
+
+    # Light icon-light.png: charcoal trunk -> warm linen gap -> pure jade meniscus -> warm linen gap -> charcoal basin
+    light_png = (build_dir / "icon-light.png").read_bytes()
+    ltr_r, ltr_g, ltr_b, ltr_a = decode_pixel_at_512(light_png, 640)
+    lg1_r, lg1_g, lg1_b, lg1_a = decode_pixel_at_512(light_png, 674)
+    llq_r, llq_g, llq_b, llq_a = decode_pixel_at_512(light_png, 700)
+    lg2_r, lg2_g, lg2_b, lg2_a = decode_pixel_at_512(light_png, 727)
+    lbs_r, lbs_g, lbs_b, lbs_a = decode_pixel_at_512(light_png, 775)
+    assert ltr_a == 255 and ltr_r < 45 and ltr_g < 50 and ltr_b < 50
+    assert lg1_a == 255 and lg1_r > 225 and lg1_g > 218 and lg1_b > 200
+    assert llq_a == 255 and llq_r < 35 and llq_g > 135 and llq_b > 120
+    assert lg2_a == 255 and lg2_r > 225 and lg2_g > 218 and lg2_b > 200
+    assert lbs_a == 255 and lbs_r < 55 and lbs_g < 60 and lbs_b < 60
 
 
 def test_qwen4_sglang_launch_contracts_ple_parser_and_sm80_qsa():
