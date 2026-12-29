@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-12-29
+
+### Added
+
+- **Redesigned "Pensieve Radix Tree" Dual-Palette App Icon & Live Switcher (`tools/build_icons.py`, `clients/desktop/`, `frontend/src/ui/iconPreference.ts`, `AppearancePanel.tsx`)**:
+  - Replaced the legacy purple trident mark with a sculpted **Pensieve Radix Tree** emblem across desktop (`.icns`, `.ico`, 1024px `.png`, `.svg`), web favicon, topbar `BrandMark`, and Antigravity / Codex MCP plugin logos—featuring a G1-smooth shallow Pensieve basin, a pure solid jade liquid meniscus isolated by symmetric negative-space channels (verified at pixel level for zero overlap), a tapered tree trunk with seamless branch color transition, and a breakthrough amber crown node.
+  - Added dual dark (**Warm Obsidian & Jade**) and light (**Warm Linen & Ink**) icon palettes generated deterministically from a single pure-Python SDF geometry source, bundled together inside desktop installers.
+  - Added user-selectable **Dark / Light / Follow UI Theme** icon switching in **Data → Appearance** (`AppearancePanel.tsx`) and the native desktop menu (**File → App Icon**), with real-time macOS Dock (`app.dock.setIcon`), Windows taskbar/window (`win.setIcon`), topbar `BrandMark`, and browser favicon updates, plus quick reveal buttons to open bundled `.icns` / `.ico` files for optional static Finder/shortcut replacement.
+
+### Changed
+
+- **Desktop Shell Upgrade (`hotUpdate.minShellVersion = 0.2.12`)**:
+  - Raised `hotUpdate.minShellVersion` to `0.2.12` because this release updates the Electron desktop shell, native menu/IPC icon switcher, and bundled icon assets; existing installations will be guided to install the full `v0.2.12` package cleanly while preserving local SQLite data and OS-encrypted model settings.
+
 ## [0.2.11] - 2026-12-28
 
 ### Fixed
