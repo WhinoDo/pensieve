@@ -398,6 +398,12 @@ function Editor({
     [initial, cached, cacheKey],
   );
   const [text, setText] = useState(initial);
+  const [hadNonEmptyProse, setHadNonEmptyProse] = useState(() => initial.trim().length > 0);
+  useEffect(() => {
+    if (text.trim().length > 0 && !hadNonEmptyProse) {
+      setHadNonEmptyProse(true);
+    }
+  }, [text, hadNonEmptyProse]);
   const [cells, setCells] = useState<ThinkingCell[]>(initialCells);
   const cellsRef = useRef<ThinkingCell[]>(initialCells);
   cellsRef.current = cells;
@@ -1845,7 +1851,12 @@ function Editor({
     return { dirtyCellIds: dirty, syncedCellIds: synced };
   }, [cells, syncedCellTexts, editorSyncMode]);
   const residualProtectedInfo = useMemo(() => {
-    if (isEditorReadOnly || text.trim().length > 0 || thinking.graph.nodes.length === 0) {
+    if (
+      isEditorReadOnly ||
+      !hadNonEmptyProse ||
+      text.trim().length > 0 ||
+      thinking.graph.nodes.length === 0
+    ) {
       return null;
     }
     const protectedNodes = thinking.graph.nodes.filter((n) => isNonBodyOriginNode(n));
@@ -1857,7 +1868,7 @@ function Editor({
       hasSources,
       hasNonSources,
     };
-  }, [isEditorReadOnly, text, thinking.graph.nodes]);
+  }, [hadNonEmptyProse, isEditorReadOnly, text, thinking.graph.nodes]);
 
   const handleProseChange = useCallback(
     (nextBody: string, caret: number) => {
@@ -2966,9 +2977,11 @@ function Editor({
         else setMessage(notice);
         navigate(`/write?board=${encodeURIComponent(res.board.board_id)}`);
       } catch (err: unknown) {
+        const errorMessage = err instanceof Error ? err.message : '导入思考画板失败';
         if (alive.current) {
-          setMessage(err instanceof Error ? err.message : '导入思考画板失败');
+          setMessage(errorMessage);
         }
+        throw err instanceof Error ? err : new Error(errorMessage);
       } finally {
         if (alive.current) {
           setBoardIoBusy(false);
@@ -3004,16 +3017,21 @@ function Editor({
           const isDark =
             document.documentElement.dataset.theme === 'dark' ||
             document.documentElement.classList.contains('dark');
-          await exportGraphAsSvgOrPng(format, {
-            graph: thinking.graph,
+          const exportMeta = await exportGraphAsSvgOrPng(format, {
+            graph: displayedGraph,
             title: displayTitle,
             pinnedPositions: thinking.pinnedPositions,
             layoutMode,
             includeCandidates,
             dark: isDark,
             svgTheme,
+            nodeReferences: thinking.nodeReferences,
           });
-          setMessage(`已导出 ${format.toUpperCase()} 图像`);
+          setMessage(
+            format === 'png' && exportMeta.downscaled
+              ? `已导出 PNG 图像（画板较大，已缩放至 ${Math.round(exportMeta.scale * 100)}%，如需无损放大建议导出 SVG）`
+              : `已导出 ${format.toUpperCase()} 图像`,
+          );
           return;
         }
         if (isApiAvailable()) {
@@ -3075,7 +3093,9 @@ function Editor({
           return;
         }
       } catch (err: unknown) {
-        setMessage(err instanceof Error ? err.message : '导出失败');
+        const errorMessage = err instanceof Error ? err.message : '导出失败';
+        setMessage(errorMessage);
+        throw err instanceof Error ? err : new Error(errorMessage);
       } finally {
         setBoardIoBusy(false);
       }
@@ -3085,12 +3105,14 @@ function Editor({
       boardIoBusy,
       boardTitle,
       date,
+      displayedGraph,
       energy,
       isBoardMode,
       layoutMode,
       materializeGraphWithPinnedPositions,
       mood,
       thinking.graph,
+      thinking.nodeReferences,
       thinking.pinnedPositions,
       thinkingDiaryId,
     ],
@@ -3108,13 +3130,14 @@ function Editor({
           document.documentElement.dataset.theme === 'dark' ||
           document.documentElement.classList.contains('dark');
         const { svg } = buildGraphSvgMarkup({
-          graph: thinking.graph,
+          graph: displayedGraph,
           title: displayTitle,
           pinnedPositions: thinking.pinnedPositions,
           layoutMode,
           includeCandidates: opts.includeCandidates,
           dark: isDark,
           svgTheme: opts.svgTheme,
+          nodeReferences: thinking.nodeReferences,
         });
         return {
           format: 'svg',
@@ -3157,12 +3180,14 @@ function Editor({
     [
       boardTitle,
       date,
+      displayedGraph,
       energy,
       isBoardMode,
       layoutMode,
       materializeGraphWithPinnedPositions,
       mood,
       thinking.graph,
+      thinking.nodeReferences,
       thinking.pinnedPositions,
       thinkingDiaryId,
     ],
@@ -3916,6 +3941,9 @@ function Editor({
             })()}
             <BoardIoMenu
               hasNodes={thinking.graph.nodes.length > 0}
+              hasCommittedNodes={thinking.graph.nodes.some(
+                (n) => n.stage !== 'candidate' && n.kind !== 'ghost_question',
+              )}
               busy={boardIoBusy}
               onImportFile={isApiAvailable() ? handleImportBoardFile : undefined}
               onExportFormat={handleExportBoardFormat}

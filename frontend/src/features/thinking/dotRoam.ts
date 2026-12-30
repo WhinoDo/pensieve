@@ -171,8 +171,8 @@ export interface DotRoamStepResult {
 const BEZIER_SAMPLE_SEGMENTS = 24;
 /** 光点外环视觉半径（7.5px + 半线宽 1.1px），用于卡片内壁严格退让使整颗光点永不越出卡片边框。 */
 export const DOT_CONFINEMENT_INSET = 8.5;
-/** 语义卡片 CSS 圆角半径（.tg-card border-radius: 11px），用于四角圆弧精确裁切。 */
-export const CARD_CORNER_RADIUS = 11;
+/** 语义卡片 CSS 圆角半径（.tg-card --tg-card-radius: 8px），用于水波裁剪与四角圆弧裁切。 */
+export const CARD_CORNER_RADIUS = 8;
 /** 卡片内移动最大世界速度（不随缩放置大，确保单次轻按方向键步长约 4~9px、松手即停）。 */
 export const BASE_CARD_SPEED_PX_S = 108;
 const BOOST_MULTIPLIER = 1.75;
@@ -263,7 +263,7 @@ export function clampPointInsideCard(
   let clampedX = x !== pt.x;
   let clampedY = y !== pt.y;
 
-  // 四角圆弧裁切：卡片圆角 R = 11px，内壁有效圆弧半径 R_in = max(0, R - inset)
+  // 四角圆弧裁切：卡片圆角 R = CARD_CORNER_RADIUS（8px），内壁有效圆弧半径 R_in = max(0, R - inset)
   const innerRadius = Math.max(0, CARD_CORNER_RADIUS - Math.min(safeInsetX, safeInsetY));
   if (innerRadius > 0.1) {
     const coreMinX = minX + innerRadius;

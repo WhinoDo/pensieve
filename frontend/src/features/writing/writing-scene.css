@@ -6,19 +6,37 @@
   --scene-glass: rgba(248, 248, 255, .58);
   --scene-glass-bottom: rgba(240, 239, 255, .38);
   --scene-popover: rgba(252, 251, 255, .82);
-  --scene-dot: rgba(73, 68, 96, .25);
+  --scene-dot: rgba(73, 68, 96, .22);
   --scene-fade: #f5f5fa;
   --scene-cta: #262331;
   --scene-cta-text: #faf9ff;
+  /* V1 天际偏振光幕 + V3 冥想银丝（浅色暖亚麻调） */
+  --aurora-veil-peak: rgba(93, 80, 165, .115);
+  --aurora-veil-mid: rgba(154, 142, 226, .045);
+  --aurora-halo-peak: rgba(93, 80, 165, .06);
+  --aurora-halo-mid: rgba(13, 148, 136, .025);
+  --aurora-rim-edge: rgba(93, 80, 165, .28);
+  --aurora-rim-core: rgba(93, 80, 165, .44);
+  --aurora-silver-main: rgba(93, 80, 165, .36);
+  --aurora-silver-sub: rgba(13, 148, 136, .26);
 }
 [data-theme='dark'] {
   --scene-glass: rgba(16, 16, 21, .57);
   --scene-glass-bottom: rgba(32, 28, 57, .48);
   --scene-popover: rgba(24, 23, 35, .78);
-  --scene-dot: rgba(186, 180, 201, .31);
+  --scene-dot: rgba(186, 180, 201, .26);
   --scene-fade: #060608;
   --scene-cta: #f1f1f4;
   --scene-cta-text: #222129;
+  /* V1 天际偏振光幕 + V3 冥想银丝（深色暖曜石调） */
+  --aurora-veil-peak: rgba(190, 182, 255, .21);
+  --aurora-veil-mid: rgba(114, 96, 212, .085);
+  --aurora-halo-peak: rgba(154, 142, 245, .105);
+  --aurora-halo-mid: rgba(52, 211, 191, .035);
+  --aurora-rim-edge: rgba(214, 208, 255, .38);
+  --aurora-rim-core: rgba(255, 255, 255, .58);
+  --aurora-silver-main: rgba(222, 217, 255, .48);
+  --aurora-silver-sub: rgba(127, 211, 234, .34);
 }
 body { background: var(--bg); }
 body::before { display: none; }
@@ -26,10 +44,20 @@ body::before { display: none; }
 /* viewport-fit=cover 让手机壳延伸到刘海和手势条后面；普通浏览器与桌面应用里这些值为 0。 */
 .app-layout:not(.desktop-workspace) { padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 .aurora-scene { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; background: var(--bg); }
-.aurora-ribbons { position: absolute; width: 112%; height: 108%; top: 0; left: -6%; --ribbon-opacity: .4; opacity: var(--ribbon-opacity); }
-[data-theme='dark'] .aurora-ribbons { --ribbon-opacity: .95; }
-.aurora-dots { position: absolute; inset: 110px 0 0; background-image: radial-gradient(circle, var(--scene-dot) .8px, transparent 1px); background-size: 16px 16px; mask-image: linear-gradient(transparent, #000 6%, #000 72%, transparent); -webkit-mask-image: linear-gradient(transparent, #000 6%, #000 72%, transparent); }
-.aurora-vignette { position: absolute; inset: 0; background: linear-gradient(var(--scene-fade) 0%, transparent 20%, transparent 73%, var(--scene-fade) 100%); }
+.aurora-horizon-veil {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(112% 40% at 52% -8%, var(--aurora-veil-peak) 0%, var(--aurora-veil-mid) 46%, transparent 100%);
+}
+.aurora-subsurface-halo {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(52% 54% at 18% 86%, var(--aurora-halo-peak) 0%, var(--aurora-halo-mid) 48%, transparent 100%);
+}
+.aurora-ribbons { position: absolute; width: 106%; height: 104%; top: -1%; left: -3%; --ribbon-opacity: .92; opacity: var(--ribbon-opacity); }
+[data-theme='dark'] .aurora-ribbons { --ribbon-opacity: 1; }
+.aurora-dots { position: absolute; inset: 96px 0 0; background-image: radial-gradient(circle, var(--scene-dot) .8px, transparent 1px); background-size: 16px 16px; mask-image: linear-gradient(transparent, #000 10%, #000 76%, transparent); -webkit-mask-image: linear-gradient(transparent, #000 10%, #000 76%, transparent); }
+.aurora-vignette { position: absolute; inset: 0; background: linear-gradient(var(--scene-fade) 0%, transparent 16%, transparent 78%, var(--scene-fade) 100%); }
 .app-layout--writing:not(.desktop-workspace) {
   height: 100dvh;
   display: flex;
@@ -75,14 +103,14 @@ body::before { display: none; }
 .editor-footer > button.primary { background: var(--scene-cta); color: var(--scene-cta-text); border: 0; border-radius: 999px; min-height: 42px; padding: 10px 19px; font-size: 13px; font-weight: 550; white-space: nowrap; }
 .write-editor > .link-btn { align-self: start; margin: 4px 26px; }
 .editor-feedback { position: relative; margin: 0 20px 0; font-size: 12px; }
-/* Only decorative ribbons drift; the editor, text and dot grid stay anchored. */
-.aurora-ribbon-flow { transform-box: view-box; transform-origin: 50% 65%; }
+/* Only decorative silver filaments drift; the editor, text and dot grid stay anchored. */
+.aurora-ribbon-flow { transform-box: view-box; transform-origin: 50% 60%; }
 @media (prefers-reduced-motion: no-preference) {
-  .aurora-ribbons { animation: aurora-reveal 1.2s ease-out both; }
-  .aurora-ribbon-flow { animation: aurora-flow 16s ease-in-out -5s infinite alternate; }
-  .aurora-ribbon-flow--lower { animation-duration: 23s; animation-delay: -11s; animation-direction: alternate-reverse; }
+  .aurora-ribbons { animation: aurora-reveal 1s ease-out both; }
+  .aurora-ribbon-flow { animation: aurora-flow 20s ease-in-out -5s infinite alternate; }
+  .aurora-ribbon-flow--lower { animation-duration: 28s; animation-delay: -11s; animation-direction: alternate-reverse; }
 }
-/* 正文/聚焦栏输入、窗口失焦或画布正在平移/缩放/拖拽/弹簧位移/流式长卡期间暂停背景 SVG 高斯模糊色带动画，把 GPU 合成预算 100% 让给 120fps 画布交互。 */
+/* 正文/聚焦栏输入、窗口失焦或画布正在平移/缩放/拖拽/弹簧位移/流式长卡期间暂停背景银丝漂移，把 GPU 合成预算 100% 让给 120fps 画布交互。 */
 .app-layout--writing:has(.write-editor:focus-within) .aurora-ribbon-flow,
 .app-layout--writing:has(.tg-focus-panel:focus-within) .aurora-ribbon-flow,
 .app-layout--writing:has(.tg-pane[data-interacting='true']) .aurora-ribbon-flow,
@@ -92,10 +120,10 @@ body::before { display: none; }
   animation-play-state: paused;
 }
 @keyframes aurora-flow {
-  from { transform: translate(-22px, 20px) rotate(-1.5deg) scale(1.01); }
-  to { transform: translate(28px, -26px) rotate(1.5deg) scale(1.05); }
+  from { transform: translate3d(-12px, 8px, 0) rotate(-0.55deg); }
+  to { transform: translate3d(14px, -9px, 0) rotate(0.55deg); }
 }
-@keyframes aurora-reveal { from { transform: translateY(28px) scale(1.03); opacity: 0; } to { transform: none; opacity: var(--ribbon-opacity); } }
+@keyframes aurora-reveal { from { transform: translateY(14px); opacity: 0; } to { transform: none; opacity: var(--ribbon-opacity); } }
 @keyframes writing-reveal { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 @media (max-width: 900px) {
   .app-layout--writing .app-header { width: 100%; padding: 6px 14px; gap: 12px; }

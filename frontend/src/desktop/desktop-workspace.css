@@ -955,11 +955,11 @@ body:has(.desktop-workspace)::after { display: none; }
 }
 .desktop-workspace .conflict-panel { margin-top: 20px; }
 
-/* Keep the document still; only the two decorative layers move as a whole. */
-.desktop-workspace .aurora-scene { opacity: .85; transition: opacity 240ms ease; }
+/* Keep the document still; only the horizon optical veil & silver filaments drift gently. */
+.desktop-workspace .aurora-scene { opacity: .94; transition: opacity 240ms ease; }
 .desktop-workspace .aurora-ribbons {
-  width: 120%; height: 115%; left: -10%; top: -5%;
-  opacity: .6; animation: none;
+  width: 108%; height: 106%; left: -4%; top: -2%;
+  opacity: .92; animation: none;
 }
 .desktop-workspace .aurora-ribbon-flow { animation: none; }
 .desktop-workspace .aurora-dots {
@@ -967,11 +967,11 @@ body:has(.desktop-workspace)::after { display: none; }
   background-image: radial-gradient(circle at 11px 17px, var(--scene-dot) .7px, transparent 1.2px),
     radial-gradient(circle at 35px 41px, var(--scene-dot) 1px, transparent 1.5px);
   background-size: 53px 59px, 97px 103px;
-  opacity: .32;
-  mask-image: linear-gradient(transparent, #000 20%, #000 90%, transparent);
-  -webkit-mask-image: linear-gradient(transparent, #000 20%, #000 90%, transparent);
+  opacity: .28;
+  mask-image: linear-gradient(transparent, #000 22%, #000 90%, transparent);
+  -webkit-mask-image: linear-gradient(transparent, #000 22%, #000 90%, transparent);
 }
-.desktop-workspace .aurora-vignette { background: linear-gradient(var(--bg), transparent 35%, transparent 85%, var(--bg)); }
+.desktop-workspace .aurora-vignette { background: linear-gradient(var(--bg), transparent 28%, transparent 86%, var(--bg)); }
 .desktop-workspace .desktop-titlebar,
 .desktop-workspace .desktop-sidebar {
   background: linear-gradient(125deg, var(--desktop-reflection), transparent 55%), var(--desktop-glass);
@@ -1006,10 +1006,10 @@ body:has(.desktop-workspace)::after { display: none; }
   from { transform: translate3d(0, 0, 0); }
   to { transform: translate3d(3px, -8px, 0); }
 }
-.desktop-workspace[data-active='false'] :is(.aurora-ribbons, .aurora-dots),
-.desktop-workspace[data-focused='true'] :is(.aurora-ribbons, .aurora-dots) { animation-play-state: paused; }
+.desktop-workspace[data-active='false'] :is(.aurora-ribbons, .aurora-dots, .aurora-horizon-veil, .aurora-subsurface-halo),
+.desktop-workspace[data-focused='true'] :is(.aurora-ribbons, .aurora-dots, .aurora-horizon-veil, .aurora-subsurface-halo) { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) {
-  .desktop-workspace :is(.aurora-ribbons, .aurora-dots, .aurora-ribbon-flow) { animation: none; }
+  .desktop-workspace :is(.aurora-ribbons, .aurora-dots, .aurora-ribbon-flow, .aurora-horizon-veil, .aurora-subsurface-halo) { animation: none; }
   .desktop-workspace .aurora-scene { transition: none; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {

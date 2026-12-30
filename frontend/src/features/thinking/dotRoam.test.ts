@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { CARD_HEIGHT, CARD_WIDTH } from './layout.ts';
 import {
@@ -84,12 +85,27 @@ test('严格卡内约束：持续按住无连线方向键（四边与四角）�
     }
   }
 
-  // 四角圆弧精确裁切校验：压向左上角 (100, 200) 时距内圆心不超过 R - inset
+  // 四角圆弧精确裁切校验：
+  // 1) 默认光点半径（DOT_CONFINEMENT_INSET = 8.5）压向左上角 (100, 200) 时，光点外沿最靠角点仍严格落在 8px 圆角内
   const cornerClamped = clampPointInsideCard({ x: 90, y: 190 }, card);
-  const innerRadius = CARD_CORNER_RADIUS - DOT_CONFINEMENT_INSET;
   const cx = card.x + CARD_CORNER_RADIUS;
   const cy = card.y + CARD_CORNER_RADIUS;
-  assert.ok(Math.hypot(cornerClamped.point.x - cx, cornerClamped.point.y - cy) <= innerRadius + 1e-4);
+  const diagOffset = DOT_CONFINEMENT_INSET / Math.SQRT2;
+  const orbOuterCornerX = cornerClamped.point.x - diagOffset;
+  const orbOuterCornerY = cornerClamped.point.y - diagOffset;
+  assert.ok(
+    Math.hypot(orbOuterCornerX - cx, orbOuterCornerY - cy) <= CARD_CORNER_RADIUS + 1e-4,
+    `expected orb outer rim inside ${CARD_CORNER_RADIUS}px rounded corner`,
+  );
+
+  // 2) 当传入更小内缩（inset < CARD_CORNER_RADIUS）时，圆心被严格裁切在 R - inset 同心圆弧内
+  const smallInset = 4;
+  const smallInsetClamped = clampPointInsideCard({ x: 90, y: 190 }, card, smallInset);
+  const smallInnerRadius = CARD_CORNER_RADIUS - smallInset;
+  assert.ok(
+    Math.hypot(smallInsetClamped.point.x - cx, smallInsetClamped.point.y - cy) <=
+      smallInnerRadius + 1e-4,
+  );
 
   // 卡片发生布局平移（如切换方向/拖拽）时光点保持在平移后的卡片内相对偏移处，不滞留原坐标
   const tracked = createInitialDotRoamState(
@@ -678,4 +694,27 @@ test('BUG-20a4e0-R4-7: 纵向 8 子节点树下按住 ArrowDown 穿入底部端�
     }
   }
   assert.equal(escapedCompact, true, 'expected compact child n9 to re-arm top port and return to n1 after cooldown');
+});
+
+test('瑞士档案新卡契约：ViewportPortal 层叠高于选中卡片抬升（z-index > 1000）且水波圆角与 --tg-card-radius 一致', () => {
+  const css = readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+
+  const radiusMatch = css.match(/--tg-card-radius\s*:\s*(\d+)px\s*;/);
+  assert.ok(radiusMatch, 'expected --tg-card-radius declaration in thinking-graph.css');
+  const cssCardRadius = Number(radiusMatch[1]);
+  assert.equal(
+    CARD_CORNER_RADIUS,
+    cssCardRadius,
+    `CARD_CORNER_RADIUS (${CARD_CORNER_RADIUS}) must match --tg-card-radius (${cssCardRadius}px)`,
+  );
+
+  const portalRuleMatch = css.match(/\.tg-pane\s+\.react-flow__viewport-portal\s*\{([^}]*)\}/);
+  assert.ok(portalRuleMatch, 'expected .tg-pane .react-flow__viewport-portal CSS rule');
+  const zMatch = portalRuleMatch[1]!.match(/\bz-index\s*:\s*(\d+)\s*;/);
+  assert.ok(zMatch, 'expected numeric z-index on .tg-pane .react-flow__viewport-portal');
+  const portalZ = Number(zMatch[1]);
+  assert.ok(
+    portalZ > 1000,
+    `expected .tg-pane .react-flow__viewport-portal z-index (${portalZ}) > 1000 so selected .react-flow__node (SELECTED_NODE_Z = 1000) never covers DotRoamOverlay`,
+  );
 });

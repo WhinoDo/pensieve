@@ -1887,6 +1887,21 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(roamDot).toBeVisible();
     await expect(roamDot).toHaveAttribute('data-last-node-id', 'roam_root');
 
+    // 层叠校验：光点漫游所在的 ViewportPortal 必须严格盖在选中卡片（React Flow elevateNodesOnSelect z-index: 1000）之上，
+    // 且由 .react-flow__viewport 自身层叠上下文封闭，绝不越出画布遮挡顶部/底栏 HUD
+    const rootStacking = await pane.evaluate((paneEl) => {
+      const portal = paneEl.querySelector('.react-flow__viewport-portal');
+      const selectedNode = paneEl.querySelector('.react-flow__node.selected');
+      const viewport = paneEl.querySelector('.react-flow__viewport');
+      return {
+        portalZ: portal ? Number.parseInt(getComputedStyle(portal).zIndex, 10) : NaN,
+        selectedNodeZ: selectedNode ? Number.parseInt(getComputedStyle(selectedNode).zIndex, 10) : NaN,
+        viewportZ: viewport ? Number.parseInt(getComputedStyle(viewport).zIndex, 10) : NaN,
+      };
+    });
+    expect(rootStacking.portalZ).toBeGreaterThan(rootStacking.selectedNodeZ);
+    expect(rootStacking.viewportZ).toBe(2);
+
     // 0) 最小端口间距校验：同一根卡底边两条出边端口在画布世界坐标上宽裕拉开（>= 60px），绝不重叠
     const visiblePortXs = await pane.locator('.tg-dot-roam-port-marker').evaluateAll((els) =>
       els
@@ -1933,9 +1948,18 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await page.keyboard.up('ArrowRight');
     await page.keyboard.up('ArrowDown');
 
-    // 抵达后：目标语义卡片自动高亮选中、光点约束于子卡内，且画布镜头已随滑索快速拉动至新位置
+    // 抵达后：目标语义卡片自动高亮选中、光点约束于子卡内且依然绘制在选中子卡之上，且画布镜头已随滑索快速拉动至新位置
     await expect(childCard).toHaveAttribute('data-selected', 'true');
     await expect(roamDot).toHaveAttribute('data-active-card-id', 'roam_child');
+    const childStacking = await pane.evaluate((paneEl) => {
+      const portal = paneEl.querySelector('.react-flow__viewport-portal');
+      const selectedNode = paneEl.querySelector('.react-flow__node.selected');
+      return {
+        portalZ: portal ? Number.parseInt(getComputedStyle(portal).zIndex, 10) : NaN,
+        selectedNodeZ: selectedNode ? Number.parseInt(getComputedStyle(selectedNode).zIndex, 10) : NaN,
+      };
+    });
+    expect(childStacking.portalZ).toBeGreaterThan(childStacking.selectedNodeZ);
     await expect
       .poll(async () => viewportEl.evaluate((el) => el.style.transform), { timeout: 3000 })
       .not.toBe(transformBefore);
@@ -2228,5 +2252,58 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const diariesResp = await page.request.get('/api/diaries');
     const diariesJson = (await diariesResp.json()) as { diaries: Array<{ diary_date: string }> };
     expect(diariesJson.diaries.some((d) => d.diary_date === '2025-07-19')).toBe(false);
+  });
+
+  test('导出高清位图 (.png)：严格 img-src data: CSP 下零报错完成 SVG 栅格化并下载有效 PNG 文件', async ({
+    page,
+  }) => {
+    const cspErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /content security policy/i.test(msg.text())) {
+        cspErrors.push(msg.text());
+      }
+    });
+
+    // 真实注入严格 img-src 'self' data:（不含 blob:），确保该用例真正覆盖 data:image/svg+xml 栅格化主路径
+    await page.route('**/write*', async (route) => {
+      if (route.request().resourceType() !== 'document') {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        headers: {
+          ...response.headers(),
+          'content-security-policy': "img-src 'self' data:;",
+        },
+      });
+    });
+
+    await page.goto('/write?date=2025-07-20');
+    const pane = page.getByRole('region', { name: '实时思考图谱' });
+    await expect(pane).toBeVisible();
+
+    await pane.getByTestId('tg-empty-seed-demo-btn').click();
+    await expect(pane.locator('.tg-card-shell[data-node-id="n_demo_issue"]')).toBeVisible({
+      timeout: 6000,
+    });
+
+    await pane.getByTestId('board-io-trigger-btn').click();
+    await expect(pane.getByTestId('board-io-popover')).toBeVisible();
+
+    const downloadPromise = page.waitForEvent('download', { timeout: 10000 });
+    await pane.getByTestId('io-export-png').click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename().endsWith('.png')).toBe(true);
+
+    const downloadPath = await download.path();
+    expect(downloadPath).toBeTruthy();
+    const fs = await import('node:fs');
+    const bytes = fs.readFileSync(downloadPath!);
+    // 校验 PNG 魔数 89 50 4E 47 0D 0A 1A 0A 且输出为非空高清位图
+    expect(bytes.length).toBeGreaterThan(1024);
+    expect(Array.from(bytes.subarray(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(cspErrors).toEqual([]);
   });
 });

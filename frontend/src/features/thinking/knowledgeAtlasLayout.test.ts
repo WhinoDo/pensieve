@@ -4,14 +4,18 @@ import type { WorkspaceKnowledgeAtlas } from './api.ts';
 import {
   ATLAS_DOC_PILL_CO_CITED,
   ATLAS_DOC_PILL_SINGLE,
+  ATLAS_STAGE_HEIGHT,
+  ATLAS_STAGE_WIDTH,
   collectSelectionNeighborhood,
   computeHubRadius,
   computeKnowledgeAtlasLayout,
+  computeVisibleAtlasLabelIds,
   groupAtlasDocCitationsByHub,
   measureAtlasLabelWidth,
   resolveAtlasDefaultSelection,
   resolveAtlasEmptyMode,
   trimQuadraticCurveToBoundaries,
+  truncateAtlasLabel,
 } from './knowledgeAtlasLayout.ts';
 
 function buildFixtureAtlas(): WorkspaceKnowledgeAtlas {
@@ -561,5 +565,134 @@ describe('knowledgeAtlasLayout 确定性星图布局与多透镜过滤引擎', (
     assert.equal(grouped[1]!.hubId, 'board-b');
     assert.equal(grouped[1]!.citations.length, 1);
     assert.equal(grouped[1]!.citations[0]!.originalIndex, 1);
+  });
+
+  it('超高密度 140 画板动态扩展世界画布、零圆盘重叠，且语义标签防叠裁剪始终保留选中/悬停/共引文献标题', () => {
+    const fixture = buildFixtureAtlas();
+    const baseHub = fixture.hubs[0]!;
+    const manyHubs = Array.from({ length: 140 }, (_, idx) => ({
+      ...baseHub,
+      hub_id: `board-mega-${String(idx).padStart(3, '0')}`,
+      board_id: `board-mega-${String(idx).padStart(3, '0')}`,
+      title: `跨画板专题研究与架构推演 #${idx}`,
+      node_count: 1 + (idx % 32),
+      open_issue_count: idx % 5 === 0 ? 2 : 0,
+      formula_count: idx % 7 === 0 ? 1 : 0,
+      shared_bridge_count: idx < 90 ? 2 + (idx % 5) : 0,
+      cited_doc_count: idx < 4 ? 1 : 0,
+      cited_docs:
+        idx < 4
+          ? [
+              {
+                doc_id: 'doc-shared-mega',
+                title: 'Shared Core Literature',
+                kb_mode: 'context' as const,
+                node_id: 'n1',
+                route: `/write?board=board-mega-${String(idx).padStart(3, '0')}`,
+              },
+            ]
+          : [],
+    }));
+    const bridges = Array.from({ length: 90 }, (_, idx) => ({
+      edge_id: `board-mega-${String(idx).padStart(3, '0')}::board-mega-${String((idx + 1) % 90).padStart(3, '0')}`,
+      source_hub_id: `board-mega-${String(idx).padStart(3, '0')}`,
+      target_hub_id: `board-mega-${String((idx + 1) % 90).padStart(3, '0')}`,
+      bridge_kind: (idx < 3 ? 'co_citation' : 'concept') as 'co_citation' | 'concept',
+      weight: idx < 3 ? 4.2 : 1.3,
+      shared_doc_ids: idx < 3 ? ['doc-shared-mega'] : [],
+      shared_doc_titles: idx < 3 ? ['Shared Core Literature'] : [],
+      shared_concepts: ['SGLang'],
+    }));
+    const megaAtlas: WorkspaceKnowledgeAtlas = {
+      summary: {
+        ...fixture.summary,
+        total_hubs: 140,
+        board_hubs: 140,
+        diary_hubs: 0,
+        cited_doc_count: 1,
+        co_cited_doc_count: 1,
+        bridge_edge_count: bridges.length,
+        isolated_hub_count: 50,
+      },
+      hubs: manyHubs,
+      documents: [
+        {
+          doc_id: 'doc-shared-mega',
+          title: 'Shared Core Literature',
+          source_kind: 'file',
+          kb_mode: 'context',
+          cited_hub_count: 4,
+          is_co_cited: true,
+          citations: manyHubs.slice(0, 4).map((h) => ({
+            hub_id: h.hub_id,
+            hub_title: h.title,
+            hub_kind: 'board' as const,
+            node_id: 'n1',
+            node_label: '核心引用',
+            anchor_quote: null,
+            route: h.route,
+          })),
+        },
+      ],
+      bridges,
+    };
+
+    const layout = computeKnowledgeAtlasLayout(megaAtlas);
+    assert.equal(layout.isDense, true);
+    assert.ok(layout.width > ATLAS_STAGE_WIDTH, `expected expanded width > ${ATLAS_STAGE_WIDTH}, got ${layout.width}`);
+    assert.ok(layout.height > ATLAS_STAGE_HEIGHT, `expected expanded height > ${ATLAS_STAGE_HEIGHT}, got ${layout.height}`);
+    assert.equal(layout.hubs.length, 140);
+    assert.ok(layout.orbitGuides.length >= 4);
+
+    // 严格核验：140 个圆盘无越界且任意两圆盘实体零重叠（dist >= r_a + r_b）
+    for (let i = 0; i < layout.hubs.length; i++) {
+      const a = layout.hubs[i]!;
+      assert.ok(a.x >= 56 && a.x <= layout.width - 56, `hub ${i} x out of bounds: ${a.x}`);
+      assert.ok(a.y >= 48 && a.y <= layout.height - 48, `hub ${i} y out of bounds: ${a.y}`);
+      for (let j = i + 1; j < layout.hubs.length; j++) {
+        const b = layout.hubs[j]!;
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        assert.ok(
+          dist >= a.radius + b.radius,
+          `140 画板高密度场景出现圆盘重叠: ${a.hub.hub_id} 与 ${b.hub.hub_id} 距 ${dist.toFixed(1)} < ${(a.radius + b.radius).toFixed(1)}`,
+        );
+      }
+    }
+
+    // 语义标签裁剪：保留选中、悬停、共引文献，同时任意已展示画板标题盒之间零重叠
+    const selectedId = 'board-mega-135';
+    const hoveredId = 'board-mega-050';
+    const visible = computeVisibleAtlasLabelIds(layout, {
+      zoom: 1,
+      selection: { kind: 'hub', id: selectedId },
+      hoveredSelection: { kind: 'hub', id: hoveredId },
+      activeHubIds: new Set([selectedId]),
+      activeDocIds: new Set(),
+    });
+    assert.ok(visible.visibleHubIds.has(selectedId));
+    assert.ok(visible.visibleHubIds.has(hoveredId));
+    assert.ok(visible.visibleDocIds.has('doc-shared-mega'));
+    assert.ok(visible.hiddenHubLabelCount > 0, '高密度全景应裁剪部分次要标题防止糊成一团');
+
+    const placedHubLabels = layout.hubs
+      .filter((h) => visible.visibleHubIds.has(h.hub.hub_id) && h.hub.hub_id !== selectedId && h.hub.hub_id !== hoveredId)
+      .map((h) => {
+        const w = measureAtlasLabelWidth(truncateAtlasLabel(h.hub.title, 16), 11.5);
+        const cy = h.labelPlacement === 'above' ? h.y - (h.radius + 14) : h.y + (h.radius + 15);
+        return { id: h.hub.hub_id, x1: h.x - w / 2, y1: cy - 9, x2: h.x + w / 2, y2: cy + 9 };
+      });
+    for (let i = 0; i < placedHubLabels.length; i++) {
+      const a = placedHubLabels[i]!;
+      for (let j = i + 1; j < placedHubLabels.length; j++) {
+        const b = placedHubLabels[j]!;
+        const overlaps = a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+        assert.equal(overlaps, false, `高密度可见标题重叠: ${a.id} vs ${b.id}`);
+      }
+    }
+
+    // hideIsolated 选项仅保留有关联的 90 个画板并收紧世界尺寸
+    const connectedOnly = computeKnowledgeAtlasLayout(megaAtlas, { hideIsolated: true });
+    assert.equal(connectedOnly.hubs.length, 90);
+    assert.ok(connectedOnly.width < layout.width);
   });
 });

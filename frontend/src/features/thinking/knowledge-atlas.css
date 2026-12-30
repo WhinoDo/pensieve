@@ -285,6 +285,10 @@
   stroke-dasharray: 5 4;
 }
 
+.ka-bridge-path--subboard {
+  stroke: var(--ka-teal);
+}
+
 .ka-tether-path {
   fill: none;
   stroke: var(--ka-gold);
@@ -418,6 +422,26 @@
 
 .ka-stage-controls button:hover {
   background: var(--ka-panel);
+}
+
+.ka-stage-controls button.ka-stage-ctrl-active {
+  background: var(--ka-accent-soft);
+  color: var(--ka-accent);
+  font-weight: 600;
+}
+
+.ka-density-hint {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ka-border);
+  background: var(--ka-card);
+  color: var(--ka-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  pointer-events: none;
 }
 
 .ka-stage-legend {

@@ -27,14 +27,15 @@ import { FormulaRenderer } from './FormulaRenderer';
 import {
   ATLAS_DOC_PILL_CO_CITED,
   ATLAS_DOC_PILL_SINGLE,
-  ATLAS_STAGE_HEIGHT,
   ATLAS_STAGE_WIDTH,
   collectSelectionNeighborhood,
   computeKnowledgeAtlasLayout,
+  computeVisibleAtlasLabelIds,
   groupAtlasDocCitationsByHub,
   measureAtlasLabelWidth,
   resolveAtlasDefaultSelection,
   resolveAtlasEmptyMode,
+  truncateAtlasLabel,
   type AtlasLensMode,
   type AtlasSelection,
 } from './knowledgeAtlasLayout';
@@ -65,12 +66,6 @@ const KIND_LABELS: Record<string, string> = {
   ghost_question: '追问',
 };
 
-function truncateLabel(raw: string, maxChars: number): string {
-  const clean = raw.trim();
-  if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
-}
-
 export function KnowledgeAtlasModal({
   open,
   activeBoardId,
@@ -84,6 +79,7 @@ export function KnowledgeAtlasModal({
   const [error, setError] = useState('');
   const [lens, setLens] = useState<AtlasLensMode>('all');
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [hideIsolated, setHideIsolated] = useState(false);
   const [query, setQuery] = useState('');
   const [selection, setSelection] = useState<AtlasSelection>(null);
   const [hoveredSelection, setHoveredSelection] = useState<AtlasSelection>(null);
@@ -157,8 +153,19 @@ export function KnowledgeAtlasModal({
 
   const layout = useMemo(() => {
     if (!atlas) return null;
-    return computeKnowledgeAtlasLayout(atlas, { lens, query });
-  }, [atlas, lens, query]);
+    return computeKnowledgeAtlasLayout(atlas, { lens, query, hideIsolated });
+  }, [atlas, lens, query, hideIsolated]);
+
+  const maxZoom = useMemo(() => {
+    if (!layout) return 2.6;
+    return Math.max(2.6, Math.round((layout.width / ATLAS_STAGE_WIDTH) * 2.4 * 100) / 100);
+  }, [layout]);
+
+  useEffect(() => {
+    if (!open) return;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [open, lens, hideIsolated, query]);
 
   useEffect(() => {
     if (!layout) return;
@@ -185,6 +192,46 @@ export function KnowledgeAtlasModal({
   const hasFocusDimming =
     Boolean(focusSelection) &&
     (neighborhood.activeHubIds.size > 0 || neighborhood.activeDocIds.size > 0);
+
+  const visibleLabels = useMemo(() => {
+    if (!layout) {
+      return {
+        visibleHubIds: new Set<string>(),
+        visibleDocIds: new Set<string>(),
+        totalHubCount: 0,
+        hiddenHubLabelCount: 0,
+      };
+    }
+    return computeVisibleAtlasLabelIds(layout, {
+      zoom,
+      selection,
+      hoveredSelection,
+      activeHubIds: neighborhood.activeHubIds,
+      activeDocIds: neighborhood.activeDocIds,
+    });
+  }, [layout, zoom, selection, hoveredSelection, neighborhood.activeHubIds, neighborhood.activeDocIds]);
+
+  const orderedDocs = useMemo(() => {
+    if (!layout) return [];
+    const rank = (docId: string): number => {
+      if (hoveredSelection?.kind === 'doc' && hoveredSelection.id === docId) return 3;
+      if (selection?.kind === 'doc' && selection.id === docId) return 2;
+      if (neighborhood.activeDocIds.has(docId)) return 1;
+      return 0;
+    };
+    return [...layout.docs].sort((a, b) => rank(a.doc.doc_id) - rank(b.doc.doc_id));
+  }, [layout, hoveredSelection, selection, neighborhood.activeDocIds]);
+
+  const orderedHubs = useMemo(() => {
+    if (!layout) return [];
+    const rank = (hubId: string): number => {
+      if (hoveredSelection?.kind === 'hub' && hoveredSelection.id === hubId) return 3;
+      if (selection?.kind === 'hub' && selection.id === hubId) return 2;
+      if (neighborhood.activeHubIds.has(hubId)) return 1;
+      return 0;
+    };
+    return [...layout.hubs].sort((a, b) => rank(a.hub.hub_id) - rank(b.hub.hub_id));
+  }, [layout, hoveredSelection, selection, neighborhood.activeHubIds]);
 
   const handleJump = useCallback(
     (route: string) => {
@@ -215,11 +262,32 @@ export function KnowledgeAtlasModal({
     setPan({ x: 0, y: 0 });
   }, []);
 
-  const handleWheel = useCallback((event: ReactWheelEvent<SVGSVGElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.1 : 0.91;
-    setZoom((prev) => Math.max(0.55, Math.min(2.4, Math.round(prev * factor * 100) / 100)));
-  }, []);
+  const focusSelectedNode = useCallback(() => {
+    if (!layout || !selection) return;
+    const target =
+      selection.kind === 'hub'
+        ? layout.hubById.get(selection.id)
+        : layout.docById.get(selection.id);
+    if (!target) return;
+    const targetZoom = Math.min(
+      maxZoom,
+      Math.max(1.35, Math.round((layout.width / ATLAS_STAGE_WIDTH) * 1.15 * 100) / 100),
+    );
+    setZoom(targetZoom);
+    setPan({
+      x: (layout.centerX - target.x) * targetZoom,
+      y: (layout.centerY - target.y) * targetZoom,
+    });
+  }, [layout, selection, maxZoom]);
+
+  const handleWheel = useCallback(
+    (event: ReactWheelEvent<SVGSVGElement>) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 0.89;
+      setZoom((prev) => Math.max(0.55, Math.min(maxZoom, Math.round(prev * factor * 100) / 100)));
+    },
+    [maxZoom],
+  );
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<SVGSVGElement>) => {
@@ -239,17 +307,25 @@ export function KnowledgeAtlasModal({
     [pan.x, pan.y],
   );
 
-  const handlePointerMove = useCallback((event: ReactPointerEvent<SVGSVGElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
-    setPan({
-      x: drag.originPanX + dx,
-      y: drag.originPanY + dy,
-    });
-  }, []);
+  const handlePointerMove = useCallback(
+    (event: ReactPointerEvent<SVGSVGElement>) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+      const rect = event.currentTarget.getBoundingClientRect();
+      const svgUnitsPerPx =
+        layout && rect.width > 0 && rect.height > 0
+          ? Math.max(layout.width / rect.width, layout.height / rect.height)
+          : 1;
+      setPan({
+        x: drag.originPanX + dx * svgUnitsPerPx,
+        y: drag.originPanY + dy * svgUnitsPerPx,
+      });
+    },
+    [layout],
+  );
 
   const handlePointerUp = useCallback((event: ReactPointerEvent<SVGSVGElement>) => {
     const drag = dragRef.current;
@@ -299,7 +375,15 @@ export function KnowledgeAtlasModal({
 
   const summary = atlas?.summary;
   const emptyMode = resolveAtlasEmptyMode(atlas);
-  const transformAttr = `translate(${pan.x.toFixed(1)} ${pan.y.toFixed(1)}) translate(${ATLAS_STAGE_WIDTH / 2} ${ATLAS_STAGE_HEIGHT / 2}) scale(${zoom}) translate(${-ATLAS_STAGE_WIDTH / 2} ${-ATLAS_STAGE_HEIGHT / 2})`;
+  const stageWidth = layout?.width ?? ATLAS_STAGE_WIDTH;
+  const stageHeight = layout?.height ?? 600;
+  const stageCx = layout?.centerX ?? stageWidth * 0.5;
+  const stageCy = layout?.centerY ?? stageHeight * 0.5;
+  const transformAttr = `translate(${pan.x.toFixed(1)} ${pan.y.toFixed(1)}) translate(${stageCx} ${stageCy}) scale(${zoom}) translate(${-stageCx} ${-stageCy})`;
+  const denseBridges = Boolean(layout && layout.bridges.length > 40);
+  const canToggleHideIsolated = Boolean(
+    summary && summary.isolated_hub_count > 0 && summary.total_hubs > summary.isolated_hub_count,
+  );
 
   return createPortal(
     <div
@@ -484,44 +568,48 @@ export function KnowledgeAtlasModal({
                 <svg
                   className="ka-stage-svg"
                   data-testid="knowledge-atlas-svg"
-                  viewBox={`0 0 ${ATLAS_STAGE_WIDTH} ${ATLAS_STAGE_HEIGHT}`}
+                  viewBox={`0 0 ${layout.width} ${layout.height}`}
                   onWheel={handleWheel}
                   onPointerDown={handlePointerDown}
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerUp}
                 >
                   <g transform={transformAttr}>
-                    {layout.hubs.length > 2 ? (
-                      <>
-                        <ellipse
-                          className="ka-orbit-guide"
-                          cx={layout.centerX}
-                          cy={layout.centerY}
-                          rx={216}
-                          ry={172}
-                        />
-                        {layout.docs.some((d) => d.doc.is_co_cited) ? (
-                          <ellipse
-                            className="ka-orbit-guide"
-                            cx={layout.centerX}
-                            cy={layout.centerY}
-                            rx={96}
-                            ry={76}
-                          />
-                        ) : null}
-                      </>
-                    ) : null}
+                    {layout.orbitGuides.map((guide, idx) => (
+                      <ellipse
+                        key={`orbit-${idx}-${guide.rx}-${guide.ry}`}
+                        className="ka-orbit-guide"
+                        cx={layout.centerX}
+                        cy={layout.centerY}
+                        rx={guide.rx}
+                        ry={guide.ry}
+                      />
+                    ))}
 
                     {/* 跨画板共引与概念桥接曲线 */}
                     {layout.bridges.map((br) => {
                       const active = !hasFocusDimming || neighborhood.activeBridgeIds.has(br.edge.edge_id);
+                      const isStrongBridge = br.edge.bridge_kind !== 'concept';
+                      const bridgeOpacity = denseBridges
+                        ? active
+                          ? hasFocusDimming
+                            ? 0.86
+                            : isStrongBridge
+                              ? 0.52
+                              : 0.22
+                          : isStrongBridge
+                            ? 0.16
+                            : 0.08
+                        : active
+                          ? 0.84
+                          : 0.18;
                       return (
                         <path
                           key={br.edge.edge_id}
                           className={`ka-bridge-path ka-bridge-path--${br.edge.bridge_kind}`}
                           d={br.pathD}
                           strokeWidth={br.strokeWidth}
-                          opacity={active ? 0.84 : 0.18}
+                          opacity={bridgeOpacity}
                         />
                       );
                     })}
@@ -539,16 +627,17 @@ export function KnowledgeAtlasModal({
                       );
                     })}
 
-                    {/* 共引文献核心锚点 */}
-                    {layout.docs.map((pDoc) => {
+                    {/* 共引文献核心锚点（按选中/悬停 z-order 置顶渲染） */}
+                    {orderedDocs.map((pDoc) => {
                       const isSelected =
                         selection?.kind === 'doc' && selection.id === pDoc.doc.doc_id;
                       const active =
                         !hasFocusDimming || neighborhood.activeDocIds.has(pDoc.doc.doc_id);
+                      const showCaption = visibleLabels.visibleDocIds.has(pDoc.doc.doc_id);
                       const pill = pDoc.doc.is_co_cited
                         ? ATLAS_DOC_PILL_CO_CITED
                         : ATLAS_DOC_PILL_SINGLE;
-                      const caption = truncateLabel(pDoc.doc.title, 15);
+                      const caption = truncateAtlasLabel(pDoc.doc.title, 15);
                       const captionW = measureAtlasLabelWidth(caption, 11);
                       const captionH = 16;
                       const captionY =
@@ -568,6 +657,7 @@ export function KnowledgeAtlasModal({
                           onMouseLeave={() => setHoveredSelection(null)}
                           onClick={() => setSelection({ kind: 'doc', id: pDoc.doc.doc_id })}
                         >
+                          <title>{pDoc.doc.title}</title>
                           <rect
                             className={`ka-doc-pill${isSelected ? ' ka-doc-pill--selected' : ''}`}
                             x={-pill.w / 2}
@@ -579,29 +669,34 @@ export function KnowledgeAtlasModal({
                           <text className="ka-node-count-text" x={0} y={0}>
                             📚 ×{pDoc.doc.cited_hub_count}
                           </text>
-                          <rect
-                            className="ka-caption-bg"
-                            x={-captionW / 2}
-                            y={captionY - captionH / 2}
-                            width={captionW}
-                            height={captionH}
-                            rx={4}
-                          />
-                          <text className="ka-doc-caption" x={0} y={captionY}>
-                            {caption}
-                          </text>
+                          {showCaption ? (
+                            <>
+                              <rect
+                                className="ka-caption-bg"
+                                x={-captionW / 2}
+                                y={captionY - captionH / 2}
+                                width={captionW}
+                                height={captionH}
+                                rx={4}
+                              />
+                              <text className="ka-doc-caption" x={0} y={captionY}>
+                                {caption}
+                              </text>
+                            </>
+                          ) : null}
                         </g>
                       );
                     })}
 
-                    {/* 思考画板与日记图谱节点 */}
-                    {layout.hubs.map((pHub) => {
+                    {/* 思考画板与日记图谱节点（按选中/悬停 z-order 置顶渲染） */}
+                    {orderedHubs.map((pHub) => {
                       const isSelected =
                         selection?.kind === 'hub' && selection.id === pHub.hub.hub_id;
                       const active =
                         !hasFocusDimming || neighborhood.activeHubIds.has(pHub.hub.hub_id);
+                      const showCaption = visibleLabels.visibleHubIds.has(pHub.hub.hub_id);
                       const r = pHub.radius;
-                      const caption = truncateLabel(pHub.hub.title, 16);
+                      const caption = truncateAtlasLabel(pHub.hub.title, 16);
                       const captionW = measureAtlasLabelWidth(caption, 11.5);
                       const captionH = 18;
                       const captionY =
@@ -620,6 +715,7 @@ export function KnowledgeAtlasModal({
                           onClick={() => setSelection({ kind: 'hub', id: pHub.hub.hub_id })}
                           onDoubleClick={() => handleJump(pHub.hub.route)}
                         >
+                          <title>{pHub.hub.title}</title>
                           <circle
                             className={`ka-hub-circle${
                               pHub.hub.hub_kind === 'diary' ? ' ka-hub-circle--diary' : ''
@@ -654,22 +750,32 @@ export function KnowledgeAtlasModal({
                               </text>
                             </>
                           ) : null}
-                          <rect
-                            className="ka-caption-bg"
-                            x={-captionW / 2}
-                            y={captionY - captionH / 2}
-                            width={captionW}
-                            height={captionH}
-                            rx={5}
-                          />
-                          <text className="ka-node-caption" x={0} y={captionY}>
-                            {caption}
-                          </text>
+                          {showCaption ? (
+                            <>
+                              <rect
+                                className="ka-caption-bg"
+                                x={-captionW / 2}
+                                y={captionY - captionH / 2}
+                                width={captionW}
+                                height={captionH}
+                                rx={5}
+                              />
+                              <text className="ka-node-caption" x={0} y={captionY}>
+                                {caption}
+                              </text>
+                            </>
+                          ) : null}
                         </g>
                       );
                     })}
                   </g>
                 </svg>
+
+                {visibleLabels.hiddenHubLabelCount > 0 ? (
+                  <div className="ka-density-hint" data-testid="atlas-density-hint">
+                    高密度视图已精简 {visibleLabels.hiddenHubLabelCount} 个次要标题 · 悬停或放大查看全部
+                  </div>
+                ) : null}
 
                 <div className="ka-stage-controls" aria-label="谱系画布缩放控制">
                   <button
@@ -689,10 +795,32 @@ export function KnowledgeAtlasModal({
                   <button
                     type="button"
                     aria-label="放大谱系视图"
-                    onClick={() => setZoom((z) => Math.min(2.4, Math.round(z * 1.14 * 100) / 100))}
+                    onClick={() => setZoom((z) => Math.min(maxZoom, Math.round(z * 1.14 * 100) / 100))}
                   >
                     +
                   </button>
+                  {selection ? (
+                    <button
+                      type="button"
+                      data-testid="atlas-focus-selected-btn"
+                      aria-label="定位当前选中节点"
+                      onClick={focusSelectedNode}
+                    >
+                      定位
+                    </button>
+                  ) : null}
+                  {canToggleHideIsolated ? (
+                    <button
+                      type="button"
+                      className={hideIsolated ? 'ka-stage-ctrl-active' : undefined}
+                      data-testid="atlas-toggle-hide-isolated"
+                      aria-pressed={hideIsolated}
+                      aria-label="仅看有关联的画板"
+                      onClick={() => setHideIsolated((prev) => !prev)}
+                    >
+                      {hideIsolated ? '已隐孤立' : '仅关联'}
+                    </button>
+                  ) : null}
                 </div>
 
                 <div className="ka-stage-legend" aria-hidden="true">
@@ -755,6 +883,7 @@ export function KnowledgeAtlasModal({
                     onClick={() => {
                       setLens('all');
                       setQuery('');
+                      setHideIsolated(false);
                     }}
                   >
                     重置为全部谱系

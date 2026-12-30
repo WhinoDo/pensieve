@@ -55,11 +55,18 @@ export interface PositionedDocTether {
   pathD: string;
 }
 
+export interface AtlasOrbitGuide {
+  rx: number;
+  ry: number;
+}
+
 export interface KnowledgeAtlasLayoutResult {
   width: number;
   height: number;
   centerX: number;
   centerY: number;
+  isDense: boolean;
+  orbitGuides: AtlasOrbitGuide[];
   hubs: PositionedAtlasHub[];
   docs: PositionedAtlasDoc[];
   bridges: PositionedAtlasBridge[];
@@ -68,11 +75,76 @@ export interface KnowledgeAtlasLayoutResult {
   docById: Map<string, PositionedAtlasDoc>;
 }
 
+export interface AtlasVisibleLabelsResult {
+  visibleHubIds: Set<string>;
+  visibleDocIds: Set<string>;
+  totalHubCount: number;
+  hiddenHubLabelCount: number;
+}
+
 export const ATLAS_STAGE_WIDTH = 920;
 export const ATLAS_STAGE_HEIGHT = 600;
+export const ATLAS_DENSE_HUB_THRESHOLD = 14;
+export const ATLAS_LABEL_DECLUTTER_THRESHOLD = 20;
+
+export function truncateAtlasLabel(raw: string, maxChars: number): string {
+  const clean = raw.trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+}
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+function computeHubImportance(hub: AtlasGraphHub): number {
+  return (
+    hub.cited_doc_count * 5 +
+    hub.shared_bridge_count * 3 +
+    hub.open_issue_count * 1.6 +
+    hub.formula_count * 1.2 +
+    Math.log2(Math.max(0, hub.node_count) + 2)
+  );
+}
+
+function estimateEllipsePerimeter(rx: number, ry: number): number {
+  const sum = rx + ry;
+  const radicand = Math.max(0, (3 * rx + ry) * (rx + 3 * ry));
+  return Math.PI * (3 * sum - Math.sqrt(radicand));
+}
+
+interface AllocatedEllipticalRing {
+  rx: number;
+  ry: number;
+  hubs: AtlasGraphHub[];
+  ringIndex: number;
+}
+
+function allocateEllipticalRings(
+  hubs: AtlasGraphHub[],
+  startRx: number,
+  startRy: number,
+  stepRx: number,
+  stepRy: number,
+  arcPitch: number,
+): { rings: AllocatedEllipticalRing[]; maxRx: number; maxRy: number } {
+  const rings: AllocatedEllipticalRing[] = [];
+  let cursor = 0;
+  let ringIndex = 0;
+  let maxRx = 0;
+  let maxRy = 0;
+  while (cursor < hubs.length) {
+    const rx = startRx + ringIndex * stepRx;
+    const ry = startRy + ringIndex * stepRy;
+    const capacity = Math.max(8, Math.floor(estimateEllipsePerimeter(rx, ry) / arcPitch));
+    const slice = hubs.slice(cursor, cursor + capacity);
+    rings.push({ rx, ry, hubs: slice, ringIndex });
+    maxRx = rx;
+    maxRy = ry;
+    cursor += slice.length;
+    ringIndex += 1;
+  }
+  return { rings, maxRx, maxRy };
 }
 
 export function computeHubRadius(nodeCount: number): number {
@@ -372,16 +444,16 @@ export function computeKnowledgeAtlasLayout(
   options: {
     lens?: AtlasLensMode;
     query?: string;
+    hideIsolated?: boolean;
     width?: number;
     height?: number;
   } = {},
 ): KnowledgeAtlasLayoutResult {
   const lens: AtlasLensMode = options.lens ?? 'all';
   const needle = (options.query ?? '').trim().toLowerCase();
-  const width = options.width ?? ATLAS_STAGE_WIDTH;
-  const height = options.height ?? ATLAS_STAGE_HEIGHT;
-  const cx = width * 0.5;
-  const cy = height * 0.5;
+  const hideIsolated = Boolean(options.hideIsolated);
+  const baseWidth = options.width ?? ATLAS_STAGE_WIDTH;
+  const baseHeight = options.height ?? ATLAS_STAGE_HEIGHT;
 
   // 1. 按视角（Lens）与搜索词过滤画板与文献
   const matchedDocIds = new Set<string>();
@@ -476,56 +548,167 @@ export function computeKnowledgeAtlasLayout(
   }
 
   const connectedHubsRaw = filteredHubs.filter((h) => bridgeHubSet.has(h.hub_id));
-  const isolatedHubs = filteredHubs.filter((h) => !bridgeHubSet.has(h.hub_id));
-  const connectedHubs = orderConnectedHubsByAffinity(connectedHubsRaw, filteredBridges);
+  const isolatedHubsRaw = filteredHubs.filter((h) => !bridgeHubSet.has(h.hub_id));
+  const isolatedHubs =
+    hideIsolated && connectedHubsRaw.length > 0
+      ? []
+      : [...isolatedHubsRaw].sort((a, b) => {
+          if (b.node_count !== a.node_count) return b.node_count - a.node_count;
+          if (b.open_issue_count !== a.open_issue_count) return b.open_issue_count - a.open_issue_count;
+          return a.hub_id.localeCompare(b.hub_id);
+        });
+
+  const coCitedDocs = filteredDocs.filter((d) => d.is_co_cited);
+  const singleDocs = filteredDocs.filter((d) => !d.is_co_cited);
+
+  const visibleHubCount = connectedHubsRaw.length + isolatedHubs.length;
+  const isDense = visibleHubCount > ATLAS_DENSE_HUB_THRESHOLD || coCitedDocs.length > 6;
+
+  let width = baseWidth;
+  let height = baseHeight;
+  let cx = width * 0.5;
+  let cy = height * 0.5;
 
   const positionedHubs: PositionedAtlasHub[] = [];
   const hubById = new Map<string, PositionedAtlasHub>();
+  const orbitGuides: AtlasOrbitGuide[] = [];
+  let coCitedCoreMaxRx = 112;
+  let coCitedCoreMaxRy = 86;
 
   // 2. 排布主环（Connected Hubs）与外环（Isolated Hubs）
-  if (connectedHubs.length === 1 && isolatedHubs.length === 0 && filteredDocs.length === 0) {
-    const only = connectedHubs[0]!;
-    const item: PositionedAtlasHub = {
-      hub: only,
-      x: cx,
-      y: cy,
-      radius: computeHubRadius(only.node_count),
-      ring: 'connected',
-      labelPlacement: 'below',
-    };
-    positionedHubs.push(item);
-    hubById.set(only.hub_id, item);
-  } else {
-    const connCount = connectedHubs.length;
-    const baseRx = connCount <= 6 ? 196 : connCount <= 14 ? 218 : 244;
-    const baseRy = connCount <= 6 ? 156 : connCount <= 14 ? 174 : 194;
-    for (let i = 0; i < connCount; i++) {
-      const hub = connectedHubs[i]!;
-      const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, connCount);
-      const stagger = connCount > 9 ? (i % 2 === 0 ? 1 : 0.88) : 1;
+  if (!isDense) {
+    const connectedHubs = orderConnectedHubsByAffinity(connectedHubsRaw, filteredBridges);
+    if (connectedHubs.length === 1 && isolatedHubs.length === 0 && filteredDocs.length === 0) {
+      const only = connectedHubs[0]!;
       const item: PositionedAtlasHub = {
-        hub,
-        x: cx + Math.cos(angle) * baseRx * stagger,
-        y: cy + Math.sin(angle) * baseRy * stagger,
-        radius: computeHubRadius(hub.node_count),
+        hub: only,
+        x: cx,
+        y: cy,
+        radius: computeHubRadius(only.node_count),
         ring: 'connected',
         labelPlacement: 'below',
       };
       positionedHubs.push(item);
-      hubById.set(hub.hub_id, item);
-    }
-
-    const isoCount = isolatedHubs.length;
-    if (isoCount > 0) {
-      const outerRx = connCount > 0 ? Math.min(width * 0.42, baseRx + 106) : 204;
-      const outerRy = connCount > 0 ? Math.min(height * 0.4, baseRy + 72) : 162;
-      for (let i = 0; i < isoCount; i++) {
-        const hub = isolatedHubs[i]!;
-        const angle = -Math.PI / 2 + Math.PI / Math.max(4, isoCount) + (2 * Math.PI * i) / isoCount;
+      hubById.set(only.hub_id, item);
+    } else {
+      const connCount = connectedHubs.length;
+      const baseRx = connCount <= 6 ? 196 : 218;
+      const baseRy = connCount <= 6 ? 156 : 174;
+      for (let i = 0; i < connCount; i++) {
+        const hub = connectedHubs[i]!;
+        const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, connCount);
+        const stagger = connCount > 9 ? (i % 2 === 0 ? 1 : 0.88) : 1;
         const item: PositionedAtlasHub = {
           hub,
-          x: cx + Math.cos(angle) * outerRx,
-          y: cy + Math.sin(angle) * outerRy,
+          x: cx + Math.cos(angle) * baseRx * stagger,
+          y: cy + Math.sin(angle) * baseRy * stagger,
+          radius: computeHubRadius(hub.node_count),
+          ring: 'connected',
+          labelPlacement: 'below',
+        };
+        positionedHubs.push(item);
+        hubById.set(hub.hub_id, item);
+      }
+
+      const isoCount = isolatedHubs.length;
+      if (isoCount > 0) {
+        const outerRx = connCount > 0 ? Math.min(width * 0.42, baseRx + 106) : 204;
+        const outerRy = connCount > 0 ? Math.min(height * 0.4, baseRy + 72) : 162;
+        for (let i = 0; i < isoCount; i++) {
+          const hub = isolatedHubs[i]!;
+          const angle = -Math.PI / 2 + Math.PI / Math.max(4, isoCount) + (2 * Math.PI * i) / isoCount;
+          const item: PositionedAtlasHub = {
+            hub,
+            x: cx + Math.cos(angle) * outerRx,
+            y: cy + Math.sin(angle) * outerRy,
+            radius: computeHubRadius(hub.node_count),
+            ring: 'isolated',
+            labelPlacement: 'below',
+          };
+          positionedHubs.push(item);
+          hubById.set(hub.hub_id, item);
+        }
+      }
+
+      if (visibleHubCount > 2) {
+        orbitGuides.push({ rx: 216, ry: 172 });
+        if (coCitedDocs.length > 0) {
+          orbitGuides.push({ rx: 96, ry: 76 });
+        }
+      }
+    }
+  } else {
+    // 高密度多同心椭圆层布局：动态扩展世界画布尺寸，确保 36~240+ 画板零挤爆、零重叠
+    const connectedByImportance = [...connectedHubsRaw].sort((a, b) => {
+      const diff = computeHubImportance(b) - computeHubImportance(a);
+      if (Math.abs(diff) > 1e-6) return diff;
+      return a.hub_id.localeCompare(b.hub_id);
+    });
+
+    const coreRx = coCitedDocs.length > 0 ? Math.max(96, 68 + Math.sqrt(coCitedDocs.length) * 34) : 0;
+    const coreRy = Math.round(coreRx * 0.76);
+    coCitedCoreMaxRx = Math.max(92, coreRx + 18);
+    coCitedCoreMaxRy = Math.max(72, coreRy + 14);
+
+    const connStartRx = Math.max(210, coreRx + 126);
+    const connStartRy = Math.round(connStartRx * 0.76);
+    const connPlan = allocateEllipticalRings(
+      connectedByImportance,
+      connStartRx,
+      connStartRy,
+      114,
+      88,
+      104,
+    );
+
+    const isoStartRx = connectedByImportance.length > 0 ? connPlan.maxRx + 128 : 144;
+    const isoStartRy = connectedByImportance.length > 0 ? connPlan.maxRy + 98 : 110;
+    const isoPlan = allocateEllipticalRings(isolatedHubs, isoStartRx, isoStartRy, 108, 84, 96);
+
+    const outerRx = Math.max(connPlan.maxRx, isoPlan.maxRx, 240) + (singleDocs.length > 0 ? 96 : 0);
+    const outerRy = Math.max(connPlan.maxRy, isoPlan.maxRy, 180) + (singleDocs.length > 0 ? 76 : 0);
+
+    width = Math.max(baseWidth, Math.ceil((outerRx + 116) * 2));
+    height = Math.max(baseHeight, Math.ceil((outerRy + 88) * 2));
+    cx = width * 0.5;
+    cy = height * 0.5;
+
+    if (coCitedDocs.length > 0) {
+      orbitGuides.push({ rx: Math.round(coreRx), ry: Math.round(coreRy) });
+    }
+
+    for (const ring of connPlan.rings) {
+      const orderedRingHubs = orderConnectedHubsByAffinity(ring.hubs, filteredBridges);
+      const count = orderedRingHubs.length;
+      const phase = ring.ringIndex % 2 === 1 ? Math.PI / Math.max(1, count) : 0;
+      orbitGuides.push({ rx: Math.round(ring.rx), ry: Math.round(ring.ry) });
+      for (let i = 0; i < count; i++) {
+        const hub = orderedRingHubs[i]!;
+        const angle = -Math.PI / 2 + phase + (2 * Math.PI * i) / Math.max(1, count);
+        const item: PositionedAtlasHub = {
+          hub,
+          x: cx + Math.cos(angle) * ring.rx,
+          y: cy + Math.sin(angle) * ring.ry,
+          radius: computeHubRadius(hub.node_count),
+          ring: 'connected',
+          labelPlacement: 'below',
+        };
+        positionedHubs.push(item);
+        hubById.set(hub.hub_id, item);
+      }
+    }
+
+    for (const ring of isoPlan.rings) {
+      const count = ring.hubs.length;
+      const phase = ((ring.ringIndex + connPlan.rings.length) % 2 === 1 ? Math.PI / Math.max(1, count) : 0);
+      orbitGuides.push({ rx: Math.round(ring.rx), ry: Math.round(ring.ry) });
+      for (let i = 0; i < count; i++) {
+        const hub = ring.hubs[i]!;
+        const angle = -Math.PI / 2 + phase + (2 * Math.PI * i) / Math.max(1, count);
+        const item: PositionedAtlasHub = {
+          hub,
+          x: cx + Math.cos(angle) * ring.rx,
+          y: cy + Math.sin(angle) * ring.ry,
           radius: computeHubRadius(hub.node_count),
           ring: 'isolated',
           labelPlacement: 'below',
@@ -539,9 +722,6 @@ export function computeKnowledgeAtlasLayout(
   // 3. 排布共引文献核心锚点（位于引用画板的向心加权质心）与单引文献卫星节点
   const positionedDocs: PositionedAtlasDoc[] = [];
   const docById = new Map<string, PositionedAtlasDoc>();
-
-  const coCitedDocs = filteredDocs.filter((d) => d.is_co_cited);
-  const singleDocs = filteredDocs.filter((d) => !d.is_co_cited);
 
   for (let idx = 0; idx < coCitedDocs.length; idx++) {
     const doc = coCitedDocs[idx]!;
@@ -560,18 +740,30 @@ export function computeKnowledgeAtlasLayout(
     if (citingPositions.length >= 2) {
       const avgX = citingPositions.reduce((acc, p) => acc + p.x, 0) / citingPositions.length;
       const avgY = citingPositions.reduce((acc, p) => acc + p.y, 0) / citingPositions.length;
-      x = cx + (avgX - cx) * 0.46;
-      y = cy + (avgY - cy) * 0.46;
+      const pullRatio = isDense ? 0.34 : 0.46;
+      x = cx + (avgX - cx) * pullRatio;
+      y = cy + (avgY - cy) * pullRatio;
+      if (isDense) {
+        const nx = (x - cx) / Math.max(1, coCitedCoreMaxRx);
+        const ny = (y - cy) / Math.max(1, coCitedCoreMaxRy);
+        const norm = Math.hypot(nx, ny);
+        if (norm > 1) {
+          x = cx + (x - cx) / norm;
+          y = cy + (y - cy) / norm;
+        }
+      }
     } else if (coCitedDocs.length > 1) {
       const angle = (2 * Math.PI * idx) / coCitedDocs.length;
-      x = cx + Math.cos(angle) * 58;
-      y = cy + Math.sin(angle) * 46;
+      const spread = isDense ? Math.min(coCitedCoreMaxRx * 0.72, 56 + idx * 6) : 58;
+      x = cx + Math.cos(angle) * spread;
+      y = cy + Math.sin(angle) * spread * 0.78;
     }
     // 防止多个完全同质心的共引文献退化到同一点
     if (coCitedDocs.length > 1) {
       const tinyAngle = (2 * Math.PI * idx) / coCitedDocs.length;
-      x += Math.cos(tinyAngle) * 14;
-      y += Math.sin(tinyAngle) * 14;
+      const jitter = isDense ? 22 : 14;
+      x += Math.cos(tinyAngle) * jitter;
+      y += Math.sin(tinyAngle) * jitter;
     }
     const item: PositionedAtlasDoc = {
       doc,
@@ -611,18 +803,19 @@ export function computeKnowledgeAtlasLayout(
     docById.set(doc.doc_id, item);
   }
 
-  // 4. 确定性碰撞消解（5 轮圆盘解析推开保证高密度 36+ 画板零重叠越界，随后对文献宽标题胶囊做专项防叠交错）
+  // 4. 确定性碰撞消解（常规 5 轮、高密度最多 16 轮解析推开并早停，保证 140+ 画板零重叠零越界）
   interface DiscBody {
     x: number;
     y: number;
     r: number;
     apply: (nx: number, ny: number) => void;
   }
+  const hubCollisionPad = isDense ? 14 : 16;
   const bodies: DiscBody[] = [
     ...positionedHubs.map((h) => ({
       x: h.x,
       y: h.y,
-      r: h.radius + 16,
+      r: h.radius + hubCollisionPad,
       apply: (nx: number, ny: number) => {
         h.x = nx;
         h.y = ny;
@@ -641,7 +834,9 @@ export function computeKnowledgeAtlasLayout(
 
   const padX = 82;
   const padY = 56;
-  for (let pass = 0; pass < 5; pass++) {
+  const maxPasses = isDense ? 16 : 5;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let maxOverlap = 0;
     for (let i = 0; i < bodies.length; i++) {
       const bi = bodies[i]!;
       for (let j = i + 1; j < bodies.length; j++) {
@@ -651,12 +846,14 @@ export function computeKnowledgeAtlasLayout(
         let dist = Math.hypot(dx, dy);
         const minDist = bi.r + bj.r;
         if (dist < minDist) {
+          const overlap = minDist - dist;
+          if (overlap > maxOverlap) maxOverlap = overlap;
           if (dist < 0.01) {
             dx = 1;
             dy = 0.25;
             dist = Math.hypot(dx, dy);
           }
-          const push = (minDist - dist) * 0.5;
+          const push = overlap * 0.5;
           const ux = dx / dist;
           const uy = dy / dist;
           bi.x -= ux * push;
@@ -669,6 +866,9 @@ export function computeKnowledgeAtlasLayout(
     for (const b of bodies) {
       b.x = clamp(b.x, padX, width - padX);
       b.y = clamp(b.y, padY, height - padY);
+    }
+    if (isDense && maxOverlap < 0.25) {
+      break;
     }
   }
   for (const b of bodies) {
@@ -758,12 +958,181 @@ export function computeKnowledgeAtlasLayout(
     height,
     centerX: cx,
     centerY: cy,
+    isDense,
+    orbitGuides,
     hubs: positionedHubs,
     docs: positionedDocs,
     bridges: positionedBridges,
     tethers,
     hubById,
     docById,
+  };
+}
+
+interface LabelBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
+  return a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+}
+
+function boxOverlapsCircle(box: LabelBox, cx: number, cy: number, r: number): boolean {
+  const nearestX = clamp(cx, box.x1, box.x2);
+  const nearestY = clamp(cy, box.y1, box.y2);
+  return Math.hypot(cx - nearestX, cy - nearestY) < r;
+}
+
+function computeHubCaptionBox(pHub: PositionedAtlasHub, padX: number, padY: number): LabelBox {
+  const caption = truncateAtlasLabel(pHub.hub.title, 16);
+  const w = measureAtlasLabelWidth(caption, 11.5);
+  const h = 18;
+  const cy = pHub.labelPlacement === 'above' ? pHub.y - (pHub.radius + 14) : pHub.y + (pHub.radius + 15);
+  return {
+    x1: pHub.x - w * 0.5 - padX,
+    y1: cy - h * 0.5 - padY,
+    x2: pHub.x + w * 0.5 + padX,
+    y2: cy + h * 0.5 + padY,
+  };
+}
+
+function computeDocCaptionBox(pDoc: PositionedAtlasDoc, padX: number, padY: number): LabelBox {
+  const pill = pDoc.doc.is_co_cited ? ATLAS_DOC_PILL_CO_CITED : ATLAS_DOC_PILL_SINGLE;
+  const caption = truncateAtlasLabel(pDoc.doc.title, 15);
+  const w = measureAtlasLabelWidth(caption, 11);
+  const h = 16;
+  const cy =
+    pDoc.labelPlacement === 'above'
+      ? pDoc.y - (pill.h * 0.5 + 12)
+      : pDoc.y + (pill.h * 0.5 + 13);
+  return {
+    x1: pDoc.x - w * 0.5 - padX,
+    y1: cy - h * 0.5 - padY,
+    x2: pDoc.x + w * 0.5 + padX,
+    y2: cy + h * 0.5 + padY,
+  };
+}
+
+/**
+ * 高密度画布语义标签防叠裁剪：
+ * - 画板 <= 20 个时全量展示全部标题；
+ * - 画板 > 20 个时优先保证悬停/选中节点、直接邻域与共引文献标题可见，其余按权重贪心占位避免文字互相盖死；
+ * - 放大视图后逐步放宽边距约束，显露局部细节标题。
+ */
+export function computeVisibleAtlasLabelIds(
+  layout: KnowledgeAtlasLayoutResult,
+  options: {
+    zoom?: number;
+    selection?: AtlasSelection;
+    hoveredSelection?: AtlasSelection;
+    activeHubIds?: ReadonlySet<string>;
+    activeDocIds?: ReadonlySet<string>;
+  } = {},
+): AtlasVisibleLabelsResult {
+  const totalHubCount = layout.hubs.length;
+  if (totalHubCount <= ATLAS_LABEL_DECLUTTER_THRESHOLD) {
+    return {
+      visibleHubIds: new Set(layout.hubs.map((h) => h.hub.hub_id)),
+      visibleDocIds: new Set(layout.docs.map((d) => d.doc.doc_id)),
+      totalHubCount,
+      hiddenHubLabelCount: 0,
+    };
+  }
+
+  const zoom = Math.max(0.25, options.zoom ?? 1);
+  const effectiveScale = (ATLAS_STAGE_WIDTH / Math.max(ATLAS_STAGE_WIDTH, layout.width)) * zoom;
+  const padX = effectiveScale >= 1.25 ? 2 : 5;
+  const padY = effectiveScale >= 1.25 ? 1 : 3;
+  const checkCircleOcclusion = effectiveScale < 1.25;
+
+  const visibleHubIds = new Set<string>();
+  const visibleDocIds = new Set<string>();
+  const placedBoxes: LabelBox[] = [];
+
+  const forceSelect = (sel: AtlasSelection | undefined) => {
+    if (!sel) return;
+    if (sel.kind === 'hub') {
+      const ph = layout.hubById.get(sel.id);
+      if (ph && !visibleHubIds.has(sel.id)) {
+        visibleHubIds.add(sel.id);
+        placedBoxes.push(computeHubCaptionBox(ph, padX, padY));
+      }
+    } else {
+      const pd = layout.docById.get(sel.id);
+      if (pd && !visibleDocIds.has(sel.id)) {
+        visibleDocIds.add(sel.id);
+        placedBoxes.push(computeDocCaptionBox(pd, padX, padY));
+      }
+    }
+  };
+
+  // Tier 0: 悬停与当前选中节点始终展示标签并拥有最高占位权
+  forceSelect(options.hoveredSelection);
+  forceSelect(options.selection);
+
+  const tryPlaceDoc = (pd: PositionedAtlasDoc): void => {
+    if (visibleDocIds.has(pd.doc.doc_id)) return;
+    const box = computeDocCaptionBox(pd, padX, padY);
+    if (placedBoxes.some((existing) => boxesOverlap(existing, box))) return;
+    visibleDocIds.add(pd.doc.doc_id);
+    placedBoxes.push(box);
+  };
+
+  const tryPlaceHub = (ph: PositionedAtlasHub, allowCircleTouch: boolean): void => {
+    if (visibleHubIds.has(ph.hub.hub_id)) return;
+    const box = computeHubCaptionBox(ph, padX, padY);
+    if (placedBoxes.some((existing) => boxesOverlap(existing, box))) return;
+    if (checkCircleOcclusion && !allowCircleTouch) {
+      for (const other of layout.hubs) {
+        if (other.hub.hub_id === ph.hub.hub_id) continue;
+        if (boxOverlapsCircle(box, other.x, other.y, other.radius + 2)) {
+          return;
+        }
+      }
+    }
+    visibleHubIds.add(ph.hub.hub_id);
+    placedBoxes.push(box);
+  };
+
+  const activeDocIds = options.activeDocIds ?? new Set<string>();
+  const activeHubIds = options.activeHubIds ?? new Set<string>();
+
+  // Tier 1: 邻域文献、共引文献与当前邻域画板
+  for (const pd of layout.docs) {
+    if (activeDocIds.has(pd.doc.doc_id) || pd.doc.is_co_cited) {
+      tryPlaceDoc(pd);
+    }
+  }
+  const activeHubs = layout.hubs
+    .filter((ph) => activeHubIds.has(ph.hub.hub_id))
+    .sort((a, b) => computeHubImportance(b.hub) - computeHubImportance(a.hub));
+  for (const ph of activeHubs) {
+    tryPlaceHub(ph, true);
+  }
+
+  // Tier 2: 其余文献与按重要度降序排布的锚点画板
+  for (const pd of layout.docs) {
+    tryPlaceDoc(pd);
+  }
+  const remainingHubs = layout.hubs
+    .filter((ph) => !visibleHubIds.has(ph.hub.hub_id))
+    .sort((a, b) => {
+      const diff = computeHubImportance(b.hub) - computeHubImportance(a.hub);
+      if (Math.abs(diff) > 1e-6) return diff;
+      return a.hub.hub_id.localeCompare(b.hub.hub_id);
+    });
+  for (const ph of remainingHubs) {
+    tryPlaceHub(ph, false);
+  }
+
+  return {
+    visibleHubIds,
+    visibleDocIds,
+    totalHubCount,
+    hiddenHubLabelCount: Math.max(0, totalHubCount - visibleHubIds.size),
   };
 }
 

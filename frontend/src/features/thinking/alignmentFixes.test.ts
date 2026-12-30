@@ -867,3 +867,59 @@ test('BUG-20a4e0-R1-11: left pod cell toolbar stays single-row compact at 400px 
   assert.match(cellListTsx, /data-overflow-bottom=/);
   assert.match(cellListTsx, /tg-cell-stack-scroll-hint/);
 });
+
+test('card header keeps tag and external-ref badge aligned without right-floating staircase wrap', () => {
+  const css = readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const cardTsx = readFileSync(new URL('./ThinkingCardNode.tsx', import.meta.url), 'utf8');
+
+  // 1. Header outer row stays nowrap so right-corner action tools never drop to a staircase second row
+  const headerMatch = css.match(/(?:^|\n)\.tg-card-header\s*\{([^}]*)\}/);
+  assert.ok(headerMatch, 'missing .tg-card-header rule');
+  assert.match(headerMatch[1]!, /flex-wrap:\s*nowrap/, 'expected .tg-card-header flex-wrap: nowrap');
+
+  // 2. Left main group wraps cleanly left-aligned when extra badges appear, never floats to right
+  const headerMainMatch = css.match(/(?:^|\n)\.tg-card-header-main\s*\{([^}]*)\}/);
+  assert.ok(headerMainMatch, 'missing .tg-card-header-main rule');
+  assert.match(headerMainMatch[1]!, /flex-wrap:\s*wrap/, 'expected .tg-card-header-main flex-wrap: wrap');
+  assert.match(headerMainMatch[1]!, /min-width:\s*0/, 'expected .tg-card-header-main min-width: 0');
+
+  // 3. Kind badge can shrink cleanly on ultra-long tags instead of breaking header alignment
+  const kindMatch = css.match(/(?:^|\n)\.tg-card-kind\s*\{([^}]*)\}/);
+  assert.ok(kindMatch, 'missing .tg-card-kind rule');
+  assert.ok(
+    !/flex-shrink:\s*0/.test(kindMatch[1]!),
+    'expected .tg-card-kind not to lock flex-shrink: 0 so ellipsis works when space is tight',
+  );
+
+  // 4. Right tools container stays single-row pinned to top-right and only holds corner action triggers
+  const toolsMatch = css.match(/(?:^|\n)\.tg-card-tools\s*\{([^}]*)\}/);
+  assert.ok(toolsMatch, 'missing .tg-card-tools rule');
+  assert.match(toolsMatch[1]!, /flex-wrap:\s*nowrap/, 'expected .tg-card-tools flex-wrap: nowrap');
+  assert.match(toolsMatch[1]!, /flex-shrink:\s*0/, 'expected .tg-card-tools flex-shrink: 0');
+
+  // 5. External reference chip renders inside .tg-card-header-main alongside .tg-card-kind (not trapped inside .tg-card-tools)
+  const mainSlotMatch = cardTsx.match(/className="tg-card-header-main">([\s\S]*?)<\/div>\s*(?:\{hasHeaderActions|<div className="tg-card-tools")/);
+  assert.ok(mainSlotMatch, 'expected .tg-card-header-main wrapping tag + metadata chips in ThinkingCardNode.tsx');
+  assert.match(mainSlotMatch[1]!, /tg-card-kind/, 'expected .tg-card-kind inside .tg-card-header-main');
+  assert.match(mainSlotMatch[1]!, /tg-external-fence-chip/, 'expected .tg-external-fence-chip inside .tg-card-header-main');
+});
+
+test('card expand toggle renders above attached reference links and ref chips avoid global 44px button bloat', () => {
+  const css = readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const cardTsx = readFileSync(new URL('./ThinkingCardNode.tsx', import.meta.url), 'utf8');
+
+  const expandIdx = cardTsx.indexOf('className="tg-card-expand-row"');
+  const refBadgesIdx = cardTsx.indexOf('className="tg-card-ref-badges"');
+  assert.ok(expandIdx > 0 && refBadgesIdx > 0, 'missing .tg-card-expand-row or .tg-card-ref-badges in ThinkingCardNode.tsx');
+  assert.ok(
+    expandIdx < refBadgesIdx,
+    'expected .tg-card-expand-row to render before .tg-card-ref-badges so reference links stay in the footer below expand toggle',
+  );
+
+  const chipMatch = css.match(/\.tg-pane\s+\.tg-card-ref-chip\s*\{([^}]*)\}/);
+  assert.ok(chipMatch, 'missing .tg-pane .tg-card-ref-chip rule to override global 44px button min-height');
+  const minHMatch = chipMatch[1]!.match(/min-height:\s*(\d+)px/);
+  assert.ok(minHMatch && Number(minHMatch[1]) >= 24 && Number(minHMatch[1]) <= 28, `expected .tg-card-ref-chip min-height in [24, 28]px, got ${minHMatch?.[1]}`);
+  assert.match(chipMatch[1]!, /text-align:\s*left/);
+  assert.match(chipMatch[1]!, /text-overflow:\s*ellipsis/);
+});

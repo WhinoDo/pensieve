@@ -240,12 +240,12 @@ function ThinkingEdgeComponent({
           className={`tg-edge-pulse tg-edge-pulse--${targetKind}`}
           aria-hidden="true"
         >
-          <circle r="5.5" className="tg-edge-pulse-halo">
+          <circle r="4.2" className="tg-edge-pulse-halo">
             <animateMotion dur={pulseDuration} repeatCount="indefinite" rotate="auto">
               <mpath href={`#${id}`} />
             </animateMotion>
           </circle>
-          <circle r="2.75" className="tg-edge-pulse-core">
+          <circle r="2.1" className="tg-edge-pulse-core">
             <animateMotion dur={pulseDuration} repeatCount="indefinite" rotate="auto">
               <mpath href={`#${id}`} />
             </animateMotion>

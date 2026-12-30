@@ -36,6 +36,7 @@ import {
   stripEmojiText,
   type BranchDiffStatus,
   type BranchNodeDiffInfo,
+  type CardKind,
   type LayoutMode,
   type NodeReferenceItem,
   type Point2D,
@@ -43,6 +44,19 @@ import {
   type SemanticZoomLod,
   type ThinkingNode,
 } from './types';
+
+const KIND_SPEC_CODE: Record<CardKind, string> = {
+  issue: 'ISS',
+  conclusion: 'DEC',
+  formula: 'EQ',
+  source: 'REF',
+  fact: 'FCT',
+  action: 'ACT',
+  option: 'OPT',
+  pro: 'PRO',
+  con: 'CON',
+  ghost_question: 'GAP',
+};
 
 const BRANCH_DIFF_BADGE_META: Record<
   Exclude<BranchDiffStatus, 'unchanged'>,
@@ -465,6 +479,38 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
   };
 
   const canSummonWheel = !isGhost && !isCandidate && Boolean(onOpenActionWheel);
+  const isCompactLod = effectiveLod === 'compact';
+  const showSpecCode =
+    effectiveLod === 'detail' &&
+    !isDiffHighlighted &&
+    !node.dev_status &&
+    weighableOptionCount < 2 &&
+    !(hasChildren && isCollapsed && hiddenChildCount > 0) &&
+    !(isExternalReference && !isSource) &&
+    sidecarHints.length === 0 &&
+    !isWeighedSelected &&
+    !isUnselectedOptionRoot &&
+    !isPreviewDimmed;
+  const hasHeaderActions =
+    !isMacroLod && (showSpecCode || isPinned || canSummonWheel || (!isCandidate && Boolean(onDeleteNode)));
+  const pluginFooterSlot = !isMacroLod && renderPluginFooterSlot ? renderPluginFooterSlot(node) : null;
+  const hasVisibleQuote =
+    !isCompactLod && Boolean(hasVerifiedEvidence && node.evidence && !isDuplicateCompactQuote);
+  const hasVisibleAiReview = !isCompactLod && Boolean(node.ai_review);
+  const hasTrayContent =
+    !isMacroLod &&
+    (isFormula ||
+      hasLatex ||
+      (portalLinks.length > 0 && Boolean(onNavigateBoardPortal)) ||
+      Boolean(pluginFooterSlot) ||
+      hasVisibleQuote ||
+      hasVisibleAiReview ||
+      Boolean(isRefEvidence && node.evidence && node.evidence.source_id) ||
+      Boolean(isGhost && isExpanded && node.insert_skeleton) ||
+      canToggleExpand ||
+      (attachedRefs.length > 0 && !isSource) ||
+      isCandidate ||
+      isGhost);
 
   useLayoutEffect(() => {
     onRegisterCardDom?.(node.id, cardRef.current);
@@ -666,17 +712,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         onContextMenu={handleContextMenu}
         onPointerDown={handlePointerDown}
       >
-        <span className="tg-card-rail" aria-hidden="true" />
-
         <div className="tg-card-header">
-          <span className={`tg-card-kind tg-card-kind--${node.kind}${isOverturned ? ' tg-card-kind--overturned' : ''}`} title={meta.badge}>
-            {!hideEmojiIcons ? (
-              <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
-            ) : null}
-            <span className="tg-card-kind-text">{meta.badge}</span>
-          </span>
+          <div className="tg-card-header-main">
+            <span className="tg-card-rail" aria-hidden="true" />
+            <span className={`tg-card-kind tg-card-kind--${node.kind}${isOverturned ? ' tg-card-kind--overturned' : ''}`} title={meta.badge}>
+              {!hideEmojiIcons ? (
+                <span className="tg-card-icon" aria-hidden="true">{meta.icon}</span>
+              ) : null}
+              <span className="tg-card-kind-text">{meta.badge}</span>
+            </span>
 
-          <div className="tg-card-tools">
             {branchDiff && branchDiff.status !== 'unchanged' ? (
               <span
                 className={`tg-diff-badge tg-diff-badge--${branchDiff.status}`}
@@ -712,154 +757,172 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
               ) : null
             ) : (
               <>
-            {(isFormula || hasLatex) && formulaEquivalence === 'equivalent' ? (
-              <span
-                className="tg-formula-equiv-badge"
-                title="已校验：与父公式代数恒等"
-              >
-                ≡ 恒等
-              </span>
-            ) : null}
-            {isExternalReference && !isSource ? (
-              <span
-                className="tg-external-fence-chip"
-                title="外部资料参考节点，未经本人转化不计入个人判断模型"
-              >
-                外部参考
-              </span>
-            ) : null}
-            {weighableOptionCount >= 2 ? (
-              <button
-                type="button"
-                className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : ''}`}
-                aria-label={
-                  isIssueDecided
-                    ? '该分叉议题已拍板，点击查看或调整倾向'
-                    : `待拍板（${weighableOptionCount} 个选项），点击记录取舍判断`
-                }
-                title={
-                  isIssueDecided
-                    ? '该分叉议题已记录拍板倾向（点击可查看或调整）'
-                    : `该议题下有 ${weighableOptionCount} 个分支待拍板（点击记录你的取舍判断）`
-                }
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (onWeighIssue) onWeighIssue(node);
-                  else onSelectNode(node);
-                }}
-              >
-                {isIssueDecided ? (
-                  '✓ 已拍板'
-                ) : hideEmojiIcons ? (
-                  `待拍板 (${weighableOptionCount})`
-                ) : (
-                  <>
-                    <span aria-hidden="true">⚖️</span>
-                    <span>{` 待拍板 (${weighableOptionCount})`}</span>
-                  </>
-                )}
-              </button>
-            ) : null}
-            {isWeighedSelected ? (
-              <span className="tg-weighed-chip" title="已暂存为当前议题的主选倾向">
-                ★ 已倾向
-              </span>
-            ) : isUnselectedOptionRoot ? (
-              <span
-                className="tg-unselected-branch-chip"
-                title="当时未选的备选分支，留痕保留供事后反思对照"
-              >
-                未选分支
-              </span>
-            ) : null}
-            {isPreviewDimmed ? (
-              <span className="tg-archive-preview-chip">将归档</span>
-            ) : null}
-            {hasChildren && isCollapsed && hiddenChildCount > 0 && onToggleCollapse ? (
-              <button
-                type="button"
-                className="tg-collapsed-badge nodrag"
-                title="点击展开已折叠的子树"
-                aria-label={`已折叠 ${hiddenChildCount} 个子节点，点击展开`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onToggleCollapse(node.id);
-                }}
-              >
-                ▸ +{hiddenChildCount}
-              </button>
-            ) : null}
-            {sidecarHints.length > 0 && renderSidecarBadge
-              ? renderSidecarBadge(node.id, sidecarHints)
-              : null}
-            {isPinned ? (
-              <button
-                type="button"
-                className="tg-pin-badge nodrag"
-                title="已手动锁定位置（双击恢复自动排版）"
-                aria-label="已锁定卡片位置，双击恢复自动排版"
-                onDoubleClick={(event) => {
-                  event.stopPropagation();
-                  onUnlockPin(node.id);
-                }}
-                onClick={(event) => event.stopPropagation()}
-              >
-                <PinLockIcon />
-              </button>
-            ) : null}
-            {canSummonWheel ? (
-              <button
-                type="button"
-                className={`tg-wheel-trigger nodrag${isFocused || isWheelTarget ? ' is-active' : ''}`}
-                title="呼出操作轮盘（也可右键按住滑选或长按卡片）"
-                aria-label="呼出节点操作轮盘"
-                aria-haspopup="menu"
-                aria-expanded={isWheelTarget}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  const btnRect = event.currentTarget.getBoundingClientRect();
-                  onOpenActionWheel?.(
-                    node,
-                    { x: btnRect.left + btnRect.width / 2, y: btnRect.top + btnRect.height / 2 },
-                    'sticky',
-                  );
-                }}
-              >
-                ✦
-              </button>
-            ) : null}
-            {!isCandidate && onDeleteNode ? (
-              <button
-                type="button"
-                className="tg-delete-trigger nodrag"
-                title="删除节点（选中卡片按 Delete 也可删除）"
-                aria-label="删除节点"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onDeleteNode(node.id);
-                }}
-              >
-                ×
-              </button>
-            ) : null}
+                {(isFormula || hasLatex) && formulaEquivalence === 'equivalent' ? (
+                  <span
+                    className="tg-formula-equiv-badge"
+                    title="已校验：与父公式代数恒等"
+                  >
+                    ≡ 恒等
+                  </span>
+                ) : null}
+                {isExternalReference && !isSource ? (
+                  <span
+                    className="tg-external-fence-chip"
+                    title="外部资料参考节点，未经本人转化不计入个人判断模型"
+                  >
+                    外部参考
+                  </span>
+                ) : null}
+                {weighableOptionCount >= 2 ? (
+                  <button
+                    type="button"
+                    className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : ''}`}
+                    aria-label={
+                      isIssueDecided
+                        ? '该分叉议题已拍板，点击查看或调整倾向'
+                        : `待拍板（${weighableOptionCount} 个选项），点击记录取舍判断`
+                    }
+                    title={
+                      isIssueDecided
+                        ? '该分叉议题已记录拍板倾向（点击可查看或调整）'
+                        : `该议题下有 ${weighableOptionCount} 个分支待拍板（点击记录你的取舍判断）`
+                    }
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (onWeighIssue) onWeighIssue(node);
+                      else onSelectNode(node);
+                    }}
+                  >
+                    {isIssueDecided ? (
+                      '✓ 已拍板'
+                    ) : hideEmojiIcons ? (
+                      `待拍板 (${weighableOptionCount})`
+                    ) : (
+                      <>
+                        <span aria-hidden="true">⚖️</span>
+                        <span>{` 待拍板 (${weighableOptionCount})`}</span>
+                      </>
+                    )}
+                  </button>
+                ) : null}
+                {isWeighedSelected ? (
+                  <span className="tg-weighed-chip" title="已暂存为当前议题的主选倾向">
+                    ★ 已倾向
+                  </span>
+                ) : isUnselectedOptionRoot ? (
+                  <span
+                    className="tg-unselected-branch-chip"
+                    title="当时未选的备选分支，留痕保留供事后反思对照"
+                  >
+                    未选分支
+                  </span>
+                ) : null}
+                {isPreviewDimmed ? (
+                  <span className="tg-archive-preview-chip">将归档</span>
+                ) : null}
+                {hasChildren && isCollapsed && hiddenChildCount > 0 && onToggleCollapse ? (
+                  <button
+                    type="button"
+                    className="tg-collapsed-badge nodrag"
+                    title="点击展开已折叠的子树"
+                    aria-label={`已折叠 ${hiddenChildCount} 个子节点，点击展开`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onToggleCollapse(node.id);
+                    }}
+                  >
+                    ▸ +{hiddenChildCount}
+                  </button>
+                ) : null}
+                {sidecarHints.length > 0 && renderSidecarBadge
+                  ? renderSidecarBadge(node.id, sidecarHints)
+                  : null}
               </>
             )}
           </div>
+
+          {hasHeaderActions ? (
+            <div className="tg-card-tools">
+              {showSpecCode ? (
+                <span className="tg-card-spec-code" aria-hidden="true">
+                  {KIND_SPEC_CODE[node.kind]}
+                </span>
+              ) : null}
+              {isPinned ? (
+                <button
+                  type="button"
+                  className="tg-pin-badge nodrag"
+                  title="已手动锁定位置（双击恢复自动排版）"
+                  aria-label="已锁定卡片位置，双击恢复自动排版"
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    onUnlockPin(node.id);
+                  }}
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <PinLockIcon />
+                </button>
+              ) : null}
+              {canSummonWheel ? (
+                <button
+                  type="button"
+                  className={`tg-wheel-trigger nodrag${isFocused || isWheelTarget ? ' is-active' : ''}`}
+                  title="呼出操作轮盘（也可右键按住滑选或长按卡片）"
+                  aria-label="呼出节点操作轮盘"
+                  aria-haspopup="menu"
+                  aria-expanded={isWheelTarget}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const btnRect = event.currentTarget.getBoundingClientRect();
+                    onOpenActionWheel?.(
+                      node,
+                      { x: btnRect.left + btnRect.width / 2, y: btnRect.top + btnRect.height / 2 },
+                      'sticky',
+                    );
+                  }}
+                >
+                  ✦
+                </button>
+              ) : null}
+              {!isCandidate && onDeleteNode ? (
+                <button
+                  type="button"
+                  className="tg-delete-trigger nodrag"
+                  title="删除节点（选中卡片按 Delete 也可删除）"
+                  aria-label="删除节点"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onDeleteNode(node.id);
+                  }}
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
-        <p ref={labelRef} className="tg-card-label">
-          {hideEmojiIcons ? stripEmojiText(node.label) : node.label}
-        </p>
-
-        {!isMacroLod && branchDiff?.status === 'modified' && branchDiff.baseLabel ? (
-          <p className="tg-card-diff-base" title={`基线 A 原文案：${branchDiff.baseLabel}`}>
-            <span>基线原值：</span>
-            {branchDiff.baseLabel}
+        <div className="tg-card-body">
+          <p ref={labelRef} className="tg-card-label">
+            {hideEmojiIcons ? stripEmojiText(node.label) : node.label}
           </p>
-        ) : null}
 
-        {!isMacroLod ? (
-          <>
+          {!isMacroLod && branchDiff?.status === 'modified' && branchDiff.baseLabel ? (
+            <p className="tg-card-diff-base" title={`基线 A 原文案：${branchDiff.baseLabel}`}>
+              <span>基线原值：</span>
+              {branchDiff.baseLabel}
+            </p>
+          ) : null}
+
+          {!isMacroLod && displayNote ? (
+            <p ref={noteRef} className="tg-card-note" title={isExpanded ? undefined : displayNote}>
+              {hideEmojiIcons ? stripEmojiText(displayNote) : displayNote}
+            </p>
+          ) : null}
+        </div>
+
+        {hasTrayContent ? (
+          <div className="tg-card-tray">
         {isFormula || hasLatex ? (
           <div
             ref={formulaRef}
@@ -929,21 +992,15 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </div>
         ) : null}
 
-        {displayNote ? (
-          <p ref={noteRef} className="tg-card-note" title={isExpanded ? undefined : displayNote}>
-            {hideEmojiIcons ? stripEmojiText(displayNote) : displayNote}
-          </p>
-        ) : null}
+        {pluginFooterSlot}
 
-        {renderPluginFooterSlot ? renderPluginFooterSlot(node) : null}
-
-        {hasVerifiedEvidence && node.evidence && !isDuplicateCompactQuote ? (
+        {hasVisibleQuote && node.evidence ? (
           <div ref={quoteRef} className="tg-card-quote" title={isExpanded ? undefined : node.evidence.quote}>
             “{node.evidence.quote}”
           </div>
         ) : null}
 
-        {node.ai_review ? (
+        {hasVisibleAiReview && node.ai_review ? (
           <div
             className={`tg-card-ai-review${aiReviewOpen ? ' is-open' : ' is-collapsed'}`}
             aria-label="AI 评价"
@@ -1008,6 +1065,25 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
           </div>
         ) : null}
 
+        {canToggleExpand ? (
+          <div className="tg-card-expand-row">
+            <button
+              type="button"
+              className={`tg-card-expand-btn nodrag${isExpanded ? ' is-expanded' : ''}`}
+              aria-expanded={isExpanded}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleExpand?.(node.id);
+              }}
+            >
+              <span>{isExpanded ? '只看缩略' : '查看全部内容'}</span>
+              <span className="tg-card-expand-chevron" aria-hidden="true">
+                {isExpanded ? '▴' : '▾'}
+              </span>
+            </button>
+          </div>
+        ) : null}
+
         {attachedRefs.length > 0 && !isSource ? (
           <div className="tg-card-ref-badges">
             {(isExpanded ? attachedRefs : attachedRefs.slice(0, 2)).map((ref) => (
@@ -1027,28 +1103,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 }}
               >
                 {!hideEmojiIcons ? '📚 ' : ''}
-                {isExpanded ? ref.title : ref.title.slice(0, 14)}
+                {ref.title}
               </button>
             ))}
-          </div>
-        ) : null}
-
-        {canToggleExpand ? (
-          <div className="tg-card-expand-row">
-            <button
-              type="button"
-              className={`tg-card-expand-btn nodrag${isExpanded ? ' is-expanded' : ''}`}
-              aria-expanded={isExpanded}
-              onClick={(event) => {
-                event.stopPropagation();
-                onToggleExpand?.(node.id);
-              }}
-            >
-              <span>{isExpanded ? '只看缩略' : '查看全部内容'}</span>
-              <span className="tg-card-expand-chevron" aria-hidden="true">
-                {isExpanded ? '▴' : '▾'}
-              </span>
-            </button>
           </div>
         ) : null}
 
@@ -1124,7 +1181,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
             <kbd>↵</kbd>
           </div>
         ) : null}
-          </>
+          </div>
         ) : null}
       </motion.div>
 

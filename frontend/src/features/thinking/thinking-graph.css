@@ -5,6 +5,11 @@
   --tg-surface-muted: #f7f8f6;
   --tg-header-bg: rgba(248, 249, 253, 0.84);
   --tg-border: var(--glass-border, #dedfda);
+  --tg-card-radius: 8px;
+  --tg-header-tint: #fafaf7;
+  --tg-tray-bg: #f1f2ee;
+  --tg-swiss-rule: #e2e4de;
+  --tg-tick-size: 8px;
   --tg-ink: var(--ink, #303432);
   --tg-ink-secondary: var(--ink-secondary, #626963);
   --tg-ink-tertiary: var(--ink-tertiary, #7a817b);
@@ -53,6 +58,9 @@
   --tg-surface-muted: #1d201f;
   --tg-header-bg: rgba(34, 38, 46, 0.82);
   --tg-border: var(--glass-border, #393e3a);
+  --tg-header-tint: #262a28;
+  --tg-tray-bg: #1c1f1e;
+  --tg-swiss-rule: #343936;
   --tg-issue: #a89ef5;
   --tg-issue-text: #b8aff9;
   --tg-conclusion: #facc15;
@@ -106,17 +114,30 @@
   left: 0;
   right: 0;
   bottom: -1px;
-  height: 2px;
+  height: 1.5px;
   pointer-events: none;
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(93, 80, 165, 0.65) 28%,
-    rgba(13, 148, 136, 0.78) 54%,
+    rgba(93, 80, 165, 0.22) 26%,
+    rgba(93, 80, 165, 0.86) 50%,
+    rgba(93, 80, 165, 0.22) 74%,
     transparent 100%
   );
-  background-size: 200% 100%;
-  animation: tg-stream-bar-slide 1.15s linear infinite;
+  background-size: 220% 100%;
+  animation: tg-stream-bar-slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+[data-theme='dark'] .tg-header-stream-bar {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(168, 158, 245, 0.26) 24%,
+    rgba(242, 239, 255, 0.92) 50%,
+    rgba(168, 158, 245, 0.26) 76%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
 }
 
 @keyframes tg-stream-bar-slide {
@@ -365,13 +386,13 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 48%;
+  width: 44%;
   pointer-events: none;
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(130, 120, 196, 0.34),
-    rgba(52, 211, 191, 0.26),
+    rgba(130, 120, 196, 0.26),
+    rgba(202, 196, 248, 0.34),
     transparent
   );
   z-index: 2;
@@ -548,8 +569,8 @@
 .tg-card {
   --tg-rail-color: var(--tg-issue);
   position: relative;
-  padding: 10px 12px 10px 15px;
-  border-radius: 11px;
+  padding: 0;
+  border-radius: var(--tg-card-radius, 8px);
   border: 1px solid var(--tg-border);
   background: var(--tg-surface);
   color: var(--tg-ink);
@@ -581,47 +602,74 @@
   cursor: grabbing;
 }
 
+/* 方案 ① 瑞士档案几何索引块（嵌入式 4x13px 精密色块，取代全高左色条；轮盘与删分支契约保持 4px→6px / 警示红） */
 .tg-card-rail {
-  --tg-rail-radius: 10px;
-  --tg-rail-thickness: 4px;
-  --tg-rail-bleed-y: 0px;
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
+  position: relative;
+  flex: 0 0 auto;
   width: 4px;
-  box-sizing: border-box;
-  padding-left: 4px;
-  border-radius: var(--tg-rail-radius) 0 0 var(--tg-rail-radius);
+  height: 13px;
+  border-radius: 1.5px;
   background-color: var(--tg-rail-color, var(--tg-issue));
-  background-clip: content-box;
   pointer-events: none;
   transition:
     background-color 140ms ease-out,
-    box-shadow 140ms ease-out;
+    box-shadow 140ms ease-out,
+    width 140ms ease-out,
+    height 140ms ease-out;
 }
 
-.tg-card-rail::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: var(--tg-rail-bleed-y);
-  bottom: var(--tg-rail-bleed-y);
-  width: var(--tg-rail-radius);
-  box-sizing: border-box;
-  border-left: var(--tg-rail-thickness) solid var(--tg-rail-color, var(--tg-issue));
-  border-radius: var(--tg-rail-radius) 0 0 var(--tg-rail-radius);
-  pointer-events: none;
+.tg-card-body {
+  padding: 9px 11px 10px;
+  min-width: 0;
+}
+
+.tg-card-tray {
+  padding: 7px 10px 8px;
+  border-top: 1px solid var(--tg-swiss-rule);
+  border-radius: 0 0 calc(var(--tg-card-radius, 8px) - 1px) calc(var(--tg-card-radius, 8px) - 1px);
+  background: var(--tg-tray-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-card-tray > :first-child {
+  margin-top: 0;
+}
+
+.tg-card-spec-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 3px;
+  font-family: var(--font-code, ui-monospace, 'SF Mono', Menlo, monospace);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  color: var(--tg-ink-secondary);
+  user-select: none;
+  flex-shrink: 0;
 }
 
 /* 三级语义缩放 LOD：远景星图（macro）突出高对比主干标题与子树体量，中距（compact）收敛次要页脚 */
-.tg-card--lod-macro {
-  padding: 12px 14px 12px 16px;
+.tg-card--lod-macro .tg-card-header {
+  padding: 10px 12px 2px;
+  border-bottom-color: transparent;
+  background: transparent;
+}
+
+.tg-card--lod-macro .tg-card-rail {
+  height: 16px;
+}
+
+.tg-card--lod-macro .tg-card-body {
+  padding: 2px 12px 11px;
 }
 
 .tg-card--lod-macro .tg-card-kind {
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 12.5px;
+  font-weight: 760;
   letter-spacing: 0.02em;
 }
 
@@ -630,17 +678,18 @@
   line-height: 1.38;
   font-weight: 650;
   -webkit-line-clamp: 2;
-  margin-top: 5px;
+  margin-top: 3px;
 }
 
 .tg-card--lod-macro .tg-macro-subtree-pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
   font-weight: 700;
-  color: var(--tg-text-secondary);
+  font-variant-numeric: tabular-nums;
+  color: var(--tg-ink-secondary);
   background: rgba(127, 127, 127, 0.12);
 }
 
@@ -930,34 +979,73 @@
 
 .tg-card--ghost_question {
   --tg-rail-color: var(--tg-ghost);
-  border-style: dashed;
-  border-color: rgba(124, 110, 201, 0.56);
-  background: rgba(124, 110, 201, 0.06);
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--tg-ghost) 36%, var(--tg-border));
+  background: color-mix(in srgb, var(--tg-ghost) 4.5%, var(--tg-surface));
   cursor: pointer;
 }
 
 [data-theme='dark'] .tg-card--ghost_question {
-  background: rgba(168, 158, 245, 0.09);
-  border-color: rgba(196, 186, 248, 0.45);
+  background: color-mix(in srgb, var(--tg-ghost) 7%, var(--tg-surface));
+  border-color: color-mix(in srgb, var(--tg-ghost) 34%, var(--tg-border));
+}
+
+.tg-card--ghost_question::before,
+.tg-card--ghost_question::after,
+.tg-card--candidate::before,
+.tg-card--candidate::after {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tg-card--ghost_question::before,
+.tg-card--candidate::before {
+  --tg-tick-color: var(--tg-rail-color, var(--tg-issue));
+  background:
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) left top / var(--tg-tick-size, 8px) 2px no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) left top / 2px var(--tg-tick-size, 8px) no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) right top / var(--tg-tick-size, 8px) 2px no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) right top / 2px var(--tg-tick-size, 8px) no-repeat;
+}
+
+.tg-card--ghost_question::after,
+.tg-card--candidate::after {
+  --tg-tick-color: var(--tg-rail-color, var(--tg-issue));
+  background:
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) left bottom / var(--tg-tick-size, 8px) 2px no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) left bottom / 2px var(--tg-tick-size, 8px) no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) right bottom / var(--tg-tick-size, 8px) 2px no-repeat,
+    linear-gradient(var(--tg-tick-color), var(--tg-tick-color)) right bottom / 2px var(--tg-tick-size, 8px) no-repeat;
+}
+
+.tg-card--ghost_question:not(.tg-card--lod-macro) .tg-card-header {
+  background: color-mix(in srgb, var(--tg-ghost) 7%, var(--tg-header-tint));
+}
+
+.tg-card--ghost_question .tg-card-tray {
+  background: color-mix(in srgb, var(--tg-ghost) 7%, var(--tg-tray-bg));
 }
 
 .tg-card--ghost_question .tg-card-rail {
   background-color: var(--tg-ghost);
-  opacity: 0.7;
+  opacity: 0.78;
 }
 
 .tg-card--ghost_question.tg-card--ghost-seeded {
-  border-color: rgba(124, 110, 201, 0.82);
-  background: rgba(124, 110, 201, 0.11);
+  border-color: color-mix(in srgb, var(--tg-ghost) 68%, var(--tg-border));
+  background: color-mix(in srgb, var(--tg-ghost) 8%, var(--tg-surface));
 }
 
 [data-theme='dark'] .tg-card--ghost_question.tg-card--ghost-seeded {
-  border-color: rgba(196, 186, 248, 0.68);
-  background: rgba(168, 158, 245, 0.15);
+  border-color: color-mix(in srgb, var(--tg-ghost) 58%, var(--tg-border));
+  background: color-mix(in srgb, var(--tg-ghost) 12%, var(--tg-surface));
 }
 
 .tg-card--ghost_question.tg-card--ghost-seeded .tg-card-rail {
-  opacity: 0.92;
+  opacity: 0.96;
 }
 
 .tg-card--hovered,
@@ -980,13 +1068,20 @@
 }
 
 .tg-card--root {
-  background: linear-gradient(180deg, rgba(93, 80, 165, 0.045) 0%, var(--tg-surface) 58%);
-  border-color: rgba(93, 80, 165, 0.28);
+  border-color: color-mix(in srgb, var(--tg-issue) 34%, var(--tg-border));
+}
+
+.tg-card--root:not(.tg-card--lod-macro) .tg-card-header {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 8%, var(--tg-header-tint)) 0%,
+    var(--tg-header-tint) 68%
+  );
+  box-shadow: inset 0 1.5px 0 var(--tg-rail-color, var(--tg-issue));
 }
 
 [data-theme='dark'] .tg-card--root {
-  background: linear-gradient(180deg, rgba(168, 158, 245, 0.085) 0%, var(--tg-surface) 62%);
-  border-color: rgba(168, 158, 245, 0.3);
+  border-color: color-mix(in srgb, var(--tg-issue) 36%, var(--tg-border));
 }
 
 .tg-card--root .tg-card-label {
@@ -1086,10 +1181,11 @@
 }
 
 .tg-archive-preview-chip {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(217, 119, 6, 0.14);
-  color: var(--tg-con);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--tg-con-text);
   font-size: 9.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -1097,28 +1193,45 @@
 
 .tg-card-header {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   column-gap: 6px;
+  padding: 6px 8px 6px 10px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--tg-swiss-rule);
+  border-radius: calc(var(--tg-card-radius, 8px) - 1px) calc(var(--tg-card-radius, 8px) - 1px) 0 0;
+  background: var(--tg-header-tint);
+}
+
+.tg-card-header-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 22px;
+  column-gap: 6px;
   row-gap: 4px;
-  margin-bottom: 5px;
 }
 
 .tg-card-kind {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3.5px;
   max-width: 100%;
   min-width: 0;
-  flex-shrink: 0;
-  padding: 1px 7px 1px 5px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
+  flex: 0 1 auto;
+  padding: 0;
+  border-radius: 0;
+  font-size: 11.5px;
+  font-weight: 720;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
   white-space: nowrap;
   color: var(--tg-ink-secondary);
-  background: var(--tg-surface-muted);
+  background: transparent;
 }
 
 .tg-card-kind-text {
@@ -1128,80 +1241,58 @@
 }
 
 .tg-card-kind--issue {
-  background: rgba(93, 80, 165, 0.1);
   color: var(--tg-issue-text);
 }
 
 .tg-card-kind--conclusion {
-  background: rgba(202, 138, 4, 0.14);
   color: var(--tg-conclusion-text);
 }
 
-[data-theme='dark'] .tg-card-kind--conclusion {
-  background: rgba(250, 204, 21, 0.15);
-}
-
 .tg-card-kind--formula {
-  background: rgba(15, 118, 110, 0.11);
   color: var(--tg-formula-text);
 }
 
-[data-theme='dark'] .tg-card-kind--formula {
-  background: rgba(45, 212, 191, 0.14);
-}
-
 .tg-card-kind--source {
-  background: rgba(180, 83, 9, 0.11);
   color: var(--tg-source-text);
 }
 
-[data-theme='dark'] .tg-card-kind--source {
-  background: rgba(251, 191, 36, 0.14);
-}
-
 .tg-card-kind--fact {
-  background: rgba(59, 122, 140, 0.11);
   color: var(--tg-fact-text);
 }
 
 .tg-card-kind--action {
-  background: rgba(37, 99, 235, 0.11);
   color: var(--tg-action-text);
 }
 
 .tg-card-kind--option {
-  background: rgba(13, 148, 136, 0.11);
   color: var(--tg-option-text);
 }
 
 .tg-card-kind--pro {
-  background: rgba(22, 163, 74, 0.11);
   color: var(--tg-pro-text);
 }
 
 .tg-card-kind--con {
-  background: rgba(217, 119, 6, 0.12);
   color: var(--tg-con-text);
 }
 
 .tg-card-kind--ghost_question {
-  background: rgba(124, 110, 201, 0.13);
   color: var(--tg-ghost-text);
 }
 
 .tg-card-icon {
   font-size: 12px;
   line-height: 1;
+  flex-shrink: 0;
 }
 
 .tg-card-tools {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  margin-left: auto;
-  max-width: 100%;
-  gap: 4px;
+  flex-shrink: 0;
+  gap: 2px;
 }
 
 .tg-pane .tg-pin-badge {
@@ -1233,11 +1324,12 @@
 }
 
 .tg-card-quote {
-  margin-top: 6px;
-  padding: 3px 6px;
+  margin-top: 0;
+  padding: 4px 7px;
   border-radius: 5px;
-  background: var(--tg-surface-muted);
-  color: var(--tg-ink-tertiary);
+  border: 1px solid var(--tg-swiss-rule);
+  background: var(--tg-surface);
+  color: var(--tg-ink-secondary);
   font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
@@ -1245,11 +1337,12 @@
 }
 
 .tg-card-ai-review {
-  margin-top: 6px;
+  margin-top: 0;
   padding: 1px 2px;
-  border-radius: 7px;
-  border-left: 2px solid rgba(124, 110, 201, 0.45);
-  background: rgba(124, 110, 201, 0.05);
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tg-issue) 20%, var(--tg-swiss-rule));
+  border-left: 2px solid rgba(124, 110, 201, 0.55);
+  background: var(--tg-surface);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1342,13 +1435,13 @@
 }
 
 .tg-ghost-cta {
-  margin-top: 7px;
+  margin-top: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: 11px;
-  font-weight: 550;
-  color: var(--tg-ghost);
+  font-weight: 560;
+  color: var(--tg-ghost-text);
 }
 
 .tg-ghost-cta--seeded {
@@ -1545,6 +1638,12 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* 顶栏弹出菜单（导入/导出、视图与实验、回滚与归档抽屉）展开时抬升至悬浮写作舱（20）与右侧助手轨道（30）之上，
+   防止菜单底部项（如高清位图 .png）被悬浮写作舱遮挡或拦截点击，同时低于操作轮盘（43+）与全屏弹窗（60+） */
+.tg-pane--fullscreen .tg-top-chrome:has(.tg-io-popover, .tg-lab-menu, .tg-rollback-bar, .tg-archived-drawer) {
+  z-index: 40;
 }
 
 .tg-pane--fullscreen .tg-header {
@@ -5979,14 +6078,18 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 }
 
 .tg-card-kind--source {
-  color: var(--tg-source);
+  color: var(--tg-source-text);
 }
 
 .tg-card--candidate {
-  border-style: dashed;
-  border-color: color-mix(in srgb, var(--tg-issue) 58%, transparent);
-  background: color-mix(in srgb, var(--tg-surface) 92%, var(--tg-issue) 8%);
-  opacity: 0.94;
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 34%, var(--tg-border));
+  background: var(--tg-surface);
+  opacity: 0.96;
+}
+
+.tg-card--candidate:not(.tg-card--lod-macro) .tg-card-header {
+  background: color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 6%, var(--tg-header-tint));
 }
 
 .tg-card--focused {
@@ -6004,14 +6107,16 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   overflow: hidden;
 }
 
-.tg-card-ref-quote {
-  margin-top: 6px;
+.tg-pane .tg-card-ref-quote {
+  margin-top: 0;
   width: 100%;
+  min-width: 24px;
+  min-height: 24px;
   text-align: left;
   padding: 4px 7px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--tg-source) 28%, transparent);
-  background: color-mix(in srgb, var(--tg-source) 9%, transparent);
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tg-source) 30%, var(--tg-swiss-rule));
+  background: var(--tg-surface);
   color: var(--tg-ink-secondary);
   font-size: 11px;
   line-height: 1.4;
@@ -6021,7 +6126,7 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   white-space: nowrap;
 }
 
-.tg-card-ref-quote:hover {
+.tg-pane .tg-card-ref-quote:hover {
   border-color: var(--tg-source);
   color: var(--tg-ink);
 }
@@ -6030,18 +6135,38 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 6px;
+  margin-top: 0;
 }
 
-.tg-card-ref-chip {
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--tg-source) 35%, transparent);
-  background: color-mix(in srgb, var(--tg-source) 10%, transparent);
-  color: var(--tg-source);
+.tg-card-expand-row + .tg-card-ref-badges {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--tg-swiss-rule);
+}
+
+.tg-pane .tg-card-ref-chip {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tg-source) 35%, var(--tg-swiss-rule));
+  background: var(--tg-surface);
+  color: var(--tg-source-text);
   font-size: 10.5px;
   font-weight: 500;
+  line-height: 1.38;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.tg-pane .tg-card-ref-chip:hover {
+  border-color: color-mix(in srgb, var(--tg-source) 62%, transparent);
+  background: color-mix(in srgb, var(--tg-source) 16%, transparent);
 }
 
 /* 卡片右上角轻量操作轮盘微入口与已折叠徽章（替代底部常驻按钮排） */
@@ -6053,20 +6178,14 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 }
 
 .tg-card--wheel-target:not(.tg-card--delete-preview) .tg-card-rail {
-  --tg-rail-radius: 11px;
-  --tg-rail-thickness: 6px;
-  --tg-rail-bleed-y: -8px;
-  left: -1px;
-  top: 7px;
-  bottom: 7px;
   width: 6px;
-  padding-left: 6px;
-  border-radius: 999px;
+  height: 15px;
+  border-radius: 2px;
   opacity: 1;
   background-color: color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 84%, #ffffff);
   box-shadow:
     0 0 11px 2px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 80%, transparent),
-    4px 0 18px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 50%, transparent);
+    0 0 18px color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 50%, transparent);
   transition: none;
   animation: tg-rail-wheel-blink 0.92s ease-in-out infinite;
 }
@@ -6148,13 +6267,15 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   align-items: center;
   height: 22px;
   min-height: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
+  padding: 0 6px;
+  border-radius: 4px;
   border: 1px solid color-mix(in srgb, var(--tg-option) 42%, transparent);
   background: color-mix(in srgb, var(--tg-option) 11%, var(--tg-surface));
-  color: var(--tg-option);
-  font-size: 10.5px;
-  font-weight: 600;
+  color: var(--tg-option-text);
+  font-family: var(--font-code, ui-monospace, 'SF Mono', Menlo, monospace);
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
@@ -6669,21 +6790,15 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 }
 
 .tg-card.tg-card--delete-preview .tg-card-rail {
-  --tg-rail-radius: 11px;
-  --tg-rail-thickness: 6px;
-  --tg-rail-bleed-y: -8px;
-  left: -1px;
-  top: 7px;
-  bottom: 7px;
   width: 6px;
-  padding-left: 6px;
-  border-radius: 999px;
+  height: 15px;
+  border-radius: 2px;
   opacity: 1;
   background-color: var(--tg-danger);
   background-image: none;
   box-shadow:
     0 0 12px 2px color-mix(in srgb, var(--tg-danger) 78%, transparent),
-    4px 0 18px color-mix(in srgb, var(--tg-danger) 48%, transparent);
+    0 0 18px color-mix(in srgb, var(--tg-danger) 48%, transparent);
   transition: none;
   animation: none;
 }
@@ -6882,20 +6997,20 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 3px;
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px dashed color-mix(in srgb, var(--tg-issue) 35%, transparent);
+  gap: 4px;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .tg-cand-btn {
   padding: 3px 6.5px;
-  border-radius: 6px;
+  border-radius: 5px;
   border: 1px solid var(--tg-border);
   background: var(--tg-surface);
   color: var(--tg-ink);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 550;
   line-height: 1.3;
   white-space: nowrap;
   cursor: pointer;
@@ -8495,7 +8610,7 @@ button.tg-focus-btn-secondary:disabled,
 }
 
 .tg-card-expand-row {
-  margin-top: 6px;
+  margin-top: 0;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -8509,9 +8624,9 @@ button.tg-focus-btn-secondary:disabled,
   min-width: 24px;
   min-height: 24px;
   padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--tg-issue) 26%, var(--tg-border));
-  background: color-mix(in srgb, var(--tg-issue) 7%, var(--tg-surface-muted));
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tg-issue) 24%, var(--tg-border));
+  background: var(--tg-surface);
   color: var(--tg-ink-secondary);
   font-size: 10.5px;
   font-weight: 550;
@@ -8538,8 +8653,11 @@ button.tg-focus-btn-secondary:disabled,
 }
 
 .tg-card--generating-focus {
-  border-color: var(--tg-option);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg-option) 26%, transparent), var(--tg-card-shadow-hover);
+  border-color: color-mix(in srgb, var(--tg-issue) 58%, var(--tg-border));
+  box-shadow:
+    inset 0 2px 0 var(--tg-issue),
+    0 0 0 2px color-mix(in srgb, var(--tg-issue) 20%, transparent),
+    var(--tg-card-shadow-hover);
 }
 
 .tg-pane .tg-icon-btn.is-active {
@@ -8672,10 +8790,11 @@ button.tg-focus-btn-secondary:disabled,
 }
 
 .tg-weighed-chip {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(13, 148, 136, 0.14);
-  color: var(--tg-option);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(13, 148, 136, 0.3);
+  background: rgba(13, 148, 136, 0.12);
+  color: var(--tg-option-text);
   font-size: 9.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -11186,11 +11305,11 @@ button.tg-ref-outline-chip.is-active {
 
 .tg-card-formula {
   position: relative;
-  margin-top: 6px;
+  margin-top: 0;
   padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 118, 110, 0.16);
-  background: rgba(15, 118, 110, 0.045);
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--tg-formula) 24%, var(--tg-swiss-rule));
+  background: var(--tg-surface);
   overflow: hidden;
   max-height: 76px;
 }
@@ -11223,8 +11342,8 @@ button.tg-ref-outline-chip.is-active {
 }
 
 [data-theme='dark'] .tg-card-formula {
-  border-color: rgba(45, 212, 191, 0.22);
-  background: rgba(45, 212, 191, 0.07);
+  border-color: color-mix(in srgb, var(--tg-formula) 28%, var(--tg-swiss-rule));
+  background: var(--tg-surface);
 }
 
 .tg-formula-view {
@@ -11831,7 +11950,9 @@ button.tg-ref-outline-chip.is-active {
    ========================================================================== */
 
 .tg-pane .react-flow__viewport-portal {
-  z-index: 12;
+  /* 高于 React Flow 选中节点自动抬升的 z-index（SELECTED_NODE_Z = 1000）；
+     .react-flow__viewport 自身通过 z-index: 2 + transform 封闭层叠上下文，不会越出画布遮挡 HUD 或浮舱 */
+  z-index: 1100;
   pointer-events: none;
 }
 
@@ -12471,9 +12592,9 @@ button.tg-ref-outline-chip.is-active {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1.5px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
+  padding: 1px 5.5px;
+  border-radius: 4px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 1.3;
   white-space: nowrap;
@@ -12898,9 +13019,9 @@ button.tg-ref-outline-chip.is-active {
 .tg-diff-badge {
   display: inline-flex;
   align-items: center;
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
+  padding: 1px 5.5px;
+  border-radius: 4px;
+  font-size: 10px;
   font-weight: 700;
   line-height: 1.35;
   white-space: nowrap;
@@ -12975,22 +13096,22 @@ button.tg-ref-outline-chip.is-active {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 7px;
+  margin-top: 0;
 }
 
 .tg-board-portal-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.3;
   cursor: pointer;
   border: 1px solid rgba(13, 148, 136, 0.36);
-  background: rgba(13, 148, 136, 0.11);
-  color: #0f766e;
+  background: var(--tg-surface);
+  color: var(--tg-option-text);
   transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
 }
 
@@ -13161,17 +13282,19 @@ button.tg-ref-outline-chip.is-active {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* 1) 三级卡片主次层级：一级判断脊椎 (spine) vs 二级支撑论据 (support) */
-.tg-card.tg-card--spine .tg-card-rail {
+.tg-card.tg-card--spine:not(.tg-card--wheel-target):not(.tg-card--delete-preview):not(.tg-card--lod-macro) .tg-card-rail {
   width: 4px;
+  height: 13px;
 }
 
 .tg-card.tg-card--spine .tg-card-label {
   font-weight: 600;
 }
 
-.tg-card.tg-card--support .tg-card-rail {
-  width: 2.5px;
-  opacity: 0.78;
+.tg-card.tg-card--support:not(.tg-card--wheel-target):not(.tg-card--delete-preview):not(.tg-card--lod-macro) .tg-card-rail {
+  width: 4px;
+  height: 9px;
+  opacity: 0.74;
 }
 
 .tg-card.tg-card--support:not(.tg-card--selected):not(.tg-card--hovered):not(.tg-card--focused) {
@@ -13185,11 +13308,12 @@ button.tg-ref-outline-chip.is-active {
 /* 已拍板主选分支强化 & 未选落选分支留痕对照 */
 .tg-card.tg-card--weighed-selected {
   border-color: rgba(13, 148, 136, 0.52);
-  box-shadow: 0 6px 18px -10px rgba(13, 148, 136, 0.32);
+  box-shadow: inset 0 2px 0 var(--tg-option), 0 6px 18px -10px rgba(13, 148, 136, 0.32);
 }
 
 [data-theme='dark'] .tg-card.tg-card--weighed-selected {
   border-color: rgba(45, 212, 191, 0.45);
+  box-shadow: inset 0 2px 0 var(--tg-option), 0 8px 22px -12px rgba(45, 212, 191, 0.26);
 }
 
 .tg-card.tg-card--weighed-unselected:not(.tg-card--selected):not(.tg-card--hovered) {
@@ -13207,12 +13331,14 @@ button.tg-ref-outline-chip.is-active {
   border-color: rgba(168, 174, 170, 0.34);
 }
 
-.tg-card.tg-card--overturned .tg-card-rail {
+.tg-card.tg-card--overturned:not(.tg-card--delete-preview):not(.tg-card--wheel-target) .tg-card-rail {
   background-color: var(--tg-ink-tertiary);
   opacity: 0.72;
 }
 
 .tg-card-kind.tg-card-kind--overturned {
+  padding: 0 5px;
+  border-radius: 4px;
   background: rgba(120, 126, 120, 0.14);
   color: var(--tg-ink-secondary);
 }
@@ -13235,14 +13361,15 @@ button.tg-ref-outline-chip.is-active {
 }
 
 .tg-external-fence-chip {
-  padding: 1px 6px;
-  border-radius: 999px;
+  padding: 1px 5px;
+  border-radius: 4px;
   border: 1px dashed rgba(120, 126, 120, 0.42);
   background: rgba(120, 126, 120, 0.08);
   color: var(--tg-ink-secondary);
   font-size: 9.5px;
   font-weight: 550;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 [data-theme='dark'] .tg-external-fence-chip {
@@ -13257,11 +13384,11 @@ button.tg-ref-outline-chip.is-active {
   justify-content: center;
   min-width: 24px;
   min-height: 24px;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 4px;
   border: 1px solid rgba(13, 148, 136, 0.36);
   background: rgba(13, 148, 136, 0.1);
-  color: var(--tg-option);
+  color: var(--tg-option-text);
   font-size: 9.5px;
   font-weight: 600;
   line-height: 1.2;
@@ -13278,17 +13405,32 @@ button.tg-ref-outline-chip.is-active {
 .tg-pane .tg-fork-weigh-chip.is-decided {
   border-color: rgba(22, 163, 74, 0.34);
   background: rgba(22, 163, 74, 0.1);
-  color: var(--tg-pro);
+  color: var(--tg-pro-text);
 }
 
 .tg-unselected-branch-chip {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(120, 126, 120, 0.12);
-  color: var(--tg-ink-tertiary);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(120, 126, 120, 0.24);
+  background: rgba(120, 126, 120, 0.1);
+  color: var(--tg-ink-secondary);
   font-size: 9.5px;
   font-weight: 550;
   white-space: nowrap;
+}
+
+/* Windows 高对比度模式（forced-colors）：恢复虚线边界替代渐变四角标尺，避免候选与盲点语义退化 */
+@media (forced-colors: active) {
+  .tg-card--candidate,
+  .tg-card--ghost_question {
+    border-style: dashed;
+  }
+  .tg-card--candidate::before,
+  .tg-card--candidate::after,
+  .tg-card--ghost_question::before,
+  .tg-card--ghost_question::after {
+    display: none;
+  }
 }
 
 /* 2) 连线层级：判断脊椎主干 vs 支撑细节 vs 主选/落选路径 */
