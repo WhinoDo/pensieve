@@ -37,6 +37,18 @@
   --ps-card-shadow: 0 2px 10px rgba(24, 28, 38, 0.05), 0 1px 2px rgba(24, 28, 38, 0.035);
   --ps-card-shadow-hover: 0 8px 22px rgba(93, 80, 165, 0.12), 0 2px 6px rgba(24, 28, 38, 0.05);
   --ps-modal-shadow: 0 22px 56px -18px rgba(20, 18, 42, 0.32), 0 4px 16px -6px rgba(20, 18, 42, 0.12);
+  --mcp-card-radius: 8px;
+  --mcp-header-tint: #fafaf7;
+  --mcp-tray-bg: #f1f2ee;
+  --mcp-swiss-rule: #e2e4de;
+  --mcp-opt-veil-peak: rgba(93, 80, 165, 0.11);
+  --mcp-opt-veil-mid: rgba(154, 142, 226, 0.04);
+  --mcp-opt-halo-peak: rgba(93, 80, 165, 0.055);
+  --mcp-opt-halo-mid: rgba(13, 148, 136, 0.02);
+  --mcp-opt-rim-edge: rgba(93, 80, 165, 0.25);
+  --mcp-opt-rim-core: rgba(93, 80, 165, 0.42);
+  --mcp-opt-silver-main: rgba(93, 80, 165, 0.34);
+  --mcp-opt-silver-sub: rgba(13, 148, 136, 0.24);
 
   /* 10 类 IBIS 语义卡片色板（与 thinking-graph.css 1:1 对齐；*-text 为 WCAG AA >= 4.5:1 前景色） */
   --mcp-issue: #5d50a5;
@@ -121,6 +133,17 @@
   --ps-card-shadow: 0 3px 12px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.2);
   --ps-card-shadow-hover: 0 8px 24px rgba(168, 158, 245, 0.18), 0 2px 6px rgba(0, 0, 0, 0.28);
   --ps-modal-shadow: 0 28px 70px -20px rgba(0, 0, 0, 0.72), 0 4px 18px -6px rgba(0, 0, 0, 0.45);
+  --mcp-header-tint: #262a28;
+  --mcp-tray-bg: #1c1f1e;
+  --mcp-swiss-rule: #343936;
+  --mcp-opt-veil-peak: rgba(190, 182, 255, 0.2);
+  --mcp-opt-veil-mid: rgba(114, 96, 212, 0.08);
+  --mcp-opt-halo-peak: rgba(154, 142, 245, 0.1);
+  --mcp-opt-halo-mid: rgba(52, 211, 191, 0.03);
+  --mcp-opt-rim-edge: rgba(214, 208, 255, 0.36);
+  --mcp-opt-rim-core: rgba(255, 255, 255, 0.56);
+  --mcp-opt-silver-main: rgba(222, 217, 255, 0.46);
+  --mcp-opt-silver-sub: rgba(127, 211, 234, 0.32);
 
   --mcp-issue: #a89ef5;
   --mcp-issue-text: #b8aff9;
@@ -489,6 +512,17 @@ body,
   background: color-mix(in srgb, var(--accent) 13%, var(--panel));
 }
 
+.mcp-mode-pill--interactive {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.mcp-mode-pill--interactive:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--ink);
+}
+
 .mcp-dot {
   width: 6px;
   height: 6px;
@@ -778,6 +812,38 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.mcp-dev-progress-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.mcp-outline-fold-all-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 23px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 560;
+  font-family: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.mcp-outline-fold-all-btn:hover {
+  background: var(--desktop-hover);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+
 .mcp-next-blocker-btn {
   flex-shrink: 0;
   display: inline-flex;
@@ -814,7 +880,7 @@ body,
   white-space: nowrap;
 }
 
-/* ── 主舞台与大纲家族式语义左色条卡片（对齐 ps-card--rail / tg-card） ── */
+/* ── 主舞台与大纲瑞士档案分舱卡片（与桌面端 V1 天际光幕 + V3 冥想银丝及方案 ① 1:1 同源） ── */
 .mcp-canvas-host {
   flex: 1;
   min-height: 0;
@@ -822,28 +888,86 @@ body,
   display: flex;
   flex-direction: column;
   background: var(--paper);
+  overflow: hidden;
+}
+
+.mcp-stage-optical {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.mcp-stage-horizon-veil {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    112% 40% at 52% -8%,
+    var(--mcp-opt-veil-peak) 0%,
+    var(--mcp-opt-veil-mid) 46%,
+    transparent 100%
+  );
+}
+
+.mcp-stage-subsurface-halo {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    52% 54% at 18% 86%,
+    var(--mcp-opt-halo-peak) 0%,
+    var(--mcp-opt-halo-mid) 48%,
+    transparent 100%
+  );
+}
+
+.mcp-stage-filaments {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .mcp-stage-optical {
+    display: none;
+  }
 }
 
 .mcp-canvas-host > .tg-pane {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   border: none;
   border-radius: 0;
-  background: var(--paper);
+  background: transparent;
 }
 
-/* 图谱视图卡片层级：顶部定位/意图大标题（如「核心议题」「整板覆盖」）一眼可见，下方正文主张退居阅读字重 */
+/* 图谱视图卡片层级：顶部瑞士几何索引块 + 定位大标题（如「核心议题」「整板覆盖」）一眼可见，下方正文主张与微凹证据底舱层次分明 */
 .mcp-canvas-host .tg-card {
-  padding: 11px 13px 11px 16px;
+  padding: 0;
 }
 
-.mcp-canvas-host .tg-card .tg-card-header {
+.mcp-canvas-host .tg-card:not(.tg-card--lod-macro) .tg-card-header {
   align-items: center;
   column-gap: 8px;
   row-gap: 5px;
-  padding-bottom: 7px;
-  margin-bottom: 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--tg-rail-color, var(--tg-issue)) 26%, var(--tg-border));
+  padding: 8px 10px 7px 11px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--mcp-swiss-rule);
+}
+
+.mcp-canvas-host .tg-card:not(.tg-card--wheel-target):not(.tg-card--delete-preview) .tg-card-rail {
+  height: 16px;
+}
+
+.mcp-canvas-host .tg-card:not(.tg-card--lod-macro) .tg-card-body {
+  padding: 9px 12px 10px;
+}
+
+.mcp-canvas-host .tg-card .tg-card-tray {
+  padding: 7px 11px 8px;
 }
 
 .mcp-canvas-host .tg-card .tg-card-kind {
@@ -851,7 +975,7 @@ body,
   border: 0;
   border-radius: 0;
   background: transparent;
-  font-size: 18.5px;
+  font-size: 17.5px;
   font-weight: 800;
   line-height: 1.24;
   letter-spacing: 0.015em;
@@ -947,8 +1071,8 @@ body,
 .mcp-outline-card {
   --card-accent: var(--mcp-fact);
   position: relative;
-  padding: 10px 12px 10px 15px;
-  border-radius: 12px;
+  padding: 0;
+  border-radius: var(--mcp-card-radius, 8px);
   border: 1px solid var(--line);
   background: var(--panel);
   box-shadow: var(--ps-card-shadow);
@@ -956,15 +1080,11 @@ body,
   transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
 }
 
-/* 家族标志性 3.5px 左侧语义竖条 */
-.mcp-outline-card::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 9px;
-  bottom: 9px;
-  width: 3.5px;
-  border-radius: 0 4px 4px 0;
+.mcp-outline-swatch {
+  flex: 0 0 auto;
+  width: 4px;
+  height: 14px;
+  border-radius: 1.5px;
   background: var(--card-accent);
 }
 
@@ -1009,9 +1129,37 @@ body,
   background: color-mix(in srgb, var(--accent-soft) 28%, var(--panel));
 }
 
+/* AI 候选大纲卡：四角瑞士裁切标尺（单 ::before 绘制，零冲突缩进树导引线 ::after） */
 .mcp-outline-card.is-candidate {
-  border-style: dashed;
-  background: color-mix(in srgb, var(--panel) 84%, var(--paper));
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--card-accent) 36%, var(--line));
+  background: var(--panel);
+}
+
+.mcp-outline-card.is-candidate::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  pointer-events: none;
+  z-index: 2;
+  background:
+    linear-gradient(var(--card-accent), var(--card-accent)) left top / 8px 2px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) left top / 2px 8px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) right top / 8px 2px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) right top / 2px 8px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) left bottom / 8px 2px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) left bottom / 2px 8px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) right bottom / 8px 2px no-repeat,
+    linear-gradient(var(--card-accent), var(--card-accent)) right bottom / 2px 8px no-repeat;
+}
+
+@media (forced-colors: active) {
+  .mcp-outline-card.is-candidate {
+    border-style: dashed;
+  }
+  .mcp-outline-card.is-candidate::before {
+    display: none;
+  }
 }
 
 .mcp-outline-card-head {
@@ -1019,9 +1167,37 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 7px;
-  margin-bottom: 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--card-accent) 24%, var(--line));
+  padding: 7px 10px 7px 11px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--mcp-swiss-rule);
+  border-radius: calc(var(--mcp-card-radius, 8px) - 1px) calc(var(--mcp-card-radius, 8px) - 1px) 0 0;
+  background: var(--mcp-header-tint);
+}
+
+.mcp-outline-card[data-root='true'] .mcp-outline-card-head {
+  box-shadow: inset 0 1.5px 0 var(--card-accent);
+}
+
+.mcp-outline-body {
+  padding: 9px 11px 10px;
+}
+
+.mcp-outline-body.is-compact {
+  padding: 4px 11px 8px;
+}
+
+.mcp-outline-tray {
+  padding: 7px 11px 8px;
+  border-top: 1px solid var(--mcp-swiss-rule);
+  border-radius: 0 0 calc(var(--mcp-card-radius, 8px) - 1px) calc(var(--mcp-card-radius, 8px) - 1px);
+  background: var(--mcp-tray-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-outline-tray > :first-child {
+  margin-top: 0;
 }
 
 .mcp-outline-badges,
@@ -1037,9 +1213,10 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 2px;
   min-height: 22px;
   min-width: 22px;
-  padding: 1.5px 6px;
+  padding: 1.5px 5.5px;
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--paper);
@@ -1055,6 +1232,49 @@ body,
   background: var(--desktop-hover);
   color: var(--accent-text);
   border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+
+.mcp-fold-btn.is-folded {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--paper));
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+
+.mcp-fold-chevron {
+  width: 12px;
+  height: 12px;
+  color: currentColor;
+  flex-shrink: 0;
+  transition: transform 150ms ease;
+}
+
+.mcp-fold-btn.is-folded .mcp-fold-chevron,
+.mcp-fold-chevron.is-folded {
+  transform: rotate(-90deg);
+}
+
+.mcp-fold-count {
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.mcp-outline-card.is-card-folded {
+  padding: 0;
+}
+
+.mcp-outline-card.is-card-folded .mcp-outline-card-head {
+  padding: 6px 10px 4px 11px;
+  margin-bottom: 0;
+  border-bottom-color: transparent;
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mcp-fold-chevron {
+    transition: none;
+  }
 }
 
 .mcp-mini-tool.is-active {
@@ -1101,8 +1321,8 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1.5px 7.5px;
-  border-radius: 999px;
+  padding: 1.5px 6.5px;
+  border-radius: 4px;
   font-size: 10.5px;
   font-weight: 600;
   font-family: inherit;
@@ -1157,8 +1377,8 @@ body,
 .mcp-cand-tag {
   font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6.5px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: 4px;
   color: var(--mcp-con-text);
   background: color-mix(in srgb, var(--mcp-con) 13%, var(--panel));
   border: 1px solid color-mix(in srgb, var(--mcp-con) 26%, transparent);
@@ -1173,7 +1393,18 @@ body,
   word-break: break-word;
 }
 
-.mcp-outline-card[data-root='true'] .mcp-outline-label {
+.mcp-outline-label.is-compact {
+  font-size: 12px;
+  font-weight: 420;
+  line-height: 1.38;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: normal;
+}
+
+.mcp-outline-card[data-root='true'] .mcp-outline-label:not(.is-compact) {
   font-size: 14px;
   font-weight: 500;
   line-height: 1.52;
@@ -1182,11 +1413,11 @@ body,
 }
 
 .mcp-outline-formula {
-  margin-top: 7px;
+  margin-top: 0;
   padding: 7px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: var(--paper);
+  border-radius: 5px;
+  border: 1px solid var(--mcp-swiss-rule);
+  background: var(--panel);
   overflow-x: auto;
   font-size: 12.5px;
 }
@@ -1194,8 +1425,9 @@ body,
 .mcp-outline-note {
   margin: 5px 0 0;
   font-size: 12px;
-  line-height: 1.52;
+  line-height: 1.56;
   color: var(--ink-muted);
+  white-space: pre-line;
   word-break: break-word;
 }
 
@@ -1203,12 +1435,12 @@ body,
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 7px;
+  margin-top: 0;
   min-width: 0;
 }
 
 .mcp-graph-anchor-row {
-  margin-top: 6px;
+  margin-top: 0;
   gap: 4px;
 }
 
@@ -1220,10 +1452,10 @@ body,
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: left;
-  padding: 2px 7.5px;
-  border-radius: 6px;
+  padding: 2px 7px;
+  border-radius: 5px;
   border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
-  background: color-mix(in srgb, var(--accent-soft) 68%, var(--panel));
+  background: var(--panel);
   color: var(--accent-text);
   font-size: 11px;
   font-family: var(--font-code);
@@ -1269,7 +1501,7 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 9px;
+  margin-top: 0;
 }
 
 /* ── 悬浮微玻璃抽屉（拆堆栈 / 文献精读 / 逻辑简报 / 卡片编辑） ── */

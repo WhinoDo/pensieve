@@ -15,9 +15,12 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import secrets
 import sqlite3
+import tempfile
 import threading
+import time
 from typing import Any
 import unicodedata
 import re
@@ -67,6 +70,44 @@ def default_lite_registry_path() -> Path:
     return Path.home() / ".pensieve" / "lite-stores.json"
 
 
+def _temp_root_candidates() -> tuple[Path, ...]:
+    raw_roots = [tempfile.gettempdir()]
+    if os.name == "posix":
+        raw_roots.extend(["/tmp", "/private/tmp"])
+    roots: list[Path] = []
+    for raw in raw_roots:
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def is_temp_test_store_path(path: str | Path) -> bool:
+    """判断路径是否位于系统临时目录或 pytest 沙箱内，防止测试副库污染本机真实登记表。"""
+    raw_path = Path(path).expanduser()
+    raw_parts_lower = {p.lower() for p in raw_path.parts}
+    if any(p.startswith("pytest-of-") or p.startswith("pensieve-tests-") for p in raw_parts_lower):
+        return True
+    try:
+        resolved = raw_path.resolve()
+    except OSError:
+        return True
+    for tmp_root in _temp_root_candidates():
+        try:
+            if resolved == tmp_root or resolved.is_relative_to(tmp_root):
+                return True
+        except ValueError:
+            continue
+    resolved_parts_lower = {p.lower() for p in resolved.parts}
+    return any(
+        p.startswith("pytest-of-") or p.startswith("pensieve-tests-")
+        for p in resolved_parts_lower
+    )
+
+
 def register_lite_store_path(
     db_path: str | Path,
     *,
@@ -74,8 +115,18 @@ def register_lite_store_path(
 ) -> None:
     """将副库绝对路径幂等登记到本机索引文件，供桌面端启动自动扫描合入。"""
     try:
-        resolved_db = str(Path(db_path).expanduser().resolve())
+        resolved_db_path = Path(db_path).expanduser().resolve()
+        resolved_db = str(resolved_db_path)
         reg_file = Path(registry_path).expanduser() if registry_path else default_lite_registry_path()
+        resolved_reg_file = reg_file.resolve()
+        reg_is_temp = is_temp_test_store_path(resolved_reg_file)
+        if not reg_is_temp and (
+            os.environ.get("PENSIEVE_SMOKE_TEST") == "1"
+            or is_temp_test_store_path(db_path)
+            or is_temp_test_store_path(resolved_db_path)
+        ):
+            # 严禁将临时目录/pytest/冒烟测试副库路径写入用户真实 ~/.pensieve/lite-stores.json
+            return
         reg_file.parent.mkdir(parents=True, exist_ok=True)
 
         existing_items: list[dict[str, str]] = []
@@ -86,9 +137,12 @@ def register_lite_store_path(
                 if isinstance(raw_stores, list):
                     for item in raw_stores:
                         if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                            item_path = item["path"].strip()
+                            if not reg_is_temp and is_temp_test_store_path(item_path):
+                                continue
                             existing_items.append(
                                 {
-                                    "path": item["path"].strip(),
+                                    "path": item_path,
                                     "updated_at": str(item.get("updated_at") or ""),
                                 }
                             )
@@ -615,6 +669,109 @@ def apply_lite_graph_op(graph: dict[str, Any], op: dict[str, Any]) -> dict[str, 
     return merged
 
 
+def apply_pin_patches_to_graph(
+    graph: dict[str, Any] | None,
+    pin_patches: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """仅原地补丁指定节点的 pinned/x/y 坐标，绝不丢弃并发新增的节点或连线。"""
+    base = _normalize_graph(graph)
+    if not isinstance(pin_patches, dict) or not pin_patches:
+        return base
+    next_nodes: list[dict[str, Any]] = []
+    for node in base["nodes"]:
+        nid = str(node.get("id") or "")
+        patch = pin_patches.get(nid)
+        if not isinstance(patch, dict):
+            next_nodes.append(dict(node))
+            continue
+        updated = dict(node)
+        pinned_flag = patch.get("pinned")
+        if pinned_flag is False:
+            updated["pinned"] = False
+            updated.pop("x", None)
+            updated.pop("y", None)
+        else:
+            x_val = patch.get("x")
+            y_val = patch.get("y")
+            if _is_finite_number(x_val) and _is_finite_number(y_val):
+                updated["pinned"] = True
+                updated["x"] = round(float(x_val), 2)
+                updated["y"] = round(float(y_val), 2)
+        next_nodes.append(updated)
+    return _normalize_graph({"nodes": next_nodes, "edges": [dict(e) for e in base["edges"]]})
+
+
+def merge_graph_concurrent(
+    latest_graph: dict[str, Any] | None,
+    incoming_graph: dict[str, Any] | None,
+    removed_node_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """当 DB 版本高于 UI 基线版本时，执行无损节点级三路合并：保留 UI 编辑与显式删除，同时保留旁路并发新增节点。"""
+    latest = _normalize_graph(latest_graph)
+    incoming = _normalize_graph(incoming_graph)
+    removed_set = {
+        str(item).strip()
+        for item in (removed_node_ids or ())
+        if isinstance(item, str) and item.strip()
+    }
+
+    merged_nodes: list[dict[str, Any]] = []
+    incoming_ids: set[str] = set()
+    for node in incoming["nodes"]:
+        nid = str(node.get("id") or "")
+        if not nid or nid in removed_set:
+            continue
+        incoming_ids.add(nid)
+        merged_nodes.append(dict(node))
+
+    preserved_concurrent_ids: set[str] = set()
+    for node in latest["nodes"]:
+        nid = str(node.get("id") or "")
+        if not nid or nid in incoming_ids or nid in removed_set:
+            continue
+        preserved_concurrent_ids.add(nid)
+        copied = dict(node)
+        if copied.get("parent_id") in removed_set:
+            copied["parent_id"] = None
+        merged_nodes.append(copied)
+
+    valid_ids = {str(n["id"]) for n in merged_nodes}
+    merged_edges: list[dict[str, Any]] = []
+    seen_edge_ids: set[str] = set()
+    tree_pairs: set[tuple[str, str]] = set()
+
+    for edge in incoming["edges"]:
+        src = str(edge.get("from") or "")
+        dst = str(edge.get("to") or "")
+        eid = str(edge.get("id") or "")
+        if src not in valid_ids or dst not in valid_ids or not eid or eid in seen_edge_ids:
+            continue
+        merged_edges.append(dict(edge))
+        seen_edge_ids.add(eid)
+        if edge.get("edge_kind") != "reference_link":
+            tree_pairs.add((src, dst))
+
+    for edge in latest["edges"]:
+        src = str(edge.get("from") or "")
+        dst = str(edge.get("to") or "")
+        eid = str(edge.get("id") or "")
+        if src not in valid_ids or dst not in valid_ids:
+            continue
+        is_ref_link = edge.get("edge_kind") == "reference_link"
+        if not is_ref_link and src not in preserved_concurrent_ids and dst not in preserved_concurrent_ids:
+            continue
+        if eid in seen_edge_ids:
+            continue
+        if not is_ref_link and (src, dst) in tree_pairs:
+            continue
+        merged_edges.append(dict(edge))
+        seen_edge_ids.add(eid)
+        if not is_ref_link:
+            tree_pairs.add((src, dst))
+
+    return _normalize_graph({"nodes": merged_nodes, "edges": merged_edges})
+
+
 def _preview_lite_chunks(content: str, *, max_chunks: int = 20) -> list[dict[str, Any]]:
     raw = content or ""
     if not raw.strip():
@@ -696,10 +853,11 @@ class LiteBoardStore:
             self._initialized = False
             self._board_search_cache.clear()
         if self._conn is None:
-            conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+            conn = sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             # 保持单文件回滚日志模式（零 -wal/-shm 旁路文件），确保 plugin-boards.db 任意时刻重命名/拷贝均完整一致
             conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("PRAGMA busy_timeout=3000")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             self._conn = conn
@@ -830,6 +988,43 @@ class LiteBoardStore:
             register_lite_store_path(self.db_path)
         return conn
 
+    def _run_write_tx(self, callback: Any) -> Any:
+        """在保持 journal_mode=DELETE 的前提下，以短事务 BEGIN IMMEDIATE + 退避重试安全执行多进程写操作。"""
+        with self._lock:
+            last_err: sqlite3.OperationalError | None = None
+            backoff_delays = (0.025, 0.06, 0.14, 0.30)
+            for attempt in range(len(backoff_delays) + 1):
+                conn = self._connect()
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.execute("BEGIN IMMEDIATE")
+                    result = callback(conn)
+                    conn.commit()
+                    return result
+                except sqlite3.OperationalError as exc:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < len(backoff_delays):
+                        last_err = exc
+                        delay = backoff_delays[attempt]
+                        time.sleep(delay + random.uniform(0.0, delay * 0.35))
+                        continue
+                    raise
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+            assert last_err is not None
+            raise last_err
+
     def get_store_id(self) -> str:
         """返回该离线副库的持久稳定身份 ID（移动或改名文件保持同一身份；主动克隆若需独立身份请调用 reset_store_id）。"""
         with self._lock, self._connect() as conn:
@@ -939,6 +1134,8 @@ class LiteBoardStore:
         except ValueError:
             graph = {"nodes": [], "edges": []}
         ws_val = str(row["workspace_root"]).strip() if row["workspace_root"] else None
+        content_ver = int(row["content_version"] or 1)
+        node_cnt = len(graph["nodes"])
         return {
             "board": {
                 "board_id": row["board_id"],
@@ -947,14 +1144,86 @@ class LiteBoardStore:
                 "mood": row["mood"],
                 "energy": row["energy"],
                 **({"workspace_root": ws_val} if ws_val else {}),
-                "node_count": len(graph["nodes"]),
-                "content_version": int(row["content_version"] or 1),
+                "node_count": node_cnt,
+                "content_version": content_ver,
+                "revision_token": f"{row['updated_at'] or ''}:v{content_ver}:{node_cnt}",
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             },
             "graph": graph,
             "references": [dict(r) for r in ref_rows],
         }
+
+    def patch_node_positions(
+        self,
+        board_id: str,
+        pin_patches: dict[str, Any],
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> dict[str, Any] | None:
+        """原子坐标补丁快路径：仅更新节点坐标与图钉状态，绝不覆盖旁路并发新增的卡片，也不产生检查点膨胀。"""
+        clean_bid = (board_id or "").strip()
+        if not clean_bid:
+            return None
+        ts = _now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            existing = conn.execute(
+                "SELECT board_id, title, body, mood, energy, workspace_root, graph_json, content_version, created_at FROM boards WHERE board_id = ?",
+                (clean_bid,),
+            ).fetchone()
+            if existing is None:
+                return None
+            try:
+                latest_graph = _normalize_graph(json.loads(existing["graph_json"] or "{}"))
+            except ValueError:
+                latest_graph = {"nodes": [], "edges": []}
+            patched_graph = apply_pin_patches_to_graph(latest_graph, pin_patches)
+            final_title = title.strip()[:120] if title is not None and title.strip() else str(existing["title"])
+            final_body = body[:50_000] if body is not None else str(existing["body"])
+            final_ws = str(existing["workspace_root"]).strip() if existing["workspace_root"] else None
+            next_version = int(existing["content_version"] or 1) + 1
+            final_node_count = len(patched_graph["nodes"])
+            graph_str = json.dumps(patched_graph, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE boards
+                SET title = ?, body = ?, graph_json = ?, node_count = ?, content_version = ?, updated_at = ?
+                WHERE board_id = ?
+                """,
+                (final_title, final_body, graph_str, final_node_count, next_version, ts, clean_bid),
+            )
+            ckpt_id: str | None = None
+            latest_ckpt = conn.execute(
+                "SELECT ckpt_id FROM checkpoints WHERE board_id = ? ORDER BY save_seq DESC, rowid DESC LIMIT 1",
+                (clean_bid,),
+            ).fetchone()
+            if latest_ckpt is not None:
+                ckpt_id = str(latest_ckpt["ckpt_id"])
+                conn.execute("UPDATE checkpoints SET graph_json = ? WHERE ckpt_id = ?", (graph_str, ckpt_id))
+            return {
+                "board": {
+                    "board_id": clean_bid,
+                    "title": final_title,
+                    "body": final_body,
+                    "mood": existing["mood"],
+                    "energy": existing["energy"],
+                    **({"workspace_root": final_ws} if final_ws else {}),
+                    "node_count": final_node_count,
+                    "content_version": next_version,
+                    "revision_token": f"{ts}:v{next_version}:{final_node_count}",
+                    "created_at": str(existing["created_at"]),
+                    "updated_at": ts,
+                },
+                "graph": patched_graph,
+                "checkpoint_id": ckpt_id,
+            }
+
+        saved = self._run_write_tx(_tx)
+        if saved is not None:
+            register_lite_store_path(self.db_path)
+        return saved
 
     def save_board(
         self,
@@ -968,10 +1237,14 @@ class LiteBoardStore:
         graph: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         create_ckpt: bool = True,
+        base_content_version: int | None = None,
+        removed_node_ids: list[str] | None = None,
+        pin_patches: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ts = _now_iso()
         clean_ws_arg = (workspace_root or "").strip()[:1024] or None
-        with self._lock, self._connect() as conn:
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
             existing = None
             if board_id:
                 existing = conn.execute(
@@ -1016,14 +1289,25 @@ class LiteBoardStore:
                 final_energy = energy if energy is not None else existing["energy"]
                 existing_ws = str(existing["workspace_root"]).strip() if existing["workspace_root"] else None
                 final_ws = clean_ws_arg if clean_ws_arg is not None else existing_ws
-                next_version = int(existing["content_version"] or 1) + 1
-                if graph is not None:
-                    final_graph = _normalize_graph(graph)
+                existing_ver = int(existing["content_version"] or 1)
+                next_version = existing_ver + 1
+                try:
+                    latest_graph = _normalize_graph(json.loads(existing["graph_json"] or "{}"))
+                except ValueError:
+                    latest_graph = {"nodes": [], "edges": []}
+                if pin_patches is not None and not create_ckpt:
+                    final_graph = apply_pin_patches_to_graph(latest_graph, pin_patches)
+                elif graph is not None:
+                    if base_content_version is not None and existing_ver > int(base_content_version):
+                        final_graph = merge_graph_concurrent(
+                            latest_graph,
+                            graph,
+                            removed_node_ids=removed_node_ids,
+                        )
+                    else:
+                        final_graph = _normalize_graph(graph)
                 else:
-                    try:
-                        final_graph = _normalize_graph(json.loads(existing["graph_json"] or "{}"))
-                    except ValueError:
-                        final_graph = {"nodes": [], "edges": []}
+                    final_graph = latest_graph
                 final_node_count = len(final_graph["nodes"])
                 conn.execute(
                     """
@@ -1086,24 +1370,27 @@ class LiteBoardStore:
                         "UPDATE checkpoints SET graph_json = ? WHERE ckpt_id = ?",
                         (json.dumps(final_graph, ensure_ascii=False), ckpt_id),
                     )
-            conn.commit()
+            return {
+                "board": {
+                    "board_id": bid,
+                    "title": final_title,
+                    "body": final_body,
+                    "mood": final_mood,
+                    "energy": final_energy,
+                    **({"workspace_root": final_ws} if final_ws else {}),
+                    "node_count": final_node_count,
+                    "content_version": next_version,
+                    "revision_token": f"{ts}:v{next_version}:{final_node_count}",
+                    "created_at": created_at,
+                    "updated_at": ts,
+                },
+                "graph": final_graph,
+                "checkpoint_id": ckpt_id,
+            }
+
+        saved = self._run_write_tx(_tx)
         register_lite_store_path(self.db_path)
-        return {
-            "board": {
-                "board_id": bid,
-                "title": final_title,
-                "body": final_body,
-                "mood": final_mood,
-                "energy": final_energy,
-                **({"workspace_root": final_ws} if final_ws else {}),
-                "node_count": len(final_graph["nodes"]),
-                "content_version": next_version,
-                "created_at": created_at,
-                "updated_at": ts,
-            },
-            "graph": final_graph,
-            "checkpoint_id": ckpt_id,
-        }
+        return saved
 
     def push_cards(
         self,
@@ -1114,29 +1401,136 @@ class LiteBoardStore:
         workspace_root: str | None = None,
         ops: list[dict[str, Any]] | None = None,
         replace_graph: bool = False,
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        existing = self.get_board(board_id) if board_id else None
-        working = (
-            {"nodes": [], "edges": []}
-            if (replace_graph or existing is None)
-            else existing["graph"]
-        )
-        working, applied = apply_lite_graph_ops_batch(working, ops or [])
-        saved = self.save_board(
-            board_id=existing["board"]["board_id"] if existing else board_id,
-            title=title,
-            body=body,
-            workspace_root=workspace_root,
-            graph=working,
-            metrics={
+        """在单个原子 BEGIN IMMEDIATE 事务中完成读取最新图谱、合入 ops 与提交，防止多进程并发 push 互相覆写。"""
+        ts = _now_iso()
+        clean_ws_arg = (workspace_root or "").strip()[:1024] or None
+        incoming_ops = list(ops or [])
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            existing = None
+            if board_id:
+                existing = conn.execute(
+                    "SELECT board_id, title, body, mood, energy, workspace_root, graph_json, content_version, created_at FROM boards WHERE board_id = ?",
+                    (board_id,),
+                ).fetchone()
+            if existing is None:
+                base_graph: dict[str, Any] = {"nodes": [], "edges": []}
+                bid = board_id or f"board-{uuid.uuid4().hex[:12]}"
+                final_title = (title or "").strip()[:120] or "未命名思考画板"
+                final_body = (body or "")[:50_000]
+                final_mood = None
+                final_energy = None
+                final_ws = clean_ws_arg
+                next_version = 1
+                created_at = ts
+            else:
+                bid = str(existing["board_id"])
+                if replace_graph:
+                    base_graph = {"nodes": [], "edges": []}
+                else:
+                    try:
+                        base_graph = _normalize_graph(json.loads(existing["graph_json"] or "{}"))
+                    except ValueError:
+                        base_graph = {"nodes": [], "edges": []}
+                final_title = title.strip()[:120] if title is not None and title.strip() else str(existing["title"])
+                final_body = body[:50_000] if body is not None else str(existing["body"])
+                final_mood = existing["mood"]
+                final_energy = existing["energy"]
+                existing_ws = str(existing["workspace_root"]).strip() if existing["workspace_root"] else None
+                final_ws = clean_ws_arg if clean_ws_arg is not None else existing_ws
+                next_version = int(existing["content_version"] or 1) + 1
+                created_at = str(existing["created_at"])
+
+            working, applied = apply_lite_graph_ops_batch(base_graph, incoming_ops)
+            final_node_count = len(working["nodes"])
+            graph_str = json.dumps(working, ensure_ascii=False)
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO boards(board_id, title, body, mood, energy, workspace_root, graph_json, node_count, content_version, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        bid,
+                        final_title,
+                        final_body,
+                        final_mood,
+                        final_energy,
+                        final_ws,
+                        graph_str,
+                        final_node_count,
+                        next_version,
+                        ts,
+                        ts,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE boards
+                    SET title = ?, body = ?, workspace_root = ?, graph_json = ?, node_count = ?, content_version = ?, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (final_title, final_body, final_ws, graph_str, final_node_count, next_version, ts, bid),
+                )
+
+            if final_ws:
+                conn.execute(
+                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES ('last_workspace_root', ?)",
+                    (final_ws,),
+                )
+
+            ckpt_id = f"ckpt-{uuid.uuid4().hex[:12]}"
+            max_seq_row = conn.execute(
+                "SELECT COALESCE(MAX(save_seq), 0) FROM checkpoints WHERE board_id = ?",
+                (bid,),
+            ).fetchone()
+            next_save_seq = int(max_seq_row[0] or 0) + 1
+            merged_metrics = dict(metrics) if isinstance(metrics, dict) else {
                 "source": "agent_push_cards",
-                "applied_ops": applied,
                 "topology": "concept_hierarchy",
                 "sibling_order": "document_order",
-            },
-        )
-        saved["created"] = existing is None
-        saved["applied_ops"] = applied
+            }
+            merged_metrics["applied_ops"] = applied
+            conn.execute(
+                """
+                INSERT INTO checkpoints(ckpt_id, board_id, body_snapshot, graph_json, metrics_json, save_seq, created_at)
+                VALUES (?,?,?,?,?,?,?)
+                """,
+                (
+                    ckpt_id,
+                    bid,
+                    final_body,
+                    graph_str,
+                    json.dumps(merged_metrics, ensure_ascii=False),
+                    next_save_seq,
+                    ts,
+                ),
+            )
+            return {
+                "created": existing is None,
+                "applied_ops": applied,
+                "board": {
+                    "board_id": bid,
+                    "title": final_title,
+                    "body": final_body,
+                    "mood": final_mood,
+                    "energy": final_energy,
+                    **({"workspace_root": final_ws} if final_ws else {}),
+                    "node_count": final_node_count,
+                    "content_version": next_version,
+                    "revision_token": f"{ts}:v{next_version}:{final_node_count}",
+                    "created_at": created_at,
+                    "updated_at": ts,
+                },
+                "graph": working,
+                "checkpoint_id": ckpt_id,
+            }
+
+        saved = self._run_write_tx(_tx)
+        register_lite_store_path(self.db_path)
         return saved
 
     def attach_reference(
@@ -1821,7 +2215,8 @@ class LiteBoardStore:
         limit: int = 3,
     ) -> list[dict[str, Any]]:
         """按排障关键词从离线副库历史画板踩坑/根因卡与旁路收件箱召回高相关经验（零个人日记触碰）。"""
-        cleaned_kws = [k.strip().lower() for k in keywords if isinstance(k, str) and len(k.strip()) >= 2]
+        raw_kws = [k.strip() for k in keywords if isinstance(k, str) and len(k.strip()) >= 2]
+        cleaned_kws = [(k, k.lower()) for k in raw_kws]
         if not cleaned_kws:
             return []
         cap = max(1, min(limit, 5))
@@ -1829,8 +2224,8 @@ class LiteBoardStore:
             board_index = self._load_cached_board_search_records(conn)
             kw_clauses = " OR ".join("instr(lower(title), ?) > 0 OR instr(lower(substr(content, 1, 1500)), ?) > 0" for _ in cleaned_kws)
             kw_params: list[str] = []
-            for kw in cleaned_kws:
-                kw_params.extend([kw, kw])
+            for _, kw_low in cleaned_kws:
+                kw_params.extend([kw_low, kw_low])
             inbox_rows = conn.execute(
                 f"SELECT doc_id, title, substr(content, 1, 1500) AS content_head, kb_mode, source_path "
                 f"FROM inbox_staging WHERE kb_mode != 'off' AND ({kw_clauses}) ORDER BY created_at DESC",
@@ -1853,9 +2248,11 @@ class LiteBoardStore:
                 label = node["label"]
                 if not label or label.lower() in seen_labels:
                     continue
+                if is_noisy_diagnostic_card_text(label):
+                    continue
                 hay = f"{node['hay_lower']} {btitle.lower()}"
-                matched = [kw for kw in cleaned_kws if kw in hay]
-                if not matched:
+                matched = [orig for orig, low in cleaned_kws if low in hay]
+                if not has_specific_recall_match(matched):
                     continue
                 score = sum(3 if len(kw) >= 5 else 1 for kw in matched) + (2 if ds == "pitfall" else 1)
                 seen_labels.add(label.lower())
@@ -1870,7 +2267,7 @@ class LiteBoardStore:
                             "label": label,
                             "note": node["note"],
                             "dev_status": "pitfall" if (ds == "pitfall" or kind == "con") else "verified",
-                            "matched_keywords": matched[:4],
+                            "matched_keywords": [m.lower() for m in matched[:4]],
                         },
                     )
                 )
@@ -1879,13 +2276,15 @@ class LiteBoardStore:
             rtitle = str(r["title"] or "收件箱复盘").strip()
             if not rtitle or rtitle.lower() in seen_labels:
                 continue
+            if is_noisy_diagnostic_card_text(rtitle):
+                continue
             rcontent = str(r["content_head"] or "")
             hay = f"{rtitle} {r['source_path'] or ''} {rcontent}".lower()
-            matched = [kw for kw in cleaned_kws if kw in hay]
-            if not matched:
+            matched = [orig for orig, low in cleaned_kws if low in hay]
+            if not has_specific_recall_match(matched):
                 continue
             score = sum(3 if len(kw) >= 5 else 1 for kw in matched)
-            pos = rcontent.lower().find(matched[0])
+            pos = rcontent.lower().find(matched[0].lower())
             snippet = (
                 rcontent[max(0, pos - 20) : pos + 120].replace("\n", " ").strip()
                 if pos >= 0
@@ -1902,7 +2301,7 @@ class LiteBoardStore:
                         "label": rtitle,
                         "note": (f"{r['source_path']} · " if r["source_path"] else "") + snippet,
                         "dev_status": "pitfall" if ("踩坑" in hay or "pitfall" in hay) else "verified",
-                        "matched_keywords": matched[:4],
+                        "matched_keywords": [m.lower() for m in matched[:4]],
                     },
                 )
             )
@@ -1969,15 +2368,14 @@ class LiteBoardStore:
             (title or "").strip()[:120]
             or (None if existing is not None else plan["summary_title"])
         )
-        saved = self.save_board(
+        saved = self.push_cards(
             board_id=existing["board"]["board_id"] if existing else clean_bid,
             title=resolved_title,
             workspace_root=workspace_root,
-            graph=merged_graph,
+            ops=all_ops,
             metrics={
                 "source": "diagnostic_triage",
                 "diagnostic_kind": plan["diagnostic_kind"],
-                "applied_ops": applied_ops,
                 "recalled_count": len(recalled_hits),
             },
         )
@@ -1985,7 +2383,7 @@ class LiteBoardStore:
             "ok": True,
             "mode": "lite",
             "persisted": True,
-            "created": existing is None,
+            "created": bool(saved.get("created")),
             "diagnostic_kind": plan["diagnostic_kind"],
             "summary_title": plan["summary_title"],
             "root_node_id": plan["root_node_id"],
@@ -2031,7 +2429,145 @@ _NOISE_PATH_FRAGMENTS = (
     "node_modules\\",
     "<frozen ",
     "node:internal",
+    "/opt/homebrew/Cellar/python@",
+    "/Library/Frameworks/Python.framework/",
+    "/usr/lib/python",
+    "/usr/local/lib/python",
 )
+
+_DIAG_KEYWORD_STOPWORDS = frozenset(
+    {
+        "error",
+        "errors",
+        "exception",
+        "traceback",
+        "file",
+        "line",
+        "from",
+        "import",
+        "none",
+        "true",
+        "false",
+        "created",
+        "completed",
+        "command",
+        "exited",
+        "code",
+        "output",
+        "failed",
+        "failure",
+        "warning",
+        "status",
+        "source",
+        "type",
+        "content",
+        "step",
+        "step_index",
+        "index",
+        "generic",
+        "model",
+        "done",
+        "info",
+        "debug",
+        "there",
+        "were",
+        "that",
+        "with",
+        "this",
+        "think",
+        "because",
+        "running",
+        "again",
+        "request",
+        "bypasssandbox",
+        "explicit",
+        "user",
+        "related",
+    }
+)
+
+_RAW_LOG_WRAPPER_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:Created|Completed)\s+At\s*:\s*\d{4}-\d{2}-\d{2}[T\s].*|"
+    r"Command\s+exited\s+with\s+code\s+-?\d+\.?|"
+    r"Command\s+output\s*:|"
+    r"No\s+output\s+from\s+the\s+command\.?|"
+    r"There\s+were\s+sandbox\s+errors\b.*|"
+    r"If\s+you\s+think\s+the\s+failure\s+is\s+because\s+of\s+running\s+in\s+the\s+sandbox\b.*"
+    r")$",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_JSON_KEYS = (
+    '"step_index"',
+    '"created_at"',
+    '"tool_calls"',
+    '"source":"model"',
+    '"source": "model"',
+    '"type":"generic"',
+    '"type": "generic"',
+)
+_SHORT_TECH_ACRONYM_RE = re.compile(r"^(?:[A-Z][A-Z0-9]{1,4}|E\d{2,4}|TS\d{3,5})$")
+_GENERIC_ERROR_SIGNAL_RE = re.compile(
+    r"(?:error|exception|fatal|panic|failed|denied|refused|not\s+found|timeout|cannot|invalid|unable|traceback|assertion|报错|失败|异常|冲突|超时|拒绝)",
+    re.IGNORECASE,
+)
+
+
+def is_raw_transcript_json_line(text: str) -> bool:
+    """精确识别 Antigravity JSONL 转录行，避免误伤常规 API 报错 JSON（如 {\"status\":\"error\"}）。"""
+    clean = str(text or "").strip()
+    if not clean.startswith("{"):
+        return False
+    lower = clean.lower()
+    if '"step_index"' in lower:
+        return True
+    hit_count = sum(1 for key in _TRANSCRIPT_JSON_KEYS if key in lower)
+    return hit_count >= 2
+
+
+def is_noisy_diagnostic_card_text(text: str) -> bool:
+    """识别原始 JSONL 转录、命令时间戳包装或沙箱提示等低可读性日志垃圾，防止污染卡片与历史召回。"""
+    clean = str(text or "").strip()
+    if not clean:
+        return True
+    if is_raw_transcript_json_line(clean):
+        return True
+    first_line = clean.splitlines()[0].strip()
+    if _RAW_LOG_WRAPPER_LINE_RE.match(first_line):
+        return True
+    lower = clean.lower()
+    if "there were sandbox errors" in lower and "bypasssandbox" in lower:
+        return True
+    return False
+
+
+def has_specific_recall_match(matched: list[str]) -> bool:
+    """过滤单一泛词误召回：命中 >=2 个有效词，或命中单个技术缩写/错误码/中文词/高区分度词时放行。"""
+    useful = [kw for kw in matched if kw and kw.lower() not in _DIAG_KEYWORD_STOPWORDS]
+    if not useful:
+        return False
+    if len(useful) >= 2:
+        return True
+    kw = useful[0]
+    if _SHORT_TECH_ACRONYM_RE.match(kw):
+        return True
+    if any(ch in kw for ch in ("_", ".", "/", ":")):
+        return len(kw) >= 4
+    if any("\u4e00" <= ch <= "\u9fff" for ch in kw):
+        return len(kw) >= 2
+    return len(kw) >= 4
+
+
+def _strip_diagnostic_boilerplate_lines(lines: list[str]) -> list[str]:
+    kept: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if _RAW_LOG_WRAPPER_LINE_RE.match(s) or is_raw_transcript_json_line(s):
+            continue
+        kept.append(s)
+    return kept
 
 _DIFF_RISK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -2094,7 +2630,7 @@ def _extract_diag_keywords(
         low = clean.lower()
         if len(clean) < 3 or low in seen:
             return
-        if low in {"error", "exception", "traceback", "file", "line", "from", "import", "none", "true", "false"}:
+        if low in _DIAG_KEYWORD_STOPWORDS or clean.isdigit():
             return
         seen.add(low)
         out.append(clean)
@@ -2378,7 +2914,7 @@ def parse_diagnostic_to_graph_ops(
                 "kind": "action",
                 "tag": "核验行动",
                 "dev_status": "open",
-                "label": f"核对 {crash['func']} 入参边界与 {py_exc_type or '异常'} 触发条件並补回归用例",
+                "label": f"核对 {crash['func']} 入参边界与 {py_exc_type or '异常'} 触发条件并补回归用例",
                 "parent_id": root_id,
                 "note": f"优先检查 {crash['anchor']['canonical']}",
             }
@@ -2518,7 +3054,12 @@ def parse_diagnostic_to_graph_ops(
                 continue
             m_nf = node_fail_re.match(line)
             if m_nf:
-                failed_tests.append({"name": m_nf.group(1).strip(), "reason": "", "anchor": ""})
+                test_name = m_nf.group(1).strip()
+                if test_name.lower().rstrip(":") in ("failing tests", "failed tests"):
+                    continue
+                if any(ft["name"] == test_name for ft in failed_tests):
+                    continue
+                failed_tests.append({"name": test_name, "reason": "", "anchor": ""})
                 continue
             if line.lstrip().startswith("E   "):
                 clean_e = line.lstrip()[1:].strip()
@@ -2855,48 +3396,46 @@ def parse_diagnostic_to_graph_ops(
             "risk_count": risk_cnt,
         }
 
-    # 5. 通用日志兜底拆解
-    non_empty = [ln.strip() for ln in lines if ln.strip()]
-    headline = non_empty[0][:160] if non_empty else "运行日志片段"
+    # 5. 通用日志精炼拆解（剥离时间戳/沙箱包装，绝不把大段原始日志重复贴成多张卡）
+    cleaned_lines = _strip_diagnostic_boilerplate_lines(lines)
     for m_any in re.finditer(
         r"([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|sql|json|yaml|yml|md)):(\d+)",
-        text,
+        "\n".join(cleaned_lines) if cleaned_lines else text,
     ):
         _record_anchor(m_any.group(1), int(m_any.group(2)))
+
+    signal_lines = [ln for ln in cleaned_lines if _GENERIC_ERROR_SIGNAL_RE.search(ln)]
+    if signal_lines:
+        headline = signal_lines[0][:120]
+    elif cleaned_lines:
+        headline = cleaned_lines[0][:120]
+    else:
+        headline = "命令执行异常（无有效错误正文，疑似环境或沙箱受限）"
+
+    detail_points: list[str] = []
+    if anchors:
+        detail_points.append("• 关联源码：" + "，".join(a["canonical"] for a in anchors[:4]))
+    extra_signal = next((ln for ln in (signal_lines[1:] or cleaned_lines) if ln[:80] != headline[:80]), "")
+    if extra_signal:
+        detail_points.append(f"• 补充线索：{extra_signal[:120]}")
+
     root_id = f"{prefix}_root"
-    ops.append(
-        {
-            "op": "upsert_node",
-            "id": root_id,
-            "kind": "issue",
-            "tag": "日志分诊",
-            "dev_status": "open",
-            "label": headline,
-            "parent_id": clean_parent,
-            "note": (
-                "提取锚点：" + "，".join(a["canonical"] for a in anchors[:4])
-                if anchors
-                else "\n".join(non_empty[1:4])[:260]
-            ),
-        }
-    )
-    if len(non_empty) > 1:
-        ops.append(
-            {
-                "op": "upsert_node",
-                "id": f"{prefix}_ctx",
-                "kind": "fact",
-                "tag": "日志上下文",
-                "dev_status": "investigating",
-                "label": non_empty[-1][:160] if non_empty[-1] != headline else non_empty[1][:160],
-                "parent_id": root_id,
-                "note": "\n".join(non_empty[:5])[:320],
-            }
-        )
+    root_op: dict[str, Any] = {
+        "op": "upsert_node",
+        "id": root_id,
+        "kind": "issue",
+        "tag": "异常判断",
+        "dev_status": "open",
+        "label": headline,
+        "parent_id": clean_parent,
+    }
+    if detail_points:
+        root_op["note"] = "\n".join(detail_points)[:260]
+    ops.append(root_op)
     keywords = _extract_diag_keywords(error_codes=error_codes, anchors=anchors, headline=headline)
     return {
         "diagnostic_kind": "generic_log",
-        "summary_title": f"日志排障：{headline[:56]}",
+        "summary_title": f"异常判断：{headline[:56]}",
         "root_node_id": root_id,
         "ops": ops,
         "anchors": anchors,

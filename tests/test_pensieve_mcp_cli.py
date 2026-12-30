@@ -139,6 +139,8 @@ def test_mcp_stdio_protocol_and_cli_end_to_end(tmp_path):
             "pensieve_app_export_board",
             "pensieve_app_search_knowledge",
             "pensieve_app_read_reference",
+            "pensieve_app_get_parallel_status",
+            "pensieve_app_set_parallel_mode",
         } == tool_names
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"

@@ -72,7 +72,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "可选；传入 ops 时是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、高可读性结论判断正文 label(15-60字清晰人话判断，严禁粘贴原始终端日志/时间戳/JSON)、parent_id、note(1-3条精炼依据与 file:line 锚点，严禁堆砌大段日志原文)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
@@ -94,7 +94,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、高可读性结论判断正文 label(15-60字清晰人话判断，严禁粘贴原始终端日志/时间戳/JSON)、parent_id、note(1-3条精炼依据与 file:line 锚点，严禁堆砌大段日志原文)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
@@ -544,6 +544,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": _ANNOTATIONS_READ_ONLY,
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_get_parallel_status",
+        "description": "App-only: 读取对话伴随并行生长卡片模式配置（smart / always / off）。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _ANNOTATIONS_READ_ONLY,
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_set_parallel_mode",
+        "description": "App-only: 切换对话伴随并行生长卡片模式（smart / always / off）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["smart", "always", "off"]},
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+        "annotations": _ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
 ]

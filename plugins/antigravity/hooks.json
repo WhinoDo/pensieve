@@ -1,0 +1,31 @@
+{
+  "pensieve-parallel-board": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./bin/pensieve_hook.py --data-dir \"$PLUGIN_DATA\"",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./bin/pensieve_hook.py --data-dir \"$PLUGIN_DATA\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./bin/pensieve_hook.py --data-dir \"$PLUGIN_DATA\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

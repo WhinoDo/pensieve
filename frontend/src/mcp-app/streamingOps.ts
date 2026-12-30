@@ -327,6 +327,7 @@ export type ExternalBoardSyncDecision =
  */
 export function detectExternalBoardUpdate(params: {
   activeBoardId: string | null;
+  pinnedSessionBoardId?: string | null;
   knownSignatures: ReadonlyMap<string, string>;
   knownTopBoardId: string | null;
   isBaselineInitialized: boolean;
@@ -334,6 +335,7 @@ export function detectExternalBoardUpdate(params: {
 }): ExternalBoardSyncDecision {
   const {
     activeBoardId,
+    pinnedSessionBoardId = null,
     knownSignatures,
     knownTopBoardId,
     isBaselineInitialized,
@@ -344,12 +346,16 @@ export function detectExternalBoardUpdate(params: {
     return { action: 'none' };
   }
 
+  const isPinnedToCurrentSession = Boolean(
+    pinnedSessionBoardId && activeBoardId && pinnedSessionBoardId === activeBoardId,
+  );
+
+  // 1. 仅在未钉选当前会话画板时，允许外部新建或跃升的榜首画板自动切换（避免多对话并行串板）
   const top = boards[0]!;
   const topSig = computeBoardSummarySignature(top);
   const prevTopSig = knownSignatures.get(top.board_id);
 
-  // 1. 外部刚创建了一张全新的榜首画板，或更新了另一张画板使其跃升至榜首
-  if (top.board_id !== activeBoardId) {
+  if (!isPinnedToCurrentSession && top.board_id !== activeBoardId) {
     const isBrandNewTop = !knownSignatures.has(top.board_id) && top.board_id !== knownTopBoardId;
     const isPromotedUpdatedTop =
       top.board_id !== knownTopBoardId && prevTopSig !== undefined && prevTopSig !== topSig;

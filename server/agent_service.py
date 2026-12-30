@@ -112,6 +112,8 @@ def sync_bridge_assets(data_dir: Path) -> tuple[Path, Path]:
     assets_dir = resolve_bridge_assets_dir()
     src_script = assets_dir / "pensieve_agent.py"
     src_lite = assets_dir / "pensieve_lite_store.py"
+    src_worker = assets_dir / "pensieve_parallel_worker.py"
+    src_hook = assets_dir / "pensieve_hook.py"
     src_io = (
         assets_dir / "thinking_io.py"
         if (assets_dir / "thinking_io.py").is_file()
@@ -121,6 +123,8 @@ def sync_bridge_assets(data_dir: Path) -> tuple[Path, Path]:
     bin_dir = Path(data_dir) / "bin"
     dst_script = bin_dir / "pensieve_agent.py"
     dst_lite = bin_dir / "pensieve_lite_store.py"
+    dst_worker = bin_dir / "pensieve_parallel_worker.py"
+    dst_hook = bin_dir / "pensieve_hook.py"
     dst_io = bin_dir / "thinking_io.py"
     dst_skill = bin_dir / "claude-skill" / "SKILL.md"
 
@@ -128,6 +132,10 @@ def sync_bridge_assets(data_dir: Path) -> tuple[Path, Path]:
         _write_if_changed(dst_script, src_script.read_bytes(), mode=0o700)
     if src_lite.is_file():
         _write_if_changed(dst_lite, src_lite.read_bytes(), mode=0o600)
+    if src_worker.is_file():
+        _write_if_changed(dst_worker, src_worker.read_bytes(), mode=0o700)
+    if src_hook.is_file():
+        _write_if_changed(dst_hook, src_hook.read_bytes(), mode=0o700)
     if src_io.is_file():
         _write_if_changed(dst_io, src_io.read_bytes(), mode=0o600)
     if src_skill.is_file():

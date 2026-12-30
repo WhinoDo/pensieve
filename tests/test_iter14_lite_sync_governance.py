@@ -342,3 +342,99 @@ def test_conflict_counts_only_preview_and_lossless_union_merge_roundtrip(
             assert r_sync3.json()["conflicts"] == []
     finally:
         app.state.db.close()
+
+
+def test_temp_and_pytest_lite_stores_never_pollute_user_registry_or_default_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """临时目录与 pytest 副库禁止写入非临时真实登记表，且默认同步自动过滤登记表中的残余临时路径。"""
+    import os
+    import types
+    import server.lite_sync as lite_sync_mod
+    import tools.pensieve_lite_store as lite_store_mod
+    from server.lite_sync import discover_lite_store_paths
+    from tools.pensieve_lite_store import is_temp_test_store_path, register_lite_store_path
+
+    # 1. conftest 自动为每个用例隔离 PENSIEVE_LITE_REGISTRY_PATH，绝不指向真实 ~/.pensieve
+    env_reg = os.environ.get("PENSIEVE_LITE_REGISTRY_PATH", "")
+    assert env_reg
+    assert is_temp_test_store_path(env_reg)
+
+    # 2. 路径判定：系统临时目录、pytest-of-*、pensieve-tests-* 均识别为临时测试路径，真实用户目录不误判
+    assert is_temp_test_store_path(tmp_path / "plugin-boards.db") is True
+    assert is_temp_test_store_path(Path("/Users/alice/pytest-of-alice/t1/plugin-boards.db")) is True
+    assert is_temp_test_store_path(Path("/Users/alice/pensieve-tests-abc/plugin-boards.db")) is True
+    assert is_temp_test_store_path(Path("/Users/alice/.pensieve/plugin-boards.db")) is False
+    assert is_temp_test_store_path(Path("/Users/alice/.gemini/antigravity/plugin_data/pensieve/plugin-boards.db")) is False
+    if os.name == "posix":
+        assert is_temp_test_store_path(Path("/tmp/ad-hoc-lite/plugin-boards.db")) is True
+        assert lite_sync_mod._is_temp_test_path(Path("/tmp/ad-hoc-lite/plugin-boards.db")) is True
+
+    # 3. 构造隔离的“模拟用户主目录”与“模拟临时目录”，验证注册与默认发现双向拦截
+    fake_home = tmp_path / "user-home"
+    fake_tmp = tmp_path / "sys-tmp"
+    fake_home.mkdir(parents=True)
+    fake_tmp.mkdir(parents=True)
+
+    real_reg = fake_home / ".pensieve" / "lite-stores.json"
+    real_lite_db = fake_home / ".pensieve" / "plugin-boards.db"
+    temp_lite_db = fake_tmp / "pytest-of-tester" / "plugin-boards.db"
+    temp_reg = fake_tmp / "isolated-lite-stores.json"
+
+    LiteBoardStore(real_lite_db).save_board(title="真实用户画板", body="real")
+    LiteBoardStore(temp_lite_db).save_board(title="测试泄漏画板", body="temp")
+
+    fake_tmp_resolved = fake_tmp.resolve()
+
+    def _fake_is_temp(p: str | Path) -> bool:
+        raw = Path(p).expanduser()
+        if any(part.lower().startswith(("pytest-of-", "pensieve-tests-")) for part in raw.parts):
+            if raw.resolve().is_relative_to(fake_home.resolve()):
+                return False
+            return True
+        try:
+            return raw.resolve().is_relative_to(fake_tmp_resolved)
+        except OSError:
+            return True
+
+    monkeypatch.setattr(lite_store_mod, "is_temp_test_store_path", _fake_is_temp)
+    monkeypatch.setattr(lite_sync_mod, "_is_temp_test_path", _fake_is_temp)
+
+    # 3a. 临时副库试图写入非临时用户登记表 -> 必须直接拒绝
+    register_lite_store_path(temp_lite_db, registry_path=real_reg)
+    assert not real_reg.exists()
+
+    # 3b. 显式临时登记表（隔离测试场景）仍允许登记临时副库
+    register_lite_store_path(temp_lite_db, registry_path=temp_reg)
+    assert temp_reg.is_file()
+    temp_reg_data = json.loads(temp_reg.read_text(encoding="utf-8"))
+    assert temp_reg_data["stores"][0]["path"] == str(temp_lite_db.resolve())
+
+    # 3c. 若真实用户登记表已有历史污染条目，默认发现必须跳过临时路径，仅保留真实用户副库
+    real_reg.parent.mkdir(parents=True, exist_ok=True)
+    real_reg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "stores": [
+                    {"path": str(temp_lite_db.resolve()), "updated_at": "2026-12-28T00:00:00Z"},
+                    {"path": str(real_lite_db.resolve()), "updated_at": "2026-12-28T00:00:00Z"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PENSIEVE_LITE_REGISTRY_PATH", raising=False)
+    monkeypatch.delenv("PENSIEVE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    fake_main_db = types.SimpleNamespace(path=str(fake_home / "AppData" / "local" / "pensieve.db"))
+    discovered = discover_lite_store_paths(fake_main_db)
+    assert discovered == [real_lite_db.resolve()]
+
+    # 3d. 真实副库下次正常登记时，自动清理用户登记表中的历史临时污染项
+    register_lite_store_path(real_lite_db, registry_path=real_reg)
+    cleaned = json.loads(real_reg.read_text(encoding="utf-8"))
+    assert [item["path"] for item in cleaned["stores"]] == [str(real_lite_db.resolve())]

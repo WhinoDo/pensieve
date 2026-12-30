@@ -23,6 +23,8 @@ export interface BoardSnapshotPayload {
     title: string;
     body?: string;
     workspace_root?: string;
+    content_version?: number;
+    revision_token?: string;
   };
   board_id?: string;
   boards?: BoardSummaryItem[];
@@ -120,6 +122,12 @@ export function extractSnapshot(raw: unknown): BoardSnapshotPayload | null {
       ...(typeof raw.board.body === 'string' ? { body: stripEmojiText(raw.board.body) } : {}),
       ...(typeof raw.board.workspace_root === 'string' && raw.board.workspace_root.trim()
         ? { workspace_root: raw.board.workspace_root.trim() }
+        : {}),
+      ...(typeof raw.board.content_version === 'number' && Number.isFinite(raw.board.content_version)
+        ? { content_version: Math.trunc(raw.board.content_version) }
+        : {}),
+      ...(typeof raw.board.revision_token === 'string' && raw.board.revision_token.trim()
+        ? { revision_token: raw.board.revision_token.trim() }
         : {}),
     };
     if (!payload.workspace_root && payload.board.workspace_root) {

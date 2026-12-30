@@ -262,3 +262,30 @@ test('BUG-oop3wb-R2-12: graph formulas auto-scale cleanly and anchor/footer text
   const appTsx = fs.readFileSync(new URL('./McpThinkingApp.tsx', import.meta.url), 'utf8');
   assert.match(appTsx, /<span title=\{selectedNode\.label\}>已选：\{selectedNode\.label\}<\/span>/);
 });
+
+test('outline cards support per-card SVG fold toggle, compact 1-line mode, and global collapse-all button', () => {
+  const appTsx = fs.readFileSync(new URL('./McpThinkingApp.tsx', import.meta.url), 'utf8');
+  const appCss = fs.readFileSync(new URL('./mcp-app.css', import.meta.url), 'utf8');
+
+  assert.match(appTsx, /buildOutlineTreeRows\(/);
+  assert.match(appTsx, /data-testid="mcp-outline-fold-all-btn"/);
+  assert.match(appTsx, /data-testid=\{`mcp-fold-card-\$\{node\.id\}`\}/);
+  assert.match(appTsx, /<McpIcon name="chevron" className="mcp-fold-chevron" \/>/);
+  assert.doesNotMatch(appTsx, /\{isCollapsed \? `▸ \+\$\{childCount\}` : '▾'\}/);
+
+  const compactBodies = extractRuleBodies(appCss, /^\.mcp-outline-label\.is-compact$/);
+  assert.ok(
+    compactBodies.some(
+      (b) =>
+        /white-space\s*:\s*nowrap/.test(b) &&
+        /overflow\s*:\s*hidden/.test(b) &&
+        /text-overflow\s*:\s*ellipsis/.test(b),
+    ),
+    'expected .mcp-outline-label.is-compact to render single-line ellipsis preview',
+  );
+  const chevronBodies = extractRuleBodies(appCss, /^\.mcp-fold-chevron$/);
+  assert.ok(
+    chevronBodies.some((b) => /color\s*:\s*currentColor/.test(b)),
+    'expected .mcp-fold-chevron to inherit button color via currentColor',
+  );
+});

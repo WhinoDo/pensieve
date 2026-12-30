@@ -18472,7 +18472,10 @@ def recall_desktop_pitfalls(
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     """从主库历史思考画板最新检查点踩坑/根因卡与旁路收件箱召回高相关经验（严禁扫描个人日记或数据集）。"""
-    cleaned_kws = [k.strip().lower() for k in keywords if isinstance(k, str) and len(k.strip()) >= 2]
+    from tools.pensieve_lite_store import has_specific_recall_match, is_noisy_diagnostic_card_text
+
+    raw_kws = [k.strip() for k in keywords if isinstance(k, str) and len(k.strip()) >= 2]
+    cleaned_kws = [(k, k.lower()) for k in raw_kws]
     if not cleaned_kws:
         return []
     cap = max(1, min(limit, 5))
@@ -18525,11 +18528,11 @@ def recall_desktop_pitfalls(
             if ds not in ("pitfall", "verified", "located") and kind not in ("con", "conclusion"):
                 continue
             label = str(node.get("label") or "").strip()
-            if not label or label.lower() in seen_labels:
+            if not label or label.lower() in seen_labels or is_noisy_diagnostic_card_text(label):
                 continue
             hay = f"{label} {node.get('tag') or ''} {node.get('note') or ''} {btitle}".lower()
-            matched = [kw for kw in cleaned_kws if kw in hay]
-            if not matched:
+            matched = [orig for orig, low in cleaned_kws if low in hay]
+            if not has_specific_recall_match(matched):
                 continue
             score = sum(3 if len(kw) >= 5 else 1 for kw in matched) + (2 if ds == "pitfall" else 1)
             seen_labels.add(label.lower())
@@ -18544,23 +18547,23 @@ def recall_desktop_pitfalls(
                         "label": label,
                         "note": str(node.get("note") or ""),
                         "dev_status": "pitfall" if (ds == "pitfall" or kind == "con") else "verified",
-                        "matched_keywords": matched[:4],
+                        "matched_keywords": [m.lower() for m in matched[:4]],
                     },
                 )
             )
 
     for r in inbox_rows:
         rtitle = str(r["title"] or "资料收件箱").strip()
-        if not rtitle or rtitle.lower() in seen_labels:
+        if not rtitle or rtitle.lower() in seen_labels or is_noisy_diagnostic_card_text(rtitle):
             continue
         rcontent = str(r["content"] or "")
         src_path = str(r["source_path"] or "")
         hay = f"{rtitle} {src_path} {rcontent[:1500]}".lower()
-        matched = [kw for kw in cleaned_kws if kw in hay]
-        if not matched:
+        matched = [orig for orig, low in cleaned_kws if low in hay]
+        if not has_specific_recall_match(matched):
             continue
         score = sum(3 if len(kw) >= 5 else 1 for kw in matched)
-        pos = rcontent.lower().find(matched[0])
+        pos = rcontent.lower().find(matched[0].lower())
         snippet = (
             rcontent[max(0, pos - 20) : pos + 120].replace("\n", " ").strip()
             if pos >= 0
@@ -18577,7 +18580,7 @@ def recall_desktop_pitfalls(
                     "label": rtitle,
                     "note": (f"{src_path} · " if src_path else "") + snippet,
                     "dev_status": "pitfall" if ("踩坑" in hay or "pitfall" in hay) else "verified",
-                    "matched_keywords": matched[:4],
+                    "matched_keywords": [m.lower() for m in matched[:4]],
                 },
             )
         )

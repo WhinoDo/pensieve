@@ -234,4 +234,28 @@ test('detectExternalBoardUpdate detects active board mutations and brand-new top
     }),
     { action: 'switch_to_board', boardId: 'b3' },
   );
+
+  // 会话画板钉选后：另一个窗口新建榜首画板 b3 不得劫持当前窗口，而本画板 b1 自身变更仍会静默重载
+  assert.deepEqual(
+    detectExternalBoardUpdate({
+      activeBoardId: 'b1',
+      pinnedSessionBoardId: 'b1',
+      knownSignatures: sigMap,
+      knownTopBoardId: 'b1',
+      isBaselineInitialized: true,
+      boards: [b3New, b1, b2],
+    }),
+    { action: 'none' },
+  );
+  assert.deepEqual(
+    detectExternalBoardUpdate({
+      activeBoardId: 'b1',
+      pinnedSessionBoardId: 'b1',
+      knownSignatures: sigMap,
+      knownTopBoardId: 'b1',
+      isBaselineInitialized: true,
+      boards: [b3New, b1Updated, b2],
+    }),
+    { action: 'reload_active_board', boardId: 'b1' },
+  );
 });

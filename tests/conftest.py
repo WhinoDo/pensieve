@@ -9,6 +9,7 @@ import pytest
 
 _test_storage = tempfile.TemporaryDirectory(prefix='pensieve-tests-default-')
 os.environ['PENSIEVE_DB'] = os.path.join(_test_storage.name, 'default.db')
+os.environ['PENSIEVE_LITE_REGISTRY_PATH'] = os.path.join(_test_storage.name, 'lite-stores.json')
 
 
 def _cleanup_default_app():
@@ -26,6 +27,8 @@ atexit.register(_cleanup_default_app)
 
 
 @pytest.fixture(autouse=True)
-def isolated_model_environment(monkeypatch):
+def isolated_model_environment(monkeypatch, tmp_path_factory):
     for key in ('PENSIEVE_LLM_API_KEY', 'LLM_API_KEY', 'PENSIEVE_LLM_BASE_URL', 'LLM_BASE_URL'):
         monkeypatch.delenv(key, raising=False)
+    isolated_reg = tmp_path_factory.mktemp('pensieve-lite-reg') / 'lite-stores.json'
+    monkeypatch.setenv('PENSIEVE_LITE_REGISTRY_PATH', str(isolated_reg))

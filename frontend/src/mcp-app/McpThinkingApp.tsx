@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { BoardIoMenu, type ExportPreviewPayload } from '../features/thinking/BoardIoMenu';
 import { useEscapeLayer } from '../ui/escapeLayer';
 import { BrandMark, EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../ui/motion';
@@ -124,6 +124,12 @@ import {
   detectExternalBoardUpdate,
   projectPartialStreamingGraph,
 } from './streamingOps';
+import {
+  applyFoldAllOutlineToggle,
+  buildOutlineTreeRows,
+  computeFoldAllOutlineState,
+  toggleOutlineCardFold,
+} from './outlineFolding';
 
 interface ExportToolPayload {
   ok?: boolean;
@@ -135,6 +141,13 @@ interface ExportToolPayload {
 
 type PluginViewMode = 'graph' | 'outline';
 type TriageFilter = 'all' | 'blockers' | 'pitfalls' | 'solutions' | 'knowledge';
+type ParallelCompanionMode = 'smart' | 'always' | 'off';
+
+interface PinPatchEntry {
+  pinned: boolean;
+  x?: number;
+  y?: number;
+}
 
 interface InspectorDraft {
   nodeId: string;
@@ -371,7 +384,7 @@ function McpIcon({ name, className }: { name: McpIconName; className?: string })
   };
   const cls = [
     'mcp-svg-icon',
-    name === 'chevron' ? 'mcp-board-trigger-chevron' : '',
+    name === 'chevron' && !className ? 'mcp-board-trigger-chevron' : '',
     className ?? '',
   ]
     .filter(Boolean)
@@ -416,6 +429,9 @@ function nextDevStatusCycle(current?: DevStatus): DevStatus | undefined {
 }
 
 export function McpThinkingApp() {
+  const opticalSvgUid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const mcpHorizonRimId = `mcp-horizon-rim-${opticalSvgUid}`;
+  const mcpSilverFilamentId = `mcp-silver-filament-${opticalSvgUid}`;
   const isStandaloneDemo = useMemo(
     () =>
       typeof window !== 'undefined' &&
@@ -473,6 +489,7 @@ export function McpThinkingApp() {
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
+  const [foldedCardIds, setFoldedCardIds] = useState<Set<string>>(() => new Set());
   const [externalFocusReq, setExternalFocusReq] = useState<{ nodeId: string; nonce: number } | null>(null);
   const [inspectorDraft, setInspectorDraft] = useState<InspectorDraft | null>(null);
   const [triageSheetOpen, setTriageSheetOpen] = useState(false);
@@ -489,6 +506,9 @@ export function McpThinkingApp() {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [streamingCardCount, setStreamingCardCount] = useState<number | null>(null);
+  const [parallelMode, setParallelMode] = useState<ParallelCompanionMode>('smart');
+  const [parallelEnvOverride, setParallelEnvOverride] = useState(false);
+  const [parallelSyncDelta, setParallelSyncDelta] = useState<number | null>(null);
   const [distilling, setDistilling] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [canUpdateContext, setCanUpdateContext] = useState(isStandaloneDemo);
@@ -586,6 +606,7 @@ export function McpThinkingApp() {
   }, []);
   const streamBaselineRef = useRef<{
     boardId: string | null;
+    pinnedSessionBoardId: string | null;
     title: string;
     graph: ThinkingGraphState;
     pinnedByLayout: PinnedPositionsByLayout;
@@ -595,6 +616,11 @@ export function McpThinkingApp() {
   const knownBoardSignaturesRef = useRef<Map<string, string>>(new Map());
   const knownTopBoardIdRef = useRef<string | null>(null);
   const boardSignaturesReadyRef = useRef<boolean>(false);
+  const pinnedSessionBoardIdRef = useRef<string | null>(null);
+  const activeContentVersionRef = useRef<number | null>(null);
+  const pendingRemovedIdsRef = useRef<Set<string>>(new Set());
+  const pendingPinPatchesRef = useRef<Record<string, PinPatchEntry>>({});
+  const parallelSyncTimerRef = useRef<number | null>(null);
 
   const recordBoardListSignatures = useCallback((items: readonly BoardSummaryItem[]) => {
     const nextMap = new Map<string, string>();
@@ -618,6 +644,13 @@ export function McpThinkingApp() {
       saveTimerRef.current = null;
     }
   }, []);
+
+  const resetBoardTransientEditRefs = useCallback(() => {
+    cancelPendingSave();
+    pendingRemovedIdsRef.current.clear();
+    pendingPinPatchesRef.current = {};
+    activeContentVersionRef.current = null;
+  }, [cancelPendingSave]);
 
   const beginBusy = useCallback((): number => {
     const token = ++busyTokenSeqRef.current;
@@ -858,6 +891,7 @@ export function McpThinkingApp() {
           setSelectedNodeId(null);
           setHoveredNodeId(null);
           setCollapsedNodeIds(new Set());
+          setFoldedCardIds(new Set());
           setInspectorDraft(null);
           setStagedContext(EMPTY_STAGED_CONTEXT);
           setComposeOpen(false);
@@ -883,10 +917,11 @@ export function McpThinkingApp() {
 
       if (incomingBoardId) {
         if (boardChanged) {
-          cancelPendingSave();
+          resetBoardTransientEditRefs();
           setSelectedNodeId(null);
           setHoveredNodeId(null);
           setCollapsedNodeIds(new Set());
+          setFoldedCardIds(new Set());
           setInspectorDraft(null);
           setStagedContext(EMPTY_STAGED_CONTEXT);
           setComposeOpen(false);
@@ -919,6 +954,9 @@ export function McpThinkingApp() {
             boardBodyLoadedRef.current = true;
           }
         }
+        if (typeof snap.board?.content_version === 'number') {
+          activeContentVersionRef.current = snap.board.content_version;
+        }
       }
 
       if (snap.graph) {
@@ -943,14 +981,18 @@ export function McpThinkingApp() {
         );
       }
     },
-    [cancelPendingSave, commitPinnedByLayout, recordBoardListSignatures],
+    [cancelPendingSave, commitPinnedByLayout, recordBoardListSignatures, resetBoardTransientEditRefs],
   );
 
   const loadBoardById = useCallback(
     async (boardId: string, options?: { clearCurrent?: boolean; silent?: boolean }) => {
       if (!boardId) return;
       const loadSeq = ++boardLoadSeqRef.current;
-      cancelPendingSave();
+      if (options?.clearCurrent) {
+        resetBoardTransientEditRefs();
+      } else {
+        cancelPendingSave();
+      }
       persistSuspendedRef.current = true;
       if (options?.clearCurrent) {
         graphRef.current = EMPTY_GRAPH;
@@ -961,6 +1003,7 @@ export function McpThinkingApp() {
         setSelectedNodeId(null);
         setHoveredNodeId(null);
         setCollapsedNodeIds(new Set());
+        setFoldedCardIds(new Set());
         setInspectorDraft(null);
         setStagedContext(EMPTY_STAGED_CONTEXT);
         setComposeOpen(false);
@@ -987,7 +1030,7 @@ export function McpThinkingApp() {
         endBusy(busyToken);
       }
     },
-    [applyResolvedSnapshot, beginBusy, callServerTool, cancelPendingSave, commitPinnedByLayout, endBusy, showToast],
+    [applyResolvedSnapshot, beginBusy, callServerTool, cancelPendingSave, commitPinnedByLayout, endBusy, resetBoardTransientEditRefs, showToast],
   );
 
   const applySnapshot = useCallback(
@@ -1003,7 +1046,7 @@ export function McpThinkingApp() {
           setBoards(snap.boards);
           recordBoardListSignatures(snap.boards);
         }
-        cancelPendingSave();
+        resetBoardTransientEditRefs();
         persistSuspendedRef.current = true;
         activeBoardIdRef.current = incomingBoardId;
         setActiveBoardId(incomingBoardId);
@@ -1028,6 +1071,7 @@ export function McpThinkingApp() {
         setSelectedNodeId(null);
         setHoveredNodeId(null);
         setCollapsedNodeIds(new Set());
+        setFoldedCardIds(new Set());
         setInspectorDraft(null);
         setStagedContext(EMPTY_STAGED_CONTEXT);
         setComposeOpen(false);
@@ -1040,7 +1084,7 @@ export function McpThinkingApp() {
 
       applyResolvedSnapshot(snap);
     },
-    [applyResolvedSnapshot, cancelPendingSave, commitPinnedByLayout, loadBoardById, recordBoardListSignatures],
+    [applyResolvedSnapshot, commitPinnedByLayout, loadBoardById, recordBoardListSignatures, resetBoardTransientEditRefs],
   );
 
   const refreshBoardList = useCallback(
@@ -1080,34 +1124,107 @@ export function McpThinkingApp() {
   );
 
   const schedulePersistGraph = useCallback(
-    (nextGraph: ThinkingGraphState, options?: { layoutOnly?: boolean }) => {
+    (
+      nextGraph: ThinkingGraphState,
+      options?: {
+        layoutOnly?: boolean;
+        removedNodeIds?: readonly string[];
+        pinPatches?: Record<string, PinPatchEntry>;
+      },
+    ) => {
       graphRef.current = nextGraph;
       const bid = activeBoardIdRef.current;
       if (!bid || persistSuspendedRef.current) return;
+      if (options?.removedNodeIds) {
+        for (const rid of options.removedNodeIds) {
+          if (rid.trim()) pendingRemovedIdsRef.current.add(rid.trim());
+        }
+      }
+      if (options?.pinPatches) {
+        pendingPinPatchesRef.current = {
+          ...pendingPinPatchesRef.current,
+          ...options.pinPatches,
+        };
+      }
       cancelPendingSave();
-      const isLayoutOnly = Boolean(options?.layoutOnly);
+      const isLayoutOnly = Boolean(options?.layoutOnly) && pendingRemovedIdsRef.current.size === 0;
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
         if (persistSuspendedRef.current || activeBoardIdRef.current !== bid) return;
+        const removedSnapshot = Array.from(pendingRemovedIdsRef.current);
+        pendingRemovedIdsRef.current.clear();
+        const pinPatchesSnapshot = pendingPinPatchesRef.current;
+        pendingPinPatchesRef.current = {};
         const saveArgs: Record<string, unknown> = {
           board_id: bid,
           title: activeTitleRef.current,
           graph: nextGraph,
           layout_only: isLayoutOnly,
         };
+        if (activeContentVersionRef.current !== null) {
+          saveArgs.base_content_version = activeContentVersionRef.current;
+        }
+        if (!isLayoutOnly) {
+          saveArgs.removed_node_ids = removedSnapshot;
+        }
+        if (isLayoutOnly && Object.keys(pinPatchesSnapshot).length > 0) {
+          saveArgs.pin_patches = pinPatchesSnapshot;
+        }
         if (boardBodyLoadedRef.current) {
           saveArgs.body = activeBodyRef.current;
         }
         void callServerTool('pensieve_app_save_graph', saveArgs)
-          .then(() => {
-            void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
+          .then((res) => {
+            if (activeBoardIdRef.current !== bid) return;
+            const savedSnap = extractSnapshot(res);
+            let localGraphAlignedWithServer = true;
+            if (savedSnap?.graph) {
+              const currentIds = new Set(graphRef.current.nodes.map((n) => n.id));
+              const serverDiffers =
+                savedSnap.graph.nodes.length !== currentIds.size ||
+                savedSnap.graph.nodes.some((n) => !currentIds.has(n.id));
+              if (serverDiffers) {
+                if (saveTimerRef.current === null && inspectorDraftRef.current === null) {
+                  graphRef.current = savedSnap.graph;
+                  setGraph(savedSnap.graph);
+                } else {
+                  localGraphAlignedWithServer = false;
+                }
+              }
+            }
+            if (localGraphAlignedWithServer) {
+              if (typeof savedSnap?.board?.content_version === 'number') {
+                activeContentVersionRef.current = savedSnap.board.content_version;
+              }
+              if (savedSnap?.boards) {
+                boardsRef.current = savedSnap.boards;
+                setBoards(savedSnap.boards);
+                recordBoardListSignatures(savedSnap.boards);
+              } else {
+                void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
+              }
+            } else if (savedSnap?.boards) {
+              boardsRef.current = savedSnap.boards;
+              setBoards(savedSnap.boards);
+            }
           })
           .catch((err: unknown) => {
+            if (activeBoardIdRef.current === bid) {
+              for (const rid of removedSnapshot) {
+                pendingRemovedIdsRef.current.add(rid);
+              }
+              if (Object.keys(pinPatchesSnapshot).length > 0) {
+                pendingPinPatchesRef.current = {
+                  ...pinPatchesSnapshot,
+                  ...pendingPinPatchesRef.current,
+                };
+              }
+            }
             showToast(err instanceof Error ? err.message : '自动保存失败');
           });
       }, 320);
     },
-    [callServerTool, cancelPendingSave, refreshBoardList, showToast],
+    [callServerTool, cancelPendingSave, recordBoardListSignatures, refreshBoardList, showToast],
   );
 
   const clearStreamPreviewTimer = useCallback(() => {
@@ -1129,6 +1246,7 @@ export function McpThinkingApp() {
     setStreamingCardCount(null);
     activeBoardIdRef.current = base.boardId;
     setActiveBoardId(base.boardId);
+    pinnedSessionBoardIdRef.current = base.pinnedSessionBoardId;
     activeTitleRef.current = base.title;
     setActiveTitle(base.title);
     graphRef.current = base.graph;
@@ -1141,6 +1259,7 @@ export function McpThinkingApp() {
     (rawArgs: unknown): boolean => {
       const base = streamBaselineRef.current ?? {
         boardId: activeBoardIdRef.current,
+        pinnedSessionBoardId: pinnedSessionBoardIdRef.current,
         title: activeTitleRef.current,
         graph: graphRef.current,
         pinnedByLayout: pinnedByLayoutRef.current,
@@ -1205,6 +1324,15 @@ export function McpThinkingApp() {
     app.ontoolinput = (params) => {
       clearStreamPreviewTimer();
       releaseHostToolBusy();
+      if (isRecord(params.arguments)) {
+        const argBoardId =
+          typeof params.arguments.board_id === 'string' && params.arguments.board_id.trim()
+            ? params.arguments.board_id.trim()
+            : null;
+        if (argBoardId) {
+          pinnedSessionBoardIdRef.current = argBoardId;
+        }
+      }
       const streamed = applyStreamingToolArgs(params.arguments);
       if (!streamed) {
         hostToolBusyTokenRef.current = beginBusy();
@@ -1233,6 +1361,10 @@ export function McpThinkingApp() {
       const parsed = parseEnvelopeJson(envelope);
       const snap = extractSnapshot(parsed);
       if (snap) {
+        const resultBoardId = snap.board?.board_id ?? snap.board_id ?? null;
+        if (resultBoardId && !snap.ephemeral) {
+          pinnedSessionBoardIdRef.current = resultBoardId;
+        }
         applySnapshot(snap);
         if (!snap.boards) {
           void refreshBoardList({ silent: true, autoLoadIfEmpty: false });
@@ -1273,6 +1405,15 @@ export function McpThinkingApp() {
         setCanUpdateContext(Boolean(caps?.updateModelContext));
         setCanSendMessage(Boolean(caps?.message));
         void refreshBoardList();
+        void callServerTool('pensieve_app_get_parallel_status', {})
+          .then((res) => {
+            const m = String(res.parallel_mode ?? '').trim();
+            if (m === 'smart' || m === 'always' || m === 'off') {
+              setParallelMode(m);
+            }
+            setParallelEnvOverride(Boolean(res.env_override));
+          })
+          .catch(() => {});
       })
       .catch((err: unknown) => {
         const classified = classifyHostConnectError(err);
@@ -1290,6 +1431,7 @@ export function McpThinkingApp() {
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      if (parallelSyncTimerRef.current !== null) window.clearTimeout(parallelSyncTimerRef.current);
     };
   }, [
     applyResolvedSnapshot,
@@ -1342,6 +1484,7 @@ export function McpThinkingApp() {
         if (snap?.boards) {
           const decision = detectExternalBoardUpdate({
             activeBoardId: activeBoardIdRef.current,
+            pinnedSessionBoardId: pinnedSessionBoardIdRef.current,
             knownSignatures: knownBoardSignaturesRef.current,
             knownTopBoardId: knownTopBoardIdRef.current,
             isBaselineInitialized: boardSignaturesReadyRef.current,
@@ -1352,7 +1495,23 @@ export function McpThinkingApp() {
           recordBoardListSignatures(snap.boards);
 
           if (decision.action === 'switch_to_board' || decision.action === 'reload_active_board') {
+            const prevCount = graphRef.current.nodes.length;
             await loadBoardById(decision.boardId, { clearCurrent: false, silent: true });
+            const grown = graphRef.current.nodes.length - prevCount;
+            if (
+              decision.action === 'reload_active_board' &&
+              activeBoardIdRef.current === decision.boardId &&
+              grown > 0
+            ) {
+              setParallelSyncDelta(grown);
+              if (parallelSyncTimerRef.current !== null) {
+                window.clearTimeout(parallelSyncTimerRef.current);
+              }
+              parallelSyncTimerRef.current = window.setTimeout(() => {
+                setParallelSyncDelta(null);
+                parallelSyncTimerRef.current = null;
+              }, 2600);
+            }
           } else if (!activeBoardIdRef.current && snap.boards.length > 0) {
             const preferred = snap.boards.find((b) => b.node_count > 0) ?? snap.boards[0]!;
             await loadBoardById(preferred.board_id, { clearCurrent: false, silent: true });
@@ -1375,8 +1534,10 @@ export function McpThinkingApp() {
   const handleSelectBoard = useCallback(
     async (boardId: string) => {
       if (!boardId) return;
+      pinnedSessionBoardIdRef.current = boardId;
       const switching = boardId !== activeBoardIdRef.current;
       if (switching) {
+        resetBoardTransientEditRefs();
         activeBoardIdRef.current = boardId;
         setActiveBoardId(boardId);
         const matched = boardsRef.current.find((b) => b.board_id === boardId);
@@ -1390,7 +1551,7 @@ export function McpThinkingApp() {
       }
       await loadBoardById(boardId, { clearCurrent: switching });
     },
-    [loadBoardById],
+    [loadBoardById, resetBoardTransientEditRefs],
   );
 
   const handleCreateBoard = useCallback(async () => {
@@ -1402,7 +1563,11 @@ export function McpThinkingApp() {
         graph: EMPTY_GRAPH,
       });
       const snap = extractSnapshot(res);
-      if (snap) applySnapshot(snap);
+      if (snap) {
+        const createdId = snap.board?.board_id ?? snap.board_id ?? null;
+        if (createdId) pinnedSessionBoardIdRef.current = createdId;
+        applySnapshot(snap);
+      }
       await refreshBoardList();
       showToast('已新建思考画板');
     } catch (err) {
@@ -1442,7 +1607,16 @@ export function McpThinkingApp() {
           }),
           edges: prev.edges,
         };
-        schedulePersistGraph(next, { layoutOnly: true });
+        schedulePersistGraph(next, {
+          layoutOnly: true,
+          pinPatches: {
+            [nodeId]: {
+              pinned: true,
+              x: Math.round(pos.x),
+              y: Math.round(pos.y),
+            },
+          },
+        });
         return next;
       });
     },
@@ -1461,7 +1635,10 @@ export function McpThinkingApp() {
           ),
           edges: prev.edges,
         };
-        schedulePersistGraph(next, { layoutOnly: true });
+        schedulePersistGraph(next, {
+          layoutOnly: true,
+          pinPatches: { [nodeId]: { pinned: false } },
+        });
         return next;
       });
     },
@@ -1474,13 +1651,17 @@ export function McpThinkingApp() {
     );
     setGraph((prev) => {
       if (!prev.nodes.some((n) => n.pinned)) return prev;
+      const resetPatches: Record<string, PinPatchEntry> = {};
+      for (const n of prev.nodes) {
+        if (n.pinned) resetPatches[n.id] = { pinned: false };
+      }
       const next: ThinkingGraphState = {
         nodes: prev.nodes.map((n) =>
           n.pinned ? { ...n, pinned: false, x: undefined, y: undefined } : n,
         ),
         edges: prev.edges,
       };
-      schedulePersistGraph(next, { layoutOnly: true });
+      schedulePersistGraph(next, { layoutOnly: true, pinPatches: resetPatches });
       return next;
     });
   }, [commitPinnedByLayout, schedulePersistGraph]);
@@ -1694,7 +1875,7 @@ export function McpThinkingApp() {
         }
         return pruned;
       });
-      schedulePersistGraph(nextGraph);
+      schedulePersistGraph(nextGraph, { removedNodeIds: Array.from(impact.removedIds) });
     },
     [canUpdateContext, commitPinnedByLayout, schedulePersistGraph],
   );
@@ -1705,12 +1886,37 @@ export function McpThinkingApp() {
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
     }
+    pendingRemovedIdsRef.current.clear();
     setGraph(undoSnapshot.graph);
     commitPinnedByLayout(undoSnapshot.pinnedByLayout);
     schedulePersistGraph(undoSnapshot.graph);
     setUndoSnapshot(null);
     showToast('已恢复刚删除的卡片');
   }, [commitPinnedByLayout, schedulePersistGraph, showToast, undoSnapshot]);
+
+  const handleCycleParallelMode = useCallback(async () => {
+    if (parallelEnvOverride) {
+      showToast('当前已由环境变量 PENSIEVE_PARALLEL_MODE 锁定模式');
+      return;
+    }
+    const prevMode = parallelMode;
+    const order: readonly ParallelCompanionMode[] = ['smart', 'always', 'off'];
+    const nextMode = order[(order.indexOf(prevMode) + 1) % order.length]!;
+    setParallelMode(nextMode);
+    if (!connected || isStandaloneDemo) return;
+    try {
+      await callServerTool('pensieve_app_set_parallel_mode', { mode: nextMode });
+      const labelMap: Record<ParallelCompanionMode, string> = {
+        smart: '智能伴随（复杂任务自动长卡）',
+        always: '全量伴随（所有新对话自动长卡）',
+        off: '已暂停后台伴随长卡',
+      };
+      showToast(labelMap[nextMode]);
+    } catch (err) {
+      setParallelMode(prevMode);
+      showToast(err instanceof Error ? err.message : '切换伴随模式失败');
+    }
+  }, [callServerTool, connected, isStandaloneDemo, parallelEnvOverride, parallelMode, showToast]);
 
   const handleImportFile = useCallback(
     async (filePayload: ReadImportFileResult) => {
@@ -1727,7 +1933,9 @@ export function McpThinkingApp() {
         await refreshBoardList();
         showToast(`已导入画板「${snap?.board?.title ?? filePayload.filename}」`);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '导入失败');
+        const msg = err instanceof Error ? err.message : '导入失败';
+        showToast(msg);
+        throw err instanceof Error ? err : new Error(msg);
       } finally {
         endBusy(busyToken);
       }
@@ -1742,17 +1950,27 @@ export function McpThinkingApp() {
       svgTheme: SvgExportTheme = 'adaptive',
     ) => {
       if (format === 'svg' || format === 'png') {
-        await exportGraphAsSvgOrPng(format, {
-          graph: graphRef.current,
-          title: activeTitleRef.current,
-          pinnedPositions,
-          layoutMode,
-          includeCandidates,
-          dark: darkTheme,
-          svgTheme,
-        });
-        showToast(`已导出 ${format.toUpperCase()}`);
-        return;
+        try {
+          const exportMeta = await exportGraphAsSvgOrPng(format, {
+            graph: graphRef.current,
+            title: activeTitleRef.current,
+            pinnedPositions,
+            layoutMode,
+            includeCandidates,
+            dark: darkTheme,
+            svgTheme,
+          });
+          showToast(
+            format === 'png' && exportMeta.downscaled
+              ? `已导出 PNG（画板较大已缩放至 ${Math.round(exportMeta.scale * 100)}%，建议同步导出 SVG）`
+              : `已导出 ${format.toUpperCase()}`,
+          );
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '导出图像失败';
+          showToast(msg);
+          throw err instanceof Error ? err : new Error(msg);
+        }
       }
       const bid = activeBoardIdRef.current;
       if (!bid) {
@@ -1783,7 +2001,9 @@ export function McpThinkingApp() {
           showToast(`已导出 ${res.filename}`);
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '导出失败');
+        const msg = err instanceof Error ? err.message : '导出失败';
+        showToast(msg);
+        throw err instanceof Error ? err : new Error(msg);
       } finally {
         endBusy(busyToken);
       }
@@ -1895,6 +2115,13 @@ export function McpThinkingApp() {
         return next;
       });
     }
+    setFoldedCardIds((prev) => {
+      if (!prev.has(target.id) && toUnfold.every((id) => !prev.has(id))) return prev;
+      const next = new Set(prev);
+      next.delete(target.id);
+      for (const id of toUnfold) next.delete(id);
+      return next;
+    });
     if (triageFilter !== 'all' && triageFilter !== 'blockers') {
       setTriageFilter('all');
     }
@@ -1992,47 +2219,57 @@ export function McpThinkingApp() {
     [briefMode, canUpdateContext, compiledDevBrief, showToast, syncStagedContextToHost],
   );
 
-  const outlineRows = useMemo(() => {
-    const byId = new Map<string, ThinkingNode>(graph.nodes.map((n) => [n.id, n]));
-    const childrenMap = new Map<string | null, ThinkingNode[]>();
-    for (const n of graph.nodes) {
-      const pid = n.parent_id && byId.has(n.parent_id) ? n.parent_id : null;
-      const bucket = childrenMap.get(pid);
-      if (bucket) bucket.push(n);
-      else childrenMap.set(pid, [n]);
-    }
-    const ordered: Array<{ node: ThinkingNode; depth: number; childCount: number }> = [];
-    const visited = new Set<string>();
-    const walk = (parentKey: string | null, depth: number) => {
-      for (const child of childrenMap.get(parentKey) ?? []) {
-        if (visited.has(child.id)) continue;
-        visited.add(child.id);
-        ordered.push({
-          node: child,
-          depth,
-          childCount: (childrenMap.get(child.id) ?? []).length,
-        });
-        if (!collapsedNodeIds.has(child.id)) {
-          walk(child.id, depth + 1);
-        }
-      }
-    };
-    walk(null, 0);
-    for (const orphan of graph.nodes) {
-      if (!visited.has(orphan.id)) {
-        ordered.push({ node: orphan, depth: 0, childCount: 0 });
-      }
-    }
+  const trimmedSearchQuery = searchQuery.trim().toLowerCase();
+  const isOutlineFiltering = Boolean(trimmedSearchQuery) || triageFilter !== 'all';
 
-    const q = searchQuery.trim().toLowerCase();
-    if (!q && triageFilter === 'all') return ordered;
+  const outlineRows = useMemo(() => {
+    const ordered = buildOutlineTreeRows({
+      nodes: graph.nodes,
+      collapsedNodeIds,
+      ignoreBranchCollapse: isOutlineFiltering,
+    });
+    if (!isOutlineFiltering) return ordered;
     return ordered.filter(({ node }) => {
       if (!matchesTriageFilter(node, triageFilter)) return false;
-      if (!q) return true;
+      if (!trimmedSearchQuery) return true;
       const hay = `${node.label} ${node.tag ?? ''} ${node.note ?? ''} ${node.latex ?? ''} ${node.ai_review ?? ''}`.toLowerCase();
-      return hay.includes(q);
+      return hay.includes(trimmedSearchQuery);
     });
-  }, [collapsedNodeIds, graph.nodes, searchQuery, triageFilter]);
+  }, [collapsedNodeIds, graph.nodes, isOutlineFiltering, triageFilter, trimmedSearchQuery]);
+
+  const outlineFoldAllState = useMemo(
+    () =>
+      computeFoldAllOutlineState({
+        nodes: graph.nodes,
+        collapsedNodeIds,
+        foldedCardIds,
+      }),
+    [collapsedNodeIds, foldedCardIds, graph.nodes],
+  );
+
+  const handleToggleOutlineCardFold = useCallback(
+    (nodeId: string, hasChildren: boolean) => {
+      const next = toggleOutlineCardFold({
+        nodeId,
+        hasChildren,
+        collapsedNodeIds,
+        foldedCardIds,
+      });
+      setCollapsedNodeIds(next.nextCollapsedNodeIds);
+      setFoldedCardIds(next.nextFoldedCardIds);
+    },
+    [collapsedNodeIds, foldedCardIds],
+  );
+
+  const handleToggleFoldAllOutline = useCallback(() => {
+    const next = applyFoldAllOutlineToggle({
+      nodes: graph.nodes,
+      collapsedNodeIds,
+      foldedCardIds,
+    });
+    setCollapsedNodeIds(next.nextCollapsedNodeIds);
+    setFoldedCardIds(next.nextFoldedCardIds);
+  }, [collapsedNodeIds, foldedCardIds, graph.nodes]);
 
   const handleLocateNodeInGraph = useCallback(
     (node: ThinkingNode) => {
@@ -2676,19 +2913,40 @@ export function McpThinkingApp() {
             已验 {devLogic.progress.resolvedCount} · 待解 {devLogic.progress.blockerCount} · 护栏 {devLogic.progress.pitfallCount}
           </span>
         </div>
-        {devLogic.progress.blockerCount > 0 ? (
-          <button
-            type="button"
-            className="mcp-next-blocker-btn"
-            data-testid="mcp-next-blocker-btn"
-            title="按执行深度顺序循环跳至下一个未闭环开发卡点"
-            onClick={handleJumpNextBlocker}
-          >
-            下一卡点 ({devLogic.progress.blockerCount})
-          </button>
-        ) : (
-          <span className="mcp-all-clear-pill">✓ 卡点已闭环</span>
-        )}
+        <div className="mcp-dev-progress-actions">
+          {!inlineMode && viewMode === 'outline' ? (
+            <button
+              type="button"
+              className="mcp-outline-fold-all-btn"
+              data-testid="mcp-outline-fold-all-btn"
+              title={
+                outlineFoldAllState.allCompact
+                  ? '展开全部卡片正文与子分支'
+                  : '将全部卡片缩起为单行摘要并收起子分支，一屏纵览主干'
+              }
+              onClick={handleToggleFoldAllOutline}
+            >
+              <McpIcon
+                name="chevron"
+                className={`mcp-fold-chevron${outlineFoldAllState.allCompact ? ' is-folded' : ''}`}
+              />
+              <span>{outlineFoldAllState.allCompact ? '全部展开' : '全部收起'}</span>
+            </button>
+          ) : null}
+          {devLogic.progress.blockerCount > 0 ? (
+            <button
+              type="button"
+              className="mcp-next-blocker-btn"
+              data-testid="mcp-next-blocker-btn"
+              title="按执行深度顺序循环跳至下一个未闭环开发卡点"
+              onClick={handleJumpNextBlocker}
+            >
+              下一卡点 ({devLogic.progress.blockerCount})
+            </button>
+          ) : (
+            <span className="mcp-all-clear-pill">✓ 卡点已闭环</span>
+          )}
+        </div>
       </div>
     ) : null;
 
@@ -2849,6 +3107,9 @@ export function McpThinkingApp() {
           </div>
           <BoardIoMenu
             hasNodes={graph.nodes.length > 0}
+            hasCommittedNodes={graph.nodes.some(
+              (n) => n.stage !== 'candidate' && n.kind !== 'ghost_question',
+            )}
             busy={busy}
             hideEmojiIcons
             onImportFile={connected ? handleImportFile : undefined}
@@ -2864,7 +3125,32 @@ export function McpThinkingApp() {
               <span className="mcp-dot is-pulsing" />
               实时生卡 {streamingCardCount}
             </span>
+          ) : parallelSyncDelta !== null ? (
+            <span
+              className="mcp-mode-pill is-streaming"
+              data-testid="mcp-parallel-sync-pill"
+              title="后台伴随 Worker 已增量同步新卡片到当前会话画板"
+            >
+              <span className="mcp-dot is-pulsing" />
+              伴随 +{parallelSyncDelta}
+            </span>
           ) : null}
+          <button
+            type="button"
+            className={`mcp-mode-pill mcp-mode-pill--interactive${parallelMode !== 'off' ? ' is-desktop' : ''}`}
+            data-testid="mcp-parallel-mode-btn"
+            title={
+              parallelMode === 'smart'
+                ? '伴随长卡：智能模式（复杂任务自动并行生长，点击切换全开/关闭）'
+                : parallelMode === 'always'
+                  ? '伴随长卡：全开模式（每段新对话自动并行生长，点击切换关闭）'
+                  : '伴随长卡：已关闭（点击重新开启智能模式）'
+            }
+            onClick={() => void handleCycleParallelMode()}
+          >
+            <span className="mcp-dot" />
+            {parallelMode === 'smart' ? '伴随' : parallelMode === 'always' ? '全伴随' : '伴随关'}
+          </button>
           <span
             className={`mcp-mode-pill${runtimeMode === 'desktop' ? ' is-desktop' : ''}`}
             title={
@@ -3029,6 +3315,7 @@ export function McpThinkingApp() {
                     >
                       <div className="mcp-outline-card-head">
                         <div className="mcp-outline-badges">
+                          <span className="mcp-outline-swatch" aria-hidden="true" />
                           <span className="mcp-kind-badge">
                             {cleanCardTag(hit.badge) || stripEmojiText(hit.badge) || hit.badge}
                           </span>
@@ -3079,16 +3366,20 @@ export function McpThinkingApp() {
                           ) : null}
                         </div>
                       </div>
-                      <div className="mcp-outline-label">
-                        {stripEmojiText(hit.title) || hit.title}
+                      <div className="mcp-outline-body">
+                        <div className="mcp-outline-label">
+                          {stripEmojiText(hit.title) || hit.title}
+                        </div>
+                        {hit.snippet ? (
+                          <p className="mcp-outline-note">{stripEmojiText(hit.snippet)}</p>
+                        ) : null}
                       </div>
                       {hit.latex ? (
-                        <div className="mcp-outline-formula">
-                          <FormulaRenderer latex={hit.latex} displayMode />
+                        <div className="mcp-outline-tray">
+                          <div className="mcp-outline-formula">
+                            <FormulaRenderer latex={hit.latex} displayMode />
+                          </div>
                         </div>
-                      ) : null}
-                      {hit.snippet ? (
-                        <p className="mcp-outline-note">{stripEmojiText(hit.snippet)}</p>
                       ) : null}
                     </li>
                   );
@@ -3120,24 +3411,39 @@ export function McpThinkingApp() {
               </div>
             ) : (
               <ul className="mcp-outline-list" role="tree" aria-label="思考画板层级分诊大纲">
-                {outlineRows.map(({ node, depth, childCount }) => {
+                {outlineRows.map(({ node, depth, childCount, descendantCount }) => {
                   const meta = getCardDisplayMeta(node);
                   const anchors = extractNodeSourceAnchors(node);
                   const isSelected = selectedNodeId === node.id;
                   const isStaged = stagedNodeSet.has(node.id);
-                  const isCollapsed = collapsedNodeIds.has(node.id);
+                  const isBranchCollapsed = !isOutlineFiltering && childCount > 0 && collapsedNodeIds.has(node.id);
+                  const searchMatchedDetailOnly =
+                    Boolean(trimmedSearchQuery) &&
+                    !node.label.toLowerCase().includes(trimmedSearchQuery) &&
+                    `${node.note ?? ''} ${node.latex ?? ''} ${node.ai_review ?? ''}`
+                      .toLowerCase()
+                      .includes(trimmedSearchQuery);
+                  const isCardFolded = !searchMatchedDetailOnly && (foldedCardIds.has(node.id) || isBranchCollapsed);
+                  const hiddenSubtreeCount = isBranchCollapsed ? descendantCount : 0;
+                  const foldTargetsBranch = !isOutlineFiltering && childCount > 0;
                   const isCandidate = node.stage === 'candidate';
                   const dsMeta = node.dev_status ? DEV_STATUS_META[node.dev_status] : null;
+                  const hasOutlineTray =
+                    Boolean(node.latex && node.latex.trim()) ||
+                    anchors.length > 0 ||
+                    Boolean(node.ref_doc_ids && node.ref_doc_ids.length > 0) ||
+                    isCandidate;
                   return (
                     <li
                       key={node.id}
                       role="treeitem"
-                      aria-expanded={childCount > 0 ? !isCollapsed : undefined}
+                      aria-expanded={foldTargetsBranch ? !isBranchCollapsed : undefined}
                       aria-selected={isSelected}
                       data-kind={node.kind}
                       data-root={depth === 0 ? 'true' : undefined}
                       data-indented={depth > 0 ? 'true' : undefined}
-                      className={`mcp-outline-card${isSelected ? ' is-selected' : ''}${isStaged ? ' is-staged' : ''}${isCandidate ? ' is-candidate' : ''}`}
+                      data-folded={isCardFolded ? 'true' : undefined}
+                      className={`mcp-outline-card${isSelected ? ' is-selected' : ''}${isStaged ? ' is-staged' : ''}${isCandidate ? ' is-candidate' : ''}${isCardFolded ? ' is-card-folded' : ''}`}
                       data-testid={`mcp-outline-card-${node.id}`}
                       style={{ marginLeft: `${Math.min(depth, 4) * 15}px` }}
                       onClick={() => setSelectedNodeId(node.id)}
@@ -3145,24 +3451,41 @@ export function McpThinkingApp() {
                     >
                       <div className="mcp-outline-card-head">
                         <div className="mcp-outline-badges">
-                          {childCount > 0 ? (
-                            <button
-                              type="button"
-                              className="mcp-fold-btn"
-                              aria-label={isCollapsed ? '展开子分支' : '折叠子分支'}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setCollapsedNodeIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(node.id)) next.delete(node.id);
-                                  else next.add(node.id);
-                                  return next;
-                                });
-                              }}
-                            >
-                              {isCollapsed ? `▸ +${childCount}` : '▾'}
-                            </button>
-                          ) : null}
+                          <button
+                            type="button"
+                            className={`mcp-fold-btn${isCardFolded ? ' is-folded' : ''}`}
+                            data-testid={`mcp-fold-card-${node.id}`}
+                            aria-expanded={!isCardFolded}
+                            aria-label={
+                              isCardFolded
+                                ? foldTargetsBranch
+                                  ? `展开卡片及 ${descendantCount} 张子卡`
+                                  : '展开卡片详情'
+                                : foldTargetsBranch
+                                  ? `缩起卡片并折叠 ${descendantCount} 张子卡`
+                                  : '缩起卡片为单行摘要'
+                            }
+                            title={
+                              isCardFolded
+                                ? foldTargetsBranch
+                                  ? `展开此卡及 ${descendantCount} 张子卡`
+                                  : '展开此卡完整内容'
+                                : foldTargetsBranch
+                                  ? `缩起此卡并折叠 ${descendantCount} 张子卡`
+                                  : '缩起此卡为单行摘要'
+                            }
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleOutlineCardFold(node.id, foldTargetsBranch);
+                            }}
+                          >
+                            <McpIcon name="chevron" className="mcp-fold-chevron" />
+                            {hiddenSubtreeCount > 0 ? (
+                              <span className="mcp-fold-count">+{hiddenSubtreeCount}</span>
+                            ) : null}
+                          </button>
+                          <span className="mcp-outline-swatch" aria-hidden="true" />
                           <span className={`mcp-kind-badge mcp-kind-badge--${node.kind}`}>
                             {meta.badge}
                           </span>
@@ -3231,79 +3554,95 @@ export function McpThinkingApp() {
                         </div>
                       </div>
 
-                      <div className="mcp-outline-label">{node.label}</div>
-
-                      {node.latex && node.latex.trim() ? (
-                        <div className="mcp-outline-formula">
-                          <FormulaRenderer latex={node.latex} displayMode />
+                      {isCardFolded ? (
+                        <div className="mcp-outline-body is-compact">
+                          <div className="mcp-outline-label is-compact" title={node.label}>
+                            {node.label}
+                          </div>
                         </div>
-                      ) : null}
+                      ) : (
+                        <>
+                          <div className="mcp-outline-body">
+                            <div className="mcp-outline-label">{node.label}</div>
 
-                      {node.note && node.note.trim() ? (
-                        <p className="mcp-outline-note">{node.note}</p>
-                      ) : null}
+                            {node.note && node.note.trim() ? (
+                              <p className="mcp-outline-note">{node.note}</p>
+                            ) : null}
+                          </div>
 
-                      {anchors.length > 0 || (node.ref_doc_ids && node.ref_doc_ids.length > 0) ? (
-                        <div className="mcp-anchor-row">
-                          {node.ref_doc_ids?.map((docId) => (
-                            <button
-                              key={docId}
-                              type="button"
-                              className="mcp-anchor-chip mcp-ref-chip"
-                              data-testid={`mcp-open-ref-${node.id}`}
-                              title={`打开文献原文精读与一键摘录生卡（${docId}）`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedNodeId(node.id);
-                                void handleOpenReferenceReader(docId, node.id);
-                              }}
-                            >
-                              精读原文
-                            </button>
-                          ))}
-                          {anchors.map((anc) => (
-                            <button
-                              key={anc.canonical}
-                              type="button"
-                              className="mcp-anchor-chip"
-                              data-testid={`mcp-anchor-${anc.shortDisplay}`}
-                              title={`点击打开或复制源码锚点：${anc.canonical}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleOpenOrCopyAnchor(anc);
-                              }}
-                            >
-                              {anc.shortDisplay}
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
+                          {hasOutlineTray ? (
+                            <div className="mcp-outline-tray">
+                              {node.latex && node.latex.trim() ? (
+                                <div className="mcp-outline-formula">
+                                  <FormulaRenderer latex={node.latex} displayMode />
+                                </div>
+                              ) : null}
 
-                      {isCandidate ? (
-                        <div className="mcp-cand-bar">
-                          <button
-                            type="button"
-                            className="mcp-btn is-primary"
-                            data-testid={`mcp-adopt-${node.id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleAdoptCandidate(node);
-                            }}
-                          >
-                            ✓ 采纳结论
-                          </button>
-                          <button
-                            type="button"
-                            className="mcp-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteNode(node.id, { cascade: true });
-                            }}
-                          >
-                            忽略
-                          </button>
-                        </div>
-                      ) : null}
+                              {anchors.length > 0 || (node.ref_doc_ids && node.ref_doc_ids.length > 0) ? (
+                                <div className="mcp-anchor-row">
+                                  {node.ref_doc_ids?.map((docId) => (
+                                    <button
+                                      key={docId}
+                                      type="button"
+                                      className="mcp-anchor-chip mcp-ref-chip"
+                                      data-testid={`mcp-open-ref-${node.id}`}
+                                      title={`打开文献原文精读与一键摘录生卡（${docId}）`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedNodeId(node.id);
+                                        void handleOpenReferenceReader(docId, node.id);
+                                      }}
+                                    >
+                                      精读原文
+                                    </button>
+                                  ))}
+                                  {anchors.map((anc) => (
+                                    <button
+                                      key={anc.canonical}
+                                      type="button"
+                                      className="mcp-anchor-chip"
+                                      data-testid={`mcp-anchor-${anc.shortDisplay}`}
+                                      title={`点击打开或复制源码锚点：${anc.canonical}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleOpenOrCopyAnchor(anc);
+                                      }}
+                                    >
+                                      {anc.shortDisplay}
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : null}
+
+                              {isCandidate ? (
+                                <div className="mcp-cand-bar">
+                                  <button
+                                    type="button"
+                                    className="mcp-btn is-primary"
+                                    data-testid={`mcp-adopt-${node.id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleAdoptCandidate(node);
+                                    }}
+                                  >
+                                    ✓ 采纳结论
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="mcp-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteNode(node.id, { cascade: true });
+                                    }}
+                                  >
+                                    忽略
+                                  </button>
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
                     </li>
                   );
                 })}
@@ -3311,7 +3650,44 @@ export function McpThinkingApp() {
             )}
           </div>
         ) : (
-          <ThinkingGraphPane
+          <>
+            <div className="mcp-stage-optical" aria-hidden="true">
+              <div className="mcp-stage-horizon-veil" />
+              <div className="mcp-stage-subsurface-halo" />
+              <svg className="mcp-stage-filaments" viewBox="0 0 1200 720" preserveAspectRatio="none" focusable="false">
+                <defs>
+                  <linearGradient id={mcpHorizonRimId} x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stopColor="var(--mcp-opt-rim-edge)" stopOpacity="0" />
+                    <stop offset="30%" stopColor="var(--mcp-opt-rim-edge)" stopOpacity="0.56" />
+                    <stop offset="52%" stopColor="var(--mcp-opt-rim-core)" stopOpacity="0.86" />
+                    <stop offset="76%" stopColor="var(--mcp-opt-rim-edge)" stopOpacity="0.48" />
+                    <stop offset="100%" stopColor="var(--mcp-opt-rim-edge)" stopOpacity="0" />
+                  </linearGradient>
+                  <linearGradient id={mcpSilverFilamentId} x1="0" y1="1" x2="1" y2="0">
+                    <stop offset="0%" stopColor="var(--mcp-opt-silver-main)" stopOpacity="0" />
+                    <stop offset="22%" stopColor="var(--mcp-opt-silver-main)" stopOpacity="0.68" />
+                    <stop offset="58%" stopColor="var(--mcp-opt-silver-sub)" stopOpacity="0.42" />
+                    <stop offset="92%" stopColor="var(--mcp-opt-silver-main)" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d="M 60 -4 Q 600 76 1140 -4"
+                  fill="none"
+                  stroke={`url(#${mcpHorizonRimId})`}
+                  strokeWidth="1.15"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <path
+                  d="M -40 658 C 190 612, 300 426, 560 402 S 955 210, 1240 88"
+                  fill="none"
+                  stroke={`url(#${mcpSilverFilamentId})`}
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            </div>
+            <ThinkingGraphPane
             graph={graph}
             rawText={activeBody}
             telemetry={streamingCardCount !== null ? STREAMING_TELEMETRY : IDLE_TELEMETRY}
@@ -3349,6 +3725,7 @@ export function McpThinkingApp() {
             hideEmojiIcons
             fullScreenStage
           />
+          </>
         )}
 
         <AnimatePresence>

@@ -169,18 +169,43 @@ _KB_MODE_EXPORT_LABELS: dict[str, str] = {
 
 SVG_CARD_WIDTH = 260
 SVG_CARD_HEIGHT = 92
+_SVG_HEADER_HEIGHT = 32
+_SVG_BODY_PAD_TOP = 9
+_SVG_BODY_PAD_BOTTOM = 10
+_SVG_LABEL_LINE_H = 18
+_SVG_NOTE_LINE_H = 16
+_SVG_NOTE_GAP = 6
+_SVG_TRAY_PAD_TOP = 8
+_SVG_TRAY_PAD_BOTTOM = 9
+_SVG_TRAY_SECTION_GAP = 7
+_SVG_QUOTE_LINE_H = 15
+_SVG_AI_REVIEW_LINE_H = 15
+_SVG_REF_LINE_H = 16
 
 SVG_KIND_COLORS: dict[str, tuple[str, str, str]] = {
-    "issue": ("#4f46e5", "#eef2ff", "#1e1b4b"),
-    "conclusion": ("#059669", "#ecfdf5", "#064e3b"),
-    "formula": ("#0f766e", "#f0fdfa", "#134e4a"),
-    "fact": ("#64748b", "#f8fafc", "#1e293b"),
-    "action": ("#7c3aed", "#f5f3ff", "#2e1065"),
-    "option": ("#0891b2", "#ecfeff", "#164e63"),
-    "pro": ("#16a34a", "#f0fdf4", "#14532d"),
-    "con": ("#d97706", "#fffbeb", "#451a03"),
-    "source": ("#0284c7", "#f0f9ff", "#0c4a6e"),
-    "ghost_question": ("#94a3b8", "#f8fafc", "#1e293b"),
+    "issue": ("#5d50a5", "#eef0fa", "#242048"),
+    "conclusion": ("#a16207", "#fef9e7", "#3b2c0a"),
+    "formula": ("#0f766e", "#effcf9", "#133e3b"),
+    "fact": ("#3b7a8c", "#f1f6f8", "#1a2f36"),
+    "action": ("#2563eb", "#eff5ff", "#17294d"),
+    "option": ("#0d9488", "#eefbf9", "#123b38"),
+    "pro": ("#16a34a", "#eefcf3", "#143d24"),
+    "con": ("#d97706", "#fff8eb", "#422006"),
+    "source": ("#b45309", "#fef6ec", "#40220b"),
+    "ghost_question": ("#7c6ec9", "#f3f1fb", "#262344"),
+}
+
+_SVG_KIND_TEXT_COLORS: dict[str, tuple[str, str]] = {
+    "issue": ("#4338ca", "#c4b5fd"),
+    "conclusion": ("#854d0e", "#fde047"),
+    "formula": ("#115e59", "#5eead4"),
+    "fact": ("#234e5c", "#7fd3ea"),
+    "action": ("#1d4ed8", "#93c5fd"),
+    "option": ("#0f6a61", "#5eead4"),
+    "pro": ("#166534", "#86efac"),
+    "con": ("#92400e", "#fcd34d"),
+    "source": ("#92400e", "#fcd34d"),
+    "ghost_question": ("#4c3f91", "#d8b4fe"),
 }
 
 
@@ -2642,33 +2667,1064 @@ def _format_svg_badge(badge: str, dev_label: str = "") -> tuple[str, float]:
     return display, badge_w
 
 
-def _wrap_svg_text_lines(text: str, max_units: float = 26.0, max_lines: int = 2) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+_PORTAL_MARKER_RE = re.compile(r"\[pensieve:portal:[^\]\n]+\]", re.IGNORECASE)
+_QUOTE_DEDUP_STRIP_RE = re.compile(r"[\s，。！？、；：,.!?;:「」『』“”\"'（）()]")
+
+_MATH_SERIF_FONT = "'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif"
+_MATH_TEXT_FONT = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif"
+
+_MATH_SYMBOLS: dict[str, tuple[str, bool, str]] = {
+    "alpha": ("α", True, "ord"), "beta": ("β", True, "ord"), "gamma": ("γ", True, "ord"),
+    "delta": ("δ", True, "ord"), "epsilon": ("ε", True, "ord"), "varepsilon": ("ε", True, "ord"),
+    "zeta": ("ζ", True, "ord"), "eta": ("η", True, "ord"), "theta": ("θ", True, "ord"),
+    "vartheta": ("ϑ", True, "ord"), "iota": ("ι", True, "ord"), "kappa": ("κ", True, "ord"),
+    "lambda": ("λ", True, "ord"), "mu": ("μ", True, "ord"), "nu": ("ν", True, "ord"),
+    "xi": ("ξ", True, "ord"), "pi": ("π", True, "ord"), "varpi": ("ϖ", True, "ord"),
+    "rho": ("ρ", True, "ord"), "varrho": ("ϱ", True, "ord"), "sigma": ("σ", True, "ord"),
+    "varsigma": ("ς", True, "ord"), "tau": ("τ", True, "ord"), "upsilon": ("υ", True, "ord"),
+    "phi": ("ϕ", True, "ord"), "varphi": ("φ", True, "ord"), "chi": ("χ", True, "ord"),
+    "psi": ("ψ", True, "ord"), "omega": ("ω", True, "ord"),
+    "Gamma": ("Γ", False, "ord"), "Delta": ("Δ", False, "ord"), "Theta": ("Θ", False, "ord"),
+    "Lambda": ("Λ", False, "ord"), "Xi": ("Ξ", False, "ord"), "Pi": ("Π", False, "ord"),
+    "Sigma": ("Σ", False, "ord"), "Upsilon": ("Υ", False, "ord"), "Phi": ("Φ", False, "ord"),
+    "Psi": ("Ψ", False, "ord"), "Omega": ("Ω", False, "ord"),
+    "pm": ("±", False, "bin"), "mp": ("∓", False, "bin"), "times": ("×", False, "bin"),
+    "cdot": ("·", False, "bin"), "div": ("÷", False, "bin"), "ast": ("∗", False, "bin"),
+    "star": ("⋆", False, "bin"), "circ": ("∘", False, "bin"), "bullet": ("•", False, "bin"),
+    "oplus": ("⊕", False, "bin"), "ominus": ("⊖", False, "bin"), "otimes": ("⊗", False, "bin"),
+    "odot": ("⊙", False, "bin"), "cup": ("∪", False, "bin"), "cap": ("∩", False, "bin"),
+    "land": ("∧", False, "bin"), "wedge": ("∧", False, "bin"), "lor": ("∨", False, "bin"),
+    "vee": ("∨", False, "bin"), "setminus": ("∖", False, "bin"),
+    "le": ("≤", False, "rel"), "leq": ("≤", False, "rel"), "leqslant": ("≤", False, "rel"),
+    "ge": ("≥", False, "rel"), "geq": ("≥", False, "rel"), "geqslant": ("≥", False, "rel"),
+    "ne": ("≠", False, "rel"), "neq": ("≠", False, "rel"), "approx": ("≈", False, "rel"),
+    "equiv": ("≡", False, "rel"), "sim": ("∼", False, "rel"), "simeq": ("≃", False, "rel"),
+    "cong": ("≅", False, "rel"), "propto": ("∝", False, "rel"), "ll": ("≪", False, "rel"),
+    "gg": ("≫", False, "rel"), "in": ("∈", False, "rel"), "notin": ("∉", False, "rel"),
+    "ni": ("∋", False, "rel"), "subset": ("⊂", False, "rel"), "subseteq": ("⊆", False, "rel"),
+    "supset": ("⊃", False, "rel"), "supseteq": ("⊇", False, "rel"), "to": ("→", False, "rel"),
+    "rightarrow": ("→", False, "rel"), "leftarrow": ("←", False, "rel"), "leftrightarrow": ("↔", False, "rel"),
+    "Rightarrow": ("⇒", False, "rel"), "Leftarrow": ("⇐", False, "rel"), "Leftrightarrow": ("⇔", False, "rel"),
+    "implies": ("⇒", False, "rel"), "iff": ("⇔", False, "rel"), "mapsto": ("↦", False, "rel"),
+    "perp": ("⊥", False, "rel"), "parallel": ("∥", False, "rel"), "mid": ("∣", False, "rel"),
+    "infty": ("∞", False, "ord"), "partial": ("∂", False, "ord"), "nabla": ("∇", False, "ord"),
+    "forall": ("∀", False, "ord"), "exists": ("∃", False, "ord"), "nexists": ("∄", False, "ord"),
+    "neg": ("¬", False, "ord"), "lnot": ("¬", False, "ord"), "emptyset": ("∅", False, "ord"),
+    "varnothing": ("∅", False, "ord"), "dots": ("…", False, "ord"), "ldots": ("…", False, "ord"),
+    "cdots": ("⋯", False, "ord"), "vdots": ("⋮", False, "ord"), "ddots": ("⋱", False, "ord"),
+    "angle": ("∠", False, "ord"), "triangle": ("△", False, "ord"),
+    "therefore": ("∴", False, "rel"), "because": ("∵", False, "rel"),
+    "prime": ("′", False, "ord"), "ell": ("ℓ", True, "ord"), "hbar": ("ℏ", True, "ord"),
+    "Re": ("ℜ", False, "ord"), "Im": ("ℑ", False, "ord"), "aleph": ("ℵ", False, "ord"),
+    "%": ("%", False, "ord"), "#": ("#", False, "ord"), "&": ("&", False, "ord"),
+    "_": ("_", False, "ord"), "$": ("$", False, "ord"), "{": ("{", False, "ord"),
+    "}": ("}", False, "ord"), "|": ("‖", False, "ord"), "langle": ("⟨", False, "ord"),
+    "rangle": ("⟩", False, "ord"), "lfloor": ("⌊", False, "ord"), "rfloor": ("⌋", False, "ord"),
+    "lceil": ("⌈", False, "ord"), "rceil": ("⌉", False, "ord"), "backslash": ("\\", False, "ord"),
+}
+
+_MATH_BIG_OPS: dict[str, tuple[str, bool, float]] = {
+    "sum": ("∑", True, 1.42), "prod": ("∏", True, 1.42), "coprod": ("∐", True, 1.42),
+    "int": ("∫", False, 1.48), "iint": ("∬", False, 1.48), "iiint": ("∭", False, 1.48),
+    "oint": ("∮", False, 1.48), "bigcup": ("⋃", True, 1.38), "bigcap": ("⋂", True, 1.38),
+    "bigoplus": ("⨁", True, 1.38), "bigotimes": ("⨂", True, 1.38),
+}
+
+_MATH_FUNCS: dict[str, tuple[str, bool]] = {
+    "sin": ("sin", False), "cos": ("cos", False), "tan": ("tan", False), "cot": ("cot", False),
+    "sec": ("sec", False), "csc": ("csc", False), "arcsin": ("arcsin", False),
+    "arccos": ("arccos", False), "arctan": ("arctan", False), "sinh": ("sinh", False),
+    "cosh": ("cosh", False), "tanh": ("tanh", False), "log": ("log", False),
+    "ln": ("ln", False), "lg": ("lg", False), "exp": ("exp", False),
+    "lim": ("lim", True), "limsup": ("lim sup", True), "liminf": ("lim inf", True),
+    "max": ("max", True), "min": ("min", True), "sup": ("sup", True), "inf": ("inf", True),
+    "arg": ("arg", False), "argmax": ("arg max", True), "argmin": ("arg min", True),
+    "det": ("det", False), "dim": ("dim", False), "ker": ("ker", False), "deg": ("deg", False),
+    "gcd": ("gcd", False), "Pr": ("Pr", False), "softmax": ("softmax", False),
+    "sigmoid": ("sigmoid", False), "mod": ("mod", False), "pmod": ("mod", False),
+}
+
+_MATH_BB: dict[str, str] = {
+    "C": "ℂ", "E": "𝔼", "F": "𝔽", "H": "ℍ", "I": "𝕀", "N": "ℕ",
+    "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ", "1": "𝟙",
+}
+_MATH_CAL: dict[str, str] = {
+    "A": "𝒜", "B": "ℬ", "C": "𝒞", "D": "𝒟", "E": "ℰ", "F": "ℱ", "G": "𝒢", "H": "ℋ",
+    "I": "ℐ", "J": "𝒥", "K": "𝒦", "L": "ℒ", "M": "ℳ", "N": "𝒩", "O": "𝒪", "P": "𝒫",
+    "Q": "𝒬", "R": "ℛ", "S": "𝒮", "T": "𝒯", "U": "𝒰", "V": "𝒱", "W": "𝒲", "X": "𝒳",
+    "Y": "𝒴", "Z": "𝒵",
+}
+_MATH_SPACES: dict[str, float] = {
+    ",": 0.17, ":": 0.22, ";": 0.28, "!": -0.1, " ": 0.28,
+    "quad": 0.85, "qquad": 1.6, "enspace": 0.45, "thinspace": 0.17,
+}
+
+
+@dataclass
+class _SvgMathBox:
+    width: float
+    ascent: float
+    descent: float
+    render: Callable[[float, float, str], str]
+
+
+class _TexParser:
+    def __init__(self, src: str) -> None:
+        self.src = src
+        self.pos = 0
+
+    def parse(self, stop_tokens: tuple[str, ...] = ()) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        n = len(self.src)
+        while self.pos < n:
+            self._skip_ws()
+            if self.pos >= n:
+                break
+            if stop_tokens and self._matches_stop(stop_tokens):
+                break
+            if self.src[self.pos] == "}":
+                break
+            atom = self._parse_scripted()
+            if atom is not None:
+                items.append(atom)
+        return items[0] if len(items) == 1 else {"type": "row", "items": items}
+
+    def _skip_ws(self) -> None:
+        n = len(self.src)
+        while self.pos < n and self.src[self.pos].isspace():
+            self.pos += 1
+
+    def _matches_stop(self, stop_tokens: tuple[str, ...]) -> bool:
+        for tok in stop_tokens:
+            if self.src.startswith(tok, self.pos):
+                if tok.startswith("\\") and tok[-1].isalpha():
+                    nxt = self.src[self.pos + len(tok) : self.pos + len(tok) + 1]
+                    if nxt.isalpha():
+                        continue
+                return True
+        return False
+
+    def _parse_scripted(self) -> dict[str, Any] | None:
+        base = self._parse_primary()
+        if base is None:
+            return None
+        sup: dict[str, Any] | None = None
+        sub: dict[str, Any] | None = None
+        explicit_limits: bool | None = None
+        n = len(self.src)
+        while self.pos < n:
+            self._skip_ws()
+            if self.pos >= n:
+                break
+            if self.src.startswith("\\limits", self.pos) and not self.src[self.pos + 7 : self.pos + 8].isalpha():
+                self.pos += 7
+                explicit_limits = True
+                continue
+            if self.src.startswith("\\nolimits", self.pos) and not self.src[self.pos + 9 : self.pos + 10].isalpha():
+                self.pos += 9
+                explicit_limits = False
+                continue
+            ch = self.src[self.pos]
+            if ch == "^":
+                self.pos += 1
+                sup = self._parse_group_or_atom()
+            elif ch == "_":
+                self.pos += 1
+                sub = self._parse_group_or_atom()
+            elif ch == "'":
+                primes = ""
+                while self.pos < n and self.src[self.pos] == "'":
+                    primes += "′"
+                    self.pos += 1
+                pnode: dict[str, Any] = {"type": "atom", "text": primes, "font": "serif"}
+                sup = {"type": "row", "items": [sup, pnode]} if sup else pnode
+            else:
+                break
+        if sup is None and sub is None:
+            return base
+        base_limits = bool(base.get("limits")) if base.get("type") == "atom" else False
+        return {
+            "type": "script",
+            "base": base,
+            "sup": sup,
+            "sub": sub,
+            "limits": base_limits if explicit_limits is None else explicit_limits,
+        }
+
+    def _parse_group_or_atom(self) -> dict[str, Any]:
+        self._skip_ws()
+        if self.pos >= len(self.src):
+            return {"type": "row", "items": []}
+        if self.src[self.pos] == "{":
+            self.pos += 1
+            inner = self.parse(("}",))
+            if self.pos < len(self.src) and self.src[self.pos] == "}":
+                self.pos += 1
+            return inner
+        return self._parse_primary() or {"type": "row", "items": []}
+
+    def _parse_raw_brace_text(self) -> str:
+        self._skip_ws()
+        n = len(self.src)
+        if self.pos >= n:
+            return ""
+        if self.src[self.pos] != "{":
+            ch = self.src[self.pos]
+            self.pos += 1
+            return ch
+        self.pos += 1
+        depth = 1
+        start = self.pos
+        while self.pos < n and depth > 0:
+            ch = self.src[self.pos]
+            if ch == "\\" and self.pos + 1 < n:
+                self.pos += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            if depth > 0:
+                self.pos += 1
+        text = self.src[start : self.pos]
+        if self.pos < n and self.src[self.pos] == "}":
+            self.pos += 1
+        return re.sub(r"\\([%&#_{}$])", r"\1", text)
+
+    def _read_cmd(self) -> str:
+        n = len(self.src)
+        if self.pos >= n:
+            return ""
+        if not self.src[self.pos].isalpha():
+            ch = self.src[self.pos]
+            self.pos += 1
+            return ch
+        start = self.pos
+        while self.pos < n and self.src[self.pos].isalpha():
+            self.pos += 1
+        return self.src[start : self.pos]
+
+    def _parse_delim(self) -> str:
+        self._skip_ws()
+        if self.pos >= len(self.src):
+            return "."
+        ch = self.src[self.pos]
+        if ch == "\\":
+            self.pos += 1
+            cmd = self._read_cmd()
+            mapping = {
+                "{": "{", "}": "}", "|": "‖", "langle": "⟨", "rangle": "⟩",
+                "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
+                "lvert": "|", "rvert": "|", "lVert": "‖", "rVert": "‖",
+            }
+            if cmd in mapping:
+                return mapping[cmd]
+            if cmd in _MATH_SYMBOLS:
+                return _MATH_SYMBOLS[cmd][0]
+            return cmd
+        self.pos += 1
+        return ch
+
+    def _parse_primary(self) -> dict[str, Any] | None:
+        self._skip_ws()
+        n = len(self.src)
+        if self.pos >= n:
+            return None
+        ch = self.src[self.pos]
+        if ch == "{":
+            self.pos += 1
+            inner = self.parse(("}",))
+            if self.pos < n and self.src[self.pos] == "}":
+                self.pos += 1
+            return inner
+        if ch == "\\":
+            self.pos += 1
+            return self._handle_cmd(self._read_cmd())
+        if "0" <= ch <= "9":
+            start = self.pos
+            while self.pos < n and (("0" <= self.src[self.pos] <= "9") or self.src[self.pos] == "."):
+                self.pos += 1
+            return {"type": "atom", "text": self.src[start : self.pos], "font": "serif", "italic": False}
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            self.pos += 1
+            return {"type": "atom", "text": ch, "font": "serif", "italic": True}
+        self.pos += 1
+        if ch in ("+", "-", "*"):
+            return {"type": "atom", "text": "−" if ch == "-" else ch, "font": "serif", "spacing": "bin"}
+        if ch in ("=", "<", ">", ":"):
+            return {"type": "atom", "text": ch, "font": "serif", "spacing": "rel"}
+        if ch in (",", ";"):
+            return {"type": "atom", "text": ch, "font": "serif", "spacing": "punct"}
+        if ord(ch) >= 0x2E80:
+            return {"type": "atom", "text": ch, "font": "sans", "italic": False}
+        return {"type": "atom", "text": ch, "font": "serif"}
+
+    def _handle_cmd(self, cmd: str) -> dict[str, Any] | None:
+        if not cmd:
+            return None
+        if cmd == "\\":
+            return {"type": "space", "em": 0.4}
+        if cmd in (
+            "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+            "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr",
+        ):
+            return None
+        if cmd in _MATH_SPACES:
+            return {"type": "space", "em": _MATH_SPACES[cmd]}
+        if cmd in ("frac", "dfrac", "tfrac", "cfrac"):
+            num = self._parse_group_or_atom()
+            den = self._parse_group_or_atom()
+            return {"type": "frac", "num": num, "den": den}
+        if cmd == "sqrt":
+            self._skip_ws()
+            idx_node = None
+            if self.pos < len(self.src) and self.src[self.pos] == "[":
+                self.pos += 1
+                idx_node = self.parse(("]",))
+                if self.pos < len(self.src) and self.src[self.pos] == "]":
+                    self.pos += 1
+            return {"type": "sqrt", "body": self._parse_group_or_atom(), "index": idx_node}
+        if cmd == "left":
+            left_d = self._parse_delim()
+            body = self.parse(("\\right",))
+            right_d = "."
+            if self.src.startswith("\\right", self.pos):
+                self.pos += 6
+                right_d = self._parse_delim()
+            return {"type": "delim", "left": left_d, "right": right_d, "body": body}
+        if cmd == "right":
+            d = self._parse_delim()
+            return None if d == "." else {"type": "atom", "text": d, "font": "serif"}
+        if cmd == "begin":
+            env = self._parse_raw_brace_text().strip()
+            return self._parse_env(env)
+        if cmd in ("hat", "widehat", "bar", "overline", "underline", "vec", "tilde", "widetilde", "dot", "ddot"):
+            norm = "hat" if cmd == "widehat" else ("tilde" if cmd == "widetilde" else cmd)
+            return {"type": "accent", "kind": norm, "body": self._parse_group_or_atom()}
+        if cmd in ("text", "textrm", "textsf", "mbox", "hbox"):
+            return {"type": "atom", "text": self._parse_raw_brace_text(), "font": "sans", "italic": False}
+        if cmd in ("mathrm", "operatorname", "rm"):
+            return {"type": "atom", "text": self._parse_raw_brace_text(), "font": "serif", "italic": False, "spacing": "op"}
+        if cmd in ("mathbf", "boldsymbol", "bm", "textbf"):
+            return _apply_math_style(self._parse_group_or_atom(), bold=True, italic=cmd in ("boldsymbol", "bm"))
+        if cmd in ("mathit", "textit"):
+            return _apply_math_style(self._parse_group_or_atom(), italic=True)
+        if cmd == "mathbb":
+            raw = self._parse_raw_brace_text()
+            return {"type": "atom", "text": "".join(_MATH_BB.get(c, c) for c in raw), "font": "serif", "italic": False}
+        if cmd in ("mathcal", "mathscr"):
+            raw = self._parse_raw_brace_text()
+            return {"type": "atom", "text": "".join(_MATH_CAL.get(c, c) for c in raw), "font": "serif", "italic": False}
+        if cmd in ("color", "textcolor"):
+            self._parse_raw_brace_text()
+            return self._parse_group_or_atom() if cmd == "textcolor" else None
+        if cmd in _MATH_BIG_OPS:
+            ch_op, lims, sc = _MATH_BIG_OPS[cmd]
+            return {"type": "atom", "text": ch_op, "font": "serif", "spacing": "op", "scale": sc, "limits": lims}
+        if cmd in _MATH_FUNCS:
+            txt, lims = _MATH_FUNCS[cmd]
+            return {"type": "atom", "text": txt, "font": "serif", "italic": False, "spacing": "op", "limits": lims}
+        if cmd in _MATH_SYMBOLS:
+            ch_sym, it, sp = _MATH_SYMBOLS[cmd]
+            return {"type": "atom", "text": ch_sym, "font": "serif", "italic": it, "spacing": sp}
+        return {"type": "atom", "text": cmd, "font": "serif", "italic": False}
+
+    def _parse_env(self, env: str) -> dict[str, Any]:
+        end_tok = f"\\end{{{env}}}"
+        rows: list[list[dict[str, Any]]] = []
+        cur_row: list[dict[str, Any]] = []
+        n = len(self.src)
+        while self.pos < n:
+            cell = self.parse(("&", "\\\\", end_tok))
+            cur_row.append(cell)
+            self._skip_ws()
+            if self.src.startswith("&", self.pos):
+                self.pos += 1
+                continue
+            if self.src.startswith("\\\\", self.pos):
+                self.pos += 2
+                self._skip_ws()
+                if self.pos < n and self.src[self.pos] == "[":
+                    end_b = self.src.find("]", self.pos)
+                    if end_b >= 0:
+                        self.pos = end_b + 1
+                rows.append(cur_row)
+                cur_row = []
+                continue
+            if self.src.startswith(end_tok, self.pos):
+                self.pos += len(end_tok)
+                break
+            break
+        if cur_row and not (len(cur_row) == 1 and cur_row[0].get("type") == "row" and not cur_row[0].get("items")):
+            rows.append(cur_row)
+        return {"type": "matrix", "env": env, "rows": rows}
+
+
+def _apply_math_style(ast: dict[str, Any], *, bold: bool | None = None, italic: bool | None = None) -> dict[str, Any]:
+    if ast.get("type") == "atom":
+        out = dict(ast)
+        if bold is not None:
+            out["bold"] = bold
+        if italic is not None:
+            out["italic"] = italic
+        return out
+    if ast.get("type") == "row":
+        return {"type": "row", "items": [_apply_math_style(it, bold=bold, italic=italic) for it in ast.get("items", [])]}
+    return ast
+
+
+def _measure_math_str(text: str, font_size: float, italic: bool = False, bold: bool = False) -> float:
+    em = 0.0
+    for ch in text:
+        cp = ord(ch)
+        if cp <= 0x20:
+            em += 0.28
+        elif ch in "ilI1|.,:;!'′":
+            em += 0.34
+        elif ch in "()[]{}⟨⟩⌊⌋⌈⌉":
+            em += 0.38
+        elif ch in "frtj":
+            em += 0.42
+        elif ch in "mwMW∑∏⋃⋂⨁⨂":
+            em += 0.88
+        elif ch in "∫∬∭∮":
+            em += 0.56 if ch == "∫" else (0.85 if ch == "∬" else 1.05)
+        elif ch in "·•∘":
+            em += 0.34
+        elif ch in "−+×÷=<>≤≥≠≈≡∼≃≅∝±∓→←↔⇒⇐⇔↦∈∉⊂⊆⊃⊇∧∨∪∩":
+            em += 0.66
+        elif ch in "≪≫":
+            em += 0.92
+        elif 0x1D400 <= cp <= 0x1D7FF:
+            em += 0.78
+        elif cp >= 0x2E80:
+            em += 1.02
+        elif "A" <= ch <= "Z":
+            em += 0.70
+        elif "0" <= ch <= "9":
+            em += 0.54
+        else:
+            em += 0.56
+    return em * font_size * (1.04 if italic else 1.0) * (1.06 if bold else 1.0)
+
+
+def _render_math_delim(delim: str, x: float, top_y: float, bot_y: float, font_size: float, color: str) -> tuple[float, str]:
+    if not delim or delim == ".":
+        return 0.0, ""
+    h = max(font_size * 1.15, bot_y - top_y)
+    mid_y = (top_y + bot_y) / 2.0
+    if h <= font_size * 1.42:
+        w = _measure_math_str(delim, font_size)
+        bl = mid_y + font_size * 0.32
+        return w, f'<text x="{x + w / 2:.2f}" y="{bl:.2f}" text-anchor="middle" font-size="{font_size:.1f}" font-family="{_MATH_SERIF_FONT}" fill="{color}">{_escape_xml(delim)}</text>'
+    sw = max(1.0, font_size * 0.085)
+    y0 = top_y + 1.0
+    y1 = bot_y - 1.0
+    if delim in ("(", ")"):
+        w = max(5.2, min(9.5, font_size * 0.44 + h * 0.05))
+        bow = w * 0.68
+        d = (
+            f"M {x + w - 1:.2f} {y0:.2f} Q {x + w - 1 - bow:.2f} {mid_y:.2f}, {x + w - 1:.2f} {y1:.2f}"
+            if delim == "("
+            else f"M {x + 1:.2f} {y0:.2f} Q {x + 1 + bow:.2f} {mid_y:.2f}, {x + 1:.2f} {y1:.2f}"
+        )
+        return w, f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{sw:.2f}" stroke-linecap="round" />'
+    if delim in ("[", "]", "⌊", "⌋", "⌈", "⌉"):
+        w = max(5.0, font_size * 0.42)
+        is_left = delim in ("[", "⌊", "⌈")
+        has_top = delim in ("[", "]", "⌈", "⌉")
+        has_bot = delim in ("[", "]", "⌊", "⌋")
+        spine_x = x + 1.4 if is_left else x + w - 1.4
+        tip_x = x + w - 0.8 if is_left else x + 0.8
+        parts = [f"M {tip_x:.2f} {y0:.2f} H {spine_x:.2f}" if has_top else f"M {spine_x:.2f} {y0:.2f}", f"V {y1:.2f}"]
+        if has_bot:
+            parts.append(f"H {tip_x:.2f}")
+        return w, f'<path d="{" ".join(parts)}" fill="none" stroke="{color}" stroke-width="{sw:.2f}" stroke-linecap="square" stroke-linejoin="miter" />'
+    if delim in ("{", "}"):
+        w = max(6.8, font_size * 0.56)
+        r = min(4.5, (y1 - y0) * 0.16)
+        mid_x = x + w * 0.52
+        outer_x = x + 1.0 if delim == "{" else x + w - 1.0
+        inner_x = x + w - 0.8 if delim == "{" else x + 0.8
+        d = (
+            f"M {inner_x:.2f} {y0:.2f} Q {mid_x:.2f} {y0:.2f}, {mid_x:.2f} {y0 + r:.2f} "
+            f"V {mid_y - r:.2f} Q {mid_x:.2f} {mid_y:.2f}, {outer_x:.2f} {mid_y:.2f} "
+            f"Q {mid_x:.2f} {mid_y:.2f}, {mid_x:.2f} {mid_y + r:.2f} "
+            f"V {y1 - r:.2f} Q {mid_x:.2f} {y1:.2f}, {inner_x:.2f} {y1:.2f}"
+        )
+        return w, f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{sw:.2f}" stroke-linecap="round" />'
+    if delim in ("|", "‖"):
+        is_dbl = delim == "‖"
+        w = max(6.0, font_size * 0.48) if is_dbl else max(4.0, font_size * 0.32)
+        if is_dbl:
+            mk = (
+                f'<line x1="{x + w * 0.32:.2f}" y1="{y0:.2f}" x2="{x + w * 0.32:.2f}" y2="{y1:.2f}" stroke="{color}" stroke-width="{sw:.2f}" />'
+                f'<line x1="{x + w * 0.68:.2f}" y1="{y0:.2f}" x2="{x + w * 0.68:.2f}" y2="{y1:.2f}" stroke="{color}" stroke-width="{sw:.2f}" />'
+            )
+            return w, mk
+        return w, f'<line x1="{x + w / 2:.2f}" y1="{y0:.2f}" x2="{x + w / 2:.2f}" y2="{y1:.2f}" stroke="{color}" stroke-width="{sw:.2f}" />'
+    if delim in ("⟨", "⟩"):
+        w = max(5.5, font_size * 0.46)
+        d = (
+            f"M {x + w - 1:.2f} {y0:.2f} L {x + 1.2:.2f} {mid_y:.2f} L {x + w - 1:.2f} {y1:.2f}"
+            if delim == "⟨"
+            else f"M {x + 1:.2f} {y0:.2f} L {x + w - 1.2:.2f} {mid_y:.2f} L {x + 1:.2f} {y1:.2f}"
+        )
+        return w, f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{sw:.2f}" stroke-linecap="round" stroke-linejoin="round" />'
+    w = _measure_math_str(delim, font_size)
+    return w, f'<text x="{x + w / 2:.2f}" y="{mid_y + font_size * 0.32:.2f}" text-anchor="middle" font-size="{font_size:.1f}" font-family="{_MATH_SERIF_FONT}" fill="{color}">{_escape_xml(delim)}</text>'
+
+
+def _layout_math_ast(ast: dict[str, Any], font_size: float, display_style: bool) -> _SvgMathBox:
+    t = ast.get("type")
+    if t == "space":
+        return _SvgMathBox(max(0.0, float(ast.get("em", 0.0)) * font_size), font_size * 0.72, font_size * 0.2, lambda _x, _y, _c: "")
+    if t == "atom":
+        text = str(ast.get("text") or "")
+        sc = float(ast.get("scale") or 1.0)
+        eff = font_size * sc
+        italic = bool(ast.get("italic"))
+        bold = bool(ast.get("bold"))
+        sp = str(ast.get("spacing") or "ord")
+        tw = _measure_math_str(text, eff, italic, bold)
+        pad_l = font_size * 0.18 if sp == "bin" else (font_size * 0.24 if sp == "rel" else (font_size * (0.1 if sc > 1.0 else 0.14) if sp == "op" else 0.0))
+        pad_r = font_size * 0.18 if sp == "bin" else (font_size * 0.24 if sp == "rel" else (font_size * 0.16 if sp in ("punct", "op") else 0.0))
+        y_shift = eff * 0.08 if sc > 1.2 else 0.0
+        asc = max(font_size * 0.74, eff * 0.76 - y_shift)
+        desc = max(font_size * 0.22, eff * 0.24 + y_shift)
+        ff = _MATH_TEXT_FONT if ast.get("font") == "sans" else _MATH_SERIF_FONT
+        st_attr = ' font-style="italic"' if italic else ""
+        wt_attr = ' font-weight="700"' if bold else ""
+        esc = _escape_xml(text)
+        return _SvgMathBox(
+            pad_l + tw + pad_r, asc, desc,
+            lambda x, by, col: f'<text x="{x + pad_l:.2f}" y="{by + y_shift:.2f}" font-size="{eff:.1f}" font-family="{ff}"{st_attr}{wt_attr} fill="{col}">{esc}</text>',
+        )
+    if t == "row":
+        items = ast.get("items") or []
+        if not items:
+            return _SvgMathBox(0.0, font_size * 0.72, font_size * 0.2, lambda _x, _y, _c: "")
+        boxes = [_layout_math_ast(it, font_size, display_style) for it in items]
+        offsets: list[float] = []
+        w = 0.0
+        asc = font_size * 0.72
+        desc = font_size * 0.2
+        for b in boxes:
+            offsets.append(w)
+            w += b.width
+            asc = max(asc, b.ascent)
+            desc = max(desc, b.descent)
+        return _SvgMathBox(w, asc, desc, lambda x, by, col: "".join(b.render(x + off, by, col) for b, off in zip(boxes, offsets)))
+    if t == "frac":
+        cs = max(7.2, font_size * (0.84 if display_style else 0.78))
+        nb = _layout_math_ast(ast["num"], cs, False)
+        db = _layout_math_ast(ast["den"], cs, False)
+        inner_w = max(nb.width, db.width)
+        hpad = max(2.5, font_size * 0.2)
+        w = inner_w + hpad * 2.0
+        axis = font_size * 0.29
+        gap_a = max(1.8, font_size * 0.16)
+        gap_b = max(2.0, font_size * 0.18)
+        bar_t = max(0.85, font_size * 0.072)
+        n_rel = -(axis + bar_t / 2.0 + gap_a + nb.descent)
+        d_rel = -(axis - bar_t / 2.0 - gap_b - db.ascent)
+        asc = max(font_size * 0.78, -n_rel + nb.ascent)
+        desc = max(font_size * 0.28, d_rel + db.descent)
+
+        def _render_frac(x: float, by: float, col: str) -> str:
+            left = x + font_size * 0.06
+            bar_y = by - axis
+            return (
+                nb.render(left + (w - nb.width) / 2.0, by + n_rel, col)
+                + f'<line x1="{left:.2f}" y1="{bar_y:.2f}" x2="{left + w:.2f}" y2="{bar_y:.2f}" stroke="{col}" stroke-width="{bar_t:.2f}" />'
+                + db.render(left + (w - db.width) / 2.0, by + d_rel, col)
+            )
+
+        return _SvgMathBox(w + font_size * 0.12, asc, desc, _render_frac)
+    if t == "sqrt":
+        bb = _layout_math_ast(ast["body"], font_size, display_style)
+        ib = _layout_math_ast(ast["index"], max(6.8, font_size * 0.62), False) if ast.get("index") else None
+        rt = max(0.85, font_size * 0.072)
+        tc = max(2.2, font_size * 0.19)
+        hw = max(6.8, font_size * 0.58)
+        idx_w = max(0.0, ib.width - hw * 0.42) if ib else 0.0
+        rpad = max(2.0, font_size * 0.14)
+        asc = bb.ascent + tc + rt
+        desc = max(bb.descent, font_size * 0.22)
+        w = idx_w + hw + bb.width + rpad
+
+        def _render_sqrt(x: float, by: float, col: str) -> str:
+            top_y = by - asc + rt / 2.0
+            bot_y = by + desc * 0.85
+            bx = x + idx_w + hw
+            knee_y = by - bb.ascent * 0.36
+            pd = f"M {x + idx_w + 0.6:.2f} {knee_y + 1.4:.2f} L {x + idx_w + hw * 0.36:.2f} {knee_y:.2f} L {x + idx_w + hw * 0.58:.2f} {bot_y:.2f} L {bx - 0.8:.2f} {top_y:.2f} H {bx + bb.width + rpad * 0.5:.2f}"
+            imk = ib.render(x + idx_w + hw * 0.38 - ib.width, knee_y - 2.0, col) if ib else ""
+            return imk + f'<path d="{pd}" fill="none" stroke="{col}" stroke-width="{rt:.2f}" stroke-linecap="round" stroke-linejoin="round" />' + bb.render(bx, by, col)
+
+        return _SvgMathBox(w, asc, desc, _render_sqrt)
+    if t == "script":
+        bb = _layout_math_ast(ast["base"], font_size, display_style)
+        ss = max(6.8, font_size * 0.72)
+        sup_b = _layout_math_ast(ast["sup"], ss, False) if ast.get("sup") else None
+        sub_b = _layout_math_ast(ast["sub"], ss, False) if ast.get("sub") else None
+        if ast.get("limits") and display_style:
+            col_w = max(bb.width, sup_b.width if sup_b else 0.0, sub_b.width if sub_b else 0.0)
+            gap = max(1.4, font_size * 0.12)
+            sup_rel = -(bb.ascent + gap + sup_b.descent) if sup_b else 0.0
+            sub_rel = (bb.descent + gap + sub_b.ascent) if sub_b else 0.0
+            asc = (-sup_rel + sup_b.ascent) if sup_b else bb.ascent
+            desc = (sub_rel + sub_b.descent) if sub_b else bb.descent
+
+            def _render_lim(x: float, by: float, col: str) -> str:
+                cx = x + font_size * 0.04 + col_w / 2.0
+                out = [bb.render(cx - bb.width / 2.0, by, col)]
+                if sup_b:
+                    out.append(sup_b.render(cx - sup_b.width / 2.0, by + sup_rel, col))
+                if sub_b:
+                    out.append(sub_b.render(cx - sub_b.width / 2.0, by + sub_rel, col))
+                return "".join(out)
+
+            return _SvgMathBox(col_w + font_size * 0.14, asc, desc, _render_lim)
+        sup_s = max(bb.ascent * 0.56, font_size * 0.42)
+        sub_s = max(bb.descent + font_size * 0.16, font_size * 0.24)
+        sw = max(sup_b.width if sup_b else 0.0, sub_b.width if sub_b else 0.0)
+        asc = max(bb.ascent, sup_s + sup_b.ascent) if sup_b else bb.ascent
+        desc = max(bb.descent, sub_s + sub_b.descent) if sub_b else bb.descent
+        gx = max(0.6, font_size * 0.05)
+
+        def _render_scr(x: float, by: float, col: str) -> str:
+            sx = x + bb.width + gx
+            out = [bb.render(x, by, col)]
+            if sup_b:
+                out.append(sup_b.render(sx, by - sup_s, col))
+            if sub_b:
+                out.append(sub_b.render(sx, by + sub_s, col))
+            return "".join(out)
+
+        return _SvgMathBox(bb.width + gx + sw, asc, desc, _render_scr)
+    if t == "delim":
+        bb = _layout_math_ast(ast["body"], font_size, display_style)
+        top_r = -(bb.ascent + 1.0)
+        bot_r = bb.descent + 1.0
+        lw, _ = _render_math_delim(str(ast["left"]), 0.0, top_r, bot_r, font_size, "currentColor")
+        rw, _ = _render_math_delim(str(ast["right"]), 0.0, top_r, bot_r, font_size, "currentColor")
+        pad = 1.2
+
+        def _render_del(x: float, by: float, col: str) -> str:
+            l_w, l_m = _render_math_delim(str(ast["left"]), x, by + top_r, by + bot_r, font_size, col)
+            bx = x + l_w + pad
+            _, r_m = _render_math_delim(str(ast["right"]), bx + bb.width + pad, by + top_r, by + bot_r, font_size, col)
+            return l_m + bb.render(bx, by, col) + r_m
+
+        return _SvgMathBox(lw + pad + bb.width + pad + rw, max(bb.ascent + 1.0, font_size * 0.78), max(bb.descent + 1.0, font_size * 0.24), _render_del)
+    if t == "accent":
+        bb = _layout_math_ast(ast["body"], font_size, display_style)
+        sw = max(0.85, font_size * 0.072)
+        kind = str(ast.get("kind") or "hat")
+        if kind == "underline":
+            ed = max(2.6, font_size * 0.22)
+            return _SvgMathBox(
+                bb.width, bb.ascent, bb.descent + ed,
+                lambda x, by, col: bb.render(x, by, col) + f'<line x1="{x:.2f}" y1="{by + bb.descent + ed * 0.55:.2f}" x2="{x + bb.width:.2f}" y2="{by + bb.descent + ed * 0.55:.2f}" stroke="{col}" stroke-width="{sw:.2f}" />',
+            )
+        ea = max(3.6, font_size * 0.3)
+
+        def _render_acc(x: float, by: float, col: str) -> str:
+            cx = x + bb.width / 2.0
+            ay = by - bb.ascent - ea * 0.45
+            if kind == "hat":
+                hw = min(bb.width * 0.5, font_size * 0.34)
+                mk = f'<path d="M {cx - hw:.2f} {ay + 1.6:.2f} L {cx:.2f} {ay - 1.2:.2f} L {cx + hw:.2f} {ay + 1.6:.2f}" fill="none" stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round" stroke-linejoin="round" />'
+            elif kind in ("bar", "overline"):
+                mk = f'<line x1="{x:.2f}" y1="{ay:.2f}" x2="{x + bb.width:.2f}" y2="{ay:.2f}" stroke="{col}" stroke-width="{sw:.2f}" />'
+            elif kind == "vec":
+                x0 = x + 0.5
+                x1 = x + max(bb.width - 0.5, 4.0)
+                mk = f'<path d="M {x0:.2f} {ay:.2f} H {x1:.2f} M {x1 - 2.4:.2f} {ay - 1.5:.2f} L {x1:.2f} {ay:.2f} L {x1 - 2.4:.2f} {ay + 1.5:.2f}" fill="none" stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round" stroke-linejoin="round" />'
+            elif kind == "tilde":
+                hw = min(bb.width * 0.48, font_size * 0.36)
+                mk = f'<path d="M {cx - hw:.2f} {ay + 0.6:.2f} Q {cx - hw * 0.5:.2f} {ay - 1.6:.2f}, {cx:.2f} {ay:.2f} Q {cx + hw * 0.5:.2f} {ay + 1.6:.2f}, {cx + hw:.2f} {ay - 0.6:.2f}" fill="none" stroke="{col}" stroke-width="{sw:.2f}" stroke-linecap="round" />'
+            elif kind == "dot":
+                mk = f'<circle cx="{cx:.2f}" cy="{ay:.2f}" r="{max(0.95, font_size * 0.08):.2f}" fill="{col}" />'
+            else:
+                dx = max(1.8, font_size * 0.14)
+                r = max(0.9, font_size * 0.075)
+                mk = f'<circle cx="{cx - dx:.2f}" cy="{ay:.2f}" r="{r:.2f}" fill="{col}" /><circle cx="{cx + dx:.2f}" cy="{ay:.2f}" r="{r:.2f}" fill="{col}" />'
+            return bb.render(x, by, col) + mk
+
+        return _SvgMathBox(bb.width, bb.ascent + ea, bb.descent, _render_acc)
+    if t == "matrix":
+        cs = max(8.0, font_size * 0.88)
+        cboxes = [[_layout_math_ast(c, cs, False) for c in row] for row in ast.get("rows") or []]
+        ncols = max((len(r) for r in cboxes), default=0)
+        if not cboxes or ncols == 0:
+            return _SvgMathBox(0.0, font_size * 0.72, font_size * 0.2, lambda _x, _y, _c: "")
+        col_w = [0.0] * ncols
+        r_asc: list[float] = []
+        r_desc: list[float] = []
+        for r in cboxes:
+            ra = cs * 0.72
+            rd = cs * 0.22
+            for ci, b in enumerate(r):
+                col_w[ci] = max(col_w[ci], b.width)
+                ra = max(ra, b.ascent)
+                rd = max(rd, b.descent)
+            r_asc.append(ra)
+            r_desc.append(rd)
+        cgap = font_size * 0.55
+        rgap = font_size * 0.28
+        in_w = sum(col_w) + max(0, ncols - 1) * cgap
+        in_h = sum(r_asc) + sum(r_desc) + max(0, len(cboxes) - 1) * rgap
+        dmap = {"cases": ("{", "."), "pmatrix": ("(", ")"), "bmatrix": ("[", "]"), "Bmatrix": ("{", "}"), "vmatrix": ("|", "|"), "Vmatrix": ("‖", "‖")}
+        env = str(ast.get("env") or "")
+        ld, rd_sym = dmap.get(env, (".", "."))
+        axis = font_size * 0.29
+        asc = in_h / 2.0 + axis
+        desc = max(0.0, in_h / 2.0 - axis)
+        lw, _ = _render_math_delim(ld, 0.0, -asc, desc, font_size, "currentColor")
+        rw, _ = _render_math_delim(rd_sym, 0.0, -asc, desc, font_size, "currentColor")
+        pad = 2.5 if (ld != "." or rd_sym != ".") else 0.0
+
+        def _render_mat(x: float, by: float, col: str) -> str:
+            ty = by - asc
+            bty = by + desc
+            l_w, l_m = _render_math_delim(ld, x, ty, bty, font_size, col)
+            gx = x + l_w + pad
+            _, r_m = _render_math_delim(rd_sym, gx + in_w + pad, ty, bty, font_size, col)
+            parts = [l_m, r_m]
+            cy = ty
+            for ri, r in enumerate(cboxes):
+                rb = cy + r_asc[ri]
+                cx = gx
+                for ci, b in enumerate(r):
+                    ax = cx if (env == "cases" or env.startswith("align")) else cx + (col_w[ci] - b.width) / 2.0
+                    parts.append(b.render(ax, rb, col))
+                    cx += col_w[ci] + cgap
+                cy += r_asc[ri] + r_desc[ri] + rgap
+            return "".join(parts)
+
+        return _SvgMathBox(lw + pad + in_w + pad + rw, asc, desc, _render_mat)
+    return _SvgMathBox(0.0, font_size * 0.72, font_size * 0.2, lambda _x, _y, _c: "")
+
+
+def _split_top_level_latex_lines(raw_latex: str) -> list[str]:
+    norm = raw_latex.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not norm:
+        return []
+    lines: list[str] = []
+    buf: list[str] = []
+    env_d = 0
+    brace_d = 0
+    i = 0
+    n = len(norm)
+    while i < n:
+        if norm.startswith("\\begin{", i):
+            env_d += 1
+            buf.append("\\begin{")
+            i += 7
+            continue
+        if norm.startswith("\\end{", i):
+            env_d = max(0, env_d - 1)
+            buf.append("\\end{")
+            i += 5
+            continue
+        ch = norm[i]
+        if ch == "{":
+            brace_d += 1
+        elif ch == "}":
+            brace_d = max(0, brace_d - 1)
+        if env_d == 0 and brace_d == 0:
+            if ch == "\n":
+                seg = "".join(buf).strip()
+                if seg:
+                    lines.append(seg)
+                buf = []
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n and norm[i + 1] == "\\":
+                seg = "".join(buf).strip()
+                if seg:
+                    lines.append(seg)
+                buf = []
+                i += 2
+                if i < n and norm[i] == "[":
+                    end_b = norm.find("]", i)
+                    if end_b >= 0:
+                        i = end_b + 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        lines.append(tail)
+    return lines
+
+
+def _is_clean_math_break(node: dict[str, Any]) -> bool:
+    return node.get("type") == "atom" and node.get("spacing") in ("rel", "bin", "punct")
+
+
+def _split_wide_math_row(items: list[dict[str, Any]], max_width: float, font_size: float) -> list[dict[str, Any]]:
+    if len(items) <= 1:
+        return [{"type": "row", "items": list(items)}]
+    lines: list[dict[str, Any]] = []
+    cur: list[dict[str, Any]] = []
+    cur_w = 0.0
+    last_brk = -1
+    for item in items:
+        bw = _layout_math_ast(item, font_size, True).width
+        if cur_w + bw > max_width and cur and last_brk >= 0:
+            lines.append({"type": "row", "items": cur[: last_brk + 1]})
+            cur = cur[last_brk + 1 :] + [item]
+            cur_w = sum(_layout_math_ast(nd, font_size, True).width for nd in cur)
+            last_brk = max((k for k, nd in enumerate(cur) if _is_clean_math_break(nd)), default=-1)
+        else:
+            cur.append(item)
+            cur_w += bw
+            if _is_clean_math_break(item):
+                last_brk = len(cur) - 1
+    if cur:
+        lines.append({"type": "row", "items": cur})
+    return lines
+
+
+def _plan_svg_math_block(raw_latex: str, max_width: float, font_size: float = 12.2) -> dict[str, Any] | None:
+    cleaned = raw_latex.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return None
+    raw_lines = _split_top_level_latex_lines(cleaned)
+    if not raw_lines:
+        return None
+    planned: list[tuple[_SvgMathBox, float, float, float]] = []
+    line_gap = 6.0
+    total_h = 0.0
+    for rl in raw_lines:
+        ast = _TexParser(rl).parse()
+        whole = _layout_math_ast(ast, font_size, True)
+        segs = (
+            [ast]
+            if whole.width <= max_width / 0.78 or ast.get("type") != "row"
+            else _split_wide_math_row(ast.get("items") or [], max_width / 0.84, font_size)
+        )
+        for s_idx, seg in enumerate(segs):
+            box = _layout_math_ast(seg, font_size, True)
+            indent = 10.0 if s_idx > 0 else 0.0
+            avail = max(40.0, max_width - indent)
+            sc = max(0.56, avail / box.width) if box.width > avail else 1.0
+            if planned:
+                total_h += line_gap
+            bl_off = total_h + box.ascent * sc
+            total_h += (box.ascent + box.descent) * sc
+            planned.append((box, sc, indent, bl_off))
+    return {"raw_latex": cleaned, "height": max(16.0, math.ceil(total_h)), "lines": planned}
+
+
+def _render_svg_math_block(plan: dict[str, Any], x: float, y: float, color: str) -> str:
+    parts: list[str] = []
+    for box, sc, indent, bl_off in plan["lines"]:
+        lx = x + indent
+        ly = y + bl_off
+        if abs(sc - 1.0) < 0.005:
+            parts.append(box.render(lx, ly, color))
+        else:
+            parts.append(
+                f'<g transform="translate({lx:.2f} {ly:.2f}) scale({sc:.3f})">'
+                + box.render(0.0, 0.0, color)
+                + "</g>"
+            )
+    esc = _escape_xml(str(plan["raw_latex"]))
+    return f'<g class="ps-math" data-latex="{esc}" aria-label="{esc}">{"".join(parts)}</g>'
+
+
+def _wrap_svg_text_lines(text: str, max_units: float = 31.0, max_lines: int = 24) -> list[str]:
+    cleaned = re.sub(r"[ \t]+", " ", str(text or "")).strip()
     if not cleaned:
         return [""]
     if max_lines <= 1:
         return [_truncate_graphemes_with_ellipsis(cleaned, max_units, _svg_text_grapheme_units)]
     clusters = _split_graphemes(cleaned)
     lines: list[str] = []
-    current = ""
+    line_start = 0
     units = 0.0
-    for idx, cluster in enumerate(clusters):
+    last_break = -1
+    last_break_units = 0.0
+    idx = 0
+    n = len(clusters)
+
+    def _is_ascii_word(c: str) -> bool:
+        return len(c) == 1 and (c.isalnum() or c in "_.-")
+
+    while idx < n:
+        cluster = clusters[idx]
         step = _svg_text_grapheme_units(cluster)
-        if units + step > max_units and current:
-            lines.append(current)
+        if cluster == " ":
+            last_break = idx
+            last_break_units = units
+        if units + step > max_units and idx > line_start:
+            split_idx = idx
+            if (
+                _is_ascii_word(cluster)
+                and _is_ascii_word(clusters[idx - 1])
+                and last_break > line_start
+                and last_break_units >= max_units * 0.55
+            ):
+                split_idx = last_break
+            line_txt = "".join(clusters[line_start:split_idx]).rstrip()
+            if line_txt:
+                lines.append(line_txt)
+            next_start = split_idx
+            while next_start < n and clusters[next_start] == " ":
+                next_start += 1
             if len(lines) == max_lines - 1:
-                rest = "".join(clusters[idx:]).strip()
+                rest = "".join(clusters[next_start:]).strip()
                 if rest:
                     lines.append(_truncate_graphemes_with_ellipsis(rest, max_units, _svg_text_grapheme_units))
                 return lines
-            current = cluster
-            units = step
-        else:
-            current += cluster
-            units += step
-    if current:
-        lines.append(current)
-    return lines
+            line_start = next_start
+            idx = next_start
+            units = 0.0
+            last_break = -1
+            last_break_units = 0.0
+            continue
+        units += step
+        idx += 1
+    tail = "".join(clusters[line_start:]).strip()
+    if tail:
+        lines.append(tail)
+    return lines or [""]
+
+
+def _wrap_svg_multiline(text: str, max_units: float, max_total_lines: int) -> list[str]:
+    paragraphs = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    for p_idx, para in enumerate(paragraphs):
+        remaining = max_total_lines - len(out)
+        if remaining <= 0:
+            break
+        raw = para.strip()
+        if not raw:
+            continue
+        has_more = any(p.strip() for p in paragraphs[p_idx + 1 :])
+        if remaining == 1 and has_more:
+            clipped = _truncate_graphemes_with_ellipsis(raw, max_units - 1.5, _svg_text_grapheme_units)
+            out.append(clipped if clipped.endswith("…") else f"{clipped}…")
+            break
+        out.extend(_wrap_svg_text_lines(raw, max_units, remaining))
+    return out
+
+
+def _plan_svg_card(node: dict[str, Any], refs_by_node: dict[str, list[str]]) -> dict[str, Any]:
+    kind = str(node.get("kind") or "fact")
+    safe_kind = kind if kind in SVG_KIND_COLORS else "fact"
+    badge_tag = _resolve_node_tag(node)
+    badge_icon = _resolve_node_emoji(node)
+    raw_badge = f"{badge_icon} {badge_tag}".strip() if badge_icon else badge_tag
+    dev_st = _DEV_STATUS_EXPORT_LABELS.get(str(node.get("dev_status") or ""), "")
+    badge_text, badge_w = _format_svg_badge(raw_badge, dev_st)
+
+    label_lines = _wrap_svg_multiline(str(node.get("label") or ""), 32.0, 24) or [""]
+    raw_note = _PORTAL_MARKER_RE.sub("", str(node.get("note") or "")).strip()
+    note_lines = _wrap_svg_multiline(raw_note, 34.0, 20) if raw_note else []
+
+    raw_latex = _clean_latex(node.get("latex"))
+    math_plan = _plan_svg_math_block(raw_latex, float(SVG_CARD_WIDTH - 24)) if raw_latex else None
+
+    ev = node.get("evidence")
+    raw_quote = str(ev.get("quote") or "").strip() if isinstance(ev, dict) else ""
+    is_dup_quote = False
+    if raw_quote:
+        nl = _QUOTE_DEDUP_STRIP_RE.sub("", str(node.get("label") or "")).lower()
+        nq = _QUOTE_DEDUP_STRIP_RE.sub("", raw_quote).lower()
+        is_dup_quote = bool(nq and nq in nl)
+    quote_lines = _wrap_svg_multiline(f"“{raw_quote}”", 35.0, 10) if (raw_quote and not is_dup_quote) else []
+
+    raw_ai = _clean_ai_review_text(node.get("ai_review"))
+    ai_lines = _wrap_svg_multiline(f"AI 审视：{raw_ai}", 35.0, 10) if raw_ai else []
+
+    ref_lines: list[str] = []
+    if kind != "source":
+        nid = str(node.get("id") or "")
+        bound_titles = refs_by_node.get(nid) or []
+        if bound_titles:
+            for bt in bound_titles[:6]:
+                ref_lines.append(_truncate_graphemes_with_ellipsis(f"文献：{bt.strip()}", 34.0, _svg_text_grapheme_units))
+            if len(bound_titles) > 6:
+                ref_lines.append(f"… 其余 {len(bound_titles) - 6} 篇文献")
+        elif isinstance(node.get("ref_doc_ids"), list) and node["ref_doc_ids"]:
+            ref_lines.append(f"关联文献 · {len(node['ref_doc_ids'])} 篇")
+
+    body_h = _SVG_BODY_PAD_TOP + len(label_lines) * _SVG_LABEL_LINE_H
+    if note_lines:
+        body_h += _SVG_NOTE_GAP + len(note_lines) * _SVG_NOTE_LINE_H
+    body_h += _SVG_BODY_PAD_BOTTOM
+
+    tray_secs: list[float] = []
+    if math_plan:
+        tray_secs.append(float(math_plan["height"]) + 2.0)
+    if quote_lines:
+        tray_secs.append(float(len(quote_lines) * _SVG_QUOTE_LINE_H))
+    if ai_lines:
+        tray_secs.append(float(len(ai_lines) * _SVG_AI_REVIEW_LINE_H))
+    if ref_lines:
+        tray_secs.append(float(len(ref_lines) * _SVG_REF_LINE_H))
+    has_tray = bool(tray_secs)
+    tray_h = (
+        _SVG_TRAY_PAD_TOP + sum(tray_secs) + max(0, len(tray_secs) - 1) * _SVG_TRAY_SECTION_GAP + _SVG_TRAY_PAD_BOTTOM
+        if has_tray
+        else 0.0
+    )
+    tray_off_y = float(_SVG_HEADER_HEIGHT + body_h)
+    height = max(float(SVG_CARD_HEIGHT), tray_off_y + tray_h)
+    return {
+        "node": node,
+        "safe_kind": safe_kind,
+        "badge_text": badge_text,
+        "badge_w": badge_w,
+        "dev_label": dev_st,
+        "label_lines": label_lines,
+        "note_lines": note_lines,
+        "math_plan": math_plan,
+        "quote_lines": quote_lines,
+        "ai_lines": ai_lines,
+        "ref_lines": ref_lines,
+        "has_tray": has_tray,
+        "tray_offset_y": tray_off_y,
+        "height": height,
+    }
+
+
+def _cubic_bezier_1d_extrema(p0: float, p1: float, p2: float, p3: float) -> tuple[float, float]:
+    lo = min(p0, p3)
+    hi = max(p0, p3)
+
+    def _ev(t: float) -> float:
+        u = 1.0 - t
+        return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+
+    a = -p0 + 3.0 * p1 - 3.0 * p2 + p3
+    b = 2.0 * (p0 - 2.0 * p1 + p2)
+    c = p1 - p0
+    roots: list[float] = []
+    if abs(a) < 1e-8:
+        if abs(b) > 1e-8:
+            roots.append(-c / b)
+    else:
+        disc = b * b - 4.0 * a * c
+        if disc >= 0.0:
+            sq = math.sqrt(disc)
+            roots.extend([(-b + sq) / (2.0 * a), (-b - sq) / (2.0 * a)])
+    for t in roots:
+        if 0.0 < t < 1.0:
+            v = _ev(t)
+            lo = min(lo, v)
+            hi = max(hi, v)
+    return lo, hi
+
+
+def _eval_cubic(p0: float, p1: float, p2: float, p3: float, t: float) -> float:
+    u = 1.0 - t
+    return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
 
 
 _SVG_KIND_ORDER: dict[str, int] = {
@@ -2690,6 +3746,7 @@ def _compute_svg_positions(
     *,
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
     preserve_order: bool = False,
+    heights_by_id: dict[str, float] | None = None,
 ) -> dict[str, tuple[float, float]]:
     roots, children_map = _build_children_index(nodes)
     if not preserve_order:
@@ -2705,17 +3762,22 @@ def _compute_svg_positions(
                 key=lambda item: 1 if item.get("kind") == "ghost_question" else 0,
             )
 
+    def _card_h(nid: str) -> float:
+        return float((heights_by_id or {}).get(nid, SVG_CARD_HEIGHT))
+
     if layout_mode == "vertical":
         raw_x: dict[str, float] = {}
         depth_by_id: dict[str, int] = {}
         max_fan_by_depth: dict[int, float] = {}
+        max_h_by_depth: dict[int, float] = {}
         cursor_x = 0.0
-        col_gap = 310.0
+        col_gap = float(SVG_CARD_WIDTH) + 52.0
 
         def _place_vx(node: dict[str, Any], depth: int) -> float:
             nonlocal cursor_x
             nid = str(node["id"])
             depth_by_id[nid] = depth
+            max_h_by_depth[depth] = max(max_h_by_depth.get(depth, float(SVG_CARD_HEIGHT)), _card_h(nid))
             children = children_map.get(nid, [])
             has_coords = isinstance(node.get("x"), (int, float)) and isinstance(node.get("y"), (int, float))
             if not children:
@@ -2746,7 +3808,7 @@ def _compute_svg_positions(
             level_y[lvl] = acc_y
             fan = max_fan_by_depth.get(lvl, 0.0)
             extra_gap = min(48.0, round((fan - 360.0) * 0.045)) if fan > 360.0 else 0.0
-            acc_y += float(SVG_CARD_HEIGHT) + 64.0 + extra_gap
+            acc_y += max_h_by_depth.get(lvl, float(SVG_CARD_HEIGHT)) + 64.0 + extra_gap
 
         out_v: dict[str, tuple[float, float]] = {}
         for node in nodes:
@@ -2756,36 +3818,60 @@ def _compute_svg_positions(
             else:
                 out_v[nid] = (raw_x.get(nid, 0.0), level_y.get(depth_by_id.get(nid, 0), 0.0))
         return out_v
-    positions: dict[str, tuple[float, float]] = {}
-    col_gap = 330
-    row_gap = 128
-    cursor_y = 0
 
-    def _place_h(node: dict[str, Any], depth: int) -> int:
+    positions: dict[str, tuple[float, float]] = {}
+    col_gap = float(SVG_CARD_WIDTH) + 74.0
+    row_gap = 28.0
+    cursor_y = 0.0
+
+    def _place_h(node: dict[str, Any], depth: int) -> float:
         nonlocal cursor_y
         nid = str(node["id"])
+        ch = _card_h(nid)
         children = children_map.get(nid, [])
         has_coords = isinstance(node.get("x"), (int, float)) and isinstance(node.get("y"), (int, float))
         if not children:
             if has_coords:
                 positions[nid] = (float(node["x"]), float(node["y"]))
-                cursor_y += row_gap
-                return int(round(float(node["y"])))
+                cursor_y += ch + row_gap
+                return positions[nid][1] + ch / 2.0
             y = cursor_y
-            cursor_y += row_gap
-            positions[nid] = (float(depth * col_gap), float(y))
-            return y
-        child_ys = [_place_h(child, depth + 1) for child in children]
-        center_y = sum(child_ys) // len(child_ys)
+            cursor_y += ch + row_gap
+            positions[nid] = (float(depth * col_gap), y)
+            return y + ch / 2.0
+        child_cy = [_place_h(child, depth + 1) for child in children]
+        center_y = sum(child_cy) / len(child_cy)
         if has_coords:
             positions[nid] = (float(node["x"]), float(node["y"]))
         else:
-            positions[nid] = (float(depth * col_gap), float(center_y))
-        return int(round(positions[nid][1]))
+            positions[nid] = (float(depth * col_gap), center_y - ch / 2.0)
+        return positions[nid][1] + ch / 2.0
 
     for root in roots:
         _place_h(root, 0)
     return positions
+
+
+def _resolve_svg_vertical_overlaps(
+    nodes: list[dict[str, Any]],
+    positions: dict[str, tuple[float, float]],
+    heights_by_id: dict[str, float],
+) -> None:
+    ordered = sorted(
+        [
+            [str(n["id"]), positions.get(str(n["id"]), (0.0, 0.0))[0], positions.get(str(n["id"]), (0.0, 0.0))[1], heights_by_id.get(str(n["id"]), float(SVG_CARD_HEIGHT))]
+            for n in nodes
+        ],
+        key=lambda item: (item[2], item[1]),
+    )
+    for i in range(len(ordered)):
+        cur = ordered[i]
+        for j in range(i):
+            prev = ordered[j]
+            if prev[1] < cur[1] + SVG_CARD_WIDTH + 8.0 and prev[1] + SVG_CARD_WIDTH + 8.0 > cur[1]:
+                if cur[2] < prev[2] + prev[3] + 24.0:
+                    cur[2] = prev[2] + prev[3] + 24.0
+        positions[str(cur[0])] = (float(cur[1]), float(cur[2]))
 
 
 def render_board_svg(
@@ -2796,68 +3882,83 @@ def render_board_svg(
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
     dark: bool = False,
     svg_theme: SvgThemeMode | None = None,
+    references: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, int]:
-    """零依赖生成自包含 IBIS 思考图谱矢量图，支持明暗自适应 CSS 变量与 O(V log V) 分桶障碍检测。"""
+    """零依赖生成自包含瑞士分舱 IBIS 思考图谱矢量图（支持真矢量 LaTeX 公式、明暗自适应、双向避障与防重叠标题）。"""
     resolved_theme: SvgThemeMode = (
         svg_theme if svg_theme in ("adaptive", "light", "dark") else ("dark" if dark else "light")
     )
     is_dark_default = resolved_theme == "dark"
 
     nodes, tree_edges, ref_edges = _filter_graph_for_export(graph, include_candidates=include_candidates)
-    positions = _compute_svg_positions(nodes, layout_mode=layout_mode)
+    refs_by_node: dict[str, list[str]] = {}
+    for ref in references or []:
+        if not isinstance(ref, dict):
+            continue
+        rnid = str(ref.get("node_id") or "").strip()
+        rtitle = str(ref.get("title") or "").strip()
+        if rnid and rtitle:
+            bucket = refs_by_node.setdefault(rnid, [])
+            if rtitle not in bucket:
+                bucket.append(rtitle)
+
+    plans_by_id: dict[str, dict[str, Any]] = {}
+    heights_by_id: dict[str, float] = {}
+    has_explicit_coords = False
+    for node in nodes:
+        nid = str(node["id"])
+        plan = _plan_svg_card(node, refs_by_node)
+        plans_by_id[nid] = plan
+        heights_by_id[nid] = float(plan["height"])
+        if isinstance(node.get("x"), (int, float)) and isinstance(node.get("y"), (int, float)):
+            has_explicit_coords = True
+
+    positions = _compute_svg_positions(nodes, layout_mode=layout_mode, heights_by_id=heights_by_id)
+    if (has_explicit_coords or layout_mode == "horizontal") and len(nodes) > 1:
+        _resolve_svg_vertical_overlaps(nodes, positions, heights_by_id)
+
     allowed_ids = {str(n["id"]) for n in nodes}
 
-    if nodes:
-        min_x = float("inf")
-        min_y = float("inf")
-        max_x = float("-inf")
-        max_y = float("-inf")
-        for n in nodes:
-            px, py = positions.get(str(n["id"]), (0.0, 0.0))
-            if px < min_x:
-                min_x = px
-            if py < min_y:
-                min_y = py
-            if px + SVG_CARD_WIDTH > max_x:
-                max_x = px + SVG_CARD_WIDTH
-            if py + SVG_CARD_HEIGHT > max_y:
-                max_y = py + SVG_CARD_HEIGHT
-    else:
-        min_x, min_y = 0.0, 0.0
-        max_x, max_y = float(SVG_CARD_WIDTH), float(SVG_CARD_HEIGHT)
-
-    pad = 48
-    header_h = 44
-    width = max(420, int(-(-(max_x - min_x + pad * 2) // 1)))
-    height = max(240, int(-(-(max_y - min_y + pad * 2 + header_h) // 1)))
-    offset_x = pad - min_x
-    offset_y = pad + header_h - min_y
-
-    bg = "#0f172a" if is_dark_default else "#f8fafc"
-    card_bg = "#1e293b" if is_dark_default else "#ffffff"
-    border = "#334155" if is_dark_default else "#e2e8f0"
-    text_main = "#f1f5f9" if is_dark_default else "#0f172a"
-    text_sub = "#94a3b8" if is_dark_default else "#475569"
-    edge_stroke = "#64748b" if is_dark_default else "#94a3b8"
-
-    # 预构建 Y 分带 + X 排序空间桶，将同层 reference_link 遮挡检测由 O(|E_ref| * V) 降至 O(|E_ref| * log V)
+    # 构建 Y 分带 + X 排序空间桶（供双向引用边避障与连线标签防撞检测使用）
     band_h = float(SVG_CARD_HEIGHT)
-    y_bands: dict[int, list[tuple[float, float, str]]] = {}
-    if ref_edges and layout_mode == "vertical":
-        for oid in allowed_ids:
-            opos = positions.get(oid)
-            if opos is None:
-                continue
-            b0 = int(math.floor(opos[1] / band_h))
-            b1 = int(math.floor((opos[1] + SVG_CARD_HEIGHT) / band_h))
-            entry = (opos[0], opos[1], oid)
-            y_bands.setdefault(b0, []).append(entry)
-            if b1 != b0:
-                y_bands.setdefault(b1, []).append(entry)
-        for bucket in y_bands.values():
-            bucket.sort(key=lambda item: item[0])
+    y_bands: dict[int, list[tuple[float, float, float, str]]] = {}
+    for oid in allowed_ids:
+        opos = positions.get(oid)
+        if opos is None:
+            continue
+        oh = heights_by_id.get(oid, float(SVG_CARD_HEIGHT))
+        b0 = int(math.floor(opos[1] / band_h))
+        b1 = int(math.floor((opos[1] + oh) / band_h))
+        entry = (opos[0], opos[1], oh, oid)
+        for b_idx in range(b0, b1 + 1):
+            y_bands.setdefault(b_idx, []).append(entry)
+    for bucket in y_bands.values():
+        bucket.sort(key=lambda item: item[0])
 
-    edge_markup: list[str] = []
+    def _query_rect(left: float, top: float, right: float, bottom: float, ex_a: str = "", ex_b: str = "") -> list[tuple[float, float, float, str]]:
+        if right <= left or bottom <= top or not y_bands:
+            return []
+        hits: list[tuple[float, float, float, str]] = []
+        seen_ids: set[str] = set()
+        b_start = int(math.floor(top / band_h))
+        b_end = int(math.floor(bottom / band_h))
+        min_ox = left - float(SVG_CARD_WIDTH)
+        for b_idx in range(b_start, b_end + 1):
+            bucket = y_bands.get(b_idx)
+            if not bucket:
+                continue
+            pos_idx = bisect_left(bucket, (min_ox, float("-inf"), 0.0, ""))
+            while pos_idx < len(bucket):
+                ox, oy, oh, oid = bucket[pos_idx]
+                if ox >= right:
+                    break
+                if oid not in (ex_a, ex_b) and oid not in seen_ids and ox + SVG_CARD_WIDTH > left and oy + oh > top and oy < bottom:
+                    seen_ids.add(oid)
+                    hits.append((ox, oy, oh, oid))
+                pos_idx += 1
+        return hits
+
+    edge_geoms: list[dict[str, Any]] = []
     for edge in tree_edges + ref_edges:
         src = str(edge.get("from") or "")
         dst = str(edge.get("to") or "")
@@ -2867,161 +3968,339 @@ def render_board_svg(
         to_pos = positions.get(dst)
         if from_pos is None or to_pos is None:
             continue
+        fh = heights_by_id.get(src, float(SVG_CARD_HEIGHT))
+        th = heights_by_id.get(dst, float(SVG_CARD_HEIGHT))
         is_ref = edge.get("edge_kind") == "reference_link"
+
         if is_ref and layout_mode == "vertical":
             dx_center = to_pos[0] - from_pos[0]
-            if to_pos[1] >= from_pos[1] + SVG_CARD_HEIGHT + 12:
-                x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                y1 = from_pos[1] + SVG_CARD_HEIGHT + offset_y
-                x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                y2 = to_pos[1] + offset_y
-                cx1, cy1 = x1, (y1 + y2) / 2
-                cx2, cy2 = x2, (y1 + y2) / 2
-            elif from_pos[1] >= to_pos[1] + SVG_CARD_HEIGHT + 12:
-                x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                y1 = from_pos[1] + offset_y
-                x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                y2 = to_pos[1] + SVG_CARD_HEIGHT + offset_y
-                cx1, cy1 = x1, (y1 + y2) / 2
-                cx2, cy2 = x2, (y1 + y2) / 2
+            if to_pos[1] >= from_pos[1] + fh + 12.0:
+                x1, y1 = from_pos[0] + SVG_CARD_WIDTH / 2.0, from_pos[1] + fh
+                x2, y2 = to_pos[0] + SVG_CARD_WIDTH / 2.0, to_pos[1]
+                cx1, cy1, cx2, cy2 = x1, (y1 + y2) / 2.0, x2, (y1 + y2) / 2.0
+            elif from_pos[1] >= to_pos[1] + th + 12.0:
+                x1, y1 = from_pos[0] + SVG_CARD_WIDTH / 2.0, from_pos[1]
+                x2, y2 = to_pos[0] + SVG_CARD_WIDTH / 2.0, to_pos[1] + th
+                cx1, cy1, cx2, cy2 = x1, (y1 + y2) / 2.0, x2, (y1 + y2) / 2.0
             else:
                 c_left = from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else to_pos[0] + SVG_CARD_WIDTH
                 c_right = to_pos[0] if dx_center >= 0 else from_pos[0]
                 b_top = min(from_pos[1], to_pos[1])
-                b_bot = max(from_pos[1] + SVG_CARD_HEIGHT, to_pos[1] + SVG_CARD_HEIGHT)
-                blocked = False
-                max_obs_bot = b_bot
-                if c_right > c_left + 4:
-                    band_start = int(math.floor((b_top + 4) / band_h))
-                    band_end = int(math.floor((b_bot - 4) / band_h))
-                    min_ox = c_left + 2 - SVG_CARD_WIDTH
-                    max_ox = c_right - 2
-                    for b_idx in range(band_start, band_end + 1):
-                        bucket = y_bands.get(b_idx)
-                        if not bucket:
-                            continue
-                        pos_idx = bisect_left(bucket, (min_ox, float("-inf"), ""))
-                        while pos_idx < len(bucket):
-                            ox, oy, oid = bucket[pos_idx]
-                            if ox >= max_ox:
-                                break
-                            if (
-                                oid not in (src, dst)
-                                and ox + SVG_CARD_WIDTH > c_left + 2
-                                and oy + SVG_CARD_HEIGHT > b_top + 4
-                                and oy < b_bot - 4
-                            ):
-                                blocked = True
-                                if oy + SVG_CARD_HEIGHT > max_obs_bot:
-                                    max_obs_bot = oy + SVG_CARD_HEIGHT
-                            pos_idx += 1
-                if not blocked:
-                    x1 = (from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else from_pos[0]) + offset_x
-                    y1 = from_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
-                    x2 = (to_pos[0] if dx_center >= 0 else to_pos[0] + SVG_CARD_WIDTH) + offset_x
-                    y2 = to_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
-                    cx1, cy1 = (x1 + x2) / 2, y1
-                    cx2, cy2 = (x1 + x2) / 2, y2
+                b_bot = max(from_pos[1] + fh, to_pos[1] + th)
+                hits = _query_rect(c_left + 2.0, b_top + 4.0, c_right - 2.0, b_bot - 4.0, src, dst) if c_right > c_left + 4.0 else []
+                if not hits:
+                    x1 = from_pos[0] + SVG_CARD_WIDTH if dx_center >= 0 else from_pos[0]
+                    y1 = from_pos[1] + fh / 2.0
+                    x2 = to_pos[0] if dx_center >= 0 else to_pos[0] + SVG_CARD_WIDTH
+                    y2 = to_pos[1] + th / 2.0
+                    cx1, cy1, cx2, cy2 = (x1 + x2) / 2.0, y1, (x1 + x2) / 2.0, y2
                 else:
-                    x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                    y1 = from_pos[1] + SVG_CARD_HEIGHT + offset_y
-                    x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-                    y2 = to_pos[1] + SVG_CARD_HEIGHT + offset_y
+                    max_obs_bot = max((oy + oh for _, oy, oh, _ in hits), default=b_bot)
+                    x1, y1 = from_pos[0] + SVG_CARD_WIDTH / 2.0, from_pos[1] + fh
+                    x2, y2 = to_pos[0] + SVG_CARD_WIDTH / 2.0, to_pos[1] + th
                     clearance = min(48.0, max(24.0, 18.0 + abs(dx_center) * 0.025))
-                    apex_y = max_obs_bot + offset_y + clearance
-                    avg_y = 0.5 * (y1 + y2)
-                    ctrl_y = (4.0 * apex_y - avg_y) / 3.0
-                    cx1, cy1 = x1, ctrl_y
-                    cx2, cy2 = x2, ctrl_y
+                    apex_y = max(b_bot, max_obs_bot) + clearance
+                    ctrl_y = (4.0 * apex_y - 0.5 * (y1 + y2)) / 3.0
+                    cx1, cy1, cx2, cy2 = x1, ctrl_y, x2, ctrl_y
+        elif is_ref and layout_mode == "horizontal":
+            f_right = from_pos[0] + SVG_CARD_WIDTH
+            t_right = to_pos[0] + SVG_CARD_WIDTH
+            dy_center = (to_pos[1] + th / 2.0) - (from_pos[1] + fh / 2.0)
+            if to_pos[0] >= f_right + 12.0 or from_pos[0] >= t_right + 12.0:
+                ltr = to_pos[0] >= f_right + 12.0
+                c_left = f_right if ltr else t_right
+                c_right = to_pos[0] if ltr else from_pos[0]
+                b_top = min(from_pos[1], to_pos[1])
+                b_bot = max(from_pos[1] + fh, to_pos[1] + th)
+                hits = _query_rect(c_left + 2.0, b_top + 4.0, c_right - 2.0, b_bot - 4.0, src, dst)
+                if not hits:
+                    x1 = f_right if ltr else from_pos[0]
+                    y1 = from_pos[1] + fh / 2.0
+                    x2 = to_pos[0] if ltr else t_right
+                    y2 = to_pos[1] + th / 2.0
+                    cx1, cy1, cx2, cy2 = (x1 + x2) / 2.0, y1, (x1 + x2) / 2.0, y2
+                else:
+                    max_obs_bot = max((oy + oh for _, oy, oh, _ in hits), default=b_bot)
+                    x1, y1 = from_pos[0] + SVG_CARD_WIDTH / 2.0, from_pos[1] + fh
+                    x2, y2 = to_pos[0] + SVG_CARD_WIDTH / 2.0, to_pos[1] + th
+                    clearance = min(54.0, max(26.0, 20.0 + abs(to_pos[0] - from_pos[0]) * 0.03))
+                    apex_y = max(b_bot, max_obs_bot) + clearance
+                    ctrl_y = (4.0 * apex_y - 0.5 * (y1 + y2)) / 3.0
+                    cx1, cy1, cx2, cy2 = x1, ctrl_y, x2, ctrl_y
+            else:
+                b_left = min(from_pos[0], to_pos[0])
+                b_right = max(f_right, t_right)
+                c_top = from_pos[1] + fh if dy_center >= 0 else to_pos[1] + th
+                c_bot = to_pos[1] if dy_center >= 0 else from_pos[1]
+                hits = _query_rect(b_left + 4.0, c_top + 4.0, b_right - 4.0, c_bot - 4.0, src, dst) if c_bot > c_top + 4.0 else []
+                if not hits and c_bot >= c_top + 8.0:
+                    x1 = from_pos[0] + SVG_CARD_WIDTH / 2.0
+                    y1 = from_pos[1] + fh if dy_center >= 0 else from_pos[1]
+                    x2 = to_pos[0] + SVG_CARD_WIDTH / 2.0
+                    y2 = to_pos[1] if dy_center >= 0 else to_pos[1] + th
+                    cx1, cy1, cx2, cy2 = x1, (y1 + y2) / 2.0, x2, (y1 + y2) / 2.0
+                else:
+                    clearance = min(72.0, max(36.0, 28.0 + abs(dy_center) * 0.05))
+                    max_r = max((ox + SVG_CARD_WIDTH for ox, _, _, _ in hits), default=b_right)
+                    right_apex = max(b_right, max_r) + clearance
+                    right_clear = not _query_rect(b_right + 4.0, min(from_pos[1], to_pos[1]), right_apex + 24.0, max(from_pos[1] + fh, to_pos[1] + th), src, dst)
+                    if right_clear:
+                        x1, y1 = f_right, from_pos[1] + fh / 2.0
+                        x2, y2 = t_right, to_pos[1] + th / 2.0
+                        ctrl_x = (4.0 * right_apex - 0.5 * (x1 + x2)) / 3.0
+                        cx1, cy1, cx2, cy2 = ctrl_x, y1, ctrl_x, y2
+                    else:
+                        min_l = min((ox for ox, _, _, _ in hits), default=b_left)
+                        left_apex = min(b_left, min_l) - clearance
+                        x1, y1 = from_pos[0], from_pos[1] + fh / 2.0
+                        x2, y2 = to_pos[0], to_pos[1] + th / 2.0
+                        ctrl_x = (4.0 * left_apex - 0.5 * (x1 + x2)) / 3.0
+                        cx1, cy1, cx2, cy2 = ctrl_x, y1, ctrl_x, y2
         elif layout_mode == "horizontal":
-            x1 = from_pos[0] + SVG_CARD_WIDTH + offset_x
-            y1 = from_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
-            x2 = to_pos[0] + offset_x
-            y2 = to_pos[1] + SVG_CARD_HEIGHT / 2 + offset_y
-            cx1, cy1 = (x1 + x2) / 2, y1
-            cx2, cy2 = (x1 + x2) / 2, y2
+            x1, y1 = from_pos[0] + SVG_CARD_WIDTH, from_pos[1] + fh / 2.0
+            x2, y2 = to_pos[0], to_pos[1] + th / 2.0
+            cx1, cy1, cx2, cy2 = (x1 + x2) / 2.0, y1, (x1 + x2) / 2.0, y2
         else:
-            x1 = from_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-            y1 = from_pos[1] + SVG_CARD_HEIGHT + offset_y
-            x2 = to_pos[0] + SVG_CARD_WIDTH / 2 + offset_x
-            y2 = to_pos[1] + offset_y
-            cx1, cy1 = x1, (y1 + y2) / 2
-            cx2, cy2 = x2, (y1 + y2) / 2
+            x1, y1 = from_pos[0] + SVG_CARD_WIDTH / 2.0, from_pos[1] + fh
+            x2, y2 = to_pos[0] + SVG_CARD_WIDTH / 2.0, to_pos[1]
+            cx1, cy1, cx2, cy2 = x1, (y1 + y2) / 2.0, x2, (y1 + y2) / 2.0
+
+        raw_rel = re.sub(r"\s+", " ", str(edge.get("relation") or "")).strip()
+        relation = _truncate_graphemes_with_ellipsis(raw_rel, 16.0, _svg_text_grapheme_units) if raw_rel else ""
+        pill_w = max(36, round(sum(_svg_text_grapheme_units(g) for g in _split_graphemes(relation)) * 5.6 + 14.0)) if relation else 0
+        pill_x = _eval_cubic(x1, cx1, cx2, x2, 0.5)
+        pill_y = _eval_cubic(y1, cy1, cy2, y2, 0.5)
+        if relation and pill_w > 0 and _query_rect(pill_x - pill_w / 2.0 - 2.0, pill_y - 11.0, pill_x + pill_w / 2.0 + 2.0, pill_y + 11.0):
+            for cand_t in (0.35, 0.65, 0.28, 0.72):
+                tx = _eval_cubic(x1, cx1, cx2, x2, cand_t)
+                ty = _eval_cubic(y1, cy1, cy2, y2, cand_t)
+                if not _query_rect(tx - pill_w / 2.0 - 2.0, ty - 11.0, tx + pill_w / 2.0 + 2.0, ty + 11.0):
+                    pill_x, pill_y = tx, ty
+                    break
+
+        c_min_x, c_max_x = _cubic_bezier_1d_extrema(x1, cx1, cx2, x2)
+        c_min_y, c_max_y = _cubic_bezier_1d_extrema(y1, cy1, cy2, y2)
+        edge_geoms.append({
+            "is_ref": is_ref, "x1": x1, "y1": y1, "cx1": cx1, "cy1": cy1, "cx2": cx2, "cy2": cy2, "x2": x2, "y2": y2,
+            "relation": relation, "pill_x": pill_x, "pill_y": pill_y, "pill_w": pill_w,
+            "min_x": min(c_min_x - 2.0, pill_x - pill_w / 2.0), "max_x": max(c_max_x + 2.0, pill_x + pill_w / 2.0),
+            "min_y": min(c_min_y - 2.0, pill_y - 10.0 if relation else c_min_y - 2.0),
+            "max_y": max(c_max_y + 2.0, pill_y + 10.0 if relation else c_max_y + 2.0),
+        })
+
+    if nodes:
+        min_x = min(positions.get(str(n["id"]), (0.0, 0.0))[0] for n in nodes)
+        min_y = min(positions.get(str(n["id"]), (0.0, 0.0))[1] for n in nodes)
+        max_x = max(positions.get(str(n["id"]), (0.0, 0.0))[0] + SVG_CARD_WIDTH for n in nodes)
+        max_y = max(positions.get(str(n["id"]), (0.0, 0.0))[1] + heights_by_id[str(n["id"])] for n in nodes)
+        for g in edge_geoms:
+            min_x = min(min_x, float(g["min_x"]))
+            min_y = min(min_y, float(g["min_y"]))
+            max_x = max(max_x, float(g["max_x"]))
+            max_y = max(max_y, float(g["max_y"]))
+    else:
+        min_x, min_y = 0.0, 0.0
+        max_x, max_y = float(SVG_CARD_WIDTH), float(SVG_CARD_HEIGHT)
+
+    pad = 48
+    header_h = 44
+    content_w = max_x - min_x
+    raw_title = (title or "思考画板").strip() or "思考画板"
+    counter_text = f"Pensieve · {len(nodes)} 张语义卡片"
+    right_meta_px = math.ceil(sum(_svg_text_grapheme_units(g) for g in _split_graphemes(counter_text)) * 6.4) + 28
+    title_units = sum(_svg_text_grapheme_units(g) for g in _split_graphemes(raw_title))
+    desired_header_w = min(600, max(480, math.ceil(title_units * 9.2) + 12 + right_meta_px + pad * 2))
+    width = max(desired_header_w, math.ceil(content_w + pad * 2))
+    height = max(240, math.ceil(max_y - min_y + pad * 2 + header_h))
+    extra_x = max(0.0, float(width) - (content_w + pad * 2))
+    offset_x = float(pad) + extra_x / 2.0 - min_x
+    offset_y = float(pad + header_h) - min_y
+
+    bg = "#1d201f" if is_dark_default else "#f7f8f6"
+    card_bg = "#252827" if is_dark_default else "#ffffff"
+    header_bg = "#262a28" if is_dark_default else "#fafaf7"
+    tray_bg = "#1c1f1e" if is_dark_default else "#f1f2ee"
+    rule_stroke = "#343936" if is_dark_default else "#e2e4de"
+    border = "#393e3a" if is_dark_default else "#d8dad4"
+    text_main = "#e4e6e3" if is_dark_default else "#303432"
+    text_sub = "#aeb5af" if is_dark_default else "#626963"
+    edge_stroke = "#78807a" if is_dark_default else "#8c938d"
+
+    edge_path_markup: list[str] = []
+    edge_label_markup: list[str] = []
+    for g in edge_geoms:
+        is_ref = bool(g["is_ref"])
         stroke = "#0284c7" if is_ref else f"var(--ps-edge, {edge_stroke})"
-        stroke_w = "1.35" if is_ref else "1.75"
-        dash = ' stroke-dasharray="4 5" stroke-opacity="0.45"' if is_ref else ""
-        edge_markup.append(
-            f'<path d="M {x1:.1f} {y1:.1f} C {cx1:.1f} {cy1:.1f}, {cx2:.1f} {cy2:.1f}, {x2:.1f} {y2:.1f}" '
+        stroke_w = "1.45" if is_ref else "1.75"
+        dash = ' stroke-dasharray="5 4"' if is_ref else ""
+        edge_path_markup.append(
+            f'<path d="M {g["x1"] + offset_x:.1f} {g["y1"] + offset_y:.1f} '
+            f'C {g["cx1"] + offset_x:.1f} {g["cy1"] + offset_y:.1f}, '
+            f'{g["cx2"] + offset_x:.1f} {g["cy2"] + offset_y:.1f}, '
+            f'{g["x2"] + offset_x:.1f} {g["y2"] + offset_y:.1f}" '
             f'fill="none" stroke="{stroke}" stroke-width="{stroke_w}"{dash} stroke-linecap="round" />'
         )
+        if g["relation"] and g["pill_w"] > 0:
+            px = float(g["pill_x"]) + offset_x
+            py = float(g["pill_y"]) + offset_y
+            pw = int(g["pill_w"])
+            edge_label_markup.append(
+                "<g>"
+                f'<rect x="{px - pw / 2.0:.1f}" y="{py - 9.0:.1f}" width="{pw}" height="18" rx="4" '
+                f'fill="var(--ps-card, {card_bg})" stroke="var(--ps-border, {border})" stroke-width="0.9" />'
+                f'<text x="{px:.1f}" y="{py + 3.5:.1f}" text-anchor="middle" font-size="10" font-weight="500" '
+                f'fill="var(--ps-sub, {text_sub})">{_escape_xml(str(g["relation"]))}</text>'
+                "</g>"
+            )
 
     node_markup: list[str] = []
     for node in nodes:
         nid = str(node["id"])
+        plan = plans_by_id[nid]
         px, py = positions.get(nid, (0.0, 0.0))
         x = px + offset_x
         y = py + offset_y
-        kind = str(node.get("kind") or "fact")
-        safe_kind = kind if kind in SVG_KIND_COLORS else "fact"
-        accent, light_fill, dark_fill = SVG_KIND_COLORS[safe_kind]
-        badge_fill_fallback = dark_fill if is_dark_default else light_fill
-        badge_fill = f"var(--ps-fill-{safe_kind}, {badge_fill_fallback})"
-        badge_tag = _resolve_node_tag(node)
-        badge_icon = _resolve_node_emoji(node)
-        raw_badge = f"{badge_icon} {badge_tag}".strip() if badge_icon else badge_tag
-        dev_st = _DEV_STATUS_EXPORT_LABELS.get(str(node.get("dev_status") or ""), "")
-        badge, badge_w = _format_svg_badge(raw_badge, dev_st)
-        dev_pill = ""
-        if dev_st:
-            dev_pill = (
-                f'<text x="{x + SVG_CARD_WIDTH - 12:.1f}" y="{y + 23:.1f}" text-anchor="end" '
-                f'font-size="10" font-weight="600" fill="var(--ps-sub, {text_sub})">{_escape_xml(dev_st)}</text>'
-            )
+        ch = float(plan["height"])
+        sk = str(plan["safe_kind"])
+        accent, light_fill, dark_fill = SVG_KIND_COLORS[sk]
+        light_txt, dark_txt = _SVG_KIND_TEXT_COLORS[sk]
+        badge_fill = f"var(--ps-fill-{sk}, {dark_fill if is_dark_default else light_fill})"
+        kind_txt_fill = f"var(--ps-text-{sk}, {dark_txt if is_dark_default else light_txt})"
 
-        raw_latex = _clean_latex(node.get("latex"))
-        if raw_latex:
-            lines = _wrap_svg_text_lines(str(node.get("label") or ""), 26.0, 1)
-            latex_line = _wrap_svg_text_lines(raw_latex.replace("\n", " "), 28.0, 1)[0]
-            if latex_line.endswith("…"):
-                latex_line = latex_line[:-1].rstrip(" \\") + "…"
-            text_lines = (
-                f'<text x="{x + 16:.1f}" y="{y + 44:.1f}" font-size="13" font-weight="500" fill="var(--ps-ink, {text_main})">'
-                f"{_escape_xml(lines[0])}</text>"
-                f'<text x="{x + 16:.1f}" y="{y + 68:.1f}" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="{accent}">'
-                f"{_escape_xml(latex_line)}</text>"
-            )
-        else:
-            lines = _wrap_svg_text_lines(str(node.get("label") or ""), 26.0, 2)
-            text_lines = "".join(
-                f'<text x="{x + 16:.1f}" y="{y + 46 + idx * 18:.1f}" font-size="13" font-weight="500" fill="var(--ps-ink, {text_main})">'
-                f"{_escape_xml(line)}</text>"
-                for idx, line in enumerate(lines)
-            )
-        dash_attr = (
-            ' stroke-dasharray="5 4"'
-            if node.get("stage") == "candidate" or kind == "ghost_question"
+        hr = 7.0
+        hx0, hx1 = x + 0.5, x + SVG_CARD_WIDTH - 0.5
+        hy0, hy1 = y + 0.5, y + _SVG_HEADER_HEIGHT
+        header_path = (
+            f'<path d="M {hx0:.1f} {hy0 + hr:.1f} Q {hx0:.1f} {hy0:.1f} {hx0 + hr:.1f} {hy0:.1f} '
+            f'H {hx1 - hr:.1f} Q {hx1:.1f} {hy0:.1f} {hx1:.1f} {hy0 + hr:.1f} '
+            f'V {hy1:.1f} H {hx0:.1f} Z" fill="var(--ps-header, {header_bg})" />'
+        )
+        dev_pill = (
+            f'<text x="{x + SVG_CARD_WIDTH - 12:.1f}" y="{y + 21:.1f}" text-anchor="end" '
+            f'font-size="10" font-weight="600" fill="var(--ps-sub, {text_sub})">{_escape_xml(str(plan["dev_label"]))}</text>'
+            if plan["dev_label"]
             else ""
         )
+
+        body_parts: list[str] = []
+        cy = y + _SVG_HEADER_HEIGHT + _SVG_BODY_PAD_TOP
+        for idx, line in enumerate(plan["label_lines"]):
+            body_parts.append(
+                f'<text x="{x + 12:.1f}" y="{cy + idx * _SVG_LABEL_LINE_H + 12.5:.1f}" font-size="12.5" font-weight="500" '
+                f'fill="var(--ps-ink, {text_main})">{_escape_xml(line)}</text>'
+            )
+        cy += len(plan["label_lines"]) * _SVG_LABEL_LINE_H
+        if plan["note_lines"]:
+            cy += _SVG_NOTE_GAP
+            for idx, line in enumerate(plan["note_lines"]):
+                body_parts.append(
+                    f'<text x="{x + 12:.1f}" y="{cy + idx * _SVG_NOTE_LINE_H + 11.5:.1f}" font-size="11" '
+                    f'fill="var(--ps-sub, {text_sub})">{_escape_xml(line)}</text>'
+                )
+
+        tray_parts: list[str] = []
+        if plan["has_tray"]:
+            tx0, tx1 = x + 0.5, x + SVG_CARD_WIDTH - 0.5
+            ty0, ty1 = y + float(plan["tray_offset_y"]), y + ch - 0.5
+            tr = 7.0
+            tray_parts.append(
+                f'<path d="M {tx0:.1f} {ty0:.1f} H {tx1:.1f} V {ty1 - tr:.1f} '
+                f'Q {tx1:.1f} {ty1:.1f} {tx1 - tr:.1f} {ty1:.1f} H {tx0 + tr:.1f} '
+                f'Q {tx0:.1f} {ty1:.1f} {tx0:.1f} {ty1 - tr:.1f} Z" fill="var(--ps-tray, {tray_bg})" />'
+                f'<line x1="{x:.1f}" y1="{ty0:.1f}" x2="{x + SVG_CARD_WIDTH:.1f}" y2="{ty0:.1f}" stroke="var(--ps-rule, {rule_stroke})" stroke-width="1" />'
+            )
+            ty = ty0 + _SVG_TRAY_PAD_TOP
+            placed = False
+
+            def _gap() -> None:
+                nonlocal ty, placed
+                if placed:
+                    ty += _SVG_TRAY_SECTION_GAP
+                placed = True
+
+            if plan["math_plan"]:
+                _gap()
+                tray_parts.append(_render_svg_math_block(plan["math_plan"], x + 12.0, ty + 1.0, kind_txt_fill))
+                ty += float(plan["math_plan"]["height"]) + 2.0
+            if plan["quote_lines"]:
+                _gap()
+                qh = len(plan["quote_lines"]) * _SVG_QUOTE_LINE_H
+                tray_parts.append(
+                    f'<rect x="{x + 12:.1f}" y="{ty + 1.5:.1f}" width="2" height="{max(10, qh - 3):.1f}" rx="1" fill="var(--ps-border, {border})" />'
+                )
+                for idx, ql in enumerate(plan["quote_lines"]):
+                    tray_parts.append(
+                        f'<text x="{x + 19:.1f}" y="{ty + idx * _SVG_QUOTE_LINE_H + 11:.1f}" font-size="10.5" fill="var(--ps-sub, {text_sub})">{_escape_xml(ql)}</text>'
+                    )
+                ty += qh
+            if plan["ai_lines"]:
+                _gap()
+                ah = len(plan["ai_lines"]) * _SVG_AI_REVIEW_LINE_H
+                tray_parts.append(
+                    f'<rect x="{x + 12:.1f}" y="{ty + 1.5:.1f}" width="2" height="{max(10, ah - 3):.1f}" rx="1" fill="{accent}" opacity="0.72" />'
+                )
+                for idx, al in enumerate(plan["ai_lines"]):
+                    bl = ty + idx * _SVG_AI_REVIEW_LINE_H + 11.0
+                    if idx == 0 and al.startswith("AI 审视："):
+                        tray_parts.append(
+                            f'<text x="{x + 19:.1f}" y="{bl:.1f}" font-size="10.5" fill="var(--ps-sub, {text_sub})">'
+                            f'<tspan font-weight="600" fill="{kind_txt_fill}">AI 审视：</tspan>{_escape_xml(al[6:])}</text>'
+                        )
+                    else:
+                        tray_parts.append(
+                            f'<text x="{x + 19:.1f}" y="{bl:.1f}" font-size="10.5" fill="var(--ps-sub, {text_sub})">{_escape_xml(al)}</text>'
+                        )
+                ty += ah
+            if plan["ref_lines"]:
+                _gap()
+                for idx, rline in enumerate(plan["ref_lines"]):
+                    tray_parts.append(
+                        f'<text x="{x + 12:.1f}" y="{ty + idx * _SVG_REF_LINE_H + 11.5:.1f}" font-size="10.5" font-weight="500" fill="{kind_txt_fill}">{_escape_xml(rline)}</text>'
+                    )
+
+        is_corner_tick = node.get("stage") == "candidate" or str(node.get("kind") or "") == "ghost_question"
+        tick_len = 8.0
+        corner_ticks = (
+            f'<path d="M {x - 0.5:.1f} {y + tick_len:.1f} V {y - 0.5:.1f} H {x + tick_len:.1f} '
+            f'M {x + SVG_CARD_WIDTH - tick_len:.1f} {y - 0.5:.1f} H {x + SVG_CARD_WIDTH + 0.5:.1f} V {y + tick_len:.1f} '
+            f'M {x - 0.5:.1f} {y + ch - tick_len:.1f} V {y + ch + 0.5:.1f} H {x + tick_len:.1f} '
+            f'M {x + SVG_CARD_WIDTH - tick_len:.1f} {y + ch + 0.5:.1f} H {x + SVG_CARD_WIDTH + 0.5:.1f} V {y + ch - tick_len:.1f}" '
+            f'fill="none" stroke="{accent}" stroke-width="1.75" stroke-linecap="square" />'
+            if is_corner_tick
+            else ""
+        )
+
+        badge_w = float(plan["badge_w"])
         node_markup.append(
             "<g>"
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{SVG_CARD_WIDTH}" height="{SVG_CARD_HEIGHT}" '
-            f'rx="12" fill="var(--ps-card, {card_bg})" stroke="var(--ps-border, {border})" stroke-width="1"{dash_attr} />'
-            f'<rect x="{x:.1f}" y="{y + 10:.1f}" width="4" height="{SVG_CARD_HEIGHT - 20}" rx="2" fill="{accent}" />'
-            f'<rect x="{x + 14:.1f}" y="{y + 10:.1f}" width="{badge_w:.1f}" height="18" rx="9" fill="{badge_fill}" />'
-            f'<text x="{x + 14 + badge_w / 2:.1f}" y="{y + 23:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="{accent}">'
-            f"{_escape_xml(badge)}</text>"
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{SVG_CARD_WIDTH}" height="{ch:.0f}" rx="8" '
+            f'fill="var(--ps-card, {card_bg})" stroke="var(--ps-border, {border})" stroke-width="1" />'
+            f"{header_path}"
+            f'{"".join(tray_parts)}'
+            f'<line x1="{x:.1f}" y1="{y + _SVG_HEADER_HEIGHT:.1f}" x2="{x + SVG_CARD_WIDTH:.1f}" y2="{y + _SVG_HEADER_HEIGHT:.1f}" stroke="var(--ps-rule, {rule_stroke})" stroke-width="1" />'
+            f'<rect x="{x + 7:.1f}" y="{y + 10:.1f}" width="4" height="12" rx="1.2" fill="{accent}" />'
+            f'<rect x="{x + 14:.1f}" y="{y + 7:.1f}" width="{badge_w:.1f}" height="18" rx="4" fill="{badge_fill}" />'
+            f'<text x="{x + 14 + badge_w / 2:.1f}" y="{y + 20:.1f}" text-anchor="middle" font-size="10.5" font-weight="700" fill="{kind_txt_fill}">'
+            f'{_escape_xml(str(plan["badge_text"]))}</text>'
             f"{dev_pill}"
-            f"{text_lines}"
+            f'{"".join(body_parts)}'
+            f"{corner_ticks}"
             "</g>"
         )
 
     light_vars = (
-        "--ps-bg:#f8fafc;--ps-card:#ffffff;--ps-border:#e2e8f0;--ps-ink:#0f172a;--ps-sub:#475569;--ps-edge:#94a3b8;"
-        + "".join(f"--ps-fill-{k}:{lf};" for k, (_ac, lf, _df) in SVG_KIND_COLORS.items())
+        "--ps-bg:#f7f8f6;--ps-card:#ffffff;--ps-header:#fafaf7;--ps-tray:#f1f2ee;--ps-rule:#e2e4de;--ps-border:#d8dad4;--ps-ink:#303432;--ps-sub:#626963;--ps-edge:#8c938d;"
+        + "".join(
+            f"--ps-fill-{k}:{lf};--ps-text-{k}:{_SVG_KIND_TEXT_COLORS[k][0]};"
+            for k, (_ac, lf, _df) in SVG_KIND_COLORS.items()
+        )
     )
     dark_vars = (
-        "--ps-bg:#0f172a;--ps-card:#1e293b;--ps-border:#334155;--ps-ink:#f1f5f9;--ps-sub:#94a3b8;--ps-edge:#64748b;"
-        + "".join(f"--ps-fill-{k}:{df};" for k, (_ac, _lf, df) in SVG_KIND_COLORS.items())
+        "--ps-bg:#1d201f;--ps-card:#252827;--ps-header:#262a28;--ps-tray:#1c1f1e;--ps-rule:#343936;--ps-border:#393e3a;--ps-ink:#e4e6e3;--ps-sub:#aeb5af;--ps-edge:#78807a;"
+        + "".join(
+            f"--ps-fill-{k}:{df};--ps-text-{k}:{_SVG_KIND_TEXT_COLORS[k][1]};"
+            for k, (_ac, _lf, df) in SVG_KIND_COLORS.items()
+        )
     )
     if resolved_theme == "adaptive":
         style_block = f"<style>:root{{{light_vars}}}@media(prefers-color-scheme:dark){{:root{{{dark_vars}}}}}</style>"
@@ -3030,7 +4309,10 @@ def render_board_svg(
     else:
         style_block = f"<style>:root{{{light_vars}}}</style>"
 
-    clean_title = (title or "思考画板").strip() or "思考画板"
+    avail_title_px = max(96.0, float(width - pad * 2 - right_meta_px))
+    max_title_units = max(10.0, avail_title_px / 9.2)
+    clean_title = _truncate_graphemes_with_ellipsis(raw_title, max_title_units, _svg_text_grapheme_units)
+
     svg = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
@@ -3040,9 +4322,10 @@ def render_board_svg(
         f'<rect width="{width}" height="{height}" fill="var(--ps-bg, {bg})" />'
         f'<text x="{pad}" y="{pad + 10}" font-size="18" font-weight="600" fill="var(--ps-ink, {text_main})">{_escape_xml(clean_title)}</text>'
         f'<text x="{width - pad}" y="{pad + 10}" text-anchor="end" font-size="11.5" fill="var(--ps-sub, {text_sub})">'
-        f"Pensieve · {len(nodes)} 张语义卡片</text>"
-        + "".join(edge_markup)
+        f"{_escape_xml(counter_text)}</text>"
+        + "".join(edge_path_markup)
         + "".join(node_markup)
+        + "".join(edge_label_markup)
         + "</svg>"
     )
     return svg, width, height
@@ -3056,6 +4339,7 @@ def export_svg(
     layout_mode: Literal["vertical", "horizontal"] = "vertical",
     dark: bool = False,
     svg_theme: SvgThemeMode | None = None,
+    references: list[dict[str, Any]] | None = None,
 ) -> bytes:
     svg, _, _ = render_board_svg(
         title=title,
@@ -3064,6 +4348,7 @@ def export_svg(
         layout_mode=layout_mode,
         dark=dark,
         svg_theme=svg_theme,
+        references=references,
     )
     return svg.encode("utf-8")
 
@@ -3126,6 +4411,7 @@ def export_board_payload(
             include_candidates=include_candidates,
             layout_mode="horizontal" if direction == "LR" else "vertical",
             svg_theme=svg_theme,
+            references=references,
         )
     else:
         raise ThinkingIOError(f"不支持的导出格式：{fmt}")

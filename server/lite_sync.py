@@ -247,28 +247,59 @@ def _board_content_digest(
     return board_content_digest(title=title, body=body, mood=mood, energy=energy)
 
 
+def _temp_root_candidates() -> tuple[Path, ...]:
+    raw_roots = [tempfile.gettempdir()]
+    if os.name == "posix":
+        raw_roots.extend(["/tmp", "/private/tmp"])
+    roots: list[Path] = []
+    for raw in raw_roots:
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_temp_test_path(path: Path) -> bool:
+    """判断路径是否位于系统临时目录或 pytest 沙箱内。"""
+    raw_path = path.expanduser()
+    raw_parts_lower = {p.lower() for p in raw_path.parts}
+    if any(p.startswith("pytest-of-") or p.startswith("pensieve-tests-") for p in raw_parts_lower):
+        return True
+    try:
+        resolved = raw_path.resolve()
+    except OSError:
+        return True
+    for tmp_root in _temp_root_candidates():
+        try:
+            if resolved == tmp_root or resolved.is_relative_to(tmp_root):
+                return True
+        except ValueError:
+            continue
+    resolved_parts_lower = {p.lower() for p in resolved.parts}
+    return any(
+        p.startswith("pytest-of-") or p.startswith("pensieve-tests-")
+        for p in resolved_parts_lower
+    )
+
+
 def _is_temp_test_data_dir(data_dir: Path) -> bool:
     """隔离单元测试与冒烟测试的临时目录，避免未显式指定注册表时误扫开发者本机 ~/.pensieve。"""
     if os.environ.get("PENSIEVE_SMOKE_TEST") == "1":
         return True
-    try:
-        resolved = data_dir.resolve()
-        tmp_root = Path(tempfile.gettempdir()).resolve()
-        if resolved.is_relative_to(tmp_root):
-            return True
-    except OSError:
-        return True
-    parts_lower = {p.lower() for p in data_dir.parts}
-    return any(p.startswith("pytest-of-") for p in parts_lower)
+    return _is_temp_test_path(data_dir)
 
 
 def discover_lite_store_paths(db: Any) -> list[Path]:
     """按显式配置或本机默认登记表发现所有待扫描的 plugin-boards.db 文件。"""
     explicit_reg = os.environ.get("PENSIEVE_LITE_REGISTRY_PATH", "").strip()
     explicit_plugin_data = os.environ.get("PENSIEVE_PLUGIN_DATA", "").strip()
+    is_explicit_override = bool(explicit_reg or explicit_plugin_data)
     candidates: list[Path] = []
 
-    if explicit_reg or explicit_plugin_data:
+    if is_explicit_override:
         if explicit_reg:
             candidates.extend(_read_registry_paths(Path(explicit_reg).expanduser()))
         if explicit_plugin_data:
@@ -278,7 +309,11 @@ def discover_lite_store_paths(db: Any) -> list[Path]:
         if not str(db_path) or _is_temp_test_data_dir(db_path.parent):
             return []
         home = Path.home()
-        candidates.extend(_read_registry_paths(home / ".pensieve" / "lite-stores.json"))
+        for reg_candidate in _read_registry_paths(home / ".pensieve" / "lite-stores.json"):
+            # 防御默认用户登记表中残存的临时目录 / pytest 副库，严禁同步回真实主库
+            if _is_temp_test_path(reg_candidate):
+                continue
+            candidates.append(reg_candidate)
         candidates.append(home / ".pensieve" / "plugin-boards.db")
         candidates.append(home / ".gemini" / "antigravity" / "plugin_data" / "pensieve" / "plugin-boards.db")
 
@@ -293,6 +328,8 @@ def discover_lite_store_paths(db: Any) -> list[Path]:
                 continue
             resolved = path.resolve()
         except OSError:
+            continue
+        if not is_explicit_override and _is_temp_test_path(resolved):
             continue
         key = str(resolved)
         if key not in seen:

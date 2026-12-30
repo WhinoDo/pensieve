@@ -106,3 +106,20 @@ test('extractSnapshot strips legacy emoji icons and pictographic emojis while ke
   assert.equal(node.note, 'server/thinking_service.py:1270');
   assert.equal(node.ai_review, '隐含前提成立');
 });
+
+test('extractSnapshot preserves board content_version and revision_token for optimistic concurrent saves', () => {
+  const snap = extractSnapshot({
+    ok: true,
+    mode: 'lite',
+    board: {
+      board_id: 'board-ag-1234567890ab',
+      title: '并行伴随画板',
+      content_version: 7,
+      revision_token: '2026-12-28T15:00:00Z:v7:5',
+    },
+    graph: { nodes: [], edges: [] },
+  });
+  assert.ok(snap);
+  assert.equal(snap.board?.content_version, 7);
+  assert.equal(snap.board?.revision_token, '2026-12-28T15:00:00Z:v7:5');
+});

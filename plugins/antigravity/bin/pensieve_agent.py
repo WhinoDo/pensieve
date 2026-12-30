@@ -114,10 +114,14 @@ _LITE_CAPABLE_MCP_TOOLS = frozenset(
         "pensieve_app_export_board",
         "pensieve_app_search_knowledge",
         "pensieve_app_read_reference",
+        "pensieve_app_get_parallel_status",
+        "pensieve_app_set_parallel_mode",
     }
 )
 _CLIENT_ROOTS_LOCK = threading.Lock()
 _CLIENT_WORKSPACE_ROOTS: list[str] = []
+
+_PARALLEL_SESSION_BOARD_ID_RE = re.compile(r"^board-ag-[0-9a-f]{12}$")
 
 _SOURCE_ANCHOR_PATH_RE = re.compile(
     r"(?:^|[\s(`\"'【\[（,，;；：、。｜|>])"
@@ -464,7 +468,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "可选；传入 ops 时是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "可选；图谱操作列表，支持流式渐进渲染，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、高可读性结论判断正文 label(15-60字清晰人话判断，严禁粘贴原始终端日志/时间戳/JSON)、parent_id、note(1-3条精炼依据与 file:line 锚点，严禁堆砌大段日志原文)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
@@ -487,7 +491,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "replace_graph": {"type": "boolean", "description": "是否清空原图谱后重建，默认 false"},
                 "ops": {
                     "type": "array",
-                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位与意图大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、具体主张正文 label、parent_id、note(可写 file:line 源码锚点)、ai_review、latex、ref_doc_ids、quote 或 evidence",
+                    "description": "图谱操作列表，每项含 op(upsert_node|upsert_edge|remove_node)、id、kind(issue|conclusion|formula|fact|action|option|pro|con|source|ghost_question)、卡片顶部定位大标题 tag(2-6字纯文本，必填推荐，不含 Emoji)、可选排障状态 dev_status(open|investigating|located|verified|pitfall)、高可读性结论判断正文 label(15-60字清晰人话判断，严禁粘贴原始终端日志/时间戳/JSON)、parent_id、note(1-3条精炼依据与 file:line 锚点，严禁堆砌大段日志原文)、ai_review、latex、ref_doc_ids、quote 或 evidence",
                     "items": {"type": "object"},
                 },
             },
@@ -826,7 +830,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "pensieve_app_save_graph",
-        "description": "App-only: 即时保存画板图谱与坐标锁定。",
+        "description": "App-only: 即时保存画板图谱与坐标锁定（支持坐标补丁与版本感知无损合并）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -835,6 +839,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "body": {"type": "string"},
                 "graph": {"type": "object"},
                 "layout_only": {"type": "boolean"},
+                "base_content_version": {"type": "integer"},
+                "removed_node_ids": {"type": "array", "items": {"type": "string"}},
+                "pin_patches": {"type": "object"},
             },
             "required": ["graph"],
             "additionalProperties": False,
@@ -938,6 +945,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": _ANNOTATIONS_READ_ONLY,
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_get_parallel_status",
+        "description": "App-only: 读取对话伴随并行生长卡片模式配置（smart / always / off）。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _ANNOTATIONS_READ_ONLY,
+        "_meta": _UI_APP_ONLY_META,
+    },
+    {
+        "name": "pensieve_app_set_parallel_mode",
+        "description": "App-only: 切换对话伴随并行生长卡片模式（smart / always / off）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["smart", "always", "off"]},
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+        "annotations": _ANNOTATIONS_LOCAL_IDEMPOTENT_WRITE,
         "_meta": _UI_APP_ONLY_META,
     },
 ]
@@ -1193,9 +1221,21 @@ def _list_boards_unified(explicit_ws: str | None = None) -> dict[str, Any]:
 def _open_or_read_board_unified(board_id: str | None, *, explicit_ws: str | None = None) -> dict[str, Any]:
     if _can_reach_desktop_api():
         if board_id:
-            data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
-            data["mode"] = "desktop"
-            return _attach_workspace_root(data, explicit_ws=explicit_ws)
+            try:
+                data = call_agent_api("GET", f"/api/agent/v1/boards/{quote(board_id, safe='')}")
+                data["mode"] = "desktop"
+                return _attach_workspace_root(data, explicit_ws=explicit_ws)
+            except BridgeError as exc:
+                # 兜底：若 Hook 在桌面短暂超时回退建了 Lite 确定性画板，平滑读回 Lite 而不抛 404
+                if exc.status == 404 and _PARALLEL_SESSION_BOARD_ID_RE.match(board_id):
+                    store = _get_lite_store()
+                    found = store.get_board(board_id)
+                    if found is not None:
+                        return _attach_workspace_root(
+                            {"mode": "lite", "boards": store.list_boards(), **found},
+                            explicit_ws=explicit_ws,
+                        )
+                raise
         listed = _list_boards_unified(explicit_ws=explicit_ws)
         boards = listed["boards"]
         if boards:
@@ -1215,6 +1255,18 @@ def _open_or_read_board_unified(board_id: str | None, *, explicit_ws: str | None
     if board_id:
         found = store.get_board(board_id)
         if found is None:
+            if _PARALLEL_SESSION_BOARD_ID_RE.match(board_id):
+                created = store.save_board(
+                    board_id=board_id,
+                    title="思考画板（伴随生成中）",
+                    body="",
+                    workspace_root=_normalize_pinned_workspace_root(explicit_ws),
+                    graph={"nodes": [], "edges": []},
+                )
+                return _attach_workspace_root(
+                    {"mode": "lite", "boards": store.list_boards(), **created},
+                    explicit_ws=explicit_ws,
+                )
             raise BridgeError(f"思考画板不存在：{board_id}")
         return _attach_workspace_root({"mode": "lite", "boards": boards, **found}, explicit_ws=explicit_ws)
     if boards:
@@ -1418,14 +1470,94 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         title = str(arguments.get("title") or "").strip() or None
         body_text = str(arguments["body"]) if arguments.get("body") is not None else None
         layout_only = bool(arguments.get("layout_only", False))
+        raw_base_ver = arguments.get("base_content_version")
+        base_content_version = (
+            raw_base_ver if isinstance(raw_base_ver, int) and not isinstance(raw_base_ver, bool) else None
+        )
+        raw_removed = arguments.get("removed_node_ids")
+        removed_node_ids = (
+            [str(x).strip() for x in raw_removed if isinstance(x, str) and x.strip()]
+            if isinstance(raw_removed, list)
+            else None
+        )
+        raw_pin_patches = arguments.get("pin_patches")
+        pin_patches = raw_pin_patches if isinstance(raw_pin_patches, dict) else None
         if _can_reach_desktop_api():
+            if layout_only and bid:
+                resolved_patches: dict[str, dict[str, Any]] = {}
+                if pin_patches is not None:
+                    for nid, patch in pin_patches.items():
+                        if isinstance(nid, str) and nid.strip() and isinstance(patch, dict):
+                            resolved_patches[nid.strip()] = patch
+                else:
+                    for node in graph.get("nodes") or []:
+                        if isinstance(node, dict) and isinstance(node.get("id"), str) and node["id"].strip():
+                            nid = node["id"].strip()
+                            if node.get("pinned") is True and node.get("x") is not None and node.get("y") is not None:
+                                resolved_patches[nid] = {"pinned": True, "x": node["x"], "y": node["y"]}
+                            elif node.get("pinned") is False:
+                                resolved_patches[nid] = {"pinned": False}
+                latest = call_agent_api("GET", f"/api/agent/v1/boards/{quote(bid, safe='')}")
+                latest_nodes = (
+                    (latest.get("graph") or {}).get("nodes")
+                    if isinstance(latest.get("graph"), dict)
+                    else []
+                )
+                patch_ops: list[dict[str, Any]] = []
+                for ln in latest_nodes or []:
+                    if not isinstance(ln, dict):
+                        continue
+                    nid = str(ln.get("id") or "").strip()
+                    if not nid or nid not in resolved_patches:
+                        continue
+                    p = resolved_patches[nid]
+                    updated_node = dict(ln)
+                    if p.get("pinned") is False:
+                        updated_node["pinned"] = False
+                        updated_node.pop("x", None)
+                        updated_node.pop("y", None)
+                    elif p.get("x") is not None and p.get("y") is not None:
+                        updated_node["pinned"] = True
+                        updated_node["x"] = p["x"]
+                        updated_node["y"] = p["y"]
+                    patch_ops.append({"op": "upsert_node", **updated_node})
+                if patch_ops:
+                    res = call_agent_api(
+                        "POST",
+                        "/api/agent/v1/boards/push-cards",
+                        {
+                            "board_id": bid,
+                            "title": title,
+                            "body": body_text,
+                            "ops": patch_ops,
+                            "replace_graph": False,
+                        },
+                    )
+                    res["mode"] = "desktop"
+                    return res
+                latest["mode"] = "desktop"
+                latest["ok"] = True
+                return latest
+
+            use_incremental_merge = bool(bid) and (
+                removed_node_ids is not None or base_content_version is not None
+            )
             ops: list[dict[str, Any]] = []
             for node in graph.get("nodes") or []:
                 if isinstance(node, dict) and node.get("id"):
-                    ops.append({"op": "upsert_node", **node})
+                    node_op: dict[str, Any] = {"op": "upsert_node", **node}
+                    if use_incremental_merge:
+                        for clearable_key in ("tag", "dev_status", "note", "latex"):
+                            node_op.setdefault(clearable_key, None)
+                        if not node_op.get("pinned"):
+                            node_op["pinned"] = False
+                    ops.append(node_op)
             for edge in graph.get("edges") or []:
                 if isinstance(edge, dict) and edge.get("from") and edge.get("to"):
                     ops.append({"op": "upsert_edge", **edge})
+            if use_incremental_merge and removed_node_ids:
+                for rid in removed_node_ids:
+                    ops.append({"op": "remove_node", "id": rid})
             res = call_agent_api(
                 "POST",
                 "/api/agent/v1/boards/push-cards",
@@ -1434,18 +1566,44 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     "title": title,
                     "body": body_text,
                     "ops": ops,
-                    "replace_graph": True,
+                    "replace_graph": not use_incremental_merge,
                 },
             )
             res["mode"] = "desktop"
             return res
         store = _get_lite_store()
+        if layout_only and bid:
+            effective_patches: dict[str, Any] = {}
+            if pin_patches is not None:
+                effective_patches = pin_patches
+            else:
+                for node in graph.get("nodes") or []:
+                    if isinstance(node, dict) and isinstance(node.get("id"), str) and node["id"].strip():
+                        nid = node["id"].strip()
+                        if node.get("pinned") is True and node.get("x") is not None and node.get("y") is not None:
+                            effective_patches[nid] = {"pinned": True, "x": node["x"], "y": node["y"]}
+                        elif node.get("pinned") is False:
+                            effective_patches[nid] = {"pinned": False}
+            patched = store.patch_node_positions(
+                bid,
+                effective_patches,
+                title=title,
+                body=body_text,
+            )
+            if patched is not None:
+                patched["mode"] = "lite"
+                patched["ok"] = True
+                patched["boards"] = store.list_boards()
+                return _attach_workspace_root(patched)
         saved = store.save_board(
             board_id=bid,
             title=title,
             body=body_text,
             graph=graph,
             create_ckpt=not (layout_only and bool(bid)),
+            base_content_version=base_content_version,
+            removed_node_ids=removed_node_ids,
+            pin_patches=pin_patches,
         )
         saved["mode"] = "lite"
         saved["ok"] = True
@@ -1626,6 +1784,34 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             res["mode"] = "desktop"
             return res
         return _get_lite_store().search_knowledge(q, scope=raw_scope, limit=raw_limit)
+    if name == "pensieve_app_get_parallel_status":
+        worker_mod = _load_sibling_module(
+            "pensieve_parallel_worker",
+            ("pensieve_parallel_worker.py", "../tools/pensieve_parallel_worker.py"),
+        )
+        data_dir = worker_mod.resolve_plugin_data_dir(_LITE_DATA_DIR)
+        env_raw = os.environ.get("PENSIEVE_PARALLEL_MODE", "").strip().lower()
+        return {
+            "ok": True,
+            "parallel_mode": worker_mod.resolve_parallel_mode(data_dir),
+            "env_override": env_raw in worker_mod.VALID_PARALLEL_MODES,
+        }
+    if name == "pensieve_app_set_parallel_mode":
+        worker_mod = _load_sibling_module(
+            "pensieve_parallel_worker",
+            ("pensieve_parallel_worker.py", "../tools/pensieve_parallel_worker.py"),
+        )
+        data_dir = worker_mod.resolve_plugin_data_dir(_LITE_DATA_DIR)
+        try:
+            saved_mode = worker_mod.set_parallel_mode(data_dir, str(arguments.get("mode") or ""))
+        except ValueError as exc:
+            raise BridgeError(str(exc)) from exc
+        env_raw = os.environ.get("PENSIEVE_PARALLEL_MODE", "").strip().lower()
+        return {
+            "ok": True,
+            "parallel_mode": saved_mode,
+            "env_override": env_raw in worker_mod.VALID_PARALLEL_MODES,
+        }
     if name == "pensieve_app_read_reference":
         doc_id = str(arguments.get("doc_id") or "").strip()
         if not doc_id:
