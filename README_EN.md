@@ -7,7 +7,7 @@
 Write freely in the standalone desktop app—or reason through complex plans in the right-hand sidebar of Claude Code, Codex, and Antigravity. Whenever you pause, Pensieve streams structured IBIS **semantic cards** backed by strict Unicode slice verification, **formula cards** checked for symbolic algebraic equivalence, and git-like **checkpoints** for lossless branching and rollback. Everything lives in local SQLite by default, powered offline by a dual-model SGLang stack (`:30001` millisecond zero-output-token gate + `:30000` `RadixAttention` prefix reuse) or out-of-the-box with a single OpenAI-compatible cloud API key—while turning your human-confirmed daily trade-offs into a traceable personal judgment dataset that fine-tunes your own `0.6B` cognitive gateway.
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.2.13-brightgreen.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v0.2.14-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
