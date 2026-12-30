@@ -1335,6 +1335,82 @@ def test_noise_command_logs_sandbox_wrappers_and_polluted_jsonl_history_are_bloc
     assert "step_index" not in str(merged_no_leak[0].get("note") or "")
 
 
+def test_desktop_mcp_call_dispatches_parallel_status_and_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """桌面端 /api/agent/v1/mcp/call 必须分派 pensieve_app_get_parallel_status 与 pensieve_app_set_parallel_mode。"""
+    from fastapi.testclient import TestClient
+
+    from server.main import create_app
+
+    plugin_data = tmp_path / "plugin-data"
+    monkeypatch.setenv("PENSIEVE_PLUGIN_DATA", str(plugin_data))
+    monkeypatch.delenv("PENSIEVE_PARALLEL_MODE", raising=False)
+
+    app = create_app(db_path=tmp_path / "mcp-parallel.db", auth_password="pw")
+    try:
+        with TestClient(app) as client:
+            app.state.job_worker.stop()
+            login = client.post("/api/login", json={"password": "pw"})
+            assert login.status_code == 200
+
+            tok_ro = client.post(
+                "/api/agent-tokens",
+                json={"label": "parallel-ro", "scopes": ["read"]},
+            ).json()["raw_token"]
+            tok_rw = client.post(
+                "/api/agent-tokens",
+                json={"label": "parallel-rw", "scopes": ["read", "write"]},
+            ).json()["raw_token"]
+
+            r_get = client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {tok_ro}"},
+                json={"name": "pensieve_app_get_parallel_status", "arguments": {}},
+            )
+            assert r_get.status_code == 200
+            sc_get = r_get.json()["structured_content"]
+            assert sc_get["ok"] is True
+            assert sc_get["parallel_mode"] == "smart"
+            assert sc_get["env_override"] is False
+
+            # 只读令牌拒绝修改模式
+            r_denied = client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {tok_ro}"},
+                json={"name": "pensieve_app_set_parallel_mode", "arguments": {"mode": "off"}},
+            )
+            assert r_denied.status_code == 403
+
+            # 读写令牌可切换并持久化，非法值返回 422
+            r_set = client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {tok_rw}"},
+                json={"name": "pensieve_app_set_parallel_mode", "arguments": {"mode": "always"}},
+            )
+            assert r_set.status_code == 200
+            assert r_set.json()["structured_content"]["parallel_mode"] == "always"
+
+            r_get2 = client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {tok_ro}"},
+                json={"name": "pensieve_app_get_parallel_status", "arguments": {}},
+            )
+            assert r_get2.status_code == 200
+            assert r_get2.json()["structured_content"]["parallel_mode"] == "always"
+
+            r_bad = client.post(
+                "/api/agent/v1/mcp/call",
+                headers={"Authorization": f"Bearer {tok_rw}"},
+                json={"name": "pensieve_app_set_parallel_mode", "arguments": {"mode": "invalid"}},
+            )
+            assert r_bad.status_code == 422
+    finally:
+        app.state.db.close()
+
+
+
 
 
 

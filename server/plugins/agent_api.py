@@ -6,17 +6,21 @@ import asyncio
 import base64
 import binascii
 from datetime import date as date_type, datetime, timezone
+import functools
 import hashlib
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from typing import Any, Literal
 from urllib.parse import urlparse
 import uuid
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -51,6 +55,7 @@ from ..agent_service import (
     get_agent_endpoint_info,
     get_latest_board_snapshot,
     ingest_inbox_knowledge,
+    resolve_bridge_assets_dir,
     summarize_with_runtime,
 )
 from ..capture import CaptureError, save_capture
@@ -2135,6 +2140,33 @@ def _validate_model(model_cls: type[BaseModel], raw: dict[str, Any]) -> Any:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
 
+def _load_parallel_worker_module() -> Any:
+    """加载伴随并行思考画板 Worker 配置模块（兼容源码运行与 PyInstaller 打包桌面端）。"""
+    try:
+        from tools import pensieve_parallel_worker as worker_mod
+
+        return worker_mod
+    except Exception:
+        pass
+    cached = sys.modules.get("pensieve_parallel_worker")
+    if cached is not None:
+        return cached
+    candidate = resolve_bridge_assets_dir() / "pensieve_parallel_worker.py"
+    if not candidate.is_file():
+        raise HTTPException(503, "伴随并行画板配置模块不可用")
+    spec = importlib.util.spec_from_file_location("pensieve_parallel_worker", str(candidate))
+    if spec is None or spec.loader is None:
+        raise HTTPException(503, "伴随并行画板配置模块加载失败")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["pensieve_parallel_worker"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as exc:
+        sys.modules.pop("pensieve_parallel_worker", None)
+        raise HTTPException(503, f"伴随并行画板配置模块初始化失败：{exc}") from exc
+    return mod
+
+
 @router.post("/api/agent/v1/mcp/call", response_model=AgentMcpCallResponse)
 async def agent_mcp_call(
     body: AgentMcpCallRequest,
@@ -2319,11 +2351,16 @@ async def agent_mcp_call(
         cancel_event = threading.Event()
         ctx_token = _SUMMARIZE_CANCEL_EVENT.set(cancel_event)
         try:
-            res = await run_in_threadpool(
-                agent_summarize,
-                body=req_model,
-                request=request,
-                token_record=token_record,
+            # 显式 abandon_on_cancel=True，确保 AnyIO >= 4.17 下取消请求立即触发 CancelledError
+            # 并置位 cancel_event，阻止后台线程唤醒后写入孤儿画板。
+            res = await anyio.to_thread.run_sync(
+                functools.partial(
+                    agent_summarize,
+                    body=req_model,
+                    request=request,
+                    token_record=token_record,
+                ),
+                abandon_on_cancel=True,
             )
         except asyncio.CancelledError:
             cancel_event.set()
@@ -2411,6 +2448,41 @@ async def agent_mcp_call(
             _=token_record,
         )
         return _format_mcp_call_envelope(name, res)
+
+    if name == "pensieve_app_get_parallel_status":
+        _assert_token_scopes(token_record, "read")
+        worker_mod = _load_parallel_worker_module()
+        data_dir = worker_mod.resolve_plugin_data_dir()
+        env_raw = os.environ.get("PENSIEVE_PARALLEL_MODE", "").strip().lower()
+        return _format_mcp_call_envelope(
+            name,
+            {
+                "ok": True,
+                "mode": "desktop",
+                "parallel_mode": worker_mod.resolve_parallel_mode(data_dir),
+                "env_override": env_raw in worker_mod.VALID_PARALLEL_MODES,
+            },
+        )
+
+    if name == "pensieve_app_set_parallel_mode":
+        _assert_token_scopes(token_record, "write")
+        worker_mod = _load_parallel_worker_module()
+        data_dir = worker_mod.resolve_plugin_data_dir()
+        raw_mode = str(args.get("mode") or "").strip().lower()
+        try:
+            saved_mode = worker_mod.set_parallel_mode(data_dir, raw_mode)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        env_raw = os.environ.get("PENSIEVE_PARALLEL_MODE", "").strip().lower()
+        return _format_mcp_call_envelope(
+            name,
+            {
+                "ok": True,
+                "mode": "desktop",
+                "parallel_mode": saved_mode,
+                "env_override": env_raw in worker_mod.VALID_PARALLEL_MODES,
+            },
+        )
 
     raise HTTPException(
         status_code=404,

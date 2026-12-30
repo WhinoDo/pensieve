@@ -134,6 +134,8 @@ def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch
                      ROOT / "tools" / "finetune_decision_gateway.py",
                      ROOT / "tools" / "pensieve_agent.py",
                      ROOT / "tools" / "pensieve_lite_store.py",
+                     *( [ROOT / "tools" / "pensieve_parallel_worker.py"] if (ROOT / "tools" / "pensieve_parallel_worker.py").is_file() else [] ),
+                     *( [ROOT / "tools" / "pensieve_hook.py"] if (ROOT / "tools" / "pensieve_hook.py").is_file() else [] ),
                      ROOT / "tools" / "claude-skill" / "SKILL.md",
                      *( [ROOT / "tools" / "mcp-app" / "pensieve-app.html"] if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file() else [] ),
                      DESKTOP / "requirements-build.txt"], python),
@@ -163,17 +165,25 @@ def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
             if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file()
             else []
         )
+        extra_parallel_bridge: list[str] = []
+        for bridge_name in ("pensieve_parallel_worker.py", "pensieve_hook.py"):
+            bridge_file = ROOT / "tools" / bridge_name
+            if bridge_file.is_file():
+                extra_parallel_bridge.extend(["--add-data", f"{bridge_file}{os.pathsep}agent_bridge"])
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
             "--name", "pensieve-backend", "--paths", str(ROOT),
             "--add-data", f"{ROOT / 'server' / 'contracts'}{os.pathsep}server/contracts",
             "--add-data", f"{ROOT / 'tools' / 'pensieve_agent.py'}{os.pathsep}agent_bridge",
             "--add-data", f"{ROOT / 'tools' / 'pensieve_lite_store.py'}{os.pathsep}agent_bridge",
+            *extra_parallel_bridge,
             "--add-data", f"{ROOT / 'server' / 'thinking_io.py'}{os.pathsep}agent_bridge",
             "--add-data", f"{ROOT / 'tools' / 'claude-skill' / 'SKILL.md'}{os.pathsep}agent_bridge/claude-skill",
             *extra_mcp_app,
             "--collect-submodules", "uvicorn",
             "--hidden-import", "tools.finetune_decision_gateway",
+            "--hidden-import", "tools.pensieve_lite_store",
+            "--hidden-import", "tools.pensieve_parallel_worker",
             "--exclude-module", "pytest",
             "--distpath", str(work / "dist"), "--workpath", str(work / "pyinstaller"),
             "--specpath", str(work), str(ROOT / "tools" / "desktop_entry.py"),
