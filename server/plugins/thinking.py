@@ -2076,7 +2076,7 @@ def export_live_thinking_graph_route(
     db = request.app.state.db
     refs = (
         list_export_reference_citations(db, body.diary_id)
-        if body.diary_id and body.format == "dossier"
+        if body.diary_id and body.format in ("dossier", "svg")
         else None
     )
     try:
@@ -2125,7 +2125,7 @@ def export_thinking_board_route(
         if latest_ckpt is not None
         else {"nodes": [], "edges": []}
     )
-    refs = list_export_reference_citations(db, board_id) if format == "dossier" else None
+    refs = list_export_reference_citations(db, board_id) if format in ("dossier", "svg") else None
     try:
         data, mime, filename = export_board_payload(
             fmt=format,

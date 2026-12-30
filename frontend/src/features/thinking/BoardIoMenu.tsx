@@ -20,6 +20,8 @@ export interface ExportPreviewPayload {
 
 export interface BoardIoMenuProps {
   hasNodes: boolean;
+  /** 是否存在非候选/非盲点的正式卡片（缺省与 hasNodes 相同，防止仅候选画板导出 0 卡空白图） */
+  hasCommittedNodes?: boolean;
   busy?: boolean;
   onImportFile?: (file: ReadImportFileResult) => Promise<void> | void;
   onExportFormat?: (
@@ -60,6 +62,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
 
 export function BoardIoMenu({
   hasNodes,
+  hasCommittedNodes,
   busy = false,
   onImportFile,
   onExportFormat,
@@ -442,93 +445,118 @@ export function BoardIoMenu({
                 </div>
               </div>
 
-              {BOARD_EXPORT_OPTIONS.map((opt) => {
-                const disabled = busy || previewLoading || (!hasNodes && opt.format !== 'json');
-                const canPreview = Boolean(opt.previewable && onPreviewFormat && hasNodes);
+              {(() => {
+                const effectiveHasNodes = includeCandidates
+                  ? hasNodes
+                  : (hasCommittedNodes ?? hasNodes);
                 return (
-                  <div
-                    key={opt.format}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      width: '100%',
-                      minWidth: 0,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid={`io-export-${opt.format}`}
-                      disabled={disabled}
-                      title={`${opt.label} — ${opt.desc}`}
-                      className="tg-icon-btn"
-                      style={{
-                        flex: '1 1 auto',
-                        minWidth: 0,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '6px 9px',
-                        fontSize: 12,
-                        color: 'var(--ink, var(--tg-ink, #20212a))',
-                        overflow: 'hidden',
-                        textAlign: 'left',
-                      }}
-                      onClick={() => void handleExport(opt.format)}
-                    >
-                      <span
-                        style={{
-                          fontWeight: opt.format === 'dossier' ? 600 : 500,
-                          flex: '0 1 auto',
-                          minWidth: 0,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {opt.label}
-                      </span>
-                      <span
+                  <>
+                    {hasNodes && !effectiveHasNodes ? (
+                      <div
+                        data-testid="io-candidates-only-hint"
                         style={{
                           fontSize: 10.5,
                           color: 'var(--ink-secondary, var(--tg-ink-secondary, #555568))',
-                          flex: '0 3 auto',
-                          minWidth: 0,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          textAlign: 'right',
+                          padding: '2px 8px 4px',
+                          lineHeight: 1.4,
                         }}
                       >
-                        {opt.desc}
-                      </span>
-                    </button>
-                    {canPreview ? (
-                      <button
-                        type="button"
-                        data-testid={`io-preview-${opt.format}`}
-                        disabled={disabled}
-                        className="tg-icon-btn"
-                        title={`即时预览并一键复制 ${opt.label}`}
-                        style={{
-                          flex: '0 0 auto',
-                          padding: '5px 7px',
-                          fontSize: 11,
-                          color: 'var(--ink-secondary, var(--tg-ink-secondary, #555568))',
-                          whiteSpace: 'nowrap',
-                        }}
-                        onClick={() =>
-                          void handleOpenPreview(opt.format as PreviewableExportFormat)
-                        }
-                      >
-                        预览
-                      </button>
+                        当前仅含候选/盲点卡，请勾选上方「含候选/盲点」后再导出或预览。
+                      </div>
                     ) : null}
-                  </div>
+                    {BOARD_EXPORT_OPTIONS.map((opt) => {
+                      const disabled =
+                        busy || previewLoading || (!effectiveHasNodes && opt.format !== 'json');
+                      const canPreview = Boolean(
+                        opt.previewable && onPreviewFormat && effectiveHasNodes,
+                      );
+                      return (
+                        <div
+                          key={opt.format}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            width: '100%',
+                            minWidth: 0,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid={`io-export-${opt.format}`}
+                            disabled={disabled}
+                            title={`${opt.label} — ${opt.desc}`}
+                            className="tg-icon-btn"
+                            style={{
+                              flex: '1 1 auto',
+                              minWidth: 0,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              padding: '6px 9px',
+                              fontSize: 12,
+                              color: 'var(--ink, var(--tg-ink, #20212a))',
+                              overflow: 'hidden',
+                              textAlign: 'left',
+                            }}
+                            onClick={() => void handleExport(opt.format)}
+                          >
+                            <span
+                              style={{
+                                fontWeight: opt.format === 'dossier' ? 600 : 500,
+                                flex: '0 1 auto',
+                                minWidth: 0,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {opt.label}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                color: 'var(--ink-secondary, var(--tg-ink-secondary, #555568))',
+                                flex: '0 3 auto',
+                                minWidth: 0,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                textAlign: 'right',
+                              }}
+                            >
+                              {opt.desc}
+                            </span>
+                          </button>
+                          {canPreview ? (
+                            <button
+                              type="button"
+                              data-testid={`io-preview-${opt.format}`}
+                              disabled={disabled}
+                              className="tg-icon-btn"
+                              title={`即时预览并一键复制 ${opt.label}`}
+                              style={{
+                                flex: '0 0 auto',
+                                padding: '5px 7px',
+                                fontSize: 11,
+                                color: 'var(--ink-secondary, var(--tg-ink-secondary, #555568))',
+                                whiteSpace: 'nowrap',
+                              }}
+                              onClick={() =>
+                                void handleOpenPreview(opt.format as PreviewableExportFormat)
+                              }
+                            >
+                              预览
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </>
                 );
-              })}
+              })()}
             </>
           ) : null}
 
@@ -690,6 +718,8 @@ export function BoardIoMenu({
                         display: 'flex',
                         justifyContent: 'center',
                         alignItems: 'flex-start',
+                        width: 'max-content',
+                        minWidth: '100%',
                         minHeight: '100%',
                       }}
                       dangerouslySetInnerHTML={{ __html: renderedSvgPreviewHtml }}

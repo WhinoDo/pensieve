@@ -114,7 +114,7 @@ async function proxyLocalRequest(request, service) {
     if ((responseHeaders.get('content-type') || '').includes('text/event-stream')) {
       responseHeaders.set('cache-control', 'no-cache');
     }
-    responseHeaders.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+    responseHeaders.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'self'; frame-ancestors 'none'");
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
   } catch {
     return new Response('本地服务暂时不可用，请重新启动应用；本地草稿会保留。', { status: 503 });

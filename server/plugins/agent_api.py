@@ -1953,12 +1953,14 @@ async def agent_capture_screenshot(
         raise HTTPException(404, str(exc)) from exc
 
     board = snapshot["board"]
+    refs = list_export_reference_citations(request.app.state.db, clean_board_id)
     svg_markup, width, height = render_board_svg(
         title=str(board.get("title") or "思考画板"),
         graph=snapshot["graph"],
         include_candidates=body.include_candidates,
         layout_mode=body.layout_mode,
         dark=(body.theme == "dark"),
+        references=refs,
     )
     svg_bytes = svg_markup.encode("utf-8")
     if len(svg_bytes) > _MAX_SCREENSHOT_BYTES:

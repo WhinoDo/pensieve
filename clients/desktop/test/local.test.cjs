@@ -49,6 +49,8 @@ test('proxy preserves bodies/status/stream and strips renderer credentials', asy
   assert.equal(response.status, 409);
   assert.equal(response.headers.get('set-cookie'), null);
   assert.match(response.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.match(response.headers.get('content-security-policy'), /font-src 'self' data:/);
+  assert.match(response.headers.get('content-security-policy'), /img-src 'self' data: blob:/);
   assert.equal(new TextDecoder().decode((await response.body.getReader().read()).value), 'event: ready\n\n');
   controller.close();
 });

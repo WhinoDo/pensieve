@@ -1041,15 +1041,15 @@ def test_svg_badge_padding_latex_ellipsis_and_mermaid_escaping() -> None:
     )
     svg_text = svg_bytes.decode("utf-8")
 
-    # 1) n4 复合 Emoji + 12 字标签：实测文本宽约 144.7px，胶囊宽应 >= 165px（左右留白 >= 8px）且不撞右侧 dev_status 徽标
+    # 1) n4 复合 Emoji + 12 字标签：实测文本宽约 144.7px，方签宽应 >= 165px（左右留白 >= 8px）且不撞右侧 dev_status 徽标
     n4_match = re.search(
-        r'<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="18" rx="9"[^>]*/>'
+        r'<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="18" rx="4"[^>]*/>'
         r'<text[^>]*>👩🏽‍🔬 核心架构拍板结论十二字满</text>',
         svg_text,
     )
-    assert n4_match is not None, f"未找到完整 n4 徽标胶囊：{svg_text}"
+    assert n4_match is not None, f"未找到完整 n4 徽标方签：{svg_text}"
     n4_badge_w = float(n4_match.group(1))
-    assert n4_badge_w >= 165.0, f"n4 徽标胶囊过窄：{n4_badge_w}px"
+    assert n4_badge_w >= 165.0, f"n4 徽标方签过窄：{n4_badge_w}px"
     assert 14.0 + n4_badge_w <= 260.0 - 12.0 - 48.0, f"n4 徽标可能与 dev_status 撞边：{n4_badge_w}px"
 
     # 2) 超长脏标签经 _format_svg_badge 应保留完整复合 Emoji 并以省略号截断，不溢出卡片宽度
@@ -1060,11 +1060,15 @@ def test_svg_badge_padding_latex_ellipsis_and_mermaid_escaping() -> None:
     assert trunc_badge.endswith("…"), f"超长徽标应加省略号：{trunc_badge}"
     assert trunc_w <= 260.0 - 14.0 - 12.0 - 48.0
 
-    # 3) 单行公式与单行标题截断必须带省略号且不残留悬挂反斜杠
-    assert r"\frac{\partial L}{\partial…<" in svg_text, svg_text
-    assert r"T_{p99} = \frac{\sum_{i=1}…<" in svg_text, svg_text
-    assert "[0, 1] 双层缓存收敛结论" in svg_text
-    assert re.search(r"\[0, 1\] 双层缓存[^<]*…</text>", svg_text), svg_text
+    # 3) 完整多行正文保留 + 纯 SVG 矢量数学公式排版（无 foreignObject，含 data-latex 与数学符号）
+    plain_svg_text = re.sub(r"<[^>]+>", " ", svg_text)
+    assert "<foreignObject" not in svg_text
+    assert 'class="ps-math"' in svg_text
+    assert r'data-latex="\frac{\partial L}{\partial w} = 2(y - \hat{y}) &lt; \epsilon"' in svg_text
+    assert r'data-latex="T_{p99} = \frac{\sum_{i=1}^{n} x_i}{n}"' in svg_text
+    assert "∂" in plain_svg_text and "ε" in plain_svg_text and "∑" in plain_svg_text
+    assert r"\frac" not in plain_svg_text, f"服务端 SVG 不应直接输出原始 \\frac 代码：{plain_svg_text}"
+    assert "[0, 1] 双层缓存收敛结论" in plain_svg_text and "边界校验" in plain_svg_text
 
     # 4) Mermaid 转义：<、>、&、"、' 必须统一安全转义，绝不出现 <script> 或 &&quot;
     mmd_bytes, _, _ = export_board_payload(
@@ -1079,6 +1083,105 @@ def test_svg_badge_padding_latex_ellipsis_and_mermaid_escaping() -> None:
     assert "&&quot;" not in mmd_text, mmd_text
     assert "&lt;script&gt;&amp;&quot;&apos; 测试" in mmd_text, mmd_text
     assert "收敛 &lt;a&amp;&quot;b&gt;" in mmd_text, mmd_text
+
+
+def test_server_svg_dynamic_cards_title_safety_and_horizontal_avoidance() -> None:
+    """服务端 SVG 与前端同步：动态分舱完整保留备注/AI审视/摘录/文献/连线标签，窄画板居中且标题不撞右侧计数，横向避障不压字。"""
+    import re
+    from server.thinking_io import render_board_svg
+
+    narrow_graph = {
+        "nodes": [
+            {
+                "id": "r1",
+                "kind": "issue",
+                "label": "Electron 桌面端导出高清位图 PNG 是否正常落盘且像素完整？",
+                "note": "核查 pensieve://app CSP、data:image/svg+xml 与离屏光栅化。",
+                "dev_status": "investigating",
+                "parent_id": None,
+            },
+            {
+                "id": "c1",
+                "kind": "conclusion",
+                "label": "主进程代理与离屏光栅化均需通过真实像素校验",
+                "ai_review": "检查深色/浅色主题与公式卡片矢量排版。",
+                "evidence": {"start": 0, "end": 12, "quote": "真实像素级闭环校验"},
+                "dev_status": "verified",
+                "parent_id": "r1",
+            },
+            {
+                "id": "f1",
+                "kind": "formula",
+                "label": "缩放公式校验",
+                "latex": r"s = \min\left(2, \frac{8192}{W}, \sqrt{\frac{33554432}{W \cdot H}}\right)",
+                "parent_id": "c1",
+            },
+        ],
+        "edges": [
+            {"id": "e1", "from": "r1", "to": "c1", "relation": "收敛", "edge_kind": "tree"},
+            {"id": "e2", "from": "c1", "to": "f1", "relation": "推导", "edge_kind": "tree"},
+        ],
+    }
+    svg, width, _ = render_board_svg(
+        title="Electron桌面端位图实测画板",
+        graph=narrow_graph,
+        references=[{"node_id": "c1", "title": "W3C SVG 2 规范摘要"}],
+    )
+    plain = re.sub(r"<[^>]+>", "", svg)
+    assert ">Electron桌面端位图实测画板</text>" in svg
+    assert width >= 480
+    assert "核查 pensieve://app" in plain
+    assert "真实像素级闭环校验" in plain
+    assert "检查深色/浅色主题与公式卡片矢量排版" in plain
+    assert "W3C SVG 2 规范摘要" in plain
+    assert "收敛" in svg and "推导" in svg
+    assert 'class="ps-math"' in svg and r"\frac" not in plain
+
+    m_card = re.search(r'<rect x="([\d.]+)" y="[\d.]+" width="260"', svg)
+    assert m_card is not None
+    left_gap = float(m_card.group(1))
+    right_gap = width - (left_gap + 260.0)
+    assert abs(left_gap - right_gap) <= 2.0, f"窄画板应居中：left={left_gap}, right={right_gap}"
+
+    long_svg, long_w, _ = render_board_svg(
+        title="超长标题测试一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯",
+        graph={"nodes": [narrow_graph["nodes"][0]], "edges": []},
+    )
+    assert re.search(r'font-size="18"[^>]*>超长标题测试[^<]*…</text>', long_svg), long_svg
+    assert long_w <= 600
+
+    horiz_graph = {
+        "nodes": [
+            {"id": "hr", "kind": "issue", "label": "根", "parent_id": None},
+            {"id": "h1", "kind": "conclusion", "label": "上卡", "note": "备注", "parent_id": "hr"},
+            {"id": "h2", "kind": "fact", "label": "中卡", "parent_id": "hr"},
+            {"id": "h3", "kind": "con", "label": "下卡", "parent_id": "hr"},
+        ],
+        "edges": [
+            {"id": "he1", "from": "hr", "to": "h1", "relation": "收敛", "edge_kind": "tree"},
+            {"id": "he2", "from": "hr", "to": "h2", "relation": "约束", "edge_kind": "tree"},
+            {"id": "he3", "from": "hr", "to": "h3", "relation": "风险", "edge_kind": "tree"},
+            {"id": "her1", "from": "h2", "to": "h1", "relation": "跨列佐证", "edge_kind": "reference_link"},
+            {"id": "her2", "from": "h3", "to": "h1", "relation": "风险闭环", "edge_kind": "reference_link"},
+        ],
+    }
+    hsvg, _, _ = render_board_svg(title="横向避障", graph=horiz_graph, layout_mode="horizontal")
+    boxes = [
+        (float(m.group(1)), float(m.group(2)), 260.0, float(m.group(3)))
+        for m in re.finditer(r'<rect x="([\d.]+)" y="([\d.]+)" width="260" height="([\d.]+)" rx="8" fill="var\(--ps-card', hsvg)
+    ]
+    assert len(boxes) == 4
+    for pm in re.finditer(
+        r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="18" rx="4" fill="var\(--ps-card[^>]*/>'
+        r'<text[^>]*>([^<]+)</text>',
+        hsvg,
+    ):
+        px, py, pw, lbl = float(pm.group(1)), float(pm.group(2)), float(pm.group(3)), pm.group(4)
+        for bx, by, bw, bh in boxes:
+            assert not (px < bx + bw and px + pw > bx and py < by + bh and py + 18 > by), (
+                f"横向模式胶囊「{lbl}」压盖卡片"
+            )
+
 
 
 
