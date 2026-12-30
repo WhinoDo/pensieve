@@ -22,7 +22,7 @@
   &nbsp; · &nbsp;
   <a href="#think-alongside-your-coding-agent">IDE Sidebar MCP App</a>
   &nbsp; · &nbsp;
-  <a href="#local-sglang--runtime-modes">Local SGLang</a>
+  <a href="#model-setup">Model Setup</a>
   &nbsp; · &nbsp;
   <a href="CHANGELOG.md">Changelog</a>
   &nbsp; · &nbsp;
@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/f11623d2-5b0d-4c44-a105-18fa3f897e12
 
 **Try it in 10 seconds with zero setup** — Launch the desktop app and click **"Load Sample Thinking Board"** on the empty canvas. Explore checkpoint branching, exact prose highlights, and symbolic formula equivalence without a GPU or API key.
 
-**One-click runtime presets** — Open **Model Settings** and pick **Dual-Model Local SGLang**, **Hybrid (Local + Cloud Deep Exploration)**, or **Single Cloud API Key**. Laptops without a discrete GPU work out-of-the-box with any OpenAI / DeepSeek / Gemini / Zhipu compatible key, encrypted via OS Keychain / DPAPI.
+**Flexible model setup** — Open **Model Settings** and connect any OpenAI-compatible endpoint (OpenAI, DeepSeek, Gemini, Zhipu, or a local compatible server), plus an optional dedicated deep-exploration model. API keys are encrypted locally via OS Keychain / DPAPI.
 
 **Everything stays local by default** — Your notes, thinking boards, checkpoints, and inbox excerpts live in local SQLite. Minor updates arrive in-app via Ed25519-signed resource hot updates without reinstalling.
 
@@ -137,50 +137,42 @@ See the [External AI Agent & MCP App Guide](docs/agent-integration.md) for permi
 While editing a card in the bottom focus bar, <kbd>⌘S</kbd> saves the card (and leaving saves automatically), while <kbd>⌘⇧S</kbd> stays dedicated to saving a full graph checkpoint.
 
 <details>
-<summary>How does the personal 0.6B cognitive gateway fine-tuning loop work?</summary>
+<summary>How does the verifiable personal judgment dataset workflow work?</summary>
 
-As you curate cards and weigh IBIS options, Pensieve records soft routing signals locally. Afterward, a tool-less sandboxed Pi Agent extracts candidate facts and judgment cases. Only items with explicit human review **and** separate training authorization export into deterministic, leakage-free AgentJev packages—feeding a `peft`-free pure-PyTorch LoRA trainer for `Qwen3-0.6B` with anchor-set regression gating and `/update_weights_from_disk` hot reload onto `:30001`. See [Personal Routing Dataset & 0.6B Loop Spec](docs/architecture/personal-routing-dataset-loop.md).
+As you curate cards and weigh IBIS options, Pensieve records soft routing signals locally. Afterward, a tool-less sandboxed Pi Agent extracts candidate facts and judgment cases. Only items with explicit human review **and** separate training authorization export into deterministic, leakage-free structured personal datasets. See [Personal Routing Dataset Spec](docs/architecture/personal-routing-dataset-loop.md).
 
 </details>
 
 <details>
 <summary>Why are sidecar recalls kept out of the main prompt unless pinned?</summary>
 
-Raw prose is the sole source of truth: asynchronous hybrid local retrieval (SQLite FTS/lexical + optional 0-VRAM CPU INT8 ONNX `bge-small-zh-v1.5`) surfaces neutral `📎` badges without injecting unverified hits into `:30000` until you explicitly click `pin-reference`. Likewise, external `source` nodes and unreviewed candidates never silently pollute your personal dataset.
+Raw prose is the sole source of truth: asynchronous hybrid local retrieval (SQLite FTS/lexical + optional 0-VRAM CPU INT8 ONNX `bge-small-zh-v1.5`) surfaces neutral `📎` badges without injecting unverified hits into the main generation prompt until you explicitly click `pin-reference`. Likewise, external `source` nodes and unreviewed candidates never silently pollute your personal dataset.
 
 </details>
 
-## Local SGLang & Runtime Modes
+## Model Setup
 
-Pensieve automatically adapts across three runtime topologies without switching branches:
+Pensieve connects seamlessly to any OpenAI-compatible model endpoint while supporting offline writing and zero-config sample exploration:
 
-| Mode | Target Hardware | `:30001` Gate & Cadence |
+| Setup | Best For | Highlights |
 | --- | --- | --- |
-| **`local_sglang`** (Offline Flagship) | AMD W7900D 48GB ROCm / NVIDIA 12GB+ CUDA | Zero-output-token probability gate (`<30ms`) + `:30000` `RadixAttention` checkpoint prefix reuse (`420ms / 1200ms`) |
-| **`hybrid`** (Daily Workstation) | Local GPU + optional flagship cloud API | Zero-bill local stream for typing; explicit *Broad Exploration* calls cloud API with offline fallback |
-| **`cloud_api`** (Zero-GPU Instant Start) | MacBook / ultrabook with one API key | 0ms short-circuit bypasses `:30001`, switches to `1.2s` token-saving debounce & strips SGLang-only fields |
+| **Cloud API Out-of-the-Box** | MacBooks & laptops without a discrete GPU | Single OpenAI / DeepSeek / Gemini / Zhipu compatible API key with automatic token-saving debounce and structured-output adaptation |
+| **Local Compatible Endpoint** | Self-hosted local or LAN inference | Point at any local OpenAI-compatible server for privacy-first offline writing; core editing and local search stay available offline |
+| **Optional Deep Exploration API** | Fast daily model + flagship cloud model on hard branches | Invoked only when you explicitly trigger *Broad Exploration*, falling back cleanly to your primary model if offline |
 
 <details>
-<summary>One-command SGLang launch (W7900D 48GB / 12GB CUDA / --mock / Cloud API)</summary>
+<summary>Running via .env from the terminal & optional local embedding model</summary>
 
 ```bash
-# Inspect auto-detected GPU profile & resolved launch commands (no processes spawned)
-./scripts/hackathon_start.sh --dry-run
+# Copy the sample config and set PENSIEVE_AUTH_PASSWORD + PENSIEVE_LLM_BASE_URL / MODEL / API_KEY
+cp .env.example .env
+set -a && source .env && set +a
+.venv/bin/python -m server.main
+# Open http://127.0.0.1:8095/write
 
-# Zero-GPU mock demo (open http://127.0.0.1:8095/write, default password: pensieve-demo)
-./scripts/hackathon_start.sh --mock
-
-# One-command offline dual-model launch (:30001 gate + :30000 main + :8095 Pensieve)
-./scripts/hackathon_start.sh
-
-# 12GB consumer NVIDIA profile (Qwen/Qwen3-0.6B + Qwen/Qwen3-4B-FP8)
-./scripts/hackathon_start.sh --profile local-12g
-
-# Optional: pre-cache 0-VRAM CPU INT8 ONNX embedding model
+# Optional: pre-cache the 0-VRAM CPU INT8 ONNX embedding model for enhanced local sidecar retrieval
 .venv/bin/python tools/download_embedding_model.py
 ```
-
-For single-cloud-key mode from source, copy `.env.example` to `.env`, set `PENSIEVE_AUTH_PASSWORD` and `PENSIEVE_LLM_BASE_URL / MODEL / API_KEY`, leave `PENSIEVE_DECISION_BASE_URL` commented out with `PENSIEVE_OFFLINE=0`, and run `.venv/bin/python -m server.main`. See [scripts/setup_wsl_4070s.sh](scripts/setup_wsl_4070s.sh) and [Build on SGLang 2027 Guide](docs/hackathon/BUILD_ON_SGLANG_2027.md).
 
 </details>
 
@@ -203,14 +195,12 @@ flowchart LR
     API --> PI
   end
 
-  subgraph Inference["Dual-Model Local SGLang Stack (Optional Cloud API)"]
-    GATE["Decision Gate (:30001)<br/>Qwen3-0.6B · POST /v1/decisions"]
-    MAIN["Main Generator (:30000)<br/>Qwen4-35B-A3B / Qwen3-4B-FP8 · RadixAttention"]
-    DEEP["Optional Tier-2 Cloud API<br/>Explicit Broad Exploration Only"]
+  subgraph Inference["Model Inference Layer (Cloud or Local OpenAI-Compatible Endpoint)"]
+    MAIN["Primary Inference Endpoint<br/>Streaming Graph Ops · Node Divergence · Formula Verification"]
+    DEEP["Optional Tier-2 Deep Endpoint<br/>Explicit Broad Exploration Only"]
   end
 
   UI <-->|"HTTP / SSE"| API
-  API --> GATE
   API --> MAIN
   API -.-> DEEP
 ```

@@ -22,7 +22,7 @@
   &nbsp; · &nbsp;
   <a href="#在-ai-编程工具里边聊边画">IDE 侧栏画板</a>
   &nbsp; · &nbsp;
-  <a href="#本地-sglang-与运行模式">本地 SGLang</a>
+  <a href="#模型接入">模型接入</a>
   &nbsp; · &nbsp;
   <a href="CHANGELOG.md">更新记录</a>
   &nbsp; · &nbsp;
@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/f11623d2-5b0d-4c44-a105-18fa3f897e12
 
 **免配置先体验**　打开桌面客户端，在空画布点击「载入示例推演画板」，不用配置显卡或 API Key，就能直接试滑时间轴检查点、点开原文高亮与公式恒等验算。
 
-**三种模式一键切换**　打开「模型设置」，顶部内置「本地 SGLang 双模型 / 本地实时 + 云端深推 / 纯云端 API 开箱即用」三个预设。无独立显卡的电脑填入单个 OpenAI / DeepSeek / Gemini / 智谱兼容 API Key 即可使用，密钥仅经系统钥匙串 / DPAPI 加密保存在本机。
+**灵活接入常用模型**　打开「模型设置」，填入任意 OpenAI 兼容端点（OpenAI、DeepSeek、Gemini、智谱或本地兼容推理服务）即可开箱使用，也可按需配置独立的深度推理端点。密钥仅经系统钥匙串 / DPAPI 加密保存在本机。
 
 **数据默认留在本地**　所有笔记、思考画板、检查点与文献摘录全部存在本地 SQLite。后续小版本更新走应用内 Ed25519 签名热更新，无需反复重装。
 
@@ -137,50 +137,42 @@ claude mcp add pensieve -s user -e PENSIEVE_AGENT_TOKEN=psv_xxx -- python3 "$(pw
 选中卡片进入底部聚焦条编辑时，按 <kbd>⌘S</kbd> 保存当前卡片，切走时也会自动保存；<kbd>⌘⇧S</kbd> 始终留给全局保存检查点，不会互相冲突。
 
 <details>
-<summary>怎么把日常权衡沉淀成专属 0.6B 认知网关？</summary>
+<summary>怎么把日常权衡沉淀成可溯源的个人判断数据集？</summary>
 
-写作与整理画板期间，Pensieve 会在本地伴随记录你在真实场景里的软倾向信号；写完后由无外部工具权限的受限 Pi Agent 提炼候选条目。只有经过你本人逐条核对、并单独开启「训练授权」的条目，才会导出为防泄漏的 AgentJev 数据集，用来在本地以纯 PyTorch（零 `peft` 依赖）微调 `Qwen3-0.6B` 决策网关并热重载到 `:30001`。完整设计见 [个人路由数据集与 0.6B 微调闭环 Spec](docs/architecture/personal-routing-dataset-loop.md)。
+写作与整理画板期间，Pensieve 会在本地伴随记录你在真实场景里的软倾向信号；写完后由无外部工具权限的受限 Pi Agent 提炼候选条目。只有经过你本人逐条核对、并单独开启「训练授权」的条目，才会按确定性防泄漏分区导出为结构化个人判断数据集。完整设计见 [个人路由数据集闭环 Spec](docs/architecture/personal-routing-dataset-loop.md)。
 
 </details>
 
 <details>
 <summary>为什么旁路检索结果不会自动拼进主模型 Prompt？</summary>
 
-Pensieve 坚持正文为线性思考的唯一事实源：旁路本地检索（SQLite 词法 + 可选零显存 CPU INT8 ONNX `bge-small-zh-v1.5`）只在界面侧静默提示 `📎` 历史参考，未经你手动点击固定引用（`pin-reference`），绝不静默拼入 `:30000` 主生成 Prompt；同样，外部文献 `source` 节点与未核对候选也不会静默污染你的个人数据集。
+Pensieve 坚持正文为线性思考的唯一事实源：旁路本地检索（SQLite 词法 + 可选零显存 CPU INT8 ONNX `bge-small-zh-v1.5`）只在界面侧静默提示 `📎` 历史参考，未经你手动点击固定引用（`pin-reference`），绝不静默拼入主生成 Prompt；同样，外部文献 `source` 节点与未核对候选也不会静默污染你的个人数据集。
 
 </details>
 
-## 本地 SGLang 与运行模式
+## 模型接入
 
-Pensieve 会根据模型端点配置自动在三种形态间分流，无需切分支或改代码：
+Pensieve 支持无缝接入任意 OpenAI 兼容模型接口，也支持纯离线写作与内置示例体验：
 
-| 运行模式 | 适用设备 | `:30001` 门控与防抖策略 |
+| 接入方式 | 适用场景 | 特点 |
 | --- | --- | --- |
-| **`local_sglang`**（离线旗舰） | AMD W7900D 48GB / NVIDIA 12GB+ 独显 | `:30001` 零输出 Token 概率门控（`<30ms`）+ `:30000` `RadixAttention` 检查点前缀复用，`420ms / 1200ms` 极速出卡 |
-| **`hybrid`**（混合主力） | 有本地独显 + 按需调云端旗舰模型 | 日常打字走本地零账单实时流，点击「广域深推」时按需调外部深推 API，断网自动回退本地 |
-| **`cloud_api`**（无卡即用） | 轻薄本 / MacBook（单云端 API Key） | 0ms 短路跳过 `:30001`，自动切换 `1.2s` 省流防抖并剥离 SGLang 专属字段 |
+| **云端 API 开箱即用** | MacBook / 轻薄本等无独立显卡设备 | 仅填一个 OpenAI / DeepSeek / Gemini / 智谱兼容 API Key，自动开启省流防抖与结构化输出兼容探测 |
+| **本地推理服务** | 自建本机或局域网推理环境 | 填写本地 OpenAI 兼容端点，支持全离线隐私写作，断网不阻断核心编辑与本地检索 |
+| **按需云端深推（可选）** | 日常轻量模型 + 疑难分支调旗舰模型 | 仅在用户显式点击「广域深推」时调用独立深推端点，未配置或断网时自动平滑回退主模型 |
 
 <details>
-<summary>查看一键启动本地 SGLang、12GB 轻量档、--mock 演示与纯云端配置</summary>
+<summary>查看命令行 .env 配置与可选本地向量模型准备</summary>
 
 ```bash
-# 查看当前机器自动探测结果与启动命令（不拉起进程）
-./scripts/start_local_sglang.sh --dry-run
+# 复制示例配置并填写 PENSIEVE_AUTH_PASSWORD 与 PENSIEVE_LLM_BASE_URL / MODEL / API_KEY
+cp .env.example .env
+set -a && source .env && set +a
+.venv/bin/python -m server.main
+# 打开 http://127.0.0.1:8095/write
 
-# 无 GPU 零配置内置演示模式（打开 http://127.0.0.1:8095/write，默认密码 pensieve-demo）
-./scripts/start_local_sglang.sh --mock
-
-# 自动探测 GPU 一键启动 :30001（决策网关）+ :30000（主生成模型）+ :8095（Pensieve）
-./scripts/start_local_sglang.sh
-
-# 12GB 显存轻量档（Qwen/Qwen3-0.6B + Qwen/Qwen3-4B-FP8）
-./scripts/start_local_sglang.sh --profile local-12g
-
-# 可选：预先下载零显存 CPU INT8 ONNX 中文向量模型
+# 可选：预先下载零显存 CPU INT8 ONNX 中文向量模型，增强旁路历史检索与文献语义召回
 .venv/bin/python tools/download_embedding_model.py
 ```
-
-纯云端 API 启动方式：复制 `.env.example` 为 `.env`，填写 `PENSIEVE_AUTH_PASSWORD` 与 `PENSIEVE_LLM_BASE_URL / MODEL / API_KEY`，注释 `PENSIEVE_DECISION_BASE_URL` 并设 `PENSIEVE_OFFLINE=0`，然后执行 `.venv/bin/python -m server.main`。Windows WSL2 + RTX 4070 Super 部署见 [scripts/setup_wsl_4070s.sh](scripts/setup_wsl_4070s.sh)；离线黑客松评测见 [Build on SGLang 2027 指南](docs/hackathon/BUILD_ON_SGLANG_2027.md)。
 
 </details>
 
@@ -203,14 +195,12 @@ flowchart LR
     API --> PI
   end
 
-  subgraph Inference["本地 SGLang 双模型协同 (可选云端 API)"]
-    GATE["决策门控 (:30001)<br/>Qwen3-0.6B · POST /v1/decisions"]
-    MAIN["主生成引擎 (:30000)<br/>Qwen4-35B-A3B / Qwen3-4B-FP8 · RadixAttention"]
-    DEEP["可选外部深推 API<br/>仅显式点击「广域深推」触发"]
+  subgraph Inference["模型推理层 (OpenAI 兼容云端或本地端点)"]
+    MAIN["主推理端点<br/>流式增量图谱生成 · 节点发散 · 公式校验"]
+    DEEP["可选外部深推端点<br/>仅显式点击「广域深推」触发"]
   end
 
   UI <-->|"HTTP / SSE"| API
-  API --> GATE
   API --> MAIN
   API -.-> DEEP
 ```
