@@ -11,9 +11,18 @@ Write freely in the standalone desktop app—or reason through complex plans in 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
-<p align="center">
-  <img src="docs/assets/pensieve-hero-demo.gif" alt="Pensieve realtime thinking graph, symbolic formula verification, and checkpoint branching demo" width="100%" />
-</p>
+### 75-Second Real-Product Demo Video (1080p with Audio)
+
+https://github.com/user-attachments/assets/0e9d989b-a13c-417c-883d-d22fe33320f4
+
+| Timestamp | Chapter | What You Will See |
+| :--- | :--- | :--- |
+| `00:17` | **Write-to-Graph Realtime Stream** | Write naturally on the left while structured IBIS semantic cards stream onto the canvas on every pause |
+| `00:28` | **Source-Span Traceability** | Click any card to highlight its exact Unicode code-point slice in your raw prose |
+| `00:35` | **Multi-Perspective Layouts** | Vertical & horizontal layouts, semantic zoom LOD, and the zero-blur 120fps horizon canvas |
+| `00:41` | **Action Wheel Divergence** | Summon the radial action wheel on any card to deepen, challenge counterexamples, or break down action steps |
+| `00:46` | **Cross-Board Atlas & Knowledge Base** | Multi-board Knowledge Atlas constellation view, inbox PDF/doc deep-dive, and zero-VRAM sidecar retrieval |
+| `01:03` | **Light Theme & Publication Export** | Instant Dark/Light theme & dual-palette Radix Tree icon switch, plus publication-grade `.svg` / `.png` / `.xmind` / `.canvas` / `.mmd` export |
 
 ### Why Pensieve?
 
@@ -37,9 +46,9 @@ Pensieve keeps **your raw prose as the single source of truth** (`raw.slice(star
 - **Realtime IBIS Thinking Graph & Targeted Node Divergence**: Streams unified IBIS semantic cards (`issue` / `conclusion` / `formula` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source`) rendered at 60fps via `@xyflow/react` + `d3-hierarchy` damped `requestAnimationFrame` interpolation + `Motion v12`. Supports drag-pinned coordinates, subtree folding, cross-branch reference edges, symbolic LaTeX formula equivalence checking, and per-node localized divergence (*Deepen*, *Counterexamples & Boundaries*, *Action Steps*, *Broad Exploration*).
 - **Strict Unicode Slice Verification & Origin Isolation**: Every graph node, personal fact/preference candidate, and judgment case extracted from prose is verified against half-open Unicode code-point offsets (`raw.slice(start, end) === quote`). Prose remains the sole source of truth; pruning (`prune.ts`) applies strictly to `origin === 'body'` nodes so node-divergent subtrees and literature `source` nodes are never accidentally wiped, and unreviewed candidates never pollute long-term personal memory.
 - **`RadixAttention` Checkpoint Prefix Alignment**: Every reasoning milestone persists to `thought_checkpoints` with timeline hover diffing and one-click lossless branching (archiving older branches cleanly). Main generation prompts append strictly in parent-to-child checkpoint order with byte-immutable solidified blocks to maximize SGLang `RadixAttention` KV cache hits. `Qwen4` `reasoning_effort` routing is strictly typed to `Literal["off", "low", "high", "xhigh"]`.
-- **Zero-VRAM Offline Sidecar RAG & Literature Deep-Dive**: Runs hybrid local retrieval asynchronously outside the critical generation path (SQLite FTS/lexical + optional CPU INT8 ONNX `bge-small-zh-v1.5`, 0 GPU VRAM) and surfaces neutral `📎` **sidecar references**. Unpinned sidecar hits are strictly isolated from the `:30000` prompt until the user explicitly clicks `pin-reference`. Any node can attach local PDF, DOCX, XLSX, CSV, Markdown, or TXT documents from the **inbox** to spawn span-grounded `source` nodes.
+- **Zero-VRAM Offline Sidecar RAG, Knowledge Atlas & Publication Exports**: Runs hybrid local retrieval asynchronously outside the critical generation path (SQLite FTS/lexical + optional CPU INT8 ONNX `bge-small-zh-v1.5`, 0 GPU VRAM) and surfaces neutral `📎` **sidecar references**. Unpinned sidecar hits are strictly isolated from the `:30000` prompt until explicitly pinned. Explore cross-board connections in the zoom-adaptive **Knowledge Atlas**, attach local PDF/DOCX/XLSX/CSV/MD/TXT references to spawn span-grounded `source` nodes, and export multi-compartment vector `.svg`, high-DPI `.png`, `.dossier.md`, `.xmind`, Obsidian `.canvas`, `.opml`, or `.mmd`.
 - **Verifiable Personal Judgment Dataset & `0.6B` Personalization Loop**: Passively records canvas curation actions and soft IBIS routing preferences (`thinking_routing_cases`) during writing. After capture, a sandboxed tool-less Pi Agent extracts structured candidates; only items with explicit human review **and** separate **training authorization** export into deterministic, leakage-free AgentJev packages—feeding a built-in, `peft`-free pure-PyTorch LoRA pipeline that fine-tunes `Qwen3-0.6B` and hot-reloads weights onto `:30001` via `/update_weights_from_disk` with anchor-set regression gating.
-- **Single-Trunk Tri-Mode Runtime & Electron Desktop**: Automatically adapts across `local_sglang`, `hybrid` (local realtime + on-demand cloud deep exploration), and `cloud_api` without switching branches. The standalone macOS / Windows Electron desktop app bundles React, FastAPI + SQLite, and the Node Pi runtime, encrypts API keys via OS `safeStorage` (macOS Keychain / Windows DPAPI), and supports Ed25519-signed resource hot updates.
+- **Single-Trunk Tri-Mode Runtime, Companion Parallel IDE Hooks & Electron Desktop**: Automatically adapts across `local_sglang`, `hybrid`, and `cloud_api` without switching branches; pairs with zero-dependency Antigravity/Codex/Claude Code companion parallel hooks & outline-folding MCP App; and ships as a standalone macOS/Windows Electron desktop app with live Dark/Light **Pensieve Radix Tree** icons, OS `safeStorage` encryption, and Ed25519-signed resource hot updates.
 
 ---
 

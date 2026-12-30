@@ -11,9 +11,18 @@
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/Node-22.19%2B-339933.svg)](package.json)
 
-<p align="center">
-  <img src="docs/assets/pensieve-hero-demo.gif" alt="Pensieve 实时思考图谱、公式符号恒等验算与检查点分叉回退实录" width="100%" />
-</p>
+### 75 秒实拍宣传片（有声 · 1080p）
+
+https://github.com/user-attachments/assets/0e9d989b-a13c-417c-883d-d22fe33320f4
+
+| 时间 | 章节 | 亮点演示 |
+| :--- | :--- | :--- |
+| `00:17` | **边写边成图** | 左侧自由落笔，停笔瞬间右侧实时流式长出 IBIS 语义卡片与结构脉络 |
+| `00:28` | **卡片回溯原句** | 点击卡片即精准高亮原文 Unicode 切片，正文始终为唯一事实源 |
+| `00:35` | **切换图谱布局** | 纵向/横向多视角布局、语义缩放与 120fps 零高斯模糊光幕画布 |
+| `00:41` | **操作轮盘发散** | 选中卡片召唤操作轮盘，局部深挖细化、找反例边界或拆解行动步骤 |
+| `00:46` | **跨画板与资料库** | 跨画板知识图谱星图（Knowledge Atlas）、资料收件箱文献精读与零显存旁路召回 |
+| `01:03` | **浅色预览与导出** | 深浅主题与双色 Radix Tree 图标实时切换，一键导出出版级 `.svg` / `.png` / `.xmind` / `.canvas` / `.mmd` |
 
 ### 30 秒选择你的起步方式
 
@@ -27,14 +36,14 @@
 
 ## 核心特性
 
-- **自由写作与节点发散实时思考图谱**：采用统一 IBIS 语义卡片流（`issue` / `conclusion` / `formula` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source`），基于 `@xyflow/react` + `d3-hierarchy` 阻尼插值 + `Motion v12` 渲染；支持拖拽锚定坐标、子树折叠、跨分支引用边、LaTeX 公式符号恒等验算，以及选中任意节点触发「深挖细化 / 找反例边界 / 拆行动步骤 / 广域探索」局部发散。
-- **IDE 右侧栏 MCP App 插件与桌面端无感回流**：原生支持 MCP Apps 标准（SEP-1865），可在 Antigravity、Codex 与 Claude Code 中直接把长对话推理沉淀为结构化**思考画板**，支持导出 `.svg` / `.png` / `.xmind` / Obsidian `.canvas` / `.mmd`，并在桌面端启动时幂等合入本地主库。
+- **自由写作与节点发散实时思考图谱**：采用统一 IBIS 语义卡片流（`issue` / `conclusion` / `formula` / `fact` / `action` / `option` / `pro` / `con` / `ghost_question` / `source`），基于 `@xyflow/react` + `d3-hierarchy` 阻尼插值 + `Motion v12` 与零高斯模糊 120fps 光幕背景渲染；支持拖拽锚定坐标、子树折叠、跨分支引用边、LaTeX 公式符号恒等验算，以及选中任意节点召唤操作轮盘触发「深挖细化 / 找反例边界 / 拆行动步骤 / 广域探索」局部发散。
+- **IDE 右侧栏 MCP App、伴随并行长卡与出版级导出**：原生支持 MCP Apps 标准（SEP-1865）与 Antigravity 生命周期 Hook 伴随后台 Worker（支持 `smart` / `always` / `off` 模式切换与大纲折叠），在 Claude Code / Codex / Antigravity 中一边对话一边自动生长结构化**思考画板**；支持出版级动态分舱矢量 `.svg`、高清 `.png`、研究档案 `.dossier.md`、`.xmind`、Obsidian `.canvas`、`.opml` 与 `.mmd` 导入导出，并在桌面端启动时幂等回流本地主库。
 - **单主干三态自动分流（离线 SGLang / 混合 / 纯云端开箱即用）**：旗舰模式运行本地 SGLang 双模型（`:30001` 20ms 零输出门控 + `:30000` 主生成流 + `RadixAttention` 前缀复用）；日常可用「本地实时 + 按需云端深推」混合态；无独显设备填入单个 OpenAI / DeepSeek / Gemini / 智谱兼容 API Key 即可开箱体验（自动剥离 SGLang 专属字段、记忆 `json_schema` 能力、0ms 短路 `:30001` 并切换 `1.2s` 省流防抖）。
 - **原文 Unicode 切片证据强校验**：从正文提取的图谱节点、事实偏好候选与判断案例均严格校验 Unicode code point 半开区间切片（`raw.slice(start, end) === quote`），正文为唯一事实源，不暗中篡改用户输入。
 - **Checkpoint 分支回退与前缀缓存加速**：每次思考里程碑落库至 `thought_checkpoints`，支持时间轴悬停差异预览与一键无损回退分叉（旧分支平滑折叠归档）；Prompt 严格按父子 Checkpoint 路径顺序追加，精准命中 SGLang `RadixAttention` 前缀树缓存。
-- **零显存旁路本地知识检索与文献深挖**：在主思考流之外异步运行本地混合检索（SQLite 词法 + 可选 CPU INT8 ONNX `bge-small-zh-v1.5`，0 显存占用），静默呈现 `📎` 历史参考角标；支持为任意节点挂载本地 PDF / DOCX / XLSX / CSV / MD / TXT 文献并划词派生可溯源 `source` 节点。
+- **跨画板知识图谱（Knowledge Atlas）与零显存旁路文献深挖**：在主思考流之外异步运行本地混合检索（SQLite 词法 + 可选 CPU INT8 ONNX `bge-small-zh-v1.5`，0 显存占用），静默呈现 `📎` 历史参考角标；支持为任意节点挂载本地 PDF / DOCX / XLSX / CSV / MD / TXT 文献并划词派生可溯源 `source` 节点，同时提供支持缩放自适应标签与孤立点筛选的跨画板知识星图。
 - **可溯源个人判断数据集与 `0.6B` 认知网关微调闭环**：写作期间伴随采集画布操作与 IBIS 软倾向信号（`thinking_routing_cases`），写完后经受限 Pi Agent 提取事实与判断候选，经本人核对与独立训练授权后按确定性防泄漏分区合流导出 AgentJev 训练包，并支持内置零 `peft` 依赖 PyTorch LoRA 微调 `Qwen3-0.6B` 与 `:30001` 热重载。
-- **本地优先 Electron 桌面端**：内置 React 前端、FastAPI + SQLite 后端与 Node Pi 运行时，支持 macOS / Windows 独立安装与离线写作；模型设置内置三模式一键预设，凭据经系统 `safeStorage` 加密存储，同时支持按需切换连接自托管服务器。
+- **本地优先 Electron 桌面端与双色 Radix Tree 图标**：内置 React 前端、FastAPI + SQLite 后端与 Node Pi 运行时，支持 macOS / Windows 独立安装与离线写作；模型设置内置三模式一键预设，凭据经系统 `safeStorage` 加密存储，支持应用内深浅/跟随主题实时切换 **Pensieve Radix Tree** 图标与 Ed25519 签名热更新。
 
 ---
 
