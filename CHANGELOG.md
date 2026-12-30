@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.13] - 2026-12-30
+
+### Added
+
+- **Publication-Grade SVG & High-DPI PNG Board Export (`frontend/src/features/thinking/boardSvg*.ts`, `BoardIoMenu.tsx`, `server/thinking_io.py`, `clients/desktop/local-service.js`)**:
+  - Modularized the frontend SVG/PNG export pipeline (`boardSvgMath.ts`, `boardSvgEdges.ts`, `boardSvgText.ts`, `boardSvgExport.ts`) and synchronized the backend SVG renderer so exported boards preserve dynamic multi-compartment cards (notes, AI reviews, verbatim quotes, reference citations, and vector math formulas), center narrow boards cleanly, avoid horizontal edge-pill card overlap, and report PNG scale feedback on oversized graphs.
+  - Updated the Electron local proxy CSP (`font-src 'self' data:; img-src 'self' data: blob:`) so high-DPI PNG rasterization and embedded fonts render reliably inside the desktop shell.
+- **IDE Companion Parallel Thinking Board Hook, Background Worker & MCP App Folding (`tools/pensieve_hook.py`, `tools/pensieve_parallel_worker.py`, `frontend/src/mcp-app/`, `plugins/{antigravity,codex}`)**:
+  - Added ultra-fast lifecycle hooks (`PreInvocation` / `PostToolUse` / `Stop`) and a zero-dependency companion worker with 3-tier adaptive routing (desktop main service, local loopback model, or offline zero-LLM diagnostic triage), lease locks, and delta outline injection.
+  - Added MCP App outline branch/card folding (`outlineFolding.ts`), in-panel companion parallel mode switching (`smart` / `always` / `off` via `pensieve_app_get_parallel_status` and `pensieve_app_set_parallel_mode`), concise conclusion-first card prompts, and updated Antigravity / Codex plugin bundles.
+- **Knowledge Atlas Large-Graph Scalability (`KnowledgeAtlasModal.tsx`, `knowledgeAtlasLayout.ts`, `knowledge-atlas.css`)**:
+  - Added zoom-adaptive label culling, isolated-node hiding, dynamic maximum zoom, focus-to-selected-node centering, and prioritized hover/selection z-ordering for dense multi-board atlases.
+
+### Changed
+
+- **Zero-Blur 120fps Writing Backdrop & Semantic Card Visual Polish (`AuroraBackdrop.tsx`, `ThinkingCardNode.tsx`, `ThinkingEdge.tsx`, `dotRoam.ts`, `WritePage.tsx`)**:
+  - Replaced heavy SVG Gaussian blur ribbons with a zero-blur Horizon Optical Veil and silver filaments (`AuroraBackdrop.tsx`), refined semantic card corner radius (`8px`, synchronized with `dotRoam.ts`), added concise semantic spec codes (`ISS`/`DEC`/`EQ`/…), and guarded the empty-prose residual banner against firing on initially empty boards.
+- **Desktop Shell Upgrade (`hotUpdate.minShellVersion = 0.2.13`)**:
+  - Raised `hotUpdate.minShellVersion` to `0.2.13` because `clients/desktop/local-service.js` updates the Electron local proxy Content-Security-Policy for desktop PNG/font rendering; existing installations will be guided to install the full `v0.2.13` package cleanly while preserving local SQLite data and OS-encrypted keys.
+
+### Fixed
+
+- **Diagnostic Pitfall Recall Noise & Lite Store Test Isolation (`server/thinking_graph.py`, `server/lite_sync.py`, `tools/pensieve_lite_store.py`, `tests/conftest.py`)**:
+  - Filtered noisy diagnostic card fragments and required specific keyword matches in `recall_desktop_pitfalls`.
+  - Isolated temporary pytest/sandbox paths (`_is_temp_test_path`, `PENSIEVE_LITE_REGISTRY_PATH`) so test runs never register into or scan a developer's live `~/.pensieve` plugin board registry.
+
 ## [0.2.12] - 2026-12-29
 
 ### Added
