@@ -29,7 +29,7 @@
   <a href="README.md">简体中文</a>
 </p>
 
-<p align="center">macOS (Apple Silicon / Intel) · Windows 10/11 · v0.2.14 · 简体中文 / English · Apache-2.0</p>
+<p align="center">macOS (Apple Silicon / Intel) · Windows 10/11 · v0.3.0 · 简体中文 / English · Apache-2.0</p>
 
 https://github.com/user-attachments/assets/f11623d2-5b0d-4c44-a105-18fa3f897e12
 

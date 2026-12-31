@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- **Pure-Rust Tauri v2 Single-Process Desktop Runtime (`crates/pensieve-desktop`, `crates/pensieve-server`, `crates/pensieve-storage`, `crates/pensieve-thinking`, `crates/pensieve-llm`, `crates/pensieve-ingest`, `crates/pensieve-io`, `crates/pensieve-memory`, `crates/pensieve-domain`, `crates/pensieve-cli`)**:
+  - Replaced the ~177 MB Electron + PyInstaller desktop packaging pipeline with a ~14 MB pure-Rust Tauri v2 single-process native runtime (`#![forbid(unsafe_code)]`), cutting installer size by >90% and eliminating bundled Python/Chromium runtime overhead across macOS (Apple Silicon / Intel) and Windows x64.
+  - Served the React SPA and internal `/api/*` surface in-process over Tauri's custom protocol (`pensieve://app` on macOS/Linux, `http://pensieve.localhost` on Windows WebView2) with strict origin/CSP confinement, while physically isolating the external MCP Agent TCP port (`127.0.0.1:0`) strictly to `/api/agent/v1/*`.
+  - Implemented zero-buffering incremental SSE streaming over Tauri v2 native IPC (`tauri::ipc::Channel` + `CancellationToken` registry) with `AbortSignal` preemption for `/api/events` and `/api/thinking/{stream,diverge,card-chat,tour}`, requiring zero changes to frontend streaming logic.
+  - Wired the full `window.pensieveWorkspace` bridge, native macOS/Windows menus, singleton native `model-settings` and `setup` subwindows, OS-native keychain secret storage (`OsKeyringVault` with zero plaintext on disk), light/dark dual-palette app icon switching & `revealIconAsset`, and mirror-backed update checks.
+- **Full Rust Parity for Routing Dataset Governance & Companion Sampling Hooks (`crates/pensieve-storage/src/routing_*.rs`, `crates/pensieve-server/src/routes_routing_{dataset,mirror}.rs`)**:
+  - Implemented all routing-case write, review, retraction, and AgentJev export routes (`POST /api/thinking/routing-cases/{capture,retract-prune,batch-review,export}`, `PATCH /{case_id}`, full hydration & 0.6B IBIS mirror prediction) plus companion hooks in `pin-reference`, `rollback`, `nodes/adopt`, `thinking_engine`, and `thinking_diverge`, reaching 132/132 (21/21 spec files) Playwright E2E green against `pensieve-server`.
+- **Tri-Platform Pure-Rust Tauri v2 Release CI & Workspace CI (`.github/workflows/desktop.yml`, `.github/workflows/ci.yml`)**:
+  - Updated GitHub Actions desktop packaging to compile, self-test, and run `tests/test_rust_phase4_desktop.py` against the packaged pure-Rust release binaries on `macos-15` (arm64), `macos-15-intel` (x64), and `windows-2025` (x64), publishing canonical `.dmg`/`.zip`/`.exe` installers, `SHA256SUMS.txt`, and `pensieve-latest.json`.
+
+### Changed
+
+- **Unified Visual Polish & Emoji-Free Semantic UI (`frontend/src/**`, `tools/mcp-app/pensieve-app.html`)**:
+  - Refined semantic badges, toolbar buttons, action-wheel triggers, and MCP App headers across light and dark themes for consistent WCAG AA contrast and cleaner typography without decorative emoji clutter.
+- **Smooth Upgrade Path from `v0.2.x` Electron Builds (`crates/pensieve-desktop/src/{keychain_config.rs,tauri_app.rs}`, `clients/desktop/model-settings-window.js`)**:
+  - Preserves existing SQLite databases (`local/pensieve.db`), workspace state, and saved model endpoints in-place; detects legacy Electron `safeStorage` `model-config.json` automatically on first launch and opens Model Settings with a clear one-time prompt to re-enter the API key into the OS-native keychain.
+
 ## [0.2.14] - 2026-12-30
 
 ### Added
