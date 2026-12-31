@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pensieve-domain",
+    "crates/pensieve-memory",
+    "crates/pensieve-io",
+    "crates/pensieve-ingest",
+    "crates/pensieve-storage",
+    "crates/pensieve-llm",
+    "crates/pensieve-thinking",
+    "crates/pensieve-server",
+    "crates/pensieve-cli",
+    "crates/pensieve-pybridge",
+    "crates/pensieve-desktop",
+]
+
+[workspace.package]
+version = "0.2.14"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["json", "multipart", "query"] }
+base64 = "0.22"
+bytes = "1.9"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+csv = "1.3"
+ed25519-dalek = { version = "2", features = ["std"] }
+flate2 = "1.0"
+futures-core = "0.3"
+futures-util = "0.3"
+hex = "0.4"
+http = "1.2"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+lopdf = "0.34"
+proptest = "1.6"
+pyo3 = { version = "0.24", features = ["abi3-py312"] }
+quick-xml = "0.38"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tauri = { version = "2", features = ["custom-protocol", "image-png"] }
+tauri-build = "2"
+tauri-plugin-updater = "2"
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "fs"] }
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+pensieve-domain = { path = "crates/pensieve-domain" }
+pensieve-memory = { path = "crates/pensieve-memory" }
+pensieve-io = { path = "crates/pensieve-io" }
+pensieve-ingest = { path = "crates/pensieve-ingest" }
+pensieve-storage = { path = "crates/pensieve-storage" }
+pensieve-llm = { path = "crates/pensieve-llm" }
+pensieve-thinking = { path = "crates/pensieve-thinking" }
+pensieve-server = { path = "crates/pensieve-server" }
+pensieve-desktop = { path = "crates/pensieve-desktop" }

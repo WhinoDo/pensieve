@@ -7,6 +7,10 @@ __pycache__/
 /dist/
 /build/
 
+# Rust / Cargo / PyO3
+/target/
+**/proptest-regressions/
+
 # Node / Frontend / Desktop
 node_modules/
 frontend/dist/

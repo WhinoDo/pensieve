@@ -1,0 +1,47 @@
+[package]
+name = "pensieve-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pensieve_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pensieve-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+pensieve-domain.workspace = true
+pensieve-memory.workspace = true
+pensieve-io.workspace = true
+pensieve-ingest.workspace = true
+pensieve-llm.workspace = true
+pensieve-thinking.workspace = true
+pensieve-storage.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+http.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

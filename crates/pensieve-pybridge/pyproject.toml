@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pensieve-core-rs"
+version = "0.2.14"
+description = "Pensieve native Rust domain, hybrid memory, and board I/O kernels"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+module-name = "pensieve_core_rs"
+features = ["extension-module"]
