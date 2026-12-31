@@ -124,10 +124,12 @@ async fn primary_stream_attaches_xgrammar_schema_and_retries_length_truncation()
         StreamTurnInput {
             diary_id: "board-p0-retry".to_owned(),
             body: "对比 SQLite 与 DuckDB 的写入并发与分析性能，权衡离线体积与事务风险。".to_owned(),
+            prev_body: None,
             current_graph: json!({ "nodes": [], "edges": [] }),
             parent_ckpt_id: None,
             seq: 1,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),
@@ -192,10 +194,12 @@ async fn incomplete_trailing_clause_and_cosmetic_emoji_short_circuit_without_llm
         StreamTurnInput {
             diary_id: "board-p1-clause".to_owned(),
             body: "我们准备把核心状态迁移到".to_owned(),
+            prev_body: None,
             current_graph: json!({ "nodes": [], "edges": [] }),
             parent_ckpt_id: None,
             seq: 1,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),
@@ -241,10 +245,12 @@ async fn incomplete_trailing_clause_and_cosmetic_emoji_short_circuit_without_llm
         StreamTurnInput {
             diary_id: "board-p1-cosmetic".to_owned(),
             body: "第一阶段已经完成验证。  🎉👨‍👩‍👧‍👦\n".to_owned(),
+            prev_body: None,
             current_graph: base_graph,
             parent_ckpt_id: Some(ckpt_id),
             seq: 2,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),
@@ -336,10 +342,12 @@ async fn deletion_reconcile_uses_reconcile_schema_and_blocks_non_body_removal() 
         StreamTurnInput {
             diary_id: "board-c1".to_owned(),
             body: curr_body.to_owned(),
+            prev_body: None,
             current_graph: graph,
             parent_ckpt_id: Some(ckpt_id),
             seq: 2,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),
@@ -680,10 +688,12 @@ async fn stream_coalesces_continuation_streams_sidecar_rag_concurrently_and_auto
         StreamTurnInput {
             diary_id: untitled_id.clone(),
             body: curr_body.to_owned(),
+            prev_body: None,
             current_graph: seed_graph.clone(),
             parent_ckpt_id: ckpt_u["ckpt_id"].as_str().map(str::to_owned),
             seq: 1,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),
@@ -709,7 +719,8 @@ async fn stream_coalesces_continuation_streams_sidecar_rag_concurrently_and_auto
         first_rag_idx < first_op_idx,
         "concurrent sidecar rag_hint should arrive while :30000 is still prefilling"
     );
-    assert_eq!(evs1[first_rag_idx].data["pinned"], json!(false));
+    assert_eq!(evs1[first_rag_idx].data["hint"]["pinned"], json!(false));
+    assert!(evs1[first_rag_idx].data["hint"]["ref_id"].as_str().is_some());
 
     // 1b. Coalescer merged `n_ext` in-place onto `n1` and remapped `n_child.parent_id` -> `n1`.
     let done1 = evs1.iter().find(|e| e.event == "done").expect("done 1");
@@ -735,10 +746,12 @@ async fn stream_coalesces_continuation_streams_sidecar_rag_concurrently_and_auto
         StreamTurnInput {
             diary_id: named_id.clone(),
             body: curr_body.to_owned(),
+            prev_body: None,
             current_graph: seed_graph,
             parent_ckpt_id: None,
             seq: 2,
             auto_checkpoint: false,
+            pruned_locally: false,
             topology_override: None,
         },
         CancellationToken::new(),

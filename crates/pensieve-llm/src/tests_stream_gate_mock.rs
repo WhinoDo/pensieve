@@ -276,11 +276,58 @@ async fn mock_thinking_engine_deterministic_ibis_unicode_evidence_and_divergence
         user_prompt: String::new(),
         default_stage: NodeStage::Candidate,
         max_cards: 3,
+        reference_chunks: Vec::new(),
     };
     let div_ops_1 = engine.diverge_node(&div_req);
     let div_ops_2 = engine.diverge_node(&div_req);
     assert_eq!(div_ops_1, div_ops_2);
     assert!(!div_ops_1.is_empty());
+
+    // Reference-grounded mock divergence attaches verified inbox_doc evidence + ref_doc_ids
+    let ref_div = engine.diverge_node(&DivergeRequest {
+        target_node_id: "src_doc1".to_owned(),
+        target_kind: CardKind::Source,
+        target_label: "本地轻量化向量检索方案".to_owned(),
+        mode: DivergeMode::DrillDown,
+        user_prompt: String::new(),
+        default_stage: NodeStage::Candidate,
+        max_cards: 2,
+        reference_chunks: vec![crate::MockReferenceChunk {
+            doc_id: "src-123".to_owned(),
+            doc_title: "本地轻量化向量检索方案".to_owned(),
+            chunk_id: "chk-1".to_owned(),
+            heading: "零显存语义检索".to_owned(),
+            char_start: 10,
+            char_end: 60,
+            chunk_text: "使用 CPU 上的 INT8 ONNX 中文向量模型对分块文献做离线语义召回。".to_owned(),
+        }],
+    });
+    assert!(ref_div.iter().any(|op| matches!(
+        op,
+        MockGraphOp::UpsertNode {
+            origin: NodeOrigin::Reference,
+            evidence: Some(ev),
+            ref_doc_ids,
+            ..
+        } if ev.source_type.as_deref() == Some("inbox_doc")
+            && ev.source_id.as_deref() == Some("src-123")
+            && ref_doc_ids.iter().any(|d| d == "src-123")
+    )));
+
+    // Risk sentence mentioning "快" classifies as Con (not Pro)
+    let risk_ops = engine.generate_body_ops(
+        "核心议题：镜头导读节奏。\n风险是镜头切换太快容易晃眼。",
+        &[],
+        None,
+    );
+    assert!(risk_ops.iter().any(|op| matches!(
+        op,
+        MockGraphOp::UpsertNode {
+            kind: CardKind::Con,
+            label,
+            ..
+        } if label.contains("镜头切换太快")
+    )));
 
     let existing = vec![
         ExistingGraphNode {

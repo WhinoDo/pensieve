@@ -24,6 +24,7 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

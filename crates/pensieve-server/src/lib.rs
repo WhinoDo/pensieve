@@ -18,8 +18,10 @@ pub mod routes_backup;
 pub mod routes_diary;
 pub mod routes_diary_ext;
 pub mod routes_inbox;
+pub mod routes_judgments;
 pub mod routes_meta;
 pub mod routes_mobile_sync;
+pub mod routes_personal;
 pub mod routes_thinking;
 mod routes_thinking_ckpts;
 mod routes_thinking_kb;
@@ -29,6 +31,7 @@ pub mod state;
 mod thinking_diverge;
 pub mod thinking_engine;
 mod thinking_gate_parse;
+mod thinking_ghost;
 mod thinking_mock_wire;
 mod thinking_sidecar;
 
@@ -58,6 +61,8 @@ pub fn build_full_router(state: Arc<ServerState>) -> Router {
         .merge(routes_agent::agent_tokens_router())
         .merge(routes_agent::agent_v1_router())
         .merge(routes_diary::router())
+        .merge(routes_personal::router())
+        .merge(routes_judgments::router())
         .merge(routes_inbox::router())
         .merge(routes_backup::router())
         .merge(routes_mobile_sync::router())

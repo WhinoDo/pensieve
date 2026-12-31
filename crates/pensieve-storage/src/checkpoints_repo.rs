@@ -405,14 +405,30 @@ impl StorageEngine {
     }
 
     /// Lists all checkpoints for `diary_id` ordered monotonically by `logical_seq`.
+    ///
+    /// Matches `server/thinking_graph.py::list_checkpoints`: when `summary_only` is `true`,
+    /// the latest active checkpoint still returns its full `graph` and `diary_body_snapshot`
+    /// (`summary_only: false`) while non-active checkpoints return lightweight summaries.
     pub fn list_checkpoints(
         &self,
         diary_id: &str,
         summary_only: bool,
     ) -> StorageResult<Vec<Value>> {
         self.with_reader(|conn| {
+            let active_id = if summary_only {
+                select_latest_active_checkpoint_row_conn(conn, diary_id)?.map(|r| r.ckpt_id)
+            } else {
+                None
+            };
             let rows = load_checkpoints_ordered_conn(conn, diary_id)?;
-            Ok(rows.into_iter().map(|r| r.to_json(summary_only)).collect())
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    let summarize =
+                        summary_only && active_id.as_deref() != Some(r.ckpt_id.as_str());
+                    r.to_json(summarize)
+                })
+                .collect())
         })
     }
 

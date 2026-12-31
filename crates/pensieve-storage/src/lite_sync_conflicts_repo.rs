@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::checkpoints_repo::{
-    activate_checkpoint_branch_in_tx, insert_checkpoint_in_tx, CreateCheckpointParams,
+    activate_checkpoint_branch_in_tx, insert_checkpoint_in_tx,
+    select_latest_active_checkpoint_row_conn, CreateCheckpointParams,
 };
 use crate::error::{StorageError, StorageResult};
 pub(crate) use crate::lite_sync_conflict_row::{
@@ -13,6 +14,7 @@ pub(crate) use crate::lite_sync_conflict_row::{
     UpsertConflictSpec,
 };
 pub use crate::lite_sync_digests::{board_content_digest, graph_state_digest};
+use crate::lite_sync_preview::preserve_desktop_ui_fields;
 use crate::migrations::{now_utc_iso, table_exists};
 use crate::pool::StorageEngine;
 use crate::thinking_boards_repo::{
@@ -172,6 +174,17 @@ impl StorageEngine {
                     ));
                 }
             }
+            if let Some(ref exp_gdig) = req.expected_desktop_graph_digest {
+                if current
+                    .get("current_desktop_graph_digest")
+                    .and_then(Value::as_str)
+                    != Some(exp_gdig.as_str())
+                {
+                    return Err(StorageError::Conflict(
+                        "桌面图谱摘要不匹配，请刷新后重试".to_owned(),
+                    ));
+                }
+            }
 
             let store_key = current
                 .get("store_key")
@@ -242,10 +255,14 @@ impl StorageEngine {
                          WHERE board_id = ?6",
                         params![m_title, m_body, m_mood, m_energy, ts, target_board_id],
                     )?;
-                    let merged_graph = req
+                    let raw_merged_graph = req
                         .graph
                         .clone()
                         .unwrap_or_else(|| json!({ "nodes": [], "edges": [] }));
+                    let desktop_graph = select_latest_active_checkpoint_row_conn(conn, &target_board_id)?
+                        .and_then(|row| serde_json::from_str::<Value>(&row.graph_json).ok())
+                        .unwrap_or_else(|| json!({ "nodes": [], "edges": [] }));
+                    let merged_graph = preserve_desktop_ui_fields(&raw_merged_graph, &desktop_graph);
                     let created = insert_checkpoint_in_tx(
                         conn,
                         &CreateCheckpointParams {

@@ -430,10 +430,93 @@ async fn split_subtree(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct AtlasQuery {
+    #[serde(default)]
+    include_archived: bool,
+    #[serde(default = "default_true")]
+    include_diaries: bool,
+    #[serde(default = "default_atlas_limit")]
+    limit: usize,
+}
+
+fn default_atlas_limit() -> usize {
+    120
+}
+
+async fn get_workspace_atlas(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<AtlasQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let storage = Arc::clone(&state.storage);
+    let atlas = tokio::task::spawn_blocking(move || {
+        storage.build_workspace_knowledge_atlas(q.include_archived, q.include_diaries, q.limit)
+    })
+    .await
+    .map_err(|_| ApiError::internal("构建跨画板知识谱系异常中断"))??;
+    Ok(Json(atlas))
+}
+
+#[derive(Debug, Deserialize)]
+struct RoutingCasesQuery {
+    diary_id: Option<String>,
+    status: Option<String>,
+    workflow: Option<String>,
+    #[serde(default = "default_routing_limit")]
+    limit: usize,
+    #[serde(default)]
+    summary_only: bool,
+}
+
+fn default_routing_limit() -> usize {
+    200
+}
+
+async fn list_routing_cases(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<RoutingCasesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let storage = Arc::clone(&state.storage);
+    let out = tokio::task::spawn_blocking(move || {
+        storage.list_routing_cases(
+            q.diary_id.as_deref(),
+            q.status.as_deref(),
+            q.workflow.as_deref(),
+            q.limit,
+            q.summary_only,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal("读取路由样本列表异常"))??;
+    Ok(Json(out))
+}
+
+async fn get_gateway_tuning_status(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let storage = Arc::clone(&state.storage);
+    let out = tokio::task::spawn_blocking(move || storage.get_gateway_tuning_status())
+        .await
+        .map_err(|_| ApiError::internal("读取认知网关状态异常"))??;
+    Ok(Json(out))
+}
+
 /// Complete `/api/thinking/*` router combining boards, checkpoints, profile/KB, Lite-sync, and SSE streams.
 pub fn router() -> Router<Arc<ServerState>> {
     Router::new()
         .route("/api/thinking/capabilities", get(get_capabilities))
+        .route("/api/thinking/atlas", get(get_workspace_atlas))
+        .route("/api/thinking/routing-cases", get(list_routing_cases))
+        .route(
+            "/api/thinking/gateway-tuning/status",
+            get(get_gateway_tuning_status),
+        )
         .route("/api/thinking/boards", get(list_boards).post(create_board))
         .route(
             "/api/thinking/boards/{board_id}",

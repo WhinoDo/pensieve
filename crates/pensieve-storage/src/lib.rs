@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_tokens_repo;
+pub mod atlas_repo;
 pub mod backup;
 pub mod backup_tables;
 pub mod cascade_repo;
@@ -14,20 +15,26 @@ pub mod diaries;
 pub mod diary_queries;
 pub mod error;
 pub mod inbox_repo;
+pub mod judgment_export_repo;
+pub mod judgment_repo;
 pub mod knowledge_kb_repo;
 mod lite_sync_board;
 mod lite_sync_conflict_row;
 pub mod lite_sync_conflicts_repo;
 pub mod lite_sync_digests;
+pub mod lite_sync_preview;
 pub mod lite_sync_reader;
 pub mod lite_sync_repo;
 pub mod migration_sql;
 pub mod migrations;
 pub mod mobile_sync_repo;
+pub mod personal_imports_repo;
+pub mod personal_review_repo;
 pub mod pool;
 pub mod profile_kb_repo;
 pub mod reference_chunks_repo;
 pub mod reference_repo;
+pub mod routing_status_repo;
 pub mod sessions;
 pub mod subtree_split_repo;
 pub mod thinking_boards_repo;

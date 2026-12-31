@@ -41,7 +41,7 @@ pub use gate_client::{
 };
 pub use mock_engine::{
     DivergeMode, DivergeRequest, EvidenceSpan, ExistingGraphNode, MockGateDecision, MockGraphOp,
-    MockThinkingEngine, MAX_GHOST_QUESTIONS, MAX_MOCK_DIVERGE_CARDS,
+    MockReferenceChunk, MockThinkingEngine, MAX_GHOST_QUESTIONS, MAX_MOCK_DIVERGE_CARDS,
 };
 pub use stream_client::{
     classify_llm_dialect, has_cloud_gateway_prefix, is_local_or_private_url, is_offline_mode,

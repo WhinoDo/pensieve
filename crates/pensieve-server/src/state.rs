@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pensieve_llm::{
     is_local_or_private_url, is_offline_mode, DecisionGateClient, DecisionGateConfig,
@@ -224,6 +224,11 @@ impl ThinkingRuntime {
         let force_mock = env::var("PENSIEVE_THINKING_MOCK")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let mock_delay_ms = env::var("PENSIEVE_THINKING_MOCK_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |ms| ms.min(500));
+        let mock_engine = MockThinkingEngine::new(Duration::from_millis(mock_delay_ms));
         let offline = is_offline_mode();
 
         let (embedding_available, embedding_model_id) = match probe_onnx_model_dir(None) {
@@ -363,7 +368,7 @@ impl ThinkingRuntime {
                 stream_client: Some(primary.clone()),
                 deep_stream_client,
                 gate_client,
-                mock_engine: MockThinkingEngine::default(),
+                mock_engine,
             };
         }
 
@@ -383,7 +388,7 @@ impl ThinkingRuntime {
             stream_client: None,
             deep_stream_client: None,
             gate_client: None,
-            mock_engine: MockThinkingEngine::default(),
+            mock_engine,
         }
     }
 
@@ -407,7 +412,7 @@ impl ThinkingRuntime {
             stream_client: None,
             deep_stream_client: None,
             gate_client: None,
-            mock_engine: MockThinkingEngine::default(),
+            mock_engine: MockThinkingEngine::new(self.mock_engine.step_delay()),
         }
     }
 
@@ -449,6 +454,7 @@ pub struct ServerState {
     pub extract_semaphore: Arc<Semaphore>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub started_at: Instant,
+    pub judgment_batch_instance: String,
     pub(crate) active_streams: Mutex<HashMap<String, (u64, CancellationToken)>>,
 }
 
@@ -481,6 +487,7 @@ impl ServerState {
             extract_semaphore: Arc::new(Semaphore::new(1)),
             event_tx,
             started_at: Instant::now(),
+            judgment_batch_instance: uuid::Uuid::new_v4().simple().to_string(),
             active_streams: Mutex::new(HashMap::new()),
         })
     }

@@ -1030,7 +1030,7 @@ def test_pure_rust_mcp_sse_pin_reference_rollback_and_lite_sync_e2e(
                 assert ev1_names[-1] == "done"
 
                 # Unpinned RAG document emitted as sidecar `rag_hint`, yet MUST stay out of primary prompt!
-                rag_hints_1 = [payload for name, payload in ev1 if name == "rag_hint"]
+                rag_hints_1 = [payload["hint"] for name, payload in ev1 if name == "rag_hint"]
                 assert len(rag_hints_1) >= 1
                 assert all(h["pinned"] is False for h in rag_hints_1)
 

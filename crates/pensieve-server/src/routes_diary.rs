@@ -95,6 +95,33 @@ fn read_sync_head_blocking(storage: &StorageEngine) -> Option<(String, i64)> {
     Some((caps.epoch, head_seq))
 }
 
+pub(crate) fn spawn_offline_extract_worker(state: Arc<ServerState>, job_id: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let storage = Arc::clone(&state.storage);
+        let jid = job_id.clone();
+        if let Ok(Ok(Some(done_job))) =
+            tokio::task::spawn_blocking(move || storage.complete_extract_job_offline(&jid)).await
+        {
+            let ev_id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+            let _ = state.event_tx.send(ServerEvent {
+                id: ev_id,
+                event: "job".to_owned(),
+                data: json!({
+                    "event_id": format!("evt-{ev_id}"),
+                    "job_id": done_job.get("id").cloned().unwrap_or(Value::String(job_id)),
+                    "kind": done_job.get("kind").cloned().unwrap_or_else(|| json!("extract")),
+                    "status": done_job.get("status").cloned().unwrap_or_else(|| json!("succeeded")),
+                    "revision_id": done_job.get("input_ref").cloned().unwrap_or(Value::Null),
+                    "error_code": Value::Null,
+                    "created_at": done_job.get("updated_at").cloned().unwrap_or_else(|| json!("")),
+                })
+                .to_string(),
+            });
+        }
+    });
+}
+
 fn broadcast_sync_changed(state: &ServerState, sync_head: Option<(String, i64)>) {
     if let Some((epoch, head_seq)) = sync_head {
         let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
@@ -382,6 +409,14 @@ async fn submit_diary(
     .map_err(|_| ApiError::internal("提交日记修订任务异常中断"))??;
 
     broadcast_sync_changed(&state, sync_head);
+    if state.thinking_snapshot().mock_mode {
+        if let (Some(jid), Some("queued")) = (
+            submitted.get("job_id").and_then(Value::as_str),
+            submitted.get("job_status").and_then(Value::as_str),
+        ) {
+            spawn_offline_extract_worker(Arc::clone(&state), jid.to_owned());
+        }
+    }
     Ok(Json(submitted))
 }
 

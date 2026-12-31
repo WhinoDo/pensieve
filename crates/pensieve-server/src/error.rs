@@ -124,7 +124,9 @@ impl From<StorageError> for ApiError {
             StorageError::BadRequest(msg) | StorageError::BackupValidation(msg) => {
                 Self::bad_request(msg)
             }
+            StorageError::BadRequestDetail(detail) => Self::bad_request_detail(detail),
             StorageError::PreviewChanged(msg) | StorageError::Conflict(msg) => Self::conflict(msg),
+            StorageError::ConflictDetail(detail) => Self::conflict_detail(detail),
             StorageError::DraftConflict {
                 message,
                 server_draft,

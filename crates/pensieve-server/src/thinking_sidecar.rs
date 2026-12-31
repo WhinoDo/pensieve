@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use pensieve_domain::{RagRelation, UnpinnedRagCandidate};
 use pensieve_storage::StorageEngine;
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ fn collect_unpinned_sidecar_candidates(
         .trim()
         .chars()
         .rev()
-        .take(60)
+        .take(160)
         .collect::<String>()
         .chars()
         .rev()
@@ -37,7 +38,17 @@ fn collect_unpinned_sidecar_candidates(
     if probe.trim().is_empty() {
         return Vec::new();
     }
-    let Ok(search_val) = storage.workspace_search(&probe, "inbox", 4) else {
+    let off_doc_ids: HashSet<String> = storage
+        .with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT doc_id FROM knowledge_document_meta WHERE kb_mode = 'off'")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    let Ok(search_val) = storage.workspace_search(&probe, "inbox", 6) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -57,6 +68,9 @@ fn collect_unpinned_sidecar_candidates(
         else {
             continue;
         };
+        if off_doc_ids.contains(id) {
+            continue;
+        }
         let ref_id = format!("inbox:{id}");
         if already_pinned_ids.contains(&ref_id) || already_pinned_ids.contains(id) {
             continue;
@@ -131,16 +145,28 @@ impl SidecarRagTask {
     }
 
     pub(crate) fn to_sse_event(seq: u64, cand: UnpinnedRagCandidate) -> ThinkingSseEvent {
+        let source_id = cand
+            .ref_id
+            .split_once(':')
+            .map_or(cand.ref_id.as_str(), |(_, id)| id)
+            .to_owned();
         ThinkingSseEvent {
             event: "rag_hint",
             data: json!({
                 "seq": seq,
-                "ref_id": cand.ref_id,
-                "source_type": cand.source_type,
-                "title": cand.title,
-                "snippet": cand.snippet,
-                "relation": cand.relation,
-                "pinned": false,
+                "hint": {
+                    "ref_id": cand.ref_id,
+                    "source_type": cand.source_type,
+                    "source_id": source_id,
+                    "title": cand.title,
+                    "snippet": cand.snippet,
+                    "relation": cand.relation,
+                    "confidence": 0.78,
+                    "target_node_id": Value::Null,
+                    "created_at": Utc::now().to_rfc3339(),
+                    "pinned": false,
+                    "metadata": {},
+                },
             }),
         }
     }

@@ -27,6 +27,10 @@ pub enum StorageError {
     #[error("{0}")]
     BadRequest(String),
 
+    /// Structured malformed request payload (`HTTP 400`).
+    #[error("请求参数错误")]
+    BadRequestDetail(Value),
+
     /// Full-backup envelope, checksum, schema, or empty-database restore guard failed (`HTTP 400`).
     #[error("{0}")]
     BackupValidation(String),
@@ -38,6 +42,10 @@ pub enum StorageError {
     /// Domain state conflict such as pending lite-sync branch rollback or conflict version mismatch (`HTTP 409`).
     #[error("{0}")]
     Conflict(String),
+
+    /// Structured domain state conflict (`HTTP 409`).
+    #[error("状态冲突")]
+    ConflictDetail(Value),
 
     /// Optimistic concurrency (`expected_version`) mismatch or missing version on draft/submit (`HTTP 409`).
     #[error("{message}")]
@@ -87,8 +95,11 @@ impl StorageError {
         match self {
             Self::NotFound(_) => 404,
             Self::Gone(_) => 410,
-            Self::BadRequest(_) | Self::BackupValidation(_) => 400,
-            Self::PreviewChanged(_) | Self::Conflict(_) | Self::DraftConflict { .. } => 409,
+            Self::BadRequest(_) | Self::BadRequestDetail(_) | Self::BackupValidation(_) => 400,
+            Self::PreviewChanged(_)
+            | Self::Conflict(_)
+            | Self::ConflictDetail(_)
+            | Self::DraftConflict { .. } => 409,
             Self::Span(_) | Self::UnprocessableEntity(_) => 422,
             Self::SchemaCompatibility(_)
             | Self::Migration { .. }

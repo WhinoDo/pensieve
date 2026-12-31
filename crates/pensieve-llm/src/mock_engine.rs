@@ -24,6 +24,7 @@ use crate::mock_heuristics::{
 
 pub use crate::mock_types::{
     DivergeMode, DivergeRequest, EvidenceSpan, ExistingGraphNode, MockGateDecision, MockGraphOp,
+    MockReferenceChunk,
 };
 
 /// Maximum number of active `ghost_question` nodes allowed across a thinking graph.
@@ -48,6 +49,12 @@ impl MockThinkingEngine {
     #[must_use]
     pub const fn new(step_delay: Duration) -> Self {
         Self { step_delay }
+    }
+
+    /// Returns the configured per-step streaming delay.
+    #[must_use]
+    pub const fn step_delay(&self) -> Duration {
+        self.step_delay
     }
 
     /// Deterministically evaluates a writing turn without network or `:30001` GPU access.
@@ -112,6 +119,17 @@ impl MockThinkingEngine {
             .filter(|n| n.kind != CardKind::GhostQuestion)
             .map(|n| n.label.as_str())
             .collect();
+        let existing_body_ranges: Vec<(usize, usize)> = surviving
+            .iter()
+            .filter(|n| n.kind != CardKind::GhostQuestion)
+            .filter_map(|n| {
+                let ev = n.evidence.as_ref()?;
+                if ev.source_type.as_deref() == Some("inbox_doc") {
+                    return None;
+                }
+                (ev.end > ev.start).then_some((ev.start, ev.end))
+            })
+            .collect();
         let existing_ids: HashSet<String> = existing_nodes.iter().map(|n| n.id.clone()).collect();
         let existing_ghost_count = surviving
             .iter()
@@ -148,7 +166,17 @@ impl MockThinkingEngine {
 
                 let kind = classify_sentence(seg, s_idx == 0);
                 let label = truncate_chars(seg, 80);
-                if existing_labels.contains(label.as_str()) {
+                let already_covered = existing_labels.contains(label.as_str())
+                    || existing_body_ranges.iter().any(|&(es, ee)| {
+                        let overlap_start = es.max(cp_range.start);
+                        let overlap_end = ee.min(cp_range.end);
+                        if overlap_end <= overlap_start {
+                            return false;
+                        }
+                        let seg_len = (cp_range.end - cp_range.start).max(1);
+                        (overlap_end - overlap_start) * 100 / seg_len >= 50
+                    });
+                if already_covered {
                     continue;
                 }
 
@@ -191,6 +219,8 @@ impl MockThinkingEngine {
                     end: cp_range.end,
                     quote: seg.to_owned(),
                     source_type: Some("diary_body".to_owned()),
+                    source_id: None,
+                    chunk_id: None,
                 };
 
                 ops.push(MockGraphOp::UpsertNode {
@@ -202,10 +232,11 @@ impl MockThinkingEngine {
                     parent_id: parent_id.clone(),
                     origin: NodeOrigin::Body,
                     stage: NodeStage::Committed,
-                    evidence: Some(evidence),
+                    evidence: Some(Box::new(evidence)),
                     ai_review,
                     insert_skeleton: None,
                     note: None,
+                    ref_doc_ids: Vec::new(),
                 });
 
                 if let Some(pid) = parent_id {
@@ -251,6 +282,7 @@ impl MockThinkingEngine {
                     ai_review: None,
                     insert_skeleton: Some(g_skeleton.to_owned()),
                     note: None,
+                    ref_doc_ids: Vec::new(),
                 });
                 ops.push(MockGraphOp::UpsertEdge {
                     id: format!("e_{active_anchor_id}_{ghost_id}"),
@@ -342,12 +374,93 @@ impl MockThinkingEngine {
                     ai_review: None,
                     insert_skeleton: None,
                     note: None,
+                    ref_doc_ids: Vec::new(),
                 });
                 ops.push(MockGraphOp::UpsertEdge {
                     id: format!("e_{}_{nid}", req.target_node_id),
                     from: req.target_node_id.clone(),
                     to: nid,
                     relation: "延伸补充".to_owned(),
+                });
+            }
+            return ops;
+        }
+
+        if !req.reference_chunks.is_empty() {
+            let rel = if req.mode == DivergeMode::Challenge {
+                "边界质疑"
+            } else {
+                "文献细化"
+            };
+            let kind = match req.mode {
+                DivergeMode::Challenge => CardKind::Con,
+                DivergeMode::Actionize => CardKind::Action,
+                _ => CardKind::Fact,
+            };
+            let (tag, icon) = infer_tag_and_icon("", kind);
+            for (idx, chunk) in req.reference_chunks.iter().take(cap.min(3)).enumerate() {
+                let nid = format!("d_ref_{prefix}_{}", idx + 1);
+                let heading = chunk.heading.trim();
+                let chunk_trimmed = chunk.chunk_text.trim();
+                let first_sent = split_sentences_with_offsets(chunk_trimmed)
+                    .into_iter()
+                    .map(|(s, e)| chunk_trimmed[s..e].trim())
+                    .find(|s| s.chars().count() >= 6)
+                    .unwrap_or(chunk_trimmed);
+                let quote = truncate_chars(first_sent, 48);
+                let quote_chars = quote.chars().count();
+                let rel_cp_offset = chunk
+                    .chunk_text
+                    .find(&quote)
+                    .map_or(0, |b| chunk.chunk_text[..b].chars().count());
+                let ev_start = chunk.char_start + rel_cp_offset;
+                let ev_end = if quote_chars > 0 {
+                    (ev_start + quote_chars).min(chunk.char_end.max(ev_start + quote_chars))
+                } else {
+                    chunk.char_end.max(chunk.char_start)
+                };
+                let label_raw = if !heading.is_empty()
+                    && !truncate_chars(first_sent, 16).contains(heading)
+                {
+                    format!("{heading}：{}", truncate_chars(first_sent, 26))
+                } else {
+                    truncate_chars(first_sent, 26)
+                };
+                let label = truncate_chars(&label_raw, 48);
+                let sec = if heading.is_empty() { "正文" } else { heading };
+                ops.push(MockGraphOp::UpsertNode {
+                    id: nid.clone(),
+                    kind,
+                    tag: tag.to_owned(),
+                    icon: icon.to_owned(),
+                    label,
+                    parent_id: Some(req.target_node_id.clone()),
+                    origin: NodeOrigin::Reference,
+                    stage: req.default_stage,
+                    evidence: (!quote.is_empty() && !chunk.doc_id.is_empty()).then(|| {
+                        Box::new(EvidenceSpan {
+                            start: ev_start,
+                            end: ev_end,
+                            quote,
+                            source_type: Some("inbox_doc".to_owned()),
+                            source_id: Some(chunk.doc_id.clone()),
+                            chunk_id: (!chunk.chunk_id.is_empty()).then(|| chunk.chunk_id.clone()),
+                        })
+                    }),
+                    ai_review: None,
+                    insert_skeleton: None,
+                    note: Some(format!("依据文献《{}》{sec}片段展开。", chunk.doc_title)),
+                    ref_doc_ids: if chunk.doc_id.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![chunk.doc_id.clone()]
+                    },
+                });
+                ops.push(MockGraphOp::UpsertEdge {
+                    id: format!("e_{}_{nid}", req.target_node_id),
+                    from: req.target_node_id.clone(),
+                    to: nid,
+                    relation: rel.to_owned(),
                 });
             }
             return ops;
@@ -385,6 +498,7 @@ impl MockThinkingEngine {
                 ai_review: None,
                 insert_skeleton: None,
                 note: Some(note),
+                ref_doc_ids: Vec::new(),
             });
             ops.push(MockGraphOp::UpsertEdge {
                 id: format!("e_{}_{nid}", req.target_node_id),

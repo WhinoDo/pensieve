@@ -13,6 +13,10 @@ pub struct EvidenceSpan {
     pub quote: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
 }
 
 impl EvidenceSpan {
@@ -50,13 +54,15 @@ pub enum MockGraphOp {
         origin: NodeOrigin,
         stage: NodeStage,
         #[serde(skip_serializing_if = "Option::is_none")]
-        evidence: Option<EvidenceSpan>,
+        evidence: Option<Box<EvidenceSpan>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         ai_review: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         insert_skeleton: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ref_doc_ids: Vec<String>,
     },
     UpsertEdge {
         id: String,
@@ -93,6 +99,18 @@ impl DivergeMode {
     }
 }
 
+/// Grounded reference document chunk passed into deterministic mock divergence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockReferenceChunk {
+    pub doc_id: String,
+    pub doc_title: String,
+    pub chunk_id: String,
+    pub heading: String,
+    pub char_start: usize,
+    pub char_end: usize,
+    pub chunk_text: String,
+}
+
 /// Input parameters for [`MockThinkingEngine::diverge_node`](crate::MockThinkingEngine::diverge_node).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DivergeRequest {
@@ -103,6 +121,7 @@ pub struct DivergeRequest {
     pub user_prompt: String,
     pub default_stage: NodeStage,
     pub max_cards: usize,
+    pub reference_chunks: Vec<MockReferenceChunk>,
 }
 
 /// Deterministic gate decision returned by [`MockThinkingEngine::evaluate_turn`](crate::MockThinkingEngine::evaluate_turn).

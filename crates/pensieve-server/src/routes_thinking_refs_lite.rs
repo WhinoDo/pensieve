@@ -495,6 +495,20 @@ async fn get_lite_conflicts(
     Ok(Json(res))
 }
 
+async fn get_lite_conflict_preview(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(conflict_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let storage = Arc::clone(&state.storage);
+    let preview =
+        tokio::task::spawn_blocking(move || storage.build_lite_conflict_preview(&conflict_id))
+            .await
+            .map_err(|_| ApiError::internal("加载离线冲突差异预览异常中断"))??;
+    Ok(Json(preview))
+}
+
 async fn post_resolve_lite_conflict(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -525,6 +539,10 @@ pub(crate) fn refs_and_lite_router() -> Router<Arc<ServerState>> {
         .route("/api/thinking/synthesize", post(post_synthesize))
         .route("/api/thinking/lite-sync", post(post_lite_sync))
         .route("/api/thinking/lite-conflicts", get(get_lite_conflicts))
+        .route(
+            "/api/thinking/lite-conflicts/{conflict_id}/preview",
+            get(get_lite_conflict_preview),
+        )
         .route(
             "/api/thinking/lite-conflicts/{conflict_id}/resolve",
             post(post_resolve_lite_conflict),

@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use pensieve_llm::{
     select_reasoning_profile as select_llm_profile, ChatMessage, DecisionGatewayRequest,
@@ -32,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::state::ServerState;
 pub use crate::thinking_diverge::{execute_diverge_turn, DivergeTurnInput};
 use crate::thinking_gate_parse::parse_sglang_gate_decisions;
+use crate::thinking_ghost::build_answered_ghost_promotion_ops;
 pub(crate) use crate::thinking_mock_wire::{graph_to_existing_mock_nodes, mock_op_to_wire_json};
 use crate::thinking_sidecar::{SidecarRagTask, SIDECAR_DRAIN_BUDGET};
 
@@ -54,11 +56,49 @@ impl ThinkingSseEvent {
 pub struct StreamTurnInput {
     pub diary_id: String,
     pub body: String,
+    pub prev_body: Option<String>,
     pub current_graph: Value,
     pub parent_ckpt_id: Option<String>,
     pub seq: u64,
     pub auto_checkpoint: bool,
+    pub pruned_locally: bool,
     pub topology_override: Option<String>,
+}
+
+fn graph_node_signature(graph: &Value) -> Vec<(String, String, String)> {
+    let mut sig: Vec<(String, String, String)> = graph
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            let id = n.get("id")?.as_str()?.to_owned();
+            let kind = n.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
+            let label = n.get("label").and_then(Value::as_str).unwrap_or("").to_owned();
+            Some((id, kind, label))
+        })
+        .collect();
+    sig.sort();
+    sig
+}
+
+fn has_unanchored_body_cards(graph: &Value) -> bool {
+    graph
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|n| {
+            let origin = n.get("origin").and_then(Value::as_str).unwrap_or("body");
+            let kind = n.get("kind").and_then(Value::as_str).unwrap_or("");
+            if origin != "body" || kind == "ghost_question" {
+                return false;
+            }
+            n.get("evidence")
+                .and_then(|e| e.get("quote"))
+                .and_then(Value::as_str)
+                .is_none_or(|q| q.trim().is_empty())
+        })
 }
 
 pub(crate) fn values_to_chat_messages(messages: &[Value]) -> Vec<ChatMessage> {
@@ -268,17 +308,23 @@ pub async fn execute_thinking_stream_turn(
     let parent_ckpt = input.parent_ckpt_id.clone();
     let loaded_res = tokio::task::spawn_blocking(move || {
         let chain = storage.load_frozen_prefix_chain(parent_ckpt.as_deref(), &did)?;
+        let parent_graph = match parent_ckpt.as_deref() {
+            Some(pid) => storage
+                .get_checkpoint(pid)?
+                .and_then(|c| c.get("graph").cloned()),
+            None => None,
+        };
         let compiled_prof = if chain.profile_snapshot.is_some() {
             chain.profile_snapshot.clone()
         } else {
             let p = storage.compile_personal_profile_block()?;
             (!p.is_empty()).then_some(p)
         };
-        Ok::<_, pensieve_storage::StorageError>((chain, compiled_prof))
+        Ok::<_, pensieve_storage::StorageError>((chain, compiled_prof, parent_graph))
     })
     .await;
 
-    let Ok(Ok((prefix_chain, effective_profile))) = loaded_res else {
+    let Ok(Ok((prefix_chain, effective_profile, parent_graph_opt))) = loaded_res else {
         let _ = tx
             .send(ThinkingSseEvent {
                 event: "error",
@@ -291,16 +337,28 @@ pub async fn execute_thinking_stream_turn(
         return;
     }
 
-    let active_delta = compute_text_delta(&prefix_chain.prev_body, &clean_body).to_owned();
-    let deletion = analyze_body_deletion(&prefix_chain.prev_body, &clean_body, &working_graph);
+    let effective_prev_body = match input.prev_body.as_deref() {
+        Some(prev) if !prev.is_empty() => prev,
+        _ => prefix_chain.prev_body.as_str(),
+    };
+    let local_graph_changed = input.pruned_locally
+        || parent_graph_opt
+            .as_ref()
+            .is_some_and(|pg| graph_node_signature(pg) != graph_node_signature(&working_graph));
+
+    let active_delta = compute_text_delta(effective_prev_body, &clean_body).to_owned();
+    let deletion = analyze_body_deletion(effective_prev_body, &clean_body, &working_graph);
     let force_deletion_pass = initial_node_count > 0 && deletion.is_significant;
+    let answered_ghost_ops = build_answered_ghost_promotion_ops(&clean_body, &working_graph);
 
     // Fast Path A0: purely cosmetic whitespace or Emoji/ZWJ edits against an existing graph
     // short-circuit before calling either `:30001` or `:30000`.
     if initial_node_count > 0
+        && !input.pruned_locally
         && !deletion.is_significant
+        && answered_ghost_ops.is_empty()
         && deletion.deleted_text.trim().is_empty()
-        && is_whitespace_or_emoji_only_delta(&prefix_chain.prev_body, &clean_body)
+        && is_whitespace_or_emoji_only_delta(effective_prev_body, &clean_body)
     {
         let _ = tx
             .send(ThinkingSseEvent {
@@ -308,9 +366,12 @@ pub async fn execute_thinking_stream_turn(
                 data: json!({
                     "seq": input.seq,
                     "should_update": false,
+                    "complexity": 1,
                     "complexity_score": 1,
                     "label_mass": 1.0,
                     "effort": "off",
+                    "gate_ms": 0.0,
+                    "fallback": false,
                     "topology": input.topology_override.as_deref().unwrap_or("free_reflection"),
                     "thinking_move": "weighing",
                     "need_rag": false,
@@ -325,7 +386,10 @@ pub async fn execute_thinking_stream_turn(
                 event: "done",
                 data: json!({
                     "seq": input.seq,
+                    "skipped": true,
                     "ops_count": 0,
+                    "completion_reason": "skipped",
+                    "tok_per_sec": 0.0,
                     "ckpt_id": Value::Null,
                     "graph": working_graph,
                 }),
@@ -336,6 +400,127 @@ pub async fn execute_thinking_stream_turn(
 
     let thinking = state.thinking_snapshot();
 
+    // Fast Path A: pure deletion / locally pruned graph with no added text -> zero-model
+    // reconciliation & checkpoint persistence (in mock mode also reconciles unanchored cards).
+    let pure_local_prune = answered_ghost_ops.is_empty()
+        && deletion.added_text.trim().is_empty()
+        && ((input.pruned_locally
+            && (!has_unanchored_body_cards(&working_graph) || thinking.mock_mode))
+            || (thinking.mock_mode && force_deletion_pass));
+    if pure_local_prune {
+        let mut removed_ops = Vec::new();
+        for rem_id in reconcile_deletion_lexical(&clean_body, &working_graph) {
+            let rem_op = json!({ "op": "remove_node", "id": rem_id });
+            working_graph = apply_graph_op(&working_graph, &rem_op);
+            removed_ops.push(rem_op);
+        }
+        let _ = tx
+            .send(ThinkingSseEvent {
+                event: "gate",
+                data: json!({
+                    "seq": input.seq,
+                    "should_update": !removed_ops.is_empty(),
+                    "complexity": 1,
+                    "complexity_score": 1,
+                    "label_mass": 1.0,
+                    "effort": "off",
+                    "gate_ms": 0.0,
+                    "fallback": false,
+                    "topology": input.topology_override.as_deref().unwrap_or("free_reflection"),
+                    "thinking_move": "weighing",
+                    "need_rag": false,
+                    "gate_source": "fast_path_prune",
+                    "active_delta_chars": active_delta.chars().count(),
+                    "sanitized": sanitize_meta,
+                }),
+            })
+            .await;
+        for op in &removed_ops {
+            if tx
+                .send(ThinkingSseEvent {
+                    event: "graph_op",
+                    data: json!({ "seq": input.seq, "op": op, "tok_per_sec": 0.0 }),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let final_node_count = working_graph
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let mut saved_fast_ckpt_id = input.parent_ckpt_id.clone();
+        if input.auto_checkpoint
+            && (local_graph_changed || !removed_ops.is_empty())
+            && final_node_count > 0
+        {
+            let effective_parent = prefix_chain
+                .blocks
+                .last()
+                .map(|b| b.ckpt_id().to_owned())
+                .or_else(|| input.parent_ckpt_id.clone());
+            let storage_ckpt = Arc::clone(&state.storage);
+            let ckpt_params = CreateCheckpointParams {
+                diary_id: input.diary_id.clone(),
+                parent_ckpt_id: effective_parent,
+                diary_body_snapshot: clean_body.clone(),
+                graph: working_graph.clone(),
+                pinned_rag: None,
+                branch_name: None,
+                metrics: json!({
+                    "gate_ms": 0.0,
+                    "effort": "off",
+                    "thinking_move": "weighing",
+                    "topology": input.topology_override.as_deref().unwrap_or("free_reflection"),
+                    "ops_count": removed_ops.len(),
+                    "tok_per_sec": 0.0,
+                    "runtime_mode": thinking.runtime_mode,
+                    "cache_hit": !prefix_chain.blocks.is_empty(),
+                }),
+                profile_snapshot: if prefix_chain.blocks.is_empty() {
+                    effective_profile.clone()
+                } else {
+                    None
+                },
+                trigger_kind: "text_milestone".to_owned(),
+                focus_node_id: None,
+            };
+            if let Ok(Ok(ckpt)) =
+                tokio::task::spawn_blocking(move || storage_ckpt.create_checkpoint(&ckpt_params))
+                    .await
+            {
+                saved_fast_ckpt_id = ckpt
+                    .get("ckpt_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _ = tx
+                    .send(ThinkingSseEvent {
+                        event: "checkpoint",
+                        data: json!({ "seq": input.seq, "checkpoint": ckpt }),
+                    })
+                    .await;
+            }
+        }
+        let _ = tx
+            .send(ThinkingSseEvent {
+                event: "done",
+                data: json!({
+                    "seq": input.seq,
+                    "skipped": false,
+                    "ops_count": removed_ops.len(),
+                    "completion_reason": "completed",
+                    "tok_per_sec": 0.0,
+                    "ckpt_id": saved_fast_ckpt_id,
+                    "graph": working_graph,
+                }),
+            })
+            .await;
+        return;
+    }
+
+    let gate_started = Instant::now();
     let (
         mut should_update,
         complexity_score,
@@ -344,14 +529,16 @@ pub async fn execute_thinking_stream_turn(
         thinking_move,
         mut need_rag,
         gate_source,
+        gate_ms,
+        gate_fallback,
     ) = if thinking.mock_mode {
         let mg = thinking.mock_engine.evaluate_turn(
             &clean_body,
-            &prefix_chain.prev_body,
+            effective_prev_body,
             initial_node_count > 0,
         );
         (
-            mg.should_update || deletion.is_significant,
+            mg.should_update || deletion.is_significant || !answered_ghost_ops.is_empty(),
             mg.complexity,
             mg.label_mass,
             input
@@ -361,10 +548,12 @@ pub async fn execute_thinking_stream_turn(
             mg.thinking_move,
             mg.need_rag,
             "mock",
+            mg.gate_ms,
+            mg.fallback,
         )
     } else if let Some(ref gate_client) = thinking.gate_client {
         let gate_input = pensieve_thinking::gate_questions::build_sglang_gate_turn_input(
-            &prefix_chain.prev_body,
+            effective_prev_body,
             &clean_body,
             &working_graph,
         );
@@ -377,15 +566,16 @@ pub async fn execute_thinking_stream_turn(
         let sglang_parsed = match gate_client.evaluate_request(&gate_req, &cancel).await {
             Err(LlmError::Cancelled) => return,
             Ok(GateOutcome::Decisions { data, .. }) => {
-                parse_sglang_gate_decisions(&data, &prefix_chain.prev_body, &clean_body)
+                parse_sglang_gate_decisions(&data, effective_prev_body, &clean_body)
             }
             Ok(GateOutcome::FallbackHeuristic { .. }) | Err(_) => None,
         };
+        let elapsed_ms = (gate_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         if let Some(parsed) = sglang_parsed {
             let pure_deletion = force_deletion_pass && deletion.added_text.trim().is_empty();
             (
-                parsed.should_update || force_deletion_pass,
+                parsed.should_update || force_deletion_pass || !answered_ghost_ops.is_empty(),
                 parsed.complexity_score,
                 parsed.label_mass,
                 input.topology_override.clone().unwrap_or(parsed.topology),
@@ -396,16 +586,18 @@ pub async fn execute_thinking_stream_turn(
                     parsed.need_rag
                 },
                 "sglang_decisions",
+                elapsed_ms,
+                false,
             )
         } else {
             let hg = evaluate_heuristic_gate(
-                &prefix_chain.prev_body,
+                effective_prev_body,
                 &clean_body,
                 &working_graph,
                 thinking.hardware_tier,
             );
             (
-                hg.should_update || deletion.is_significant,
+                hg.should_update || deletion.is_significant || !answered_ghost_ops.is_empty(),
                 u8::try_from(hg.complexity.clamp(1, 5)).unwrap_or(2),
                 hg.label_mass,
                 input
@@ -415,17 +607,20 @@ pub async fn execute_thinking_stream_turn(
                 hg.thinking_move,
                 hg.need_rag,
                 "heuristic_fallback",
+                elapsed_ms,
+                true,
             )
         }
     } else {
         let hg = evaluate_heuristic_gate(
-            &prefix_chain.prev_body,
+            effective_prev_body,
             &clean_body,
             &working_graph,
             thinking.hardware_tier,
         );
+        let elapsed_ms = (gate_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
         (
-            hg.should_update || deletion.is_significant,
+            hg.should_update || deletion.is_significant || !answered_ghost_ops.is_empty(),
             u8::try_from(hg.complexity.clamp(1, 5)).unwrap_or(2),
             hg.label_mass,
             input
@@ -435,6 +630,8 @@ pub async fn execute_thinking_stream_turn(
             hg.thinking_move,
             hg.need_rag,
             "heuristic",
+            elapsed_ms,
+            false,
         )
     };
 
@@ -444,8 +641,9 @@ pub async fn execute_thinking_stream_turn(
             should_update = false;
         }
     } else if !force_deletion_pass
-        && (prefix_chain.prev_body.is_empty()
-            || (clean_body.starts_with(&prefix_chain.prev_body) && !active_delta.trim().is_empty()))
+        && answered_ghost_ops.is_empty()
+        && (effective_prev_body.is_empty()
+            || (clean_body.starts_with(effective_prev_body) && !active_delta.trim().is_empty()))
         && is_incomplete_trailing_clause(&clean_body)
     {
         // Incomplete dangling half-clause on initial turn or prefix append (e.g. "包括如何借助" /
@@ -464,9 +662,12 @@ pub async fn execute_thinking_stream_turn(
             data: json!({
                 "seq": input.seq,
                 "should_update": should_update,
+                "complexity": complexity_score,
                 "complexity_score": complexity_score,
                 "label_mass": (label_mass * 10000.0).round() / 10000.0,
                 "effort": llm_profile.effort.as_str(),
+                "gate_ms": gate_ms,
+                "fallback": gate_fallback,
                 "topology": topology_str,
                 "thinking_move": thinking_move,
                 "need_rag": need_rag,
@@ -498,6 +699,7 @@ pub async fn execute_thinking_stream_turn(
     });
 
     let mut ops_emitted = 0usize;
+    let mut last_tps = 0.0f64;
     if deletion.is_significant {
         for rem_id in reconcile_deletion_lexical(&clean_body, &working_graph) {
             let rem_op = json!({ "op": "remove_node", "id": rem_id });
@@ -507,6 +709,24 @@ pub async fn execute_thinking_stream_turn(
                 .send(ThinkingSseEvent {
                     event: "graph_op",
                     data: json!({ "seq": input.seq, "op": rem_op, "tok_per_sec": 0.0 }),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    if !answered_ghost_ops.is_empty() {
+        for ghost_op in answered_ghost_ops {
+            working_graph = apply_graph_op(&working_graph, &ghost_op);
+            ops_emitted += 1;
+            last_tps = 140.0;
+            if tx
+                .send(ThinkingSseEvent {
+                    event: "graph_op",
+                    data: json!({ "seq": input.seq, "op": ghost_op, "tok_per_sec": last_tps }),
                 })
                 .await
                 .is_err()
@@ -641,13 +861,15 @@ pub async fn execute_thinking_stream_turn(
                     let wire_op = mock_op_to_wire_json(&mock_op);
                     working_graph = apply_graph_op(&working_graph, &wire_op);
                     ops_emitted += 1;
+                    let rounded_tps = (tps * 10.0).round() / 10.0;
+                    last_tps = rounded_tps;
                     if tx
                         .send(ThinkingSseEvent {
                             event: "graph_op",
                             data: json!({
                                 "seq": input.seq,
                                 "op": wire_op,
-                                "tok_per_sec": (tps * 10.0).round() / 10.0,
+                                "tok_per_sec": rounded_tps,
                             }),
                         })
                         .await
@@ -679,7 +901,8 @@ pub async fn execute_thinking_stream_turn(
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     if input.auto_checkpoint
-        && (ops_emitted > 0 || (input.parent_ckpt_id.is_none() && final_node_count > 0))
+        && final_node_count > 0
+        && (ops_emitted > 0 || local_graph_changed || input.parent_ckpt_id.is_none())
     {
         let effective_parent = prefix_chain.blocks.last().map(|b| b.ckpt_id().to_owned());
         let storage_ckpt = Arc::clone(&state.storage);
@@ -691,9 +914,13 @@ pub async fn execute_thinking_stream_turn(
             pinned_rag: None,
             branch_name: None,
             metrics: json!({
+                "gate_ms": gate_ms,
                 "effort": effective_effort.as_str(),
+                "thinking_move": thinking_move,
                 "topology": topology_str,
                 "ops_count": ops_emitted,
+                "tok_per_sec": last_tps,
+                "cache_hit": !prefix_chain.blocks.is_empty(),
                 "runtime_mode": thinking.runtime_mode,
                 "prefix_block_hashes": prefix_hashes,
                 "live_pinned_ref_ids_in_prompt": live_pinned_ids,
@@ -740,9 +967,13 @@ pub async fn execute_thinking_stream_turn(
         }
     }
 
+    let skipped = ops_emitted == 0 && !local_graph_changed;
     let mut done_data = json!({
         "seq": input.seq,
+        "skipped": skipped,
         "ops_count": ops_emitted,
+        "completion_reason": if skipped { "skipped" } else { "completed" },
+        "tok_per_sec": last_tps,
         "ckpt_id": saved_ckpt_id,
         "graph": working_graph,
     });

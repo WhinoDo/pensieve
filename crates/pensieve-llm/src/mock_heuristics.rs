@@ -68,17 +68,17 @@ pub(crate) fn classify_sentence(sentence: &str, is_first: bool) -> CardKind {
     }
     if contains_any(
         sentence,
-        &["优势", "好处", "快", "命中", "零重算", "丝滑", "提升"],
-    ) {
-        return CardKind::Pro;
-    }
-    if contains_any(
-        sentence,
         &[
             "风险", "缺点", "代价", "担心", "但是", "不过", "瓶颈", "顾虑",
         ],
     ) {
         return CardKind::Con;
+    }
+    if contains_any(
+        sentence,
+        &["优势", "好处", "快", "命中", "零重算", "丝滑", "提升"],
+    ) {
+        return CardKind::Pro;
     }
     CardKind::Fact
 }
@@ -103,7 +103,7 @@ pub(crate) fn infer_tag_and_icon(sentence: &str, kind: CardKind) -> (&'static st
             }
         }
         CardKind::Option => ("候选路线", "⚡"),
-        CardKind::Conclusion => ("核心判断", "💡"),
+        CardKind::Conclusion => ("核心主张", "💡"),
         CardKind::Action => ("推进计划", "🔧"),
         CardKind::Pro => ("支撑依据", "📈"),
         CardKind::Con => ("边界风险", "⚠️"),
@@ -113,7 +113,7 @@ pub(crate) fn infer_tag_and_icon(sentence: &str, kind: CardKind) -> (&'static st
 
 pub(crate) const fn edge_relation_for(kind: CardKind) -> &'static str {
     match kind {
-        CardKind::Conclusion => "核心判断",
+        CardKind::Conclusion => "判断结论",
         CardKind::Action => "行动计划",
         CardKind::Option => "备选路径",
         CardKind::Pro => "支撑论据",

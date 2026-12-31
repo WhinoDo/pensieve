@@ -5,8 +5,10 @@
 //! - `POST /api/thinking/tour`
 //! - `POST /api/thinking/card-chat`
 
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -36,6 +38,7 @@ use crate::thinking_engine::{
     execute_diverge_turn, execute_thinking_stream_turn, DivergeTurnInput, StreamTurnInput,
     ThinkingSseEvent,
 };
+use crate::thinking_mock_wire::build_mock_card_chat_reply;
 
 fn default_true() -> bool {
     true
@@ -145,6 +148,7 @@ struct StreamRequestBody {
     diary_id: String,
     #[serde(default)]
     body: String,
+    prev_body: Option<String>,
     #[serde(default = "default_empty_graph", alias = "graph")]
     current_graph: Value,
     #[serde(default, alias = "base_ckpt_id")]
@@ -153,6 +157,8 @@ struct StreamRequestBody {
     seq: u64,
     #[serde(default = "default_true")]
     auto_checkpoint: bool,
+    #[serde(default)]
+    pruned_locally: bool,
     topology_override: Option<String>,
 }
 
@@ -187,10 +193,12 @@ async fn post_thinking_stream(
             StreamTurnInput {
                 diary_id: clean_diary,
                 body: req.body,
+                prev_body: req.prev_body,
                 current_graph: resolved_graph,
                 parent_ckpt_id: req.parent_ckpt_id.or(resolved_parent),
                 seq: req.seq,
                 auto_checkpoint: req.auto_checkpoint,
+                pruned_locally: req.pruned_locally,
                 topology_override: req.topology_override,
             },
             cancel,
@@ -375,6 +383,7 @@ async fn post_thinking_tour(
             })
             .await;
 
+        let pace = Duration::from_millis(20);
         let mut emitted = 0usize;
         for (idx, stop) in stops.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -398,6 +407,11 @@ async fn post_thinking_tour(
             {
                 return;
             }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(pace) => {}
+            }
             let narration = stop
                 .get("narration")
                 .and_then(Value::as_str)
@@ -413,6 +427,11 @@ async fn post_thinking_tour(
                     }),
                 })
                 .await;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(pace) => {}
+            }
         }
         let _ = tx
             .send(ThinkingSseEvent {
@@ -422,6 +441,7 @@ async fn post_thinking_tour(
                     "steps_count": emitted,
                     "tier_used": "structural",
                     "fallback": false,
+                    "tok_per_sec": 120.0,
                 }),
             })
             .await;
@@ -483,24 +503,88 @@ async fn post_thinking_card_chat(
     let (tx, rx) = mpsc::channel(32);
     let state_clone = Arc::clone(&state);
 
+    let path_node_ids: HashSet<String> = ancestor_path
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut inherited_inline_doc_ids: Vec<String> = Vec::new();
+    for anc in &ancestor_path {
+        if let Some(arr) = anc.get("ref_doc_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(did) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !inherited_inline_doc_ids.iter().any(|x| x == did) {
+                        inherited_inline_doc_ids.push(did.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let target_label_for_search = target_node
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
     tokio::spawn(async move {
         let storage = Arc::clone(&state_clone.storage);
         let did = req.diary_id.clone();
-        let q_search = clean_q.clone();
-        let (prof, refs, chunks) = tokio::task::spawn_blocking(move || {
+        let q_search = format!("{clean_q} {target_label_for_search}");
+        let (prof, refs, chunks, inherited_doc_count) = tokio::task::spawn_blocking(move || {
             let p = storage.compile_personal_profile_block().unwrap_or_default();
-            let b = storage.list_node_references(&did, None).unwrap_or_default();
-            let ids: Vec<String> = b
-                .iter()
-                .filter_map(|r| r.get("doc_id").and_then(Value::as_str).map(str::to_owned))
+            let all_b = storage.list_node_references(&did, None).unwrap_or_default();
+            let b: Vec<Value> = all_b
+                .into_iter()
+                .filter(|r| {
+                    r.get("node_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|nid| path_node_ids.contains(nid))
+                })
                 .collect();
+            let mut ids = inherited_inline_doc_ids;
+            for r in &b {
+                if let Some(d) = r.get("doc_id").and_then(Value::as_str) {
+                    if !ids.iter().any(|x| x == d) {
+                        ids.push(d.to_owned());
+                    }
+                }
+            }
+            let cnt = ids.len();
             let c = storage
                 .retrieve_reference_chunks(&ids, &q_search, 4)
                 .unwrap_or_default();
-            (p, b, c)
+            (p, b, c, cnt)
         })
         .await
         .unwrap_or_default();
+
+        let citations: Vec<Value> = chunks
+            .iter()
+            .filter_map(|c| {
+                let doc_id = c.get("doc_id")?.as_str()?.trim();
+                let cs = c.get("char_start").and_then(Value::as_i64).unwrap_or(0);
+                let ce = c.get("char_end").and_then(Value::as_i64).unwrap_or(0);
+                if doc_id.is_empty() || ce <= cs {
+                    return None;
+                }
+                let snippet: String = c
+                    .get("chunk_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(180)
+                    .collect();
+                Some(json!({
+                    "chunk_id": c.get("chunk_id").and_then(Value::as_str).unwrap_or(""),
+                    "doc_id": doc_id,
+                    "doc_title": c.get("doc_title").and_then(Value::as_str).unwrap_or("未命名文献"),
+                    "heading": c.get("heading").and_then(Value::as_str).unwrap_or(""),
+                    "char_start": cs,
+                    "char_end": ce,
+                    "snippet": snippet,
+                    "score": c.get("score").and_then(Value::as_f64).unwrap_or(0.0),
+                }))
+            })
+            .collect();
 
         let thinking = state_clone.thinking_snapshot();
         let _ = tx
@@ -512,9 +596,9 @@ async fn post_thinking_card_chat(
                     "tier_used": thinking.runtime_mode,
                     "fallback": false,
                     "effort": "low",
-                    "ref_count": refs.len(),
+                    "ref_count": inherited_doc_count,
                     "chunk_hits": chunks.len(),
-                    "citations": chunks,
+                    "citations": citations,
                     "read_only": true,
                 }),
             })
@@ -593,14 +677,23 @@ async fn post_thinking_card_chat(
                 }
             }
         } else if !cancel.is_cancelled() {
-            let label = target_node
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("当前卡片");
-            let reply = format!(
-                "围绕卡片「{label}」回应提问「{clean_q}」：该节点在当前思考链中承担关键支点作用，建议结合其父子因果边界与验证指标推进。"
+            let reply = build_mock_card_chat_reply(
+                &initial_graph,
+                &ancestor_path,
+                &target_node,
+                &clean_q,
+                &req.body,
+                &citations,
             );
             chars_emitted = reply.chars().count();
+            let step_delay = thinking.mock_engine.step_delay();
+            if !step_delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(step_delay) => {}
+                }
+            }
             if tx
                 .send(ThinkingSseEvent {
                     event: "chat_delta",

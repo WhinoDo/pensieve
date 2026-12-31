@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pensieve_domain::{CardKind, NodeOrigin, NodeStage};
 use pensieve_llm::{
     select_reasoning_profile as select_llm_profile, DivergeMode as MockDivergeMode,
-    DivergeRequest as MockDivergeRequest, LlmError, SseFrame, StreamRequest,
+    DivergeRequest as MockDivergeRequest, LlmError, MockReferenceChunk, SseFrame, StreamRequest,
 };
 use pensieve_storage::CreateCheckpointParams;
 use pensieve_thinking::{
@@ -106,16 +106,45 @@ pub async fn execute_diverge_turn(
     let storage_ref = Arc::clone(&state.storage);
     let did_ref = input.diary_id.clone();
     let extra_ids = input.extra_doc_ids.clone();
+    let path_node_ids: HashSet<String> = ancestor_path
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut path_inline_doc_ids: Vec<String> = Vec::new();
+    for anc in &ancestor_path {
+        if let Some(arr) = anc.get("ref_doc_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(did) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !path_inline_doc_ids.iter().any(|x| x == did) {
+                        path_inline_doc_ids.push(did.to_owned());
+                    }
+                }
+            }
+        }
+    }
     let q_str = format!("{target_label} {}", input.prompt);
     let (profile_snap, ref_summaries, ref_chunks, ref_docs_map) =
         tokio::task::spawn_blocking(move || {
             let prof = storage_ref
                 .compile_personal_profile_block()
                 .unwrap_or_default();
-            let bound = storage_ref
+            let all_bound = storage_ref
                 .list_node_references(&did_ref, None)
                 .unwrap_or_default();
+            let bound: Vec<Value> = all_bound
+                .into_iter()
+                .filter(|b| {
+                    b.get("node_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|nid| path_node_ids.contains(nid))
+                })
+                .collect();
             let mut doc_ids = extra_ids;
+            for did in path_inline_doc_ids {
+                if !doc_ids.iter().any(|x| x == &did) {
+                    doc_ids.push(did);
+                }
+            }
             for b in &bound {
                 if let Some(d) = b.get("doc_id").and_then(Value::as_str) {
                     if !doc_ids.iter().any(|x| x == d) {
@@ -310,6 +339,42 @@ pub async fn execute_diverge_turn(
             DivergeMode::Actionize => MockDivergeMode::Actionize,
             DivergeMode::BroadExplore => MockDivergeMode::BroadExplore,
         };
+        let mock_ref_chunks: Vec<MockReferenceChunk> = ref_chunks
+            .iter()
+            .filter_map(|ch| {
+                let doc_id = ch.get("doc_id")?.as_str()?.trim().to_owned();
+                if doc_id.is_empty() {
+                    return None;
+                }
+                let char_start = usize::try_from(ch.get("char_start")?.as_i64()?).ok()?;
+                let char_end = usize::try_from(ch.get("char_end")?.as_i64()?).ok()?;
+                Some(MockReferenceChunk {
+                    doc_id,
+                    doc_title: ch
+                        .get("doc_title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("参考文献")
+                        .to_owned(),
+                    chunk_id: ch
+                        .get("chunk_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    heading: ch
+                        .get("heading")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    char_start,
+                    char_end,
+                    chunk_text: ch
+                        .get("chunk_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+            })
+            .collect();
         let mock_ops = thinking.mock_engine.diverge_node(&MockDivergeRequest {
             target_node_id: input.target_node_id.clone(),
             target_kind,
@@ -318,9 +383,17 @@ pub async fn execute_diverge_turn(
             user_prompt: input.prompt.clone(),
             default_stage: input.default_stage,
             max_cards: 3,
+            reference_chunks: mock_ref_chunks,
         });
+        let step_delay = thinking.mock_engine.step_delay();
         for mop in mock_ops {
-            if cancel.is_cancelled() {
+            if !step_delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(step_delay) => {}
+                }
+            } else if cancel.is_cancelled() {
                 return;
             }
             let wire_op = mock_op_to_wire_json(&mop);
@@ -385,7 +458,10 @@ pub async fn execute_diverge_turn(
             data: json!({
                 "seq": input.seq,
                 "target_node_id": input.target_node_id,
+                "skipped": false,
                 "ops_count": ops_emitted,
+                "completion_reason": "completed",
+                "tok_per_sec": if ops_emitted > 0 { 140.0 } else { 0.0 },
                 "ckpt_id": saved_ckpt_id,
                 "graph": working_graph,
             }),
@@ -442,6 +518,7 @@ mod tests {
             extract_semaphore: Arc::clone(&base_state.extract_semaphore),
             event_tx: base_state.event_tx.clone(),
             started_at: base_state.started_at,
+            judgment_batch_instance: base_state.judgment_batch_instance.clone(),
             active_streams: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
 

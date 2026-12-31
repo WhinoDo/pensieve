@@ -138,10 +138,12 @@ pub(crate) async fn agent_generate_cards_core(
             StreamTurnInput {
                 diary_id: target_diary,
                 body: resolved_text,
+                prev_body: None,
                 current_graph: resolved_graph,
                 parent_ckpt_id,
                 seq: 1,
                 auto_checkpoint: should_persist,
+                pruned_locally: false,
                 topology_override: req.topology_override,
             },
             CancellationToken::new(),
@@ -159,7 +161,9 @@ pub(crate) async fn agent_generate_cards_core(
     while let Some(ev) = rx.recv().await {
         match ev.event {
             "gate" => gate = Some(ev.data),
-            "rag_hint" => rag_hints.push(ev.data),
+            "rag_hint" => {
+                rag_hints.push(ev.data.get("hint").cloned().unwrap_or(ev.data));
+            }
             "checkpoint" => {
                 ckpt_id = ev
                     .data
