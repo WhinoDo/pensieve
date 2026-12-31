@@ -350,13 +350,13 @@ export function IbisWeighingStrip({
               <p className="tg-weigh-mirror-detail">
                 {mirror.aligned ? (
                   <>
-                    🪞 <strong>0.6B 个人镜像</strong>：同样预判「
+                    <strong>0.6B 个人镜像</strong>：同样预判「
                     {optionLabelById.get(mirror.predicted_option_id) ?? mirror.predicted_option_id}
                     」（{Math.round((mirror.predicted_prob ?? 0) * 100)}%），与你既有判断习惯一致
                   </>
                 ) : (
                   <>
-                    ⚡ <strong>思维突破</strong>：0.6B 按过往习惯预判「
+                    <strong>思维突破</strong>：0.6B 按过往习惯预判「
                     {optionLabelById.get(mirror.predicted_option_id) ?? mirror.predicted_option_id}
                     」（{Math.round((mirror.predicted_prob ?? 0) * 100)}%），本次你选了「
                     {optionLabelById.get(selectedOptionId) ?? selectedOptionId}」

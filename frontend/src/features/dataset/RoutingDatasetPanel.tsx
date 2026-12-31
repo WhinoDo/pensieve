@@ -281,7 +281,7 @@ export function RoutingDatasetPanel() {
                   disabled={exportBusy}
                   onClick={() => void handleCopyJsonl()}
                 >
-                  {copiedJsonl ? '✓ 已复制 JSONL' : '📋 复制 JSONL'}
+                  {copiedJsonl ? '✓ 已复制 JSONL' : '复制 JSONL'}
                 </button>
               ) : null}
               <button

@@ -653,7 +653,7 @@ export function PersonalProfileDrawer({
 
             {activeKb.length > 0 ? (
               <div className="tg-drawer-active-kb" role="status">
-                <span className="tg-drawer-active-kb-label">✦ 本轮已引用</span>
+                <span className="tg-drawer-active-kb-label">本轮已引用</span>
                 <div className="tg-drawer-active-kb-chips">
                   {activeKb.map((item) => (
                     <span
@@ -940,7 +940,7 @@ export function PersonalProfileDrawer({
                   </div>
 
                   <p className="tg-kb-mode-legend">
-                    <strong>{KB_MODE_LABELS.context}</strong>：命中后自动辅助拆解 · <strong>{KB_MODE_LABELS.sidecar}</strong>：仅在卡片右上角提示 📎
+                    <strong>{KB_MODE_LABELS.context}</strong>：命中后自动辅助拆解 · <strong>{KB_MODE_LABELS.sidecar}</strong>：仅在卡片右上角提示旁路参考
                   </p>
 
                   {totalKbCount > 3 ? (
@@ -1039,7 +1039,7 @@ export function PersonalProfileDrawer({
                                     onOpenSourceDoc(doc.id);
                                   }}
                                 >
-                                  📖 原文
+                                  原文
                                 </button>
                               ) : null}
                             </div>
@@ -1052,7 +1052,7 @@ export function PersonalProfileDrawer({
               ) : (
                 <div className="tg-drawer-section tg-recall-sandbox">
                   <p className="tg-kb-mode-legend">
-                    输入任意思考话题，零副作用实时验证 <strong>当轮背景注入块</strong> 与 <strong>📎 三源旁路长期记忆</strong> 的分流召回结果。
+                    输入任意思考话题，零副作用实时验证 <strong>当轮背景注入块</strong> 与 <strong>三源旁路长期记忆</strong> 的分流召回结果。
                   </p>
                   <div className="tg-recall-query-row">
                     <input
@@ -1084,7 +1084,7 @@ export function PersonalProfileDrawer({
                     <div className="tg-recall-tracks">
                       <div className="tg-recall-track">
                         <div className="tg-recall-track-head">
-                          <strong>✦ 当轮背景注入块（LIVE_TURN）</strong>
+                          <strong>当轮背景注入块（LIVE_TURN）</strong>
                           <small>{previewResult.context_chunks.length} 段命中</small>
                         </div>
                         {previewResult.context_chunks.length === 0 ? (
@@ -1114,7 +1114,7 @@ export function PersonalProfileDrawer({
                                         onOpenSourceDoc(chunk.doc_id, chunk.snippet);
                                       }}
                                     >
-                                      📖 阅读原文段落
+                                      阅读原文段落
                                     </button>
                                   </div>
                                 ) : null}
@@ -1126,7 +1126,7 @@ export function PersonalProfileDrawer({
 
                       <div className="tg-recall-track">
                         <div className="tg-recall-track-head">
-                          <strong>📎 旁路长期记忆候选（未引入不进主链）</strong>
+                          <strong>旁路长期记忆候选（未引入不进主链）</strong>
                           <small>{previewResult.sidecar_items.length} 条命中</small>
                         </div>
                         {previewResult.sidecar_items.length === 0 ? (

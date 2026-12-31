@@ -1154,7 +1154,7 @@ export function NodeActionWheel({
     }
     return {
       pillKey: 'hub:idle',
-      icon: '✦',
+      icon: '◎',
       title: '操作轮盘',
       desc: isStickyUI
         ? '移向任意扇区预览具体效果，外环可展开进阶动作，点中心或按 Esc 取消'
@@ -1566,7 +1566,7 @@ export function ManualNodePopover({
   draft,
   onClose,
   onSubmit,
-  hideEmojiIcons = false,
+  hideEmojiIcons = true,
 }: ManualNodePopoverProps) {
   const [kind, setKind] = useState<CardKind>('fact');
   const [label, setLabel] = useState('');
@@ -1675,10 +1675,8 @@ export function ManualNodePopover({
                 {draft.parentNode.label}
               </small>
             </>
-          ) : hideEmojiIcons ? (
-            '新建核心议题'
           ) : (
-            '🎯 新建核心议题'
+            '新建核心议题'
           )}
         </span>
         <button

@@ -26,14 +26,14 @@ test('resolveCandidateCardActions produces distinct per-kind options instead of 
   const issueActs = resolveCandidateCardActions(makeCandidate('issue'));
   assert.deepEqual(
     issueActs.map((a) => a.label),
-    ['✓ 采纳', '🔀 探方案', '↘ 拆问题'],
+    ['✓ 采纳', '探方案', '↘ 拆问题'],
   );
   assert.deepEqual(issueActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'broad_explore' });
 
   const optionActs = resolveCandidateCardActions(makeCandidate('option'));
   assert.deepEqual(
     optionActs.map((a) => a.label),
-    ['✓ 采纳', '★ 设为倾向', '⚡ 挑刺'],
+    ['✓ 采纳', '★ 设为倾向', '挑刺'],
   );
   assert.deepEqual(optionActs[1]?.intent, { type: 'adopt_and_prefer_option' });
   assert.deepEqual(optionActs[2]?.intent, { type: 'adopt_and_diverge', mode: 'challenge' });
@@ -41,21 +41,21 @@ test('resolveCandidateCardActions produces distinct per-kind options instead of 
   const conActs = resolveCandidateCardActions(makeCandidate('con'));
   assert.deepEqual(
     conActs.map((a) => a.label),
-    ['✓ 采纳', '🛡 找预案', '🔍 查边界'],
+    ['✓ 采纳', '找预案', '查边界'],
   );
   assert.deepEqual(conActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'actionize' });
 
   const proActs = resolveCandidateCardActions(makeCandidate('pro'));
   assert.deepEqual(
     proActs.map((a) => a.label),
-    ['✓ 采纳', '⚡ 找反例', '📌 补依据'],
+    ['✓ 采纳', '找反例', '补依据'],
   );
   assert.deepEqual(proActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'challenge' });
 
   const actionActs = resolveCandidateCardActions(makeCandidate('action'));
   assert.deepEqual(
     actionActs.map((a) => a.label),
-    ['✓ 采纳', '📝 入正文', '▸ 拆步骤'],
+    ['✓ 采纳', '入正文', '▸ 拆步骤'],
   );
   assert.deepEqual(actionActs[1]?.intent, { type: 'adopt_and_insert_body' });
   assert.deepEqual(actionActs[2]?.intent, { type: 'adopt_and_diverge', mode: 'actionize' });
@@ -63,14 +63,14 @@ test('resolveCandidateCardActions produces distinct per-kind options instead of 
   const conclusionActs = resolveCandidateCardActions(makeCandidate('conclusion'));
   assert.deepEqual(
     conclusionActs.map((a) => a.label),
-    ['✓ 采纳', '⚡ 审盲区', '▸ 转验证'],
+    ['✓ 采纳', '审盲区', '▸ 转验证'],
   );
   assert.deepEqual(conclusionActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'challenge' });
 
   const formulaActs = resolveCandidateCardActions(makeCandidate('formula', { latex: 'E=mc^2' }));
   assert.deepEqual(
     formulaActs.map((a) => a.label),
-    ['✓ 采纳', '↘ 推下步', '⚡ 查前提'],
+    ['✓ 采纳', '↘ 推下步', '查前提'],
   );
   assert.deepEqual(formulaActs[1]?.intent, { type: 'adopt_and_diverge', mode: 'drill_down' });
 });
@@ -82,7 +82,7 @@ test('candidate option from unpromoted reference respects personal dataset isola
   assert.equal(acts.some((a) => a.intent.type === 'adopt_and_prefer_option'), false);
   assert.deepEqual(
     acts.map((a) => a.label),
-    ['✓ 采纳', '▸ 拆步骤', '⚡ 挑刺'],
+    ['✓ 采纳', '▸ 拆步骤', '挑刺'],
   );
 });
 
@@ -92,7 +92,7 @@ test('fact and source candidates expose open_reference when reference document i
   });
   assert.deepEqual(
     plainFactActs.map((a) => a.label),
-    ['✓ 采纳', '↘ 挖机制', '🔀 推影响'],
+    ['✓ 采纳', '↘ 挖机制', '推影响'],
   );
 
   const refFactActs = resolveCandidateCardActions(makeCandidate('fact', { origin: 'reference' }), {
@@ -100,7 +100,7 @@ test('fact and source candidates expose open_reference when reference document i
   });
   assert.deepEqual(
     refFactActs.map((a) => a.label),
-    ['✓ 采纳', '📖 读原文', '↘ 挖机制'],
+    ['✓ 采纳', '读原文', '↘ 挖机制'],
   );
   assert.deepEqual(refFactActs[1]?.intent, { type: 'open_reference' });
 
@@ -109,7 +109,7 @@ test('fact and source candidates expose open_reference when reference document i
   });
   assert.deepEqual(
     sourceActs.map((a) => a.label),
-    ['✓ 采纳', '📖 读原文', '📚 提要点'],
+    ['✓ 采纳', '读原文', '提要点'],
   );
 });
 

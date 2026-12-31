@@ -726,3 +726,63 @@ describe('BUG-oop3wb-R2-14-b629b9: MCP 画板与思考图谱双主题状态徽�
     });
   }
 });
+
+describe('UI 去 AI 味收口守卫：空画布双主题对比度、零霓虹描边、瑞士索引块与去装饰扫光', () => {
+  const thinkingPaneTsx = fs.readFileSync(
+    new URL('../features/thinking/ThinkingGraphPane.tsx', import.meta.url),
+    'utf8',
+  );
+
+  it('空画布主/次 CTA 在浅深双主题下均满足 WCAG AA >= 4.5:1 且无渐变发光球', () => {
+    assert.doesNotMatch(thinkingCss, /\.tg-empty-orb\b/);
+    assert.doesNotMatch(thinkingPaneTsx, /tg-empty-orb/);
+    assert.match(thinkingPaneTsx, /<BrandMark\s+size=\{38\}\s*\/>/);
+
+    const sampleBase = extractRuleDeclarations(thinkingCss, /^\.tg-pane\s+\.tg-empty-sample-cta$/);
+    const sampleDark = extractRuleDeclarations(
+      thinkingCss,
+      /^\[data-theme='dark'\]\s+\.tg-pane\s+\.tg-empty-sample-cta$/,
+    );
+    assertAaContrast(
+      'empty sample CTA (light)',
+      readProp(sampleBase, 'color'),
+      [readProp(sampleBase, 'background')],
+      lightTgTokens,
+    );
+    assertAaContrast(
+      'empty sample CTA (dark)',
+      readProp(sampleDark, 'color'),
+      [readProp(sampleBase, 'background')],
+      darkTgTokens,
+    );
+
+    for (const [label, sel] of [
+      ['empty primary CTA', /^\.tg-pane\s+\.tg-empty-primary-cta$/],
+      ['empty ref CTA', /^\.tg-empty-ref-cta$/],
+      ['empty model CTA', /^\.tg-pane\s+\.tg-empty-model-cta$/],
+    ] as const) {
+      const decl = extractRuleDeclarations(thinkingCss, sel);
+      assertAaContrast(`${label} (light)`, readProp(decl, 'color'), [readProp(decl, 'background')], lightTgTokens);
+      assertAaContrast(`${label} (dark)`, readProp(decl, 'color'), [readProp(decl, 'background')], darkTgTokens);
+    }
+  });
+
+  it('Web 暗色 .glass-surface 移除多色渐变边框与紫晕，进度条单色化，卡片索引块收敛为 4×13px 且撤除扫光', () => {
+    const darkGlass = extractRuleDeclarations(stylesCss, /^\[data-theme='dark'\]\s+\.glass-surface$/);
+    assert.doesNotMatch(darkGlass, /linear-gradient\(/);
+    assert.doesNotMatch(darkGlass, /#9c83ef/i);
+
+    const progressFill = extractRuleDeclarations(workspaceCss, /^\.ps-progress-fill$/);
+    assert.doesNotMatch(progressFill, /linear-gradient\(/);
+
+    const cardRail = extractRuleDeclarations(workspaceCss, /^\.ps-card-rail$/);
+    assert.match(cardRail, /\bwidth\s*:\s*4px\s*;/);
+    assert.match(cardRail, /\bheight\s*:\s*13px\s*;/);
+    assert.doesNotMatch(cardRail, /\bposition\s*:\s*absolute\s*;/);
+
+    assert.doesNotMatch(thinkingCss, /\.tg-aurora-sweep\b/);
+    assert.doesNotMatch(thinkingPaneTsx, /tg-aurora-sweep/);
+    assert.match(thinkingPaneTsx, /hideEmojiIcons\s*=\s*true/);
+    assert.match(thinkingCardTsx, /hideEmojiIcons\s*=\s*true/);
+  });
+});

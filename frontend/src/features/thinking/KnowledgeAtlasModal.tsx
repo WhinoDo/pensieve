@@ -475,7 +475,7 @@ export function KnowledgeAtlasModal({
               aria-pressed={lens === 'co_citation'}
               onClick={() => setLens('co_citation')}
             >
-              📚 共引文献网络
+              共引文献网络
             </button>
             <button
               type="button"
@@ -667,7 +667,7 @@ export function KnowledgeAtlasModal({
                             rx={8}
                           />
                           <text className="ka-node-count-text" x={0} y={0}>
-                            📚 ×{pDoc.doc.cited_hub_count}
+                            引 ×{pDoc.doc.cited_hub_count}
                           </text>
                           {showCaption ? (
                             <>
@@ -996,7 +996,7 @@ export function KnowledgeAtlasModal({
                               }`}
                             >
                               {bridge.bridge_kind === 'subboard'
-                                ? '🧭 父子专题拆分'
+                                ? '父子专题拆分'
                                 : bridge.bridge_kind === 'hybrid'
                                   ? '共引 + 概念'
                                   : bridge.bridge_kind === 'co_citation'
@@ -1048,7 +1048,7 @@ export function KnowledgeAtlasModal({
                         <li key={doc.doc_id} className="ka-item-card">
                           <div className="ka-item-card-top">
                             <span className="ka-badge ka-badge--gold">
-                              📚 {formatKbModeLabel(doc.kb_mode) ?? doc.kb_mode}
+                              {formatKbModeLabel(doc.kb_mode) ?? doc.kb_mode}
                             </span>
                             <div style={{ display: 'flex', gap: '4px' }}>
                               {layout?.docById.has(doc.doc_id) ? (
@@ -1125,7 +1125,7 @@ export function KnowledgeAtlasModal({
                 <div className="ka-inspector-head">
                   <div className="ka-inspector-kicker">
                     <span className="ka-badge ka-badge--gold">
-                      📚 {selectedDoc.is_co_cited ? '跨画板共引文献' : '已挂载参考文献'}
+                      {selectedDoc.is_co_cited ? '跨画板共引文献' : '已挂载参考文献'}
                     </span>
                     <span>{formatKbModeLabel(selectedDoc.kb_mode) ?? selectedDoc.kb_mode}</span>
                   </div>

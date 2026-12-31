@@ -798,7 +798,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
       else document.documentElement.removeAttribute('data-theme');
     }, prevTheme);
 
-    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await focusPanel.getByRole('button', { name: '向外发散' }).click();
 
     const candidateCards = page.locator('.tg-card-shell[data-node-stage="candidate"]');
     await expect(candidateCards.first()).toBeVisible({ timeout: 8000 });
@@ -831,7 +831,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(sourceCard).toBeVisible({ timeout: 6000 });
 
     // 4) 基于文献源节点向深处发散，验证生成带文献原文引用的派生节点并可打开侧边阅读器高亮
-    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await focusPanel.getByRole('button', { name: '向外发散' }).click();
     const refQuoteBtn = page.locator('.tg-card-ref-quote').first();
     await expect(refQuoteBtn).toBeVisible({ timeout: 8000 });
     await refQuoteBtn.click();
@@ -953,7 +953,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await page.getByRole('menuitem', { name: /AI 发散/ }).click();
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
-    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await focusPanel.getByRole('button', { name: '向外发散' }).click();
 
     const longCard = page.locator('.tg-card-shell[data-node-id="d_deep_long_1"]');
     await expect(longCard).toBeVisible({ timeout: 6000 });
@@ -1155,8 +1155,8 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
     // issue 节点在聚焦栏默认提供「🔀 展开方案」方向
-    await expect(focusPanel.getByRole('button', { name: '🔀 展开方案' })).toHaveAttribute('aria-pressed', 'true');
-    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await expect(focusPanel.getByRole('button', { name: '展开方案' })).toHaveAttribute('aria-pressed', 'true');
+    await focusPanel.getByRole('button', { name: '向外发散' }).click();
     await page.unroute('**/api/thinking/diverge');
 
     const optCard = page.locator('.tg-card-shell[data-node-id="cand_opt_1"]');
@@ -1168,10 +1168,10 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
 
     // 验证三种候选卡片各自呈现专属按钮而非千篇一律的「继续深挖」
     await expect(optCard.getByRole('button', { name: '★ 设为倾向' })).toBeVisible();
-    await expect(optCard.getByRole('button', { name: '⚡ 挑刺' })).toBeVisible();
-    await expect(conCard.getByRole('button', { name: '🛡 找预案' })).toBeVisible();
-    await expect(conCard.getByRole('button', { name: '🔍 查边界' })).toBeVisible();
-    await expect(actCard.getByRole('button', { name: '📝 入正文' })).toBeVisible();
+    await expect(optCard.getByRole('button', { name: '挑刺' })).toBeVisible();
+    await expect(conCard.getByRole('button', { name: '找预案' })).toBeVisible();
+    await expect(conCard.getByRole('button', { name: '查边界' })).toBeVisible();
+    await expect(actCard.getByRole('button', { name: '入正文' })).toBeVisible();
     await expect(actCard.getByRole('button', { name: '▸ 拆步骤' })).toBeVisible();
 
     // 1) 点击备选方案候选卡「★ 设为倾向」：自动采纳转实线并点亮「★ 已倾向」标识
@@ -1179,8 +1179,8 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(optCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
     await expect(optCard.locator('.tg-weighed-chip')).toBeVisible();
 
-    // 2) 点击行动计划候选卡「📝 入正文」：自动采纳转实线并把 Markdown 待办写入日记正文
-    await actCard.getByRole('button', { name: '📝 入正文' }).click();
+    // 2) 点击行动计划候选卡「入正文」：自动采纳转实线并把 Markdown 待办写入日记正文
+    await actCard.getByRole('button', { name: '入正文' }).click();
     await expect(actCard).toHaveAttribute('data-node-stage', 'committed', { timeout: 6000 });
     await expect(editor).toHaveValue(/- \[ \] 补齐各卡片类型单元测试与回归校验/);
 
@@ -1328,7 +1328,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await page.getByRole('menuitem', { name: /AI 发散/ }).click();
     const focusPanel = page.locator('.tg-focus-panel');
     await expect(focusPanel).toBeVisible();
-    await focusPanel.getByRole('button', { name: '✦ 向外发散' }).click();
+    await focusPanel.getByRole('button', { name: '向外发散' }).click();
     await page.unroute('**/api/thinking/diverge');
 
     const candCard = page.locator('.tg-card-shell[data-node-id="cand_edit_1"]');
@@ -1463,7 +1463,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const toolbar = page.getByRole('toolbar', { name: '输入舱模式与同步控制' });
     await expect(toolbar).toBeVisible();
     await expect(toolbar.getByRole('button', { name: '▦ 思考格' })).toHaveAttribute('aria-pressed', 'true');
-    await expect(toolbar.getByRole('button', { name: '⚡ 自动' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(toolbar.getByRole('button', { name: '自动' })).toHaveAttribute('aria-pressed', 'true');
 
     // 1) 切为手动运行模式：输入不自动发起流式请求，需按 Shift+Enter 推进运行
     let streamHits = 0;
@@ -1504,7 +1504,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(page.locator('.tg-ckpt-dot').first()).toBeVisible();
 
     // 5) 切换回自动模式与全文视图，确认状态可正常互切
-    await toolbar.getByRole('button', { name: '⚡ 自动' }).click();
+    await toolbar.getByRole('button', { name: '自动' }).click();
     await toolbar.getByRole('button', { name: '≡ 全文' }).click();
     await expect(page.locator('.editor-spotlight-wrap .diary-input')).toBeVisible();
     await page.unroute('**/api/thinking/stream');
@@ -1565,7 +1565,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await assertThumbAligned(viewGroup, '.tg-cell-seg-thumb', '≡ 全文');
 
     // 2) 自动 ↔ 手动
-    await assertThumbAligned(syncGroup, '.tg-cell-seg-thumb', '⚡ 自动');
+    await assertThumbAligned(syncGroup, '.tg-cell-seg-thumb', '自动');
     await syncGroup.getByRole('button', { name: '▶ 手动' }).click();
     await page.waitForTimeout(360);
     await assertThumbAligned(syncGroup, '.tg-cell-seg-thumb', '▶ 手动');

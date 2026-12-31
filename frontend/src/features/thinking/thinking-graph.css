@@ -382,22 +382,6 @@
   z-index: 1;
 }
 
-.tg-aurora-sweep {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 44%;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(130, 120, 196, 0.26),
-    rgba(202, 196, 248, 0.34),
-    transparent
-  );
-  z-index: 2;
-}
-
 .tg-metrics {
   display: inline-flex;
   align-items: center;
@@ -488,12 +472,10 @@
   color: var(--tg-ink-secondary);
 }
 
-.tg-empty-orb {
-  width: 44px;
-  height: 44px;
-  border-radius: 14px;
-  background: radial-gradient(circle at 30% 30%, rgba(130, 120, 196, 0.42), rgba(13, 148, 136, 0.16));
-  border: 1px solid rgba(93, 80, 165, 0.24);
+.tg-empty-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   margin-bottom: 4px;
 }
 
@@ -524,21 +506,22 @@
 .tg-pane .tg-empty-primary-cta {
   min-height: 32px;
   min-width: 0;
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--tg-issue) 48%, var(--tg-border));
-  background: color-mix(in srgb, var(--tg-issue) 11%, var(--tg-surface));
-  color: var(--tg-issue);
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  color: var(--tg-ink);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 550;
   cursor: pointer;
   pointer-events: auto;
-  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
 }
 
 .tg-empty-primary-cta:hover {
   border-color: var(--tg-issue);
-  background: color-mix(in srgb, var(--tg-issue) 18%, var(--tg-surface));
+  color: var(--tg-issue-text);
+  background: var(--tg-surface-muted);
 }
 
 .tg-empty-primary-cta:active {
@@ -6236,6 +6219,11 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   transition: opacity 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, background-color 140ms ease-out, transform 140ms ease-out;
 }
 
+.tg-pane .tg-wheel-trigger svg {
+  display: block;
+  flex-shrink: 0;
+}
+
 .tg-card:hover .tg-wheel-trigger,
 .tg-wheel-trigger:hover,
 .tg-wheel-trigger:focus-visible,
@@ -7090,43 +7078,45 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 }
 
 .tg-empty-ref-cta {
-  padding: 7px 14px;
-  border-radius: 999px;
-  border: 1px dashed color-mix(in srgb, var(--tg-source) 55%, transparent);
-  background: color-mix(in srgb, var(--tg-source) 8%, var(--tg-surface));
+  min-height: 32px;
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
   color: var(--tg-ink);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 550;
   cursor: pointer;
   pointer-events: auto;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 
 .tg-empty-ref-cta:hover {
-  border-style: solid;
-  border-color: var(--tg-source);
+  border-color: var(--tg-issue);
+  color: var(--tg-issue-text);
+  background: var(--tg-surface-muted);
 }
 
 .tg-pane .tg-empty-sample-cta {
   min-height: 32px;
   padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--tg-option) 52%, var(--tg-border));
-  background: color-mix(in srgb, var(--tg-option) 11%, var(--tg-surface));
-  color: color-mix(in srgb, var(--tg-option) 68%, var(--tg-ink));
+  border-radius: 8px;
+  border: 1px solid var(--tg-issue);
+  background: var(--tg-issue);
+  color: #ffffff;
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   pointer-events: auto;
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: filter 140ms ease, transform 120ms ease;
 }
 
 [data-theme='dark'] .tg-pane .tg-empty-sample-cta {
-  color: var(--tg-option);
+  color: #15141f;
 }
 
 .tg-pane .tg-empty-sample-cta:hover:not(:disabled) {
-  border-color: var(--tg-option);
-  background: color-mix(in srgb, var(--tg-option) 18%, var(--tg-surface));
+  filter: brightness(1.06);
 }
 
 .tg-pane .tg-empty-sample-cta:disabled {
@@ -7136,8 +7126,8 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
 
 .tg-pane .tg-empty-model-cta {
   min-height: 32px;
-  padding: 6px 14px;
-  border-radius: 999px;
+  padding: 6px 13px;
+  border-radius: 8px;
   border: 1px solid var(--tg-border);
   background: var(--tg-surface);
   color: var(--tg-ink);
@@ -7145,12 +7135,13 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   font-weight: 550;
   cursor: pointer;
   pointer-events: auto;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 
 .tg-pane .tg-empty-model-cta:hover {
   border-color: var(--tg-issue);
-  color: var(--tg-issue);
+  color: var(--tg-issue-text);
+  background: var(--tg-surface-muted);
 }
 
 /* 节点局部聚焦发散面板（4 层渐进式披露：父路径导航 / 语义卡片直编 / 连贯发散舱 / 按需动作） */
@@ -7355,6 +7346,15 @@ body:has(.desktop-titlebar) .tg-drawer-backdrop {
   flex-shrink: 0;
   font-size: 11px;
   line-height: 1;
+}
+
+.tg-focus-kind-swatch {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 4px;
+  height: 11px;
+  border-radius: 1.5px;
+  background: var(--chip-accent, var(--accent));
 }
 
 .tg-focus-kind-chevron {

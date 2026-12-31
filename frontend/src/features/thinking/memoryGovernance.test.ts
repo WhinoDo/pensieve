@@ -74,7 +74,7 @@ test('inspectSidecarProvenance resolves extended excerpt and source jump actions
   assert.deepEqual(inboxInfo.action, {
     kind: 'reader',
     docId: 'doc_radix_01',
-    label: '📖 阅读原文',
+    label: '阅读原文',
     highlightQuote: '旁路历史检索未点击引入前绝不拼入主提示词',
   });
 

@@ -114,7 +114,7 @@ function EdgePortalOverlayActive({
   windowActive,
   onJumpToNode,
   onPeekNodeChange,
-  hideEmojiIcons = false,
+  hideEmojiIcons = true,
 }: EdgePortalOverlayProps) {
   const transform = useViewportStore((state) => state.transform);
   const { getViewport, setViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();

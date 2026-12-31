@@ -102,7 +102,7 @@ test.describe('Iteration 18 — 个人认知画像实时前缀预算、知识库
     await drawer.getByRole('button', { name: '立即预演' }).click();
 
     // 验证当轮背景注入块命中《会话前缀锁定手册》，旁路长期记忆候选命中《防污染踩坑录》
-    await expect(drawer.getByText('✦ 当轮背景注入块（LIVE_TURN）')).toBeVisible();
+    await expect(drawer.getByText('当轮背景注入块（LIVE_TURN）')).toBeVisible();
     await expect(
       drawer.locator('.tg-recall-card.is-context').filter({ hasText: 'Iter18 RadixAttention 会话前缀锁定手册' }),
     ).toBeVisible();
@@ -116,7 +116,7 @@ test.describe('Iteration 18 — 个人认知画像实时前缀预算、知识库
     await sidecarHitCard.getByRole('button', { name: '+ 引为候选卡' }).click();
     await expect(sidecarHitCard.getByRole('button', { name: '✓ 已引为候选卡' })).toBeVisible();
 
-    await sidecarHitCard.getByRole('button', { name: '📖 阅读原文' }).click();
+    await sidecarHitCard.getByRole('button', { name: '阅读原文' }).click();
     await expect(drawer).toBeHidden();
 
     // 文献阅读器自动打开并高亮匹配的旁路隔离原则段落

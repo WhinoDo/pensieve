@@ -213,7 +213,7 @@ export function inspectSidecarProvenance(input: {
     action = {
       kind: 'reader',
       docId: input.source_id.trim(),
-      label: '📖 阅读原文',
+      label: '阅读原文',
       highlightQuote: input.snippet.replace(/^…|…$/g, '').trim(),
     };
   } else if (input.source_type === 'diary_revision') {

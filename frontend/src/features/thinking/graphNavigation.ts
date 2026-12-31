@@ -19,11 +19,11 @@ export interface CanvasFilterPresetOption {
 export const CANVAS_FILTER_PRESETS: readonly CanvasFilterPresetOption[] = [
   { id: 'all', label: '全部' },
   { id: 'spine', label: '⚖️ 判断链' },
-  { id: 'issue', label: '🎯 议题' },
-  { id: 'conclusion', label: '💡 结论' },
-  { id: 'action', label: '✅ 行动' },
+  { id: 'issue', label: '议题' },
+  { id: 'conclusion', label: '结论' },
+  { id: 'action', label: '行动' },
   { id: 'formula', label: '∑ 公式' },
-  { id: 'candidate', label: '🌱 候选' },
+  { id: 'candidate', label: '候选' },
   { id: 'ghost', label: '❓ 盲点' },
 ];
 

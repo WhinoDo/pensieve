@@ -163,7 +163,7 @@ export const CanvasCognitiveNavigator = memo(function CanvasCognitiveNavigator({
             }
             onClick={onToggleLineage}
           >
-            ✦ 因果聚光
+            因果聚光
           </button>
 
           {hasCollapsibleBranches ? (

@@ -190,8 +190,8 @@ export function extractRoutingCaseContextPreview(
     const queryExcerpt = cleanExcerpt(item.state.query, 96);
     const primary = candSnippet
       ? candTitle
-        ? `📎 ${candTitle}：${candSnippet}`
-        : `📎 ${candSnippet}`
+        ? `${candTitle}：${candSnippet}`
+        : candSnippet
       : evQuote;
     return {
       kindLabel: '旁路对照快照',

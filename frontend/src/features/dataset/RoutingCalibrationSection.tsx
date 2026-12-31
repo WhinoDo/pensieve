@@ -327,7 +327,7 @@ function RoutingCaseCard({
                   : `生成模型：${item.generator_model}`
               }
             >
-              {item.generator_tier === 'weak' ? '⚠ 弱模型 · ' : '模型 · '}
+              {item.generator_tier === 'weak' ? '弱模型 · ' : '模型 · '}
               {item.generator_model}
             </span>
           ) : null}
@@ -953,7 +953,7 @@ export function RoutingCalibrationSection({
 
       {!loading && cases.length === 0 ? (
         <p className="rc-empty">
-          暂无画布伴随样本。在思考图谱中触发深挖/挑战、引入或忽略 📎 参考、删废卡，或在多方案议题上点击「拍板倾向」，样本会自动暂存到此待你核对。
+          暂无画布伴随样本。在思考图谱中触发深挖/挑战、引入或忽略旁路参考、删废卡，或在多方案议题上点击「拍板倾向」，样本会自动暂存到此待你核对。
         </p>
       ) : null}
 
@@ -1011,7 +1011,7 @@ export function RoutingCalibrationSection({
                 disabled={busy}
                 onClick={() => void handleBatchApprovedAuth('authorize_training')}
               >
-                ⚡ 批量开启训练授权（{approvedUnauthorizedCases.length}）
+                批量开启训练授权（{approvedUnauthorizedCases.length}）
               </button>
             ) : null}
             {approvedAuthorizedCases.length > 0 ? (

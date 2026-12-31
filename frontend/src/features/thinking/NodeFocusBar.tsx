@@ -715,7 +715,6 @@ export function NodeFocusBar({
   const meta = getCardDisplayMeta(focusedNode);
   const activeKind: CardKind = kindLocked ? focusedNode.kind : editKind;
   const activeMeta = getCardMeta(activeKind);
-  const activeDisplayIcon = normalizedEditIcon || activeMeta.icon;
   const activeKindShortLabel =
     normalizedEditTag ||
     EDITABLE_CARD_KINDS.find((item) => item.kind === activeKind)?.label ||
@@ -841,7 +840,7 @@ export function NodeFocusBar({
                 data-testid={`tg-focus-portal-${portal.direction}`}
                 onClick={() => onNavigateBoardPortal(portal.route)}
               >
-                <span aria-hidden="true">{portal.direction === 'to_child' ? '🧭' : '↖'}</span>
+                <span aria-hidden="true">{portal.direction === 'to_child' ? '→' : '↖'}</span>
                 <span>{portal.label}</span>
               </button>
             ))}
@@ -892,9 +891,7 @@ export function NodeFocusBar({
                 title="点击切换卡片语义类型"
                 onClick={() => setKindPickerOpen((prev) => !prev)}
               >
-                <span className="tg-focus-kind-trigger-icon" aria-hidden="true">
-                  {activeDisplayIcon}
-                </span>
+                <span className="tg-focus-kind-swatch" aria-hidden="true" />
                 <span>{activeKindShortLabel}</span>
                 <span className="tg-focus-kind-chevron" aria-hidden="true">
                   {kindPickerOpen ? '▴' : '▾'}
@@ -906,7 +903,7 @@ export function NodeFocusBar({
                 style={{ '--chip-accent': meta.accentVar } as CSSProperties}
                 title={kindLocked ? '当前类型已锁定' : undefined}
               >
-                <span aria-hidden="true">{meta.icon}</span>
+                <span className="tg-focus-kind-swatch" aria-hidden="true" />
                 <span>{kindLocked ? meta.badge : activeKindShortLabel}</span>
               </span>
             )}
@@ -941,7 +938,7 @@ export function NodeFocusBar({
                 title="围绕这张卡片结合全文向 AI 提问（纯对话，不修改卡片内容）"
                 onClick={() => onAskNode(focusedNode)}
               >
-                💬 提问
+                提问
               </button>
             ) : null}
             <button
@@ -972,7 +969,7 @@ export function NodeFocusBar({
                   });
                 }}
               >
-                🌿 拆分子板{subtreeStats.descendantCount > 0 ? ` (${subtreeStats.nodeCount})` : ''}
+                拆分子板{subtreeStats.descendantCount > 0 ? ` (${subtreeStats.nodeCount})` : ''}
               </button>
             ) : null}
             {hasUtilityAction ? (
@@ -1005,7 +1002,7 @@ export function NodeFocusBar({
                           onInsertNodeToBody(focusedNode);
                         }}
                       >
-                        📝 插入草稿
+                        插入草稿
                       </button>
                     ) : null}
                     {showSingleOptionPreferBtn && onPreferOption ? (
@@ -1033,7 +1030,7 @@ export function NodeFocusBar({
                           onOpenReference(primaryDocId);
                         }}
                       >
-                        📖 阅读原文
+                        阅读原文
                       </button>
                     ) : null}
                   </div>
@@ -1046,7 +1043,7 @@ export function NodeFocusBar({
         {splitPanelOpen && onSplitSubtree ? (
           <div className="tg-split-subtree-panel" data-testid="tg-split-subtree-panel">
             <div className="tg-split-subtree-head">
-              <strong>🌿 拆分当前分支为独立专题子画板</strong>
+              <strong>拆分当前分支为独立专题子画板</strong>
               <span className="tg-split-subtree-stats" data-testid="tg-split-subtree-stats">
                 收纳 {subtreeStats.nodeCount} 张卡片（子孙 {subtreeStats.descendantCount} 张） ·{' '}
                 {subtreeStats.edgeCount} 条推演连线
@@ -1075,7 +1072,7 @@ export function NodeFocusBar({
                 onChange={(e) => setSplitReplacePortal(e.target.checked)}
               />
               <span>
-                🧭 在原画板折叠为<strong>双向穿梭传送门卡</strong>
+                在原画板折叠为<strong>双向穿梭传送门卡</strong>
                 {subtreeStats.descendantCount > 0
                   ? `（当场为原画板瘦身 ${subtreeStats.descendantCount} 张子孙卡）`
                   : '（保留一键跳转子画板入口）'}
@@ -1147,7 +1144,7 @@ export function NodeFocusBar({
                     });
                 }}
               >
-                {splittingSubtree ? '拆分中…' : '🌿 拆分并进入子画板 ↗'}
+                {splittingSubtree ? '拆分中…' : '拆分并进入子画板 ↗'}
               </button>
             </div>
           </div>
@@ -1335,7 +1332,7 @@ export function NodeFocusBar({
                 title={`点击阅读文献《${ref.title}》（共 ${ref.chunk_count} 个检索块）`}
                 onClick={(e) => onOpenReference(ref.doc_id, e.currentTarget)}
               >
-                📚 {ref.title.slice(0, 16)}
+                {ref.title.slice(0, 16)}
               </button>
             ))}
           </div>
@@ -1358,7 +1355,7 @@ export function NodeFocusBar({
                 }
                 onClick={() => setAiReviewOpen((prev) => !prev)}
               >
-                <span className="tg-focus-ai-review-badge">💭 前提自检 · AI 评价</span>
+                <span className="tg-focus-ai-review-badge">前提自检 · AI 评价</span>
                 <span aria-hidden="true">{aiReviewOpen ? '▴' : '▾'}</span>
               </button>
               {aiReviewOpen ? (
@@ -1379,7 +1376,7 @@ export function NodeFocusBar({
                     });
                   }}
                 >
-                  ⚡ 深挖盲区
+                  深挖盲区
                 </button>
               ) : null}
             </div>
@@ -1534,9 +1531,9 @@ export function NodeFocusBar({
               <span>
                 {useDeepApi
                   ? capabilities.deep_api_configured
-                    ? '🌐 广域深推'
-                    : '✦ 深度推演中'
-                  : '✦ 深度推演'}
+                    ? '广域深推'
+                    : '深度推演中'
+                  : '深度推演'}
               </span>
             </button>
             {promptOpen ? (
@@ -1574,9 +1571,9 @@ export function NodeFocusBar({
               aria-label={
                 diverging
                   ? '正在发散…'
-                  : focusConfig.submitLabel === '✦ 向外发散'
-                    ? '✦ 向外发散'
-                    : `✦ 向外发散（${focusConfig.submitLabel.replace(/^✦\s*/, '')}）`
+                  : focusConfig.submitLabel === '向外发散'
+                    ? '向外发散'
+                    : `向外发散（${focusConfig.submitLabel}）`
               }
               onClick={() => void handleRunDiverge(false)}
             >
@@ -1591,10 +1588,10 @@ export function NodeFocusBar({
           <span>
             上次发散：
             {lastDivergeMeta.tier_used === 'deep_api'
-              ? '🌐 外部大模型'
+              ? '外部大模型'
               : isCloudPrimary
-                ? '☁️ 云端主模型'
-                : '⚡ 本地模型'}
+                ? '云端主模型'
+                : '本地模型'}
             {lastDivergeMeta.fallback
               ? isCloudPrimary
                 ? '（已自动使用云端主模型）'

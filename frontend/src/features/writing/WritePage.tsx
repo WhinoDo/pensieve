@@ -4169,7 +4169,7 @@ function Editor({
                       setRightRailTab('reader');
                     }}
                   >
-                    📚 文献原文
+                    文献原文
                   </button>
                 ) : null}
                 {hasQa ? (
@@ -4183,7 +4183,7 @@ function Editor({
                       setRightRailTab('qa');
                     }}
                   >
-                    💬 卡片提问
+                    卡片提问
                   </button>
                 ) : null}
                 {hasTour ? (
@@ -4200,7 +4200,7 @@ function Editor({
                       setRightRailTab('tour');
                     }}
                   >
-                    🧭 AI 导读
+                    AI 导读
                   </button>
                 ) : null}
               </div>
@@ -4548,7 +4548,7 @@ function Editor({
                     title="停笔后自动流式更新思考图谱"
                     onClick={() => handleToggleSyncMode('auto')}
                   >
-                    ⚡ 自动
+                    自动
                   </button>
                   <button
                     ref={(el) => syncModeCapsule.setItemRef('manual', el)}
@@ -4794,7 +4794,7 @@ function Editor({
               <div className="editor-meta">
                 <span className={`save-indicator save-indicator--${saveState}`} role="status">{labels[saveState]}</span>
                 {saveState === 'error' && <button className="link-btn" onClick={() => void flush()}>重试同步</button>}
-                <button className="link-btn" onClick={() => handleOpenAttachDialog(null)}>📚 文献起步</button>
+                <button className="link-btn" onClick={() => handleOpenAttachDialog(null)}>文献起步</button>
                 {isBoardMode ? (
                   <button
                     type="button"
@@ -4971,7 +4971,7 @@ function Editor({
           }}
           aria-hidden="true"
         >
-          💭 {ghostFlight.skeleton}
+          {ghostFlight.skeleton}
         </motion.div>
       ) : null}
     </div>

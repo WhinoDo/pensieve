@@ -122,17 +122,17 @@ export const CONFLICT_REASON_META: Record<
   { badge: string; title: string; summary: string }
 > = {
   both_modified: {
-    badge: '⚡ 双端并发修改',
+    badge: '双端并发修改',
     title: '桌面端与离线插件同时修改了同一画板',
     summary: '桌面版本已安全保留，插件离线改动暂存于归档分支；可逐卡对比并执行无损并集合流。',
   },
   identity_ambiguous: {
-    badge: '🪪 副库身份待确认',
+    badge: '副库身份待确认',
     title: '旧版离线副库升级后存在归属歧义',
     summary: '为防止不同设备副库误合并覆盖，请确认将该副库绑定至现有桌面画板，或拆分为独立新画板。',
   },
   legacy_ownership_conflict: {
-    badge: '🔗 历史归属冲突',
+    badge: '历史归属冲突',
     title: '多个历史离线副库声明了相同画板标识',
     summary: '主库拒绝按画板 ID 盲目覆盖，请选择绑定至现有画板或安全拆分为独立新画板。',
   },

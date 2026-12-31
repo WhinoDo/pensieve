@@ -705,7 +705,7 @@ export function AgentAccessPanel({
             disabled={syncingLite}
             onClick={() => void handleTriggerLiteSync()}
           >
-            {syncingLite ? '正在同步…' : '🔄 立即同步插件副库'}
+            {syncingLite ? '正在同步…' : '立即同步插件副库'}
           </button>
         </div>
         {openConflictCount > 0 ? (

@@ -438,7 +438,19 @@ export function SidecarReferencePopover({
           setClickLockedOpen((prev) => !prev);
         }}
       >
-        <span aria-hidden="true">📎</span>
+        <svg
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M13.2 7.2 7.8 12.6a3 3 0 0 1-4.2-4.2l5.8-5.8a2 2 0 1 1 2.8 2.8L6.5 11a1 1 0 0 1-1.4-1.4l4.8-4.8" />
+        </svg>
         {hints.length > 1 ? <span>{hints.length}</span> : null}
       </motion.button>
       {popoverNode}

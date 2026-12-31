@@ -202,7 +202,7 @@ export function CardQaPanel({
         >
           <header className="tg-qa-header">
             <div className="tg-qa-title-group">
-              <strong className="tg-qa-title">💬 卡片提问</strong>
+              <strong className="tg-qa-title">卡片提问</strong>
               <span
                 className="tg-qa-readonly-pill"
                 title="AI 仅结合这张卡片与全文脉络作答，绝不自动修改卡片内容或正文"
@@ -238,7 +238,6 @@ export function CardQaPanel({
           <div className="tg-qa-anchor-card">
             <div className="tg-qa-anchor-head">
               <span className={`tg-qa-anchor-kind tg-card-kind--${node.kind}`}>
-                <span aria-hidden="true">{meta.icon}</span>
                 <span>{meta.badge}</span>
               </span>
               {onLocateNode ? (
@@ -323,7 +322,6 @@ export function CardQaPanel({
                               title={`点击打开原文高亮核查（第 ${cit.char_start + 1}–${cit.char_end} 字）：\n${cit.snippet}`}
                               onClick={(e) => onOpenCitation?.(cit, e.currentTarget)}
                             >
-                              <span aria-hidden="true">📚</span>
                               <span>
                                 《{shortTitle}》{shortHeading} [{cit.char_start + 1}–{cit.char_end}]
                               </span>
@@ -337,10 +335,10 @@ export function CardQaPanel({
                       <div className="tg-qa-msg-meta">
                         <span>
                           {msg.meta.tierUsed === 'deep_api'
-                            ? '🌐 广域深推'
+                            ? '广域深推'
                             : isCloudPrimary
-                              ? '☁️ 云端主模型'
-                              : '⚡ 本地模型'}
+                              ? '云端主模型'
+                              : '本地模型'}
                           {msg.meta.fallback ? '（已自动回退）' : ''}
                         </span>
                         {msg.meta.chunkHits > 0 ? (
@@ -412,9 +410,9 @@ export function CardQaPanel({
                 <span>
                   {useDeepApi
                     ? capabilities.deep_api_configured
-                      ? '🌐 广域深推'
-                      : '✦ 深度思考'
-                    : '✦ 深度思考'}
+                      ? '广域深推'
+                      : '深度思考'
+                    : '深度思考'}
                 </span>
               </button>
 

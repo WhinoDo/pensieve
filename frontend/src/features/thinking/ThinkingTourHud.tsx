@@ -225,7 +225,7 @@ export function ThinkingTourHud({
                       if (activeStep) onAskPrimaryNode?.(activeStep.primaryNodeId);
                     }}
                   >
-                    💬 提问
+                    提问
                   </button>
                 ) : null}
               </div>

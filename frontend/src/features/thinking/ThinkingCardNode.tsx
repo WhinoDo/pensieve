@@ -236,7 +236,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     onRegisterCardDom,
     renderSidecarBadge,
     renderPluginFooterSlot,
-    hideEmojiIcons = false,
+    hideEmojiIcons = true,
   } = data;
 
   const meta = getCardDisplayMeta(node);
@@ -881,7 +881,19 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                     );
                   }}
                 >
-                  ✦
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="13"
+                    height="13"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="8" cy="8" r="2.2" />
+                    <path d="M8 2.2v2.2M8 11.6v2.2M2.2 8h2.2M11.6 8h2.2" />
+                  </svg>
                 </button>
               ) : null}
               {!isCandidate && onDeleteNode ? (

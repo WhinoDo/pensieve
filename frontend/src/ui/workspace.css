@@ -300,18 +300,16 @@
   box-shadow: var(--ps-card-shadow-hover);
 }
 
-.ps-card--rail {
-  padding-left: 22px;
-}
-
+/* 瑞士档案几何索引块（与主画布 .tg-card-rail 同源：4×13px 嵌入式色块，取代全高左彩条） */
 .ps-card-rail {
-  position: absolute;
-  left: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 3.5px;
-  border-radius: 0 4px 4px 0;
+  position: relative;
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 4px;
+  height: 13px;
+  border-radius: 1.5px;
   background: var(--ps-rail-color, var(--ps-issue));
+  pointer-events: none;
 }
 
 .ps-card-muted {
@@ -646,8 +644,7 @@
   gap: 10px;
   padding: 9px 13px;
   border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
-  border-left: 3px solid var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
   background: var(--accent-soft);
   color: var(--ink);
   font-size: 12.5px;
@@ -656,21 +653,18 @@
 }
 
 .ps-banner--success {
-  border-color: color-mix(in srgb, var(--ps-pro) 26%, transparent);
-  border-left-color: var(--ps-pro);
+  border-color: color-mix(in srgb, var(--ps-pro) 28%, transparent);
   background: var(--ps-pro-soft);
 }
 
 .ps-banner--warn {
-  border-color: color-mix(in srgb, var(--ps-con) 28%, transparent);
-  border-left-color: var(--ps-con);
+  border-color: color-mix(in srgb, var(--ps-con) 30%, transparent);
   background: var(--ps-con-soft);
   color: var(--warn);
 }
 
 .ps-banner--error {
-  border-color: color-mix(in srgb, var(--ps-danger) 30%, transparent);
-  border-left-color: var(--ps-danger);
+  border-color: color-mix(in srgb, var(--ps-danger) 32%, transparent);
   background: var(--ps-danger-soft);
   color: var(--ps-danger);
 }
@@ -967,7 +961,7 @@
 .ps-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), var(--ps-option));
+  background: var(--accent);
 }
 
 .ps-progress-label {
@@ -986,7 +980,7 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 20px 22px 18px 25px;
+  padding: 20px 22px 18px;
 }
 
 .ps-focus-meta {
@@ -1197,7 +1191,7 @@
 }
 
 .ps-archive-item {
-  padding: 12px 15px 12px 19px;
+  padding: 12px 15px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1208,6 +1202,18 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+.ps-archive-item-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ps-archive-item-title-wrap .ps-card-rail {
+  transform: translateY(1.5px);
 }
 
 .ps-archive-item-title {

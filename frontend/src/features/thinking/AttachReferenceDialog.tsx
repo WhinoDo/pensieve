@@ -167,7 +167,7 @@ export function AttachReferenceDialog({
             <p className="tg-ref-dialog-sub">
               {targetNode
                 ? `挂载至节点：「${targetNode.label.slice(0, 32)}」`
-                : '将文献直接作为画布的首枚 📚 文献源节点起步'}
+                : '将文献直接作为画布的首枚文献源节点起步'}
             </p>
           </div>
           <button
@@ -188,7 +188,7 @@ export function AttachReferenceDialog({
             className={tab === 'file' ? 'is-active' : ''}
             onClick={() => setTab('file')}
           >
-            📄 上传本地文件
+            上传本地文件
           </button>
           <button
             type="button"
@@ -197,7 +197,7 @@ export function AttachReferenceDialog({
             className={tab === 'paste' ? 'is-active' : ''}
             onClick={() => setTab('paste')}
           >
-            📝 粘贴文献摘录
+            粘贴文献摘录
           </button>
           <button
             type="button"
@@ -206,7 +206,7 @@ export function AttachReferenceDialog({
             className={tab === 'inbox' ? 'is-active' : ''}
             onClick={() => setTab('inbox')}
           >
-            🗂 选择已有收件箱资料
+            选择已有收件箱资料
           </button>
         </div>
 
@@ -351,7 +351,7 @@ export function AttachReferenceDialog({
                 onChange={(e) => setCreateSourceNode(e.target.checked)}
               />
               <span>
-                在画布生成独立的 <strong>📚 文献源节点</strong>（推荐：便于直接从该文献向深层细化发散）
+                在画布生成独立的 <strong>文献源节点</strong>（推荐：便于直接从该文献向深层细化发散）
               </span>
             </label>
           ) : null}

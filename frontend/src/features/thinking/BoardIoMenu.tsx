@@ -67,7 +67,7 @@ export function BoardIoMenu({
   onImportFile,
   onExportFormat,
   onPreviewFormat,
-  hideEmojiIcons = false,
+  hideEmojiIcons = true,
 }: BoardIoMenuProps) {
   const [open, setOpen] = useState(false);
   const [includeCandidates, setIncludeCandidates] = useState(false);

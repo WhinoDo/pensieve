@@ -30,7 +30,7 @@ import {
   type RefObject,
 } from 'react';
 import { hasActiveEscapeLayer, useEscapeLayer } from '../../ui/escapeLayer';
-import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { BrandMark, SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
   resolveWheelAddNodePresets,
@@ -501,7 +501,7 @@ function FlowViewport({
   onLodChange,
   radarNodes,
   radarHighlightedIds,
-  hideEmojiIcons = false,
+  hideEmojiIcons = true,
 }: InnerCanvasProps) {
   const { fitView, setViewport, getViewport } = useReactFlow<ThinkingFlowNode, ThinkingFlowEdge>();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -1298,7 +1298,7 @@ export function ThinkingGraphPane({
   sidecarHints = [],
   renderSidecarBadge,
   renderPluginFooterSlot,
-  hideEmojiIcons = false,
+  hideEmojiIcons = true,
   timelineSlot,
   hasTimeline = false,
   footerExtraSlot,
@@ -3315,7 +3315,7 @@ export function ThinkingGraphPane({
           label: '解锁排版',
           shortHint: '解锁',
           effectDesc: '解除手动坐标锁定，让当前卡片恢复随图谱自动重排',
-          icon: '🔓',
+          icon: '○',
           colorVar: '--tg-action',
         }
       : {
@@ -3323,7 +3323,7 @@ export function ThinkingGraphPane({
           label: '锁定位置',
           shortHint: '锁定',
           effectDesc: '将当前卡片锚定在此坐标，后续新增节点重排时保持不动',
-          icon: '📌',
+          icon: '◉',
           colorVar: '--tg-action',
         };
     const collapseSub: WheelSubActionDescriptor | null = canToggleKids
@@ -3351,7 +3351,7 @@ export function ThinkingGraphPane({
           label: '查看原文',
           shortHint: '原文',
           effectDesc: '打开侧边文献原文阅读器，定位到高亮出处并可划词深挖',
-          icon: '📖',
+          icon: '§',
           colorVar: '--tg-source',
         }
       : null;
@@ -3362,7 +3362,7 @@ export function ThinkingGraphPane({
             label: '写入正文',
             shortHint: '入正文',
             effectDesc: '将此行动卡片按待办项格式插入正文草稿（支持一键撤销）',
-            icon: '📝',
+            icon: '✎',
             colorVar: '--tg-action',
           }
         : null;
@@ -3387,7 +3387,7 @@ export function ThinkingGraphPane({
             label: '拍板权衡',
             shortHint: '拍板',
             effectDesc: '打开四档软概率拍板条，记录你对该议题各备选方案的倾向把握度',
-            icon: '⚖️',
+            icon: '≡',
             colorVar: '--tg-pro',
           }
         : null;
@@ -3448,7 +3448,7 @@ export function ThinkingGraphPane({
         label: '查看原文',
         shortHint: '原文',
         effectDesc: '打开侧边文献原文阅读器，定位到高亮出处并可划词深挖',
-        icon: '📖',
+        icon: '§',
         angleDeg: -162,
         colorVar: '--tg-action',
         innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
@@ -3485,7 +3485,7 @@ export function ThinkingGraphPane({
             label: '解锁排版',
             shortHint: '解锁',
             effectDesc: '解除手动坐标锁定，让当前卡片恢复随图谱自动重排',
-            icon: '🔓',
+            icon: '○',
             angleDeg: -162,
             colorVar: '--tg-action',
             innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
@@ -3496,7 +3496,7 @@ export function ThinkingGraphPane({
             label: '锁定位置',
             shortHint: '锁定',
             effectDesc: '将当前卡片锚定在此坐标，后续新增节点重排时保持不动',
-            icon: '📌',
+            icon: '◉',
             angleDeg: -162,
             colorVar: '--tg-action',
             innerBehavior: inspectChildren ? 'default_or_sub' : 'direct',
@@ -3525,7 +3525,7 @@ export function ThinkingGraphPane({
                     label: '卡片提问',
                     shortHint: '提问',
                     effectDesc: '打开纯对话面板，结合全文脉络围绕此卡向 AI 提问（不改任何卡片）',
-                    icon: '💬',
+                    icon: '?',
                     colorVar: '--tg-fact',
                   },
                 ]
@@ -3541,7 +3541,7 @@ export function ThinkingGraphPane({
               label: '新增挂载',
               shortHint: '挂载',
               effectDesc: '为当前卡片额外关联一份本地文件、文本摘录或资料库文档',
-              icon: '📎',
+              icon: '+',
               colorVar: '--tg-source',
             },
             {
@@ -3549,7 +3549,7 @@ export function ThinkingGraphPane({
               label: '阅读文献',
               shortHint: '阅读',
               effectDesc: '打开侧边文献原文阅读器，查看高亮出处并可划词新建子源节点',
-              icon: '📖',
+              icon: '§',
               colorVar: '--tg-action',
             },
           ]
@@ -3596,7 +3596,7 @@ export function ThinkingGraphPane({
         label: 'AI 发散',
         shortHint: '发散',
         effectDesc: '打开局部聚焦舱输入追问并生成候选子卡；向外滑选可直接一键发散或提问',
-        icon: '✦',
+        icon: '↗',
         angleDeg: -90,
         colorVar: '--tg-issue',
         disabled: !onFocusDiverge && !onQuickDiverge && !onAskNode,
@@ -3610,7 +3610,7 @@ export function ThinkingGraphPane({
         effectDesc: canOpenRef
           ? '为当前卡片挂载新文献；向外滑选可直接阅读已挂载原文'
           : '上传本地文档、粘贴文本或关联资料库文件，作为当前分支开卷深挖依据',
-        icon: '📎',
+        icon: '§',
         angleDeg: -18,
         colorVar: '--tg-source',
         disabled: !onAttachReference,
@@ -3637,7 +3637,7 @@ export function ThinkingGraphPane({
           solidDescCount > 0
             ? `该节点下有 ${solidDescCount} 张子卡，请向外滑选「仅删此卡」或「删整分支」防误删`
             : '删除当前卡片，不改动原文正文（支持底部横幅一键撤销）',
-        icon: '🗑',
+        icon: '×',
         angleDeg: 126,
         colorVar: '--tg-danger',
         disabled: !onDeleteNode,
@@ -4298,16 +4298,6 @@ export function ThinkingGraphPane({
                   {EFFORT_SHORT_LABELS[telemetry.effort]}
                 </span>
               </span>
-              {!reducedMotion && windowActive && telemetry.gatePulseKey > 0 ? (
-                <motion.span
-                  key={telemetry.gatePulseKey}
-                  className="tg-aurora-sweep"
-                  initial={{ x: '-110%', opacity: 0.88 }}
-                  animate={{ x: '230%', opacity: 0 }}
-                  transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
-                  aria-hidden="true"
-                />
-              ) : null}
             </div>
 
             <div
@@ -4473,7 +4463,9 @@ export function ThinkingGraphPane({
         >
           {graph.nodes.length === 0 ? (
             <div className="tg-empty-state">
-              <div className="tg-empty-orb" aria-hidden="true" />
+              <div className="tg-empty-mark" aria-hidden="true">
+                <BrandMark size={38} />
+              </div>
               <strong>
                 {telemetry.phase === 'gating'
                   ? isHeuristicGate
@@ -4509,11 +4501,7 @@ export function ThinkingGraphPane({
                       title="免配置模型直接体验双检查点 IBIS 思考画板、公式符号恒等与原文切片双向溯源"
                       onClick={() => void onLoadSampleBoard()}
                     >
-                      {loadingSampleBoard
-                        ? '正在载入示例…'
-                        : hideEmojiIcons
-                          ? '载入示例推演画板'
-                          : '✨ 载入示例推演画板'}
+                      {loadingSampleBoard ? '正在载入示例…' : '载入示例推演画板'}
                     </button>
                   ) : null}
                   {onAddManualNode ? (
@@ -4533,7 +4521,7 @@ export function ThinkingGraphPane({
                       className="tg-empty-ref-cta"
                       onClick={() => onAttachReference(null)}
                     >
-                      {hideEmojiIcons ? '挂载参考文献起步' : '📚 挂载参考文献起步'}
+                      挂载参考文献起步
                     </button>
                   ) : null}
                   {onOpenModelSettings ? (
@@ -4544,7 +4532,7 @@ export function ThinkingGraphPane({
                       title="选择本地 SGLang 双模型或 15 家本地/云端模型预设（密钥经系统安全加密保存）"
                       onClick={onOpenModelSettings}
                     >
-                      {hideEmojiIcons ? '配置推理模型' : '🔑 配置推理模型'}
+                      配置推理模型
                     </button>
                   ) : null}
                 </div>

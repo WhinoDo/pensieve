@@ -21,7 +21,6 @@ import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
 import {
   EFFORT_LABELS,
-  getCardDisplayMeta,
   getCheckpointNodeCount,
   type CheckpointRecord,
 } from './types';
@@ -135,7 +134,7 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `add-${node.id}`,
       prefix: '+',
-      text: `${getCardDisplayMeta(node).icon} ${node.label}`,
+      text: node.label,
       tone: 'added',
     });
   }
@@ -143,14 +142,14 @@ function renderDeltaBadges(delta: CheckpointStepDelta) {
     tags.push({
       key: `upd-${node.id}`,
       prefix: '改',
-      text: `${getCardDisplayMeta(node).icon} ${node.label}`,
+      text: node.label,
       tone: 'updated',
     });
   }
   for (const ref of delta.addedPinnedRefs.slice(0, Math.max(0, 4 - tags.length))) {
     tags.push({
       key: `ref-${ref.ref_id}`,
-      prefix: '+📎',
+      prefix: '+引',
       text: ref.title || ref.ref_id,
       tone: 'ref',
     });
@@ -1153,7 +1152,6 @@ export function CheckpointTimeline({
                 }
               }}
             >
-              <span aria-hidden="true">📦</span>
               <span>{archivedCapsuleLabel}</span>
             </motion.button>
           ) : null}

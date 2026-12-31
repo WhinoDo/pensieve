@@ -680,7 +680,6 @@ export function InboxPage() {
                       className="ps-card ps-card--interactive ps-card--rail inbox-doc-card"
                       style={{ '--ps-rail-color': KB_RAIL_COLORS[kbInfo.mode] } as CSSProperties}
                     >
-                      <div className="ps-card-rail" aria-hidden="true" />
                       <button
                         type="button"
                         className="inbox-doc-trigger"
@@ -688,14 +687,17 @@ export function InboxPage() {
                         aria-label={`打开原文 ${item.title}`}
                       >
                         <div className="inbox-doc-title-row">
-                          <strong>{item.title}</strong>
+                          <span className="inbox-doc-title-main">
+                            <span className="ps-card-rail" aria-hidden="true" />
+                            <strong>{item.title}</strong>
+                          </span>
                           <span className="inbox-doc-chars">
                             {item.chars.toLocaleString()} 字 · {kbInfo.chunks} 段
                           </span>
                         </div>
                         <p className="inbox-doc-excerpt">
                           {hitSnippet && normalizedQuery
-                            ? `🔍 全文命中：${formatPlainExcerptSummary(hitSnippet)}`
+                            ? `全文命中：${formatPlainExcerptSummary(hitSnippet)}`
                             : formatPlainExcerptSummary(item.preview) || '空白原文'}
                         </p>
                         <div className="inbox-doc-meta">

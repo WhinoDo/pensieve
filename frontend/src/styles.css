@@ -559,13 +559,14 @@ kbd { font: 10px ui-monospace, monospace; padding: 3px 5px; border: 1px solid va
 
 /* Workspace surface and accent palette tokens. */
 [data-theme='dark'] .glass-surface {
-  border: 1px solid transparent;
-  background: linear-gradient(90deg, transparent, #8cdef5b3, #bca6fdb3, #eda6c299, transparent) center top / 72% 1px no-repeat border-box,
-    linear-gradient(145deg, #181818, #101010 75%) padding-box,
-    linear-gradient(115deg, #80deef8a, #ac9bf366 28%, #df97c93d 48%, #30303070 70%, #70c2e44d) border-box;
-  box-shadow: inset 0 1px #ffffff0a, var(--glass-shadow), 0 0 28px -20px #9c83ef66;
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface);
+  box-shadow: var(--ps-card-shadow);
 }
-[data-theme='dark'] .write-editor:focus-within { box-shadow: 0 0 0 1px #9adef155, var(--glass-shadow); }
+[data-theme='dark'] .write-editor:focus-within {
+  border-color: var(--ps-border-strong);
+  box-shadow: var(--focus-ring), var(--ps-card-shadow);
+}
 [data-theme='dark'] .app-header { background: var(--ps-hud-bg); border-color: var(--ps-border); box-shadow: 0 10px 30px -16px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06); }
 [data-theme='dark'] .top-tabs a.active { background: transparent; box-shadow: none; }
 

@@ -1815,6 +1815,18 @@ def run_finetune_pipeline(
             "temperature_baked": bool(train_metrics.get("temperature_baked")),
             "calibration_ce_before": train_metrics["calibration_ce_before"],
             "calibration_ce_after": train_metrics["calibration_ce_after"],
+            **{
+                k: train_metrics[k]
+                for k in (
+                    "lora_layers",
+                    "effective_lora_rank",
+                    "gradient_checkpointing",
+                    "cuda_cache_released",
+                    "peak_cuda_allocated_mib",
+                    "peak_cuda_reserved_mib",
+                )
+                if k in train_metrics
+            },
         },
         "gates": {
             "quality_passed": quality_gate_passed,

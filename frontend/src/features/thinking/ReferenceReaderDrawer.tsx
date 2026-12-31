@@ -58,11 +58,11 @@ const DISTILL_BUTTONS: ReadonlyArray<{
   label: string;
   title: string;
 }> = [
-  { kind: 'fact', label: '+ 📖 事实要点', title: '提炼为带精确原文切片的事实卡片（严守外部文献隔离）' },
+  { kind: 'fact', label: '+ 事实要点', title: '提炼为带精确原文切片的事实卡片（严守外部文献隔离）' },
   { kind: 'formula', label: '+ ∑ 核心公式', title: '自动抽取段落内 LaTeX 数学公式并生成公式卡片' },
-  { kind: 'conclusion', label: '+ 💡 精读结论', title: '提炼为已验证的文献结论卡片' },
-  { kind: 'con', label: '+ 🕳️ 边界风险', title: '提炼为前提约束或潜在踩坑卡片' },
-  { kind: 'source', label: '🌱 子源节点', title: '生成传统文献源节点以便继续向深层定向发散' },
+  { kind: 'conclusion', label: '+ 精读结论', title: '提炼为已验证的文献结论卡片' },
+  { kind: 'con', label: '+ 边界风险', title: '提炼为前提约束或潜在踩坑卡片' },
+  { kind: 'source', label: '+ 子源节点', title: '生成传统文献源节点以便继续向深层定向发散' },
 ];
 
 export function ReferenceReaderDrawer({
@@ -504,7 +504,7 @@ export function ReferenceReaderDrawer({
       <div className="tg-ref-reader-header">
         <div className="tg-ref-reader-title-wrap">
           <div className="tg-ref-reader-badge-row">
-            <span className="tg-ref-reader-badge">📚 参考文献原文</span>
+            <span className="tg-ref-reader-badge">参考文献原文</span>
             {highlight && highlight.end > highlight.start ? (
               <button
                 type="button"
@@ -552,7 +552,7 @@ export function ReferenceReaderDrawer({
                   if (!active) onSelectDoc(ref.docId);
                 }}
               >
-                📄 {ref.title.length > 20 ? `${ref.title.slice(0, 19)}…` : ref.title}
+                {ref.title.length > 20 ? `${ref.title.slice(0, 19)}…` : ref.title}
               </button>
             );
           })}

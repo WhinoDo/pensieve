@@ -773,9 +773,9 @@ export function AnswerPage() {
                         exit={cardExitVariant}
                         transition={{ duration: 0.17, ease: EASE_OUT_EXPO }}
                       >
-                        <div className="ps-card-rail" aria-hidden="true" />
                         <div className="ps-focus-meta">
                           <div className="ps-focus-tags">
+                            <span className="ps-card-rail" aria-hidden="true" />
                             <span className="ps-badge ps-badge--issue">
                               {QUESTION_TYPE_LABELS[question.type] ?? question.type}
                             </span>
@@ -873,9 +873,9 @@ export function AnswerPage() {
                         exit={cardExitVariant}
                         transition={{ duration: 0.17, ease: EASE_OUT_EXPO }}
                       >
-                        <div className="ps-card-rail" aria-hidden="true" />
                         <div className="ps-focus-meta">
                           <div className="ps-focus-tags">
+                            <span className="ps-card-rail" aria-hidden="true" />
                             <span className={`ps-badge ${activeKindTone.badge}`}>
                               {KIND_LABELS[activeCandidate.kind] ?? activeCandidate.kind}
                             </span>
@@ -888,7 +888,7 @@ export function AnswerPage() {
                                 data-testid="review-similar-settled-badge"
                                 title={`已沉淀相似记录：${activeCandidate.similar_settled_text ?? '相同陈述'}`}
                               >
-                                ⚠ 已沉淀相似记录（{activeCandidate.similar_settled_count}）
+                                已沉淀相似记录（{activeCandidate.similar_settled_count}）
                               </span>
                             ) : null}
                           </div>
@@ -1204,11 +1204,13 @@ export function AnswerPage() {
                       } as CSSProperties
                     }
                   >
-                    <div className="ps-card-rail" aria-hidden="true" />
                     <div className="ps-focus-meta">
-                      <h2 style={{ margin: 0, fontSize: '14.5px', fontWeight: 600 }}>
-                        {row.case.options.map((o) => o.text).join(' / ')}
-                      </h2>
+                      <div className="ps-focus-tags">
+                        <span className="ps-card-rail" aria-hidden="true" />
+                        <h2 style={{ margin: 0, fontSize: '14.5px', fontWeight: 600 }}>
+                          {row.case.options.map((o) => o.text).join(' / ')}
+                        </h2>
+                      </div>
                       <span className="ps-badge">版本 {row.case.case_version}</span>
                     </div>
 
@@ -1368,9 +1370,11 @@ export function AnswerPage() {
                       className="ps-card ps-card--rail ps-archive-item"
                       style={{ '--ps-rail-color': statusMeta.rail } as CSSProperties}
                     >
-                      <div className="ps-card-rail" aria-hidden="true" />
                       <div className="ps-archive-item-head">
-                        <p className="ps-archive-item-title">{item.display_text}</p>
+                        <div className="ps-archive-item-title-wrap">
+                          <span className="ps-card-rail" aria-hidden="true" />
+                          <p className="ps-archive-item-title">{item.display_text}</p>
+                        </div>
                         <div className="ps-focus-tags" style={{ flexShrink: 0 }}>
                           <span className={`ps-badge ${statusMeta.tone}`}>{statusMeta.label}</span>
                           {item.source.diary_date ? (

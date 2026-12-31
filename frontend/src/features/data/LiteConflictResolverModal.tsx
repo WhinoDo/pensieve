@@ -126,7 +126,7 @@ function CardMiniMeta({ node }: { node: ThinkingNode }) {
         </span>
       ) : null}
       {node.ref_doc_ids && node.ref_doc_ids.length > 0 ? (
-        <span className="ps-badge">📎 {node.ref_doc_ids.length} 篇文献</span>
+        <span className="ps-badge">{node.ref_doc_ids.length} 篇文献</span>
       ) : null}
     </div>
   );
@@ -454,27 +454,27 @@ export function LiteConflictResolverModal({
                     共同无变化 <strong>{preview.diff.shared_unchanged_count}</strong> 张
                   </span>
                   <span className="ps-conflict-metric-pill">
-                    🖥 桌面独有{' '}
+                    桌面独有{' '}
                     <strong>
                       {selection.includedDesktopOnlyIds.size}/{preview.diff.desktop_only_cards.length}
                     </strong>{' '}
                     张
                   </span>
                   <span className="ps-conflict-metric-pill">
-                    🔌 插件新增{' '}
+                    插件新增{' '}
                     <strong>
                       {selection.includedLiteOnlyIds.size}/{preview.diff.lite_only_cards.length}
                     </strong>{' '}
                     张
                   </span>
                   <span className="ps-conflict-metric-pill">
-                    ⚡ 同卡双端修改 <strong>{preview.diff.modified_cards.length}</strong> 张
+                    同卡双端修改 <strong>{preview.diff.modified_cards.length}</strong> 张
                   </span>
                   <span
                     className="ps-conflict-metric-pill ps-conflict-metric-pill--accent"
                     data-testid="conflict-merged-total-badge"
                   >
-                    ✨ 合流预览：{liveMergedGraph.nodes.length} 张卡片 · {liveMergedGraph.edges.length} 条连线
+                    合流预览：{liveMergedGraph.nodes.length} 张卡片 · {liveMergedGraph.edges.length} 条连线
                   </span>
                 </div>
 
@@ -496,7 +496,7 @@ export function LiteConflictResolverModal({
                           });
                         }}
                       >
-                        🔄 补同步文献
+                        补同步文献
                       </button>
                     ) : null}
                   </div>
@@ -505,7 +505,7 @@ export function LiteConflictResolverModal({
                 {preview.diff.modified_cards.length > 0 ? (
                   <section className="ps-conflict-section" aria-label="同卡双端修改逐卡裁决">
                     <div className="ps-conflict-section-head">
-                      <h3>⚡ 同卡双端修改（{preview.diff.modified_cards.length} 张，点击任一侧选择保留版本，文献挂载自动取并集）</h3>
+                      <h3>同卡双端修改（{preview.diff.modified_cards.length} 张，点击任一侧选择保留版本，文献挂载自动取并集）</h3>
                       <div style={{ display: 'flex', gap: 6 }}>
                         <button
                           type="button"
@@ -543,7 +543,7 @@ export function LiteConflictResolverModal({
                               ))}
                             </div>
                             <span style={{ fontSize: 12, color: 'var(--ps-text-muted)' }}>
-                              当前选择：{choice === 'lite' ? '🔌 插件副库版本' : '🖥 桌面端版本'}
+                              当前选择：{choice === 'lite' ? '插件副库版本' : '桌面端版本'}
                             </span>
                           </div>
 
@@ -563,7 +563,7 @@ export function LiteConflictResolverModal({
                               }}
                             >
                               <div className="ps-conflict-side-head">
-                                <span>🖥 桌面端当前版本</span>
+                                <span>桌面端当前版本</span>
                                 <span>{choice === 'desktop' ? '✓ 已选用' : '点击选用'}</span>
                               </div>
                               <CardMiniMeta node={item.desktop_node} />
@@ -585,7 +585,7 @@ export function LiteConflictResolverModal({
                               }}
                             >
                               <div className="ps-conflict-side-head">
-                                <span>🔌 插件副库离线版本</span>
+                                <span>插件副库离线版本</span>
                                 <span>{choice === 'lite' ? '✓ 已选用' : '点击选用'}</span>
                               </div>
                               <CardMiniMeta node={item.lite_node} />
@@ -601,12 +601,12 @@ export function LiteConflictResolverModal({
                 {preview.diff.desktop_only_cards.length > 0 || preview.diff.lite_only_cards.length > 0 ? (
                   <section className="ps-conflict-section" aria-label="双端独有卡片勾选合流">
                     <div className="ps-conflict-section-head">
-                      <h3>🧩 双端独有卡片并集合流（默认全选保留两侧全部新增思路与排障记录）</h3>
+                      <h3>双端独有卡片并集合流（默认全选保留两侧全部新增思路与排障记录）</h3>
                     </div>
                     <div className="ps-conflict-compare-grid">
                       <div className="ps-stack" style={{ gap: 8 }}>
                         <strong style={{ fontSize: 12.5 }}>
-                          🖥 桌面端独有卡片（{selection.includedDesktopOnlyIds.size}/
+                          桌面端独有卡片（{selection.includedDesktopOnlyIds.size}/
                           {preview.diff.desktop_only_cards.length}）
                         </strong>
                         {preview.diff.desktop_only_cards.length === 0 ? (
@@ -639,7 +639,7 @@ export function LiteConflictResolverModal({
 
                       <div className="ps-stack" style={{ gap: 8 }}>
                         <strong style={{ fontSize: 12.5 }}>
-                          🔌 插件副库新增卡片（{selection.includedLiteOnlyIds.size}/
+                          插件副库新增卡片（{selection.includedLiteOnlyIds.size}/
                           {preview.diff.lite_only_cards.length}）
                         </strong>
                         {preview.diff.lite_only_cards.length === 0 ? (
@@ -675,7 +675,7 @@ export function LiteConflictResolverModal({
 
                 <section className="ps-conflict-section" aria-label="画板标题与正文合并预览">
                   <div className="ps-conflict-section-head">
-                    <h3>📝 画板标题与正文无损合并草案（保持桌面既有原文证据区间零偏移）</h3>
+                    <h3>画板标题与正文无损合并草案（保持桌面既有原文证据区间零偏移）</h3>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                       <button
                         type="button"
@@ -784,7 +784,7 @@ export function LiteConflictResolverModal({
               >
                 {submitting
                   ? '正在原子合流…'
-                  : `✨ 执行无损并集合流（${liveMergedGraph.nodes.length} 张卡片）`}
+                  : `执行无损并集合流（${liveMergedGraph.nodes.length} 张卡片）`}
               </button>
             </div>
           ) : preview ? (
@@ -796,7 +796,7 @@ export function LiteConflictResolverModal({
                 disabled={submitting}
                 onClick={() => void handleResolve('bind_existing')}
               >
-                🔗 绑定至现有桌面画板
+                绑定至现有桌面画板
               </button>
               <button
                 type="button"
@@ -805,7 +805,7 @@ export function LiteConflictResolverModal({
                 disabled={submitting}
                 onClick={() => void handleResolve('keep_separate')}
               >
-                🌱 拆分为独立新画板（推荐）
+                拆分为独立新画板（推荐）
               </button>
             </div>
           ) : null}

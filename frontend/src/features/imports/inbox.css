@@ -285,7 +285,7 @@
 }
 
 .inbox-doc-card {
-  padding: 12px 14px 10px 18px;
+  padding: 12px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -317,6 +317,13 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+}
+
+.inbox-doc-title-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
 }
 
 .inbox-doc-title-row strong {

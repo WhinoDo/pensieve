@@ -366,7 +366,7 @@ const ThinkingCellRow = memo(function ThinkingCellRowComponent({
         <div className="tg-cell-mini-head">
           <div className="tg-cell-mini-tags">
             {hasGhostSeed ? (
-              <span className="tg-cell-tag tg-cell-tag--ghost">💭 待答盲点</span>
+              <span className="tg-cell-tag tg-cell-tag--ghost">待答盲点</span>
             ) : null}
             {cardCount > 0 ? (
               <button

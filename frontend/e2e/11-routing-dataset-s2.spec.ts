@@ -14,7 +14,7 @@ test.describe('Spec S2：思考图谱伴随采样、软倾向拍板与认知校�
     await page.goto(`/write?date=${date}`);
 
     // 通过「文献起步」挂载一篇外部资料，生成 kind="source" 文献源节点
-    await page.getByRole('button', { name: '📚 文献起步' }).click();
+    await page.getByRole('button', { name: '文献起步', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '挂载参考文献' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('tab', { name: /粘贴文献摘录/ }).click();
@@ -28,7 +28,7 @@ test.describe('Spec S2：思考图谱伴随采样、软倾向拍板与认知校�
 
     // 聚焦在文献源节点上不应出现 IBIS 拍板倾向条，且对其发散不产生个人路由样本
     await expect(page.locator('.tg-weigh-strip')).toHaveCount(0);
-    await page.getByRole('button', { name: '✦ 向外发散' }).click();
+    await page.getByRole('button', { name: '向外发散' }).click();
     await expect(page.locator('.tg-card-shell[data-node-stage="candidate"]').first()).toBeVisible({
       timeout: 8000,
     });
@@ -300,7 +300,7 @@ test.describe('Spec S2：思考图谱伴随采样、软倾向拍板与认知校�
     const focusBar = page.getByLabel('节点局部聚焦发散面板');
     await expect(focusBar).toBeVisible();
     await focusBar.getByRole('button', { name: '反例边界' }).click();
-    await focusBar.getByRole('button', { name: '✦ 向外发散' }).click();
+    await focusBar.getByRole('button', { name: '向外发散' }).click();
 
     await expect
       .poll(
