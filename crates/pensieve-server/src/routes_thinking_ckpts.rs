@@ -150,12 +150,42 @@ async fn post_rollback(
 ) -> Result<Json<Value>, ApiError> {
     let _session = require_session(&state, &headers).await?;
     let storage = Arc::clone(&state.storage);
-    let res = tokio::task::spawn_blocking(move || {
-        storage.rollback_to_checkpoint(
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let out = storage.rollback_to_checkpoint(
             &req.diary_id,
             &req.target_ckpt_id,
             req.archive_note.as_deref(),
-        )
+        )?;
+        if req
+            .archive_note
+            .as_deref()
+            .is_some_and(|n| !n.trim().is_empty())
+        {
+            let archived_ids: Vec<String> = out
+                .get("archived_ckpt_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !archived_ids.is_empty() {
+                if let (Some(active_ckpt), Some(all_ckpts)) = (
+                    out.get("active_checkpoint"),
+                    out.get("checkpoints").and_then(Value::as_array),
+                ) {
+                    let _ = storage.capture_rollback_option_weighing(
+                        &req.diary_id,
+                        active_ckpt,
+                        &archived_ids,
+                        all_ckpts,
+                        req.archive_note.as_deref(),
+                    );
+                }
+            }
+        }
+        Ok(out)
     })
     .await
     .map_err(|_| ApiError::internal("回滚检查点异常中断"))??;
@@ -179,6 +209,9 @@ struct PinReferenceItemBody {
 struct PinReferenceBody {
     ckpt_id: String,
     reference: PinReferenceItemBody,
+    node_id: Option<String>,
+    predicted_relation: Option<String>,
+    gate_prediction: Option<Value>,
 }
 
 async fn post_pin_reference(
@@ -190,8 +223,31 @@ async fn post_pin_reference(
     if req.reference.ref_id.trim().is_empty() {
         return Err(ApiError::unprocessable("reference.ref_id 不能为空"));
     }
+    if let Some(ref pr) = req.predicted_relation {
+        if !matches!(
+            pr.as_str(),
+            "similar_case" | "view_shift" | "archived_attempt"
+        ) {
+            return Err(ApiError::unprocessable("predicted_relation 不合法"));
+        }
+    }
     let storage = Arc::clone(&state.storage);
     let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let relation_str = serde_json::to_value(req.reference.relation)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "similar_case".to_owned());
+        let ref_payload = json!({
+            "ref_id": req.reference.ref_id,
+            "source_type": if req.reference.source_type.trim().is_empty() {
+                "dataset_item"
+            } else {
+                req.reference.source_type.as_str()
+            },
+            "title": req.reference.title,
+            "snippet": req.reference.snippet,
+            "relation": relation_str,
+        });
         let input = PinReferenceInput {
             ref_id: req.reference.ref_id,
             source_type: if req.reference.source_type.trim().is_empty() {
@@ -207,6 +263,13 @@ async fn post_pin_reference(
         let updated = storage
             .get_checkpoint(&req.ckpt_id)?
             .ok_or_else(|| ApiError::not_found(format!("检查点 {} 不存在", req.ckpt_id)))?;
+        let _ = storage.capture_sidecar_pin_from_checkpoint(
+            &updated,
+            &ref_payload,
+            req.node_id.as_deref(),
+            req.predicted_relation.as_deref(),
+            req.gate_prediction.as_ref(),
+        );
         Ok(json!({ "checkpoint": updated }))
     })
     .await

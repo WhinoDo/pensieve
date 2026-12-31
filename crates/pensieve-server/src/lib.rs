@@ -22,6 +22,8 @@ pub mod routes_judgments;
 pub mod routes_meta;
 pub mod routes_mobile_sync;
 pub mod routes_personal;
+mod routes_routing_dataset;
+mod routes_routing_mirror;
 pub mod routes_thinking;
 mod routes_thinking_ckpts;
 mod routes_thinking_kb;

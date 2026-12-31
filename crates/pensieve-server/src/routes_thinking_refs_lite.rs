@@ -9,7 +9,9 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pensieve_domain::sha256_hex;
-use pensieve_storage::{CreateCheckpointParams, ResolveLiteConflictParams};
+use pensieve_storage::{
+    CreateCheckpointParams, ResolveLiteConflictParams, RetractNoisePruneParams,
+};
 use pensieve_thinking::{
     apply_graph_ops_batch, normalize_graph_state, synthesize_graph_to_markdown,
 };
@@ -389,8 +391,8 @@ async fn post_adopt_nodes(
             working = apply_graph_ops_batch(&working, &rem_ops);
         }
         let saved_ckpt = if !adopted_ids.is_empty() {
-            Some(storage.create_checkpoint(&CreateCheckpointParams {
-                diary_id: req.diary_id,
+            let ckpt = storage.create_checkpoint(&CreateCheckpointParams {
+                diary_id: req.diary_id.clone(),
                 parent_ckpt_id: req.parent_ckpt_id,
                 diary_body_snapshot: req.diary_body_snapshot,
                 graph: working.clone(),
@@ -399,8 +401,16 @@ async fn post_adopt_nodes(
                 metrics: json!({ "source": "adopt_nodes", "adopted": adopted_ids.len() }),
                 profile_snapshot: None,
                 trigger_kind: "node_diverge".to_owned(),
-                focus_node_id: req.focus_node_id,
-            })?)
+                focus_node_id: req.focus_node_id.clone(),
+            })?;
+            let _ = storage.retract_recent_noise_prune_cases(&RetractNoisePruneParams {
+                diary_id: req.diary_id,
+                trigger_action: "manual_create".to_owned(),
+                parent_node_id: req.focus_node_id.clone(),
+                issue_node_id: req.focus_node_id,
+                ..RetractNoisePruneParams::default()
+            });
+            Some(ckpt)
         } else {
             None
         };

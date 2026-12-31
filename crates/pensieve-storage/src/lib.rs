@@ -36,7 +36,15 @@ pub mod pool;
 pub mod profile_kb_repo;
 pub mod reference_chunks_repo;
 pub mod reference_repo;
+pub mod routing_builders;
+mod routing_builders_signals;
+pub mod routing_export_repo;
+mod routing_hooks_repo;
+pub mod routing_repo;
+mod routing_retract_repo;
+mod routing_scoring;
 pub mod routing_status_repo;
+pub mod routing_validation;
 pub mod sessions;
 pub mod subtree_split_repo;
 pub mod thinking_boards_repo;
@@ -74,6 +82,20 @@ pub use migrations::{
 pub use mobile_sync_repo::{make_detail_ref, MobileSyncCapabilities, MOBILE_SYNC_FEATURES};
 pub use pool::{ImmutableSourceDb, StorageEngine, DEFAULT_READER_POOL_SIZE};
 pub use reference_repo::{split_document_chunks_with_offsets, ReferenceChunkSpans};
+pub use routing_builders::{
+    build_ibis_option_weighing_record, build_sidecar_dismiss_record, build_sidecar_pin_records,
+    build_wheel_diverge_escalation_record, build_wheel_noise_prune_record,
+    IbisWeighingRecordParams, SidecarDismissRecordParams, SidecarPinRecordParams,
+    WheelDivergeEscalationRecordParams, WheelNoisePruneRecordParams,
+};
+pub use routing_export_repo::{build_merged_export_zip, ExportRoutingCasesParams};
+pub use routing_repo::{
+    BatchReviewRoutingCasesParams, RetractNoisePruneParams, UpdateRoutingCaseParams,
+};
+pub use routing_validation::{
+    classify_generator_tier, compute_disagreement_score, sanitize_generator_model,
+    DEFAULT_PRUNE_RETRACT_WINDOW_SECONDS, GRAPH_CHOICE_QUESTION_ID,
+};
 pub use sessions::SessionRecord;
 pub use thinking_boards_repo::{
     BoardUpdatePatch, DEFAULT_BOARD_TITLE, MAX_BOARD_BODY_CHARS, MAX_BOARD_MOOD_CHARS,

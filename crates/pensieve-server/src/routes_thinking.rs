@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::auth::require_session;
 use crate::error::{ApiError, AppJson};
+use crate::routes_routing_dataset::routing_dataset_router;
 use crate::routes_thinking_ckpts::checkpoints_router;
 use crate::routes_thinking_kb::kb_router;
 use crate::routes_thinking_refs_lite::refs_and_lite_router;
@@ -459,42 +460,6 @@ async fn get_workspace_atlas(
     Ok(Json(atlas))
 }
 
-#[derive(Debug, Deserialize)]
-struct RoutingCasesQuery {
-    diary_id: Option<String>,
-    status: Option<String>,
-    workflow: Option<String>,
-    #[serde(default = "default_routing_limit")]
-    limit: usize,
-    #[serde(default)]
-    summary_only: bool,
-}
-
-fn default_routing_limit() -> usize {
-    200
-}
-
-async fn list_routing_cases(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Query(q): Query<RoutingCasesQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
-    let storage = Arc::clone(&state.storage);
-    let out = tokio::task::spawn_blocking(move || {
-        storage.list_routing_cases(
-            q.diary_id.as_deref(),
-            q.status.as_deref(),
-            q.workflow.as_deref(),
-            q.limit,
-            q.summary_only,
-        )
-    })
-    .await
-    .map_err(|_| ApiError::internal("读取路由样本列表异常"))??;
-    Ok(Json(out))
-}
-
 async fn get_gateway_tuning_status(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -512,7 +477,6 @@ pub fn router() -> Router<Arc<ServerState>> {
     Router::new()
         .route("/api/thinking/capabilities", get(get_capabilities))
         .route("/api/thinking/atlas", get(get_workspace_atlas))
-        .route("/api/thinking/routing-cases", get(list_routing_cases))
         .route(
             "/api/thinking/gateway-tuning/status",
             get(get_gateway_tuning_status),
@@ -532,6 +496,7 @@ pub fn router() -> Router<Arc<ServerState>> {
         )
         .route("/api/thinking/export", post(export_live_graph))
         .route("/api/thinking/boards/split-subtree", post(split_subtree))
+        .merge(routing_dataset_router())
         .merge(checkpoints_router())
         .merge(kb_router())
         .merge(refs_and_lite_router())

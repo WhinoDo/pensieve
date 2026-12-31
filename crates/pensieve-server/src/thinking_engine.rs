@@ -17,7 +17,7 @@ use pensieve_llm::{
     select_reasoning_profile as select_llm_profile, ChatMessage, DecisionGatewayRequest,
     GateOutcome, LlmError, SseFrame, StreamRequest,
 };
-use pensieve_storage::CreateCheckpointParams;
+use pensieve_storage::{sanitize_generator_model, CreateCheckpointParams, RetractNoisePruneParams};
 use pensieve_thinking::{
     analyze_body_deletion, apply_graph_op, build_prefix_aligned_messages_with_context,
     build_thinking_response_format, collect_protected_non_body_subtree_ids, compute_text_delta,
@@ -73,8 +73,16 @@ fn graph_node_signature(graph: &Value) -> Vec<(String, String, String)> {
         .flatten()
         .filter_map(|n| {
             let id = n.get("id")?.as_str()?.to_owned();
-            let kind = n.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
-            let label = n.get("label").and_then(Value::as_str).unwrap_or("").to_owned();
+            let kind = n
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let label = n
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             Some((id, kind, label))
         })
         .collect();
@@ -117,6 +125,8 @@ struct StreamPassOutcome {
     ops_emitted: usize,
     finish_reason: Option<String>,
     active_topic: Option<String>,
+    upserted_quotes: Vec<String>,
+    upserted_parent_ids: Vec<String>,
     errored: bool,
     cancelled: bool,
 }
@@ -166,6 +176,31 @@ async fn apply_and_emit_stream_op(
     }
     *working_graph = apply_graph_op(working_graph, &op);
     outcome.ops_emitted += 1;
+    if op.get("op").and_then(Value::as_str) == Some("upsert_node") {
+        if let Some(q) = op
+            .pointer("/evidence/quote")
+            .or_else(|| op.get("quote"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if outcome.upserted_quotes.len() < 6 {
+                outcome.upserted_quotes.push(q.to_owned());
+            }
+        }
+        if let Some(pid) = op
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if outcome.upserted_parent_ids.len() < 6
+                && !outcome.upserted_parent_ids.iter().any(|p| p == pid)
+            {
+                outcome.upserted_parent_ids.push(pid.to_owned());
+            }
+        }
+    }
     if ctx
         .tx
         .send(ThinkingSseEvent {
@@ -193,6 +228,8 @@ async fn run_primary_stream_pass(
         ops_emitted: 0,
         finish_reason: None,
         active_topic: None,
+        upserted_quotes: Vec::new(),
+        upserted_parent_ids: Vec::new(),
         errored: false,
         cancelled: false,
     };
@@ -770,6 +807,13 @@ pub async fn execute_thinking_stream_turn(
     let mut coalescer = ClauseContinuationCoalescer::new(clean_body.clone())
         .with_protected_ids(protected_non_body_ids.iter().cloned());
     let mut stream_active_topic: Option<String> = None;
+    let mut upserted_quotes: Vec<String> = Vec::new();
+    let mut upserted_parent_ids: Vec<String> = Vec::new();
+    let stream_generator_model = thinking
+        .stream_client
+        .as_ref()
+        .and_then(|c| sanitize_generator_model(Some(c.model())))
+        .or_else(|| thinking.mock_mode.then(|| "mock".to_owned()));
 
     if should_update && !cancel.is_cancelled() {
         if let Some(ref client) = thinking.stream_client {
@@ -804,6 +848,8 @@ pub async fn execute_thinking_stream_turn(
             if stream_active_topic.is_none() {
                 stream_active_topic = pass1.active_topic;
             }
+            upserted_quotes.extend(pass1.upserted_quotes);
+            upserted_parent_ids.extend(pass1.upserted_parent_ids);
             ops_emitted += pass1.ops_emitted;
 
             // Bounded recovery when a long-CoT turn hits `finish_reason == "length"` with 0 ops:
@@ -843,6 +889,8 @@ pub async fn execute_thinking_stream_turn(
                 if stream_active_topic.is_none() {
                     stream_active_topic = pass2.active_topic;
                 }
+                upserted_quotes.extend(pass2.upserted_quotes);
+                upserted_parent_ids.extend(pass2.upserted_parent_ids);
                 ops_emitted += pass2.ops_emitted;
             }
         } else {
@@ -859,6 +907,31 @@ pub async fn execute_thinking_stream_turn(
                         return;
                     };
                     let wire_op = mock_op_to_wire_json(&mock_op);
+                    if wire_op.get("op").and_then(Value::as_str) == Some("upsert_node") {
+                        if let Some(q) = wire_op
+                            .pointer("/evidence/quote")
+                            .or_else(|| wire_op.get("quote"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if upserted_quotes.len() < 6 {
+                                upserted_quotes.push(q.to_owned());
+                            }
+                        }
+                        if let Some(pid) = wire_op
+                            .get("parent_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if upserted_parent_ids.len() < 6
+                                && !upserted_parent_ids.iter().any(|p| p == pid)
+                            {
+                                upserted_parent_ids.push(pid.to_owned());
+                            }
+                        }
+                    }
                     working_graph = apply_graph_op(&working_graph, &wire_op);
                     ops_emitted += 1;
                     let rounded_tps = (tps * 10.0).round() / 10.0;
@@ -906,6 +979,23 @@ pub async fn execute_thinking_stream_turn(
     {
         let effective_parent = prefix_chain.blocks.last().map(|b| b.ckpt_id().to_owned());
         let storage_ckpt = Arc::clone(&state.storage);
+        let mut ckpt_metrics = json!({
+            "gate_ms": gate_ms,
+            "effort": effective_effort.as_str(),
+            "thinking_move": thinking_move,
+            "topology": topology_str,
+            "ops_count": ops_emitted,
+            "tok_per_sec": last_tps,
+            "cache_hit": !prefix_chain.blocks.is_empty(),
+            "runtime_mode": thinking.runtime_mode,
+            "prefix_block_hashes": prefix_hashes,
+            "live_pinned_ref_ids_in_prompt": live_pinned_ids,
+        });
+        if let Some(ref gmodel) = stream_generator_model {
+            if let Some(m) = ckpt_metrics.as_object_mut() {
+                m.insert("generator_model".to_owned(), Value::String(gmodel.clone()));
+            }
+        }
         let ckpt_params = CreateCheckpointParams {
             diary_id: input.diary_id.clone(),
             parent_ckpt_id: effective_parent,
@@ -913,18 +1003,7 @@ pub async fn execute_thinking_stream_turn(
             graph: working_graph.clone(),
             pinned_rag: None,
             branch_name: None,
-            metrics: json!({
-                "gate_ms": gate_ms,
-                "effort": effective_effort.as_str(),
-                "thinking_move": thinking_move,
-                "topology": topology_str,
-                "ops_count": ops_emitted,
-                "tok_per_sec": last_tps,
-                "cache_hit": !prefix_chain.blocks.is_empty(),
-                "runtime_mode": thinking.runtime_mode,
-                "prefix_block_hashes": prefix_hashes,
-                "live_pinned_ref_ids_in_prompt": live_pinned_ids,
-            }),
+            metrics: ckpt_metrics,
             profile_snapshot: if prefix_chain.blocks.is_empty() {
                 effective_profile
             } else {
@@ -947,6 +1026,32 @@ pub async fn execute_thinking_stream_turn(
                 })
                 .await;
         }
+    }
+
+    if ops_emitted > 0 && (!upserted_quotes.is_empty() || !upserted_parent_ids.is_empty()) {
+        let storage_ret = Arc::clone(&state.storage);
+        let did_ret = input.diary_id.clone();
+        let quotes_ret: Vec<String> = upserted_quotes.into_iter().take(6).collect();
+        let parents_ret: Vec<String> = upserted_parent_ids.into_iter().take(6).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for q in quotes_ret {
+                let _ = storage_ret.retract_recent_noise_prune_cases(&RetractNoisePruneParams {
+                    diary_id: did_ret.clone(),
+                    trigger_action: "regenerate".to_owned(),
+                    quote: Some(q),
+                    ..RetractNoisePruneParams::default()
+                });
+            }
+            for pid in parents_ret {
+                let _ = storage_ret.retract_recent_noise_prune_cases(&RetractNoisePruneParams {
+                    diary_id: did_ret.clone(),
+                    trigger_action: "regenerate".to_owned(),
+                    parent_node_id: Some(pid),
+                    ..RetractNoisePruneParams::default()
+                });
+            }
+        })
+        .await;
     }
 
     let pure_deletion = force_deletion_pass && deletion.added_text.trim().is_empty();
@@ -980,6 +1085,11 @@ pub async fn execute_thinking_stream_turn(
     if let Some(title) = auto_board_title {
         if let Some(map) = done_data.as_object_mut() {
             map.insert("board_title".to_owned(), Value::String(title));
+        }
+    }
+    if let Some(gmodel) = stream_generator_model {
+        if let Some(map) = done_data.as_object_mut() {
+            map.insert("generator_model".to_owned(), Value::String(gmodel));
         }
     }
 

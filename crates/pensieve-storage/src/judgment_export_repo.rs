@@ -133,7 +133,7 @@ pub(crate) fn encode_judgment_agentjev(case: &Value) -> StorageResult<(Value, Va
     Ok((model, row))
 }
 
-fn input_fits(model: &Value) -> bool {
+pub(crate) fn input_fits(model: &Value) -> bool {
     let state = model.get("state").and_then(Value::as_str).unwrap_or("");
     let Some(questions) = model.get("questions").and_then(Value::as_array) else {
         return true;

@@ -8,7 +8,7 @@ use pensieve_llm::{
     select_reasoning_profile as select_llm_profile, DivergeMode as MockDivergeMode,
     DivergeRequest as MockDivergeRequest, LlmError, MockReferenceChunk, SseFrame, StreamRequest,
 };
-use pensieve_storage::CreateCheckpointParams;
+use pensieve_storage::{CreateCheckpointParams, RetractNoisePruneParams};
 use pensieve_thinking::{
     apply_graph_op, build_divergence_response_format, build_node_divergence_messages,
     extract_node_ancestor_path, normalize_graph_state, DivergeMode, NdjsonGraphOpParser,
@@ -450,6 +450,35 @@ pub async fn execute_diverge_turn(
                 })
                 .await;
         }
+    }
+
+    if ops_emitted > 0 {
+        let storage_ret = Arc::clone(&state.storage);
+        let did_ret = input.diary_id.clone();
+        let target_id_ret = input.target_node_id.clone();
+        let parent_id_ret = target_node
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let quote_ret = target_node
+            .pointer("/evidence/quote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = storage_ret.retract_recent_noise_prune_cases(&RetractNoisePruneParams {
+                diary_id: did_ret,
+                trigger_action: "diverge".to_owned(),
+                node_id: Some(target_id_ret),
+                parent_node_id: parent_id_ret,
+                quote: quote_ret,
+                ..RetractNoisePruneParams::default()
+            });
+        })
+        .await;
     }
 
     let _ = tx
