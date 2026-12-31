@@ -698,8 +698,8 @@ def test_keychain_secret_isolation_decision_non_leakage_and_legacy_electron_upgr
     # Part A: Keychain secret isolation + :30001 non-leakage
     user_data = tmp_path / "userdata-keychain"
     vault_file = tmp_path / "isolated-mock-vault.json"
-    primary_secret = "sk-primary-ultra-secret-token-778899"
-    deep_secret = "sk-deep-ultra-secret-token-112233"
+    primary_secret = "test-primary-token-778899"
+    deep_secret = "test-deep-token-112233"
 
     seen_requests: list[tuple[str, str | None]] = []
 
@@ -1150,8 +1150,8 @@ def test_live_thinking_runtime_hot_reload_and_clear_scrubs_in_memory_credentials
 ) -> None:
     user_data = tmp_path / "userdata-live-thinking-scrub"
     vault_file = tmp_path / "vault-live-thinking.json"
-    key_v1 = "sk-live-secret-v1-998877"
-    key_v2 = "sk-live-secret-v2-665544"
+    key_v1 = "test-live-v1-998877"
+    key_v2 = "test-live-v2-665544"
     observed_auth_headers: list[tuple[str, str | None]] = []
 
     class LiveSseLlmHandler(http.server.BaseHTTPRequestHandler):

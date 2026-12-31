@@ -55,7 +55,7 @@ fn dialect_classification_and_request_builder_match_thinking_graph_py() {
         LlmDialect::Qwen4Sglang
     );
     assert_eq!(
-        classify_llm_dialect("http://100.88.12.34:30000/v1", "Qwen/Qwen3-4B-FP8"),
+        classify_llm_dialect("http://100.64.10.20:30000/v1", "Qwen/Qwen3-4B-FP8"),
         LlmDialect::Qwen3Sglang
     );
     assert_eq!(

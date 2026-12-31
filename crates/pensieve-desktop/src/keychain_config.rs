@@ -570,7 +570,7 @@ mod tests {
         let input = ModelConfigInput {
             base_url: " http://127.0.0.1:30000/v1/// ".to_owned(),
             model: " Qwen/Qwen4-35B-A3B ".to_owned(),
-            api_key: Some(" sk-primary-super-secret-123 ".to_owned()),
+            api_key: Some(" test-primary-secret-123 ".to_owned()),
             decision_base_url: Some(" http://127.0.0.1:30001/v1 ".to_owned()),
             ..ModelConfigInput::default()
         };
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(meta.has_decision_api_key, Some(false));
         assert!(!fs::read_to_string(&cfg_file)
             .expect("read")
-            .contains("sk-primary-super-secret-123"));
+            .contains("test-primary-secret-123"));
 
         let changed_url = ModelConfigInput {
             base_url: "https://other.example/v1".to_owned(),

@@ -56,11 +56,11 @@ fn normalize_safe_source_path_strips_personal_homes_drives_and_schemes() {
         Some("workspace/repo/server/main.py".to_string())
     );
     assert_eq!(
-        normalize_safe_source_path("/home/bob/research/notes.md"),
+        normalize_safe_source_path("/home/demo/research/notes.md"),
         Some("research/notes.md".to_string())
     );
     assert_eq!(
-        normalize_safe_source_path(r"C:\Users\charlie\Documents\report.pdf"),
+        normalize_safe_source_path(r"C:\Users\dev\Documents\report.pdf"),
         Some("Documents/report.pdf".to_string())
     );
     assert_eq!(
@@ -88,7 +88,7 @@ fn normalize_safe_source_path_strips_personal_homes_drives_and_schemes() {
         "file:///c:/users/alice/note.md",
         "//Users/alice/note.md",
         "/./Users/alice/note.md",
-        "/Users/bob/home/alice/note.md",
+        "/Users/demo/home/alice/note.md",
         "Users/alice/note.md",
         "HOME/alice/note.md",
     ] {
@@ -103,11 +103,11 @@ fn normalize_safe_source_path_strips_personal_homes_drives_and_schemes() {
         Some("notes.md".to_string())
     );
     assert_eq!(
-        normalize_safe_source_path("/home/bob/../alice/secret.md"),
+        normalize_safe_source_path("/home/demo/../alice/secret.md"),
         Some("secret.md".to_string())
     );
     assert_eq!(normalize_safe_source_path("Users/alice/.."), None);
-    assert_eq!(normalize_safe_source_path("/home/bob/.."), None);
+    assert_eq!(normalize_safe_source_path("/home/demo/.."), None);
     assert_eq!(normalize_safe_source_path("/../Users/alice/note.md"), None);
     assert_eq!(normalize_safe_source_path(r"C:\..\Windows\win.ini"), None);
     assert_eq!(normalize_safe_source_path("/Users/alice"), None);

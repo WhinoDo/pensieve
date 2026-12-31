@@ -455,8 +455,8 @@ def test_inbox_doc_validation_privacy_stripping_and_batch_hash_parity(rust_worke
     # 1. Privacy source path normalization parity + fixed-point case-insensitive hardening
     raw_paths = [
         "/Users/alice/workspace/repo/server/main.py",
-        "/home/bob/notes/paper.pdf",
-        r"C:\Users\charlie\Documents\notes.md",
+        "/home/demo/notes/paper.pdf",
+        r"C:\Users\dev\Documents\notes.md",
         "https://arxiv.org/abs/2501.01234?v=1#sec2",
         "file:///Users/alice/Desktop/draft.docx?x=1",
         "///../..",
@@ -473,10 +473,10 @@ def test_inbox_doc_validation_privacy_stripping_and_batch_hash_parity(rust_worke
         ("file://localhost/C:/users/alice/note.md", "note.md"),
         ("//Users/alice/note.md", "note.md"),
         ("/./Users/alice/note.md", "note.md"),
-        ("/Users/bob/home/alice/note.md", "note.md"),
+        ("/Users/demo/home/alice/note.md", "note.md"),
         (r"C:\repo\src\..\app.ts", "repo/app.ts"),
         ("Users/../Users/alice/notes.md", "notes.md"),
-        ("/home/bob/../alice/secret.md", "secret.md"),
+        ("/home/demo/../alice/secret.md", "secret.md"),
         ("Users/alice/..", None),
         ("Users/alice/".rstrip("/") + "/" * 1 + ("Users/alice/" * 20) + "secret.md", None),
     ]:

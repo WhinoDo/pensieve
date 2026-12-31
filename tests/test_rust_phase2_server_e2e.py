@@ -1017,7 +1017,7 @@ def test_pybridge_ingest_functions_match_python_contracts(tmp_path: Path) -> Non
 
     assert rs.normalize_safe_source_path(r"C:\work\notes\..\budget.xlsx") == "work/budget.xlsx"
     assert rs.normalize_safe_source_path("Users/../Users/alice/notes.md") == "notes.md"
-    assert rs.normalize_safe_source_path("/home/bob/../alice/secret.md") == "secret.md"
+    assert rs.normalize_safe_source_path("/home/demo/../alice/secret.md") == "secret.md"
     assert rs.normalize_safe_source_path("Users/alice/..") is None
 
 

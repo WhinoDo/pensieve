@@ -623,7 +623,7 @@ mod tests {
             "https://example.com:8095",
             "http://127.0.0.1.evil.com:8095",
             "http://127.0.0.1@evil.com:8095",
-            "http://192.168.1.10:8095",
+            "http://192.168.1.50:8095",
             "http://10.0.0.1:8095",
             "file:///etc/passwd",
             "ftp://127.0.0.1:21",
