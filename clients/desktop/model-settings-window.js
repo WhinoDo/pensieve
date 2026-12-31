@@ -477,6 +477,16 @@ async function refresh() {
       : result.decisionBaseUrl
         ? '（双端口 SGLang 模式）'
         : `（单端点模式${providerTag}）`;
+  if (result.needs_key_rebind) {
+    message(
+      '检测到从旧版客户端升级：本地日记、图谱与模型端点已自动保留；新版改用系统原生钥匙串加密，请重新输入 API 密钥并点击「保存设置」。',
+      false,
+      false,
+      '需重填密钥',
+    );
+    fields.apiKey.focus();
+    return;
+  }
   message(result.hasKey && result.baseUrl ? `已配置模型${modeHint}。可测试连接，或修改后保存。` : '尚未配置模型。可直接在下方选择模型服务商预设，只需粘贴 API 密钥即可启用。');
 }
 

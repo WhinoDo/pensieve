@@ -4,12 +4,19 @@
 
 mod bridge_helpers;
 pub mod headless;
+pub mod init_scripts;
 pub mod keychain_config;
 mod keychain_vault;
 pub mod policy;
 pub mod protocol_bridge;
+pub mod sse_bridge;
 pub mod static_assets;
+pub mod subwindows;
 pub mod tauri_app;
+mod tauri_commands;
+mod tauri_menu;
+mod tauri_smoke;
+mod tauri_updates;
 pub mod updater;
 mod updater_bundle;
 mod updater_crypto;

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -20,8 +20,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::keychain_config::ValidatedModelConfig;
-use crate::protocol_bridge::BridgeHttpResponse;
-use crate::static_assets::STRICT_DESKTOP_CSP;
+use crate::policy::{is_local_workspace_url, is_permitted_local_origin};
+use crate::protocol_bridge::{BridgeHttpRequest, BridgeHttpResponse};
+use crate::static_assets::{parse_and_validate_local_uri, STRICT_DESKTOP_CSP};
 
 const MAX_IN_MEMORY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -44,6 +45,95 @@ pub(crate) fn remove_agent_endpoint_if_owned(path: &Path, expected_pid: u32) {
     }
 }
 
+pub(crate) fn validate_request_boundary(
+    req: &BridgeHttpRequest,
+) -> Result<(Method, String, Option<String>), BridgeHttpResponse> {
+    let mut has_origin = false;
+    for (name, val) in &req.headers {
+        let trimmed = val.trim();
+        if name.eq_ignore_ascii_case("origin") {
+            has_origin = true;
+            if !is_permitted_local_origin(trimmed) {
+                return Err(simple_bridge_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain; charset=utf-8",
+                    b"Forbidden".to_vec(),
+                ));
+            }
+        } else if name.eq_ignore_ascii_case("sec-fetch-site")
+            && trimmed.eq_ignore_ascii_case("cross-site")
+        {
+            return Err(simple_bridge_response(
+                StatusCode::FORBIDDEN,
+                "text/plain; charset=utf-8",
+                b"Forbidden".to_vec(),
+            ));
+        }
+    }
+    if !has_origin {
+        for (name, val) in &req.headers {
+            if name.eq_ignore_ascii_case("referer") && !is_local_workspace_url(val.trim()) {
+                return Err(simple_bridge_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain; charset=utf-8",
+                    b"Forbidden".to_vec(),
+                ));
+            }
+        }
+    }
+
+    let (clean_path, raw_query) = match parse_and_validate_local_uri(&req.uri) {
+        Ok(parsed) => parsed,
+        Err(StatusCode::NOT_FOUND) => {
+            return Err(simple_bridge_response(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                b"Not found".to_vec(),
+            ));
+        }
+        Err(code) => {
+            return Err(simple_bridge_response(
+                code,
+                "text/plain; charset=utf-8",
+                b"Forbidden".to_vec(),
+            ));
+        }
+    };
+
+    let Ok(method) = Method::from_bytes(req.method.trim().as_bytes()) else {
+        return Err(simple_bridge_response(
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            r#"{"detail":"HTTP 方法无效"}"#.as_bytes().to_vec(),
+        ));
+    };
+
+    Ok((method, clean_path, raw_query))
+}
+
+pub(crate) async fn subwindow_response_to_bridge(resp: Response) -> BridgeHttpResponse {
+    let status = resp.status().as_u16();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|val| (name.as_str().to_ascii_lowercase(), val.to_owned()))
+        })
+        .collect();
+    let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    BridgeHttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
 pub(crate) fn simple_bridge_response(
     status: StatusCode,
     content_type: &'static str,
@@ -62,15 +152,13 @@ pub(crate) fn simple_bridge_response(
     }
 }
 
-pub(crate) async fn axum_to_bridge_response(
-    resp: Response,
-    short_circuit_after_initial_sse: bool,
-) -> BridgeHttpResponse {
-    let status = resp.status().as_u16();
+pub(crate) fn sanitize_bridge_response_headers(
+    raw_headers: &axum::http::HeaderMap,
+) -> Vec<(String, String)> {
     let mut is_event_stream = false;
     let mut headers: Vec<(String, String)> = Vec::new();
 
-    for (name, value) in resp.headers() {
+    for (name, value) in raw_headers {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -95,6 +183,15 @@ pub(crate) async fn axum_to_bridge_response(
         "content-security-policy".to_owned(),
         STRICT_DESKTOP_CSP.to_owned(),
     ));
+    headers
+}
+
+pub(crate) async fn axum_to_bridge_response(
+    resp: Response,
+    short_circuit_after_initial_sse: bool,
+) -> BridgeHttpResponse {
+    let status = resp.status().as_u16();
+    let headers = sanitize_bridge_response_headers(resp.headers());
 
     let mut body_bytes = Vec::new();
     let mut stream = resp.into_body().into_data_stream();

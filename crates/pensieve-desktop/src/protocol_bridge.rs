@@ -4,12 +4,12 @@
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use chrono::Utc;
 use pensieve_server::auth::COOKIE_NAME;
@@ -29,10 +29,14 @@ use tower::ServiceExt;
 use crate::bridge_helpers::{
     apply_vault_model_config_to_thinking, axum_to_bridge_response, generate_43char_token,
     refresh_runtime_thinking, remove_agent_endpoint_if_owned, simple_bridge_response,
+    subwindow_response_to_bridge, validate_request_boundary,
 };
 use crate::keychain_config::ValidatedModelConfig;
-use crate::policy::{is_local_workspace_url, is_permitted_local_origin};
-use crate::static_assets::{apply_desktop_csp, parse_and_validate_local_uri, serve_static_asset};
+use crate::sse_bridge::is_sse_stream_path;
+use crate::static_assets::{
+    apply_desktop_csp, serve_static_asset_with_fallback, EmbeddedAssetLookup,
+};
+use crate::subwindows::serve_subwindow_asset;
 use crate::window_state::{ensure_dir_0700, write_bytes_atomic_0600};
 
 const DESKTOP_SESSION_TTL_SECONDS: i64 = 36_500 * 86_400;
@@ -104,6 +108,7 @@ pub struct DesktopBridgeRuntime {
     state: Arc<ServerState>,
     full_router: Router,
     frontend_dist: Option<PathBuf>,
+    embedded_assets: OnceLock<Arc<EmbeddedAssetLookup>>,
     desktop_token: String,
     session_token: String,
     agent_port: u16,
@@ -237,6 +242,7 @@ impl DesktopBridgeRuntime {
             state,
             full_router,
             frontend_dist: config.frontend_dist,
+            embedded_assets: OnceLock::new(),
             desktop_token,
             session_token,
             agent_port,
@@ -280,96 +286,39 @@ impl DesktopBridgeRuntime {
         refresh_runtime_thinking(&self.state, None);
     }
 
-    /// Dispatches `pensieve://app/*`, `pensieve://localhost/*`, or `http(s)://pensieve.localhost/*` purely in memory.
-    pub async fn dispatch(&self, req: BridgeHttpRequest) -> BridgeHttpResponse {
-        let mut has_origin = false;
-        for (name, val) in &req.headers {
-            let trimmed = val.trim();
-            if name.eq_ignore_ascii_case("origin") {
-                has_origin = true;
-                if !is_permitted_local_origin(trimmed) {
-                    return simple_bridge_response(
-                        StatusCode::FORBIDDEN,
-                        "text/plain; charset=utf-8",
-                        b"Forbidden".to_vec(),
-                    );
-                }
-            } else if name.eq_ignore_ascii_case("sec-fetch-site")
-                && trimmed.eq_ignore_ascii_case("cross-site")
-            {
-                return simple_bridge_response(
-                    StatusCode::FORBIDDEN,
-                    "text/plain; charset=utf-8",
-                    b"Forbidden".to_vec(),
-                );
-            }
-        }
-        if !has_origin {
-            for (name, val) in &req.headers {
-                if name.eq_ignore_ascii_case("referer") && !is_local_workspace_url(val.trim()) {
-                    return simple_bridge_response(
-                        StatusCode::FORBIDDEN,
-                        "text/plain; charset=utf-8",
-                        b"Forbidden".to_vec(),
-                    );
-                }
-            }
-        }
+    /// Registers the compiled-in Tauri `AssetResolver` fallback for standalone packaged bundles.
+    pub fn set_embedded_asset_resolver(&self, resolver: Arc<EmbeddedAssetLookup>) {
+        let _ = self.embedded_assets.set(resolver);
+    }
 
-        let (clean_path, raw_query) = match parse_and_validate_local_uri(&req.uri) {
-            Ok(parsed) => parsed,
-            Err(StatusCode::NOT_FOUND) => {
-                return simple_bridge_response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain; charset=utf-8",
-                    b"Not found".to_vec(),
-                );
-            }
-            Err(code) => {
-                return simple_bridge_response(
-                    code,
-                    "text/plain; charset=utf-8",
-                    b"Forbidden".to_vec(),
-                );
-            }
-        };
-
-        let Ok(method) = Method::from_bytes(req.method.trim().as_bytes()) else {
-            return simple_bridge_response(
-                StatusCode::BAD_REQUEST,
-                "application/json",
-                r#"{"detail":"HTTP 方法无效"}"#.as_bytes().to_vec(),
-            );
-        };
-
-        if clean_path != "/api" && !clean_path.starts_with("/api/") {
-            let resp =
-                serve_static_asset(self.frontend_dist.as_deref(), &method, &clean_path).await;
-            return axum_to_bridge_response(resp, false).await;
-        }
-
+    fn build_api_axum_request(
+        &self,
+        method: &Method,
+        clean_path: &str,
+        raw_query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<Request<Body>, BridgeHttpResponse> {
         if matches!(
             clean_path.trim_end_matches('/'),
             "/api/login" | "/api/logout"
         ) {
-            let mut resp = (
+            return Err(simple_bridge_response(
                 StatusCode::FORBIDDEN,
-                Json(json!({"detail": "本地工作区无需登录或退出"})),
-            )
-                .into_response();
-            apply_desktop_csp(&mut resp);
-            return axum_to_bridge_response(resp, false).await;
+                "application/json",
+                r#"{"detail":"本地工作区无需登录或退出"}"#.as_bytes().to_vec(),
+            ));
         }
 
         let target_uri = match raw_query {
-            Some(ref q) => format!("{clean_path}?{q}"),
-            None => clean_path.clone(),
+            Some(q) => format!("{clean_path}?{q}"),
+            None => clean_path.to_owned(),
         };
         let mut builder = Request::builder().method(method.clone()).uri(&target_uri);
-        let is_agent = is_agent_api_path(&clean_path);
+        let is_agent = is_agent_api_path(clean_path);
 
         if let Some(headers_mut) = builder.headers_mut() {
-            for (k, v) in &req.headers {
+            for (k, v) in headers {
                 let lower = k.trim().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -404,21 +353,95 @@ impl DesktopBridgeRuntime {
             }
         }
 
-        let req_body = if matches!(method, Method::GET | Method::HEAD) {
+        let req_body = if matches!(*method, Method::GET | Method::HEAD) {
             Body::empty()
         } else {
-            Body::from(req.body)
+            Body::from(body)
         };
-        let Ok(axum_req) = builder.body(req_body) else {
-            return simple_bridge_response(
+        builder.body(req_body).map_err(|_| {
+            simple_bridge_response(
                 StatusCode::BAD_REQUEST,
                 "application/json",
                 r#"{"detail":"请求格式无效"}"#.as_bytes().to_vec(),
-            );
+            )
+        })
+    }
+
+    /// Dispatches `pensieve://app/*`, `pensieve://localhost/*`, or `http(s)://pensieve.localhost/*` purely in memory.
+    pub async fn dispatch(&self, req: BridgeHttpRequest) -> BridgeHttpResponse {
+        let (method, clean_path, raw_query) = match validate_request_boundary(&req) {
+            Ok(parsed) => parsed,
+            Err(rejected) => return rejected,
+        };
+
+        if clean_path == "/__desktop" || clean_path.starts_with("/__desktop/") {
+            let resp = serve_subwindow_asset(&method, &clean_path);
+            return subwindow_response_to_bridge(resp).await;
+        }
+
+        if clean_path != "/api" && !clean_path.starts_with("/api/") {
+            let resp = serve_static_asset_with_fallback(
+                self.frontend_dist.as_deref(),
+                self.embedded_assets.get().map(Arc::as_ref),
+                &method,
+                &clean_path,
+            )
+            .await;
+            return axum_to_bridge_response(resp, false).await;
+        }
+
+        if matches!(
+            clean_path.trim_end_matches('/'),
+            "/api/login" | "/api/logout"
+        ) {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Json(json!({"detail": "本地工作区无需登录或退出"})),
+            )
+                .into_response();
+            apply_desktop_csp(&mut resp);
+            return axum_to_bridge_response(resp, false).await;
+        }
+
+        let axum_req = match self.build_api_axum_request(
+            &method,
+            &clean_path,
+            raw_query.as_deref(),
+            &req.headers,
+            req.body,
+        ) {
+            Ok(r) => r,
+            Err(rejected) => return rejected,
         };
 
         let Ok(resp) = self.full_router.clone().oneshot(axum_req).await;
         axum_to_bridge_response(resp, clean_path == "/api/events").await
+    }
+
+    /// Dispatches an allowlisted SSE endpoint directly into the in-memory `full_router`, returning
+    /// the live streaming Axum [`Response`] without whole-body buffering.
+    pub async fn dispatch_streaming(
+        &self,
+        req: BridgeHttpRequest,
+    ) -> Result<Response, BridgeHttpResponse> {
+        let (method, clean_path, raw_query) = validate_request_boundary(&req)?;
+        if !is_sse_stream_path(&clean_path) {
+            return Err(simple_bridge_response(
+                StatusCode::FORBIDDEN,
+                "application/json",
+                r#"{"detail":"该路径不允许通过流式 SSE 桥接访问"}"#.as_bytes().to_vec(),
+            ));
+        }
+
+        let axum_req = self.build_api_axum_request(
+            &method,
+            &clean_path,
+            raw_query.as_deref(),
+            &req.headers,
+            req.body,
+        )?;
+        let Ok(resp) = self.full_router.clone().oneshot(axum_req).await;
+        Ok(resp)
     }
 
     /// Adapter for Tauri v2 `register_asynchronous_uri_scheme_protocol("pensieve", ...)`.
@@ -570,5 +593,173 @@ mod tests {
 
         runtime.shutdown().await;
         assert!(!runtime.agent_endpoint_file().exists());
+    }
+
+    #[tokio::test]
+    async fn streaming_dispatch_serves_sse_blocks_non_sse_and_hosts_subwindows_and_embedded_assets()
+    {
+        use crate::sse_bridge::{
+            pump_streaming_response, SseChannelEvent, SsePumpOutcome, SseStreamRegistry,
+        };
+        use crate::subwindows::SUBWINDOW_STRICT_CSP;
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine;
+
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = DesktopBridgeConfig::new(dir.path().join("userData"), None);
+        cfg.auto_sync_lite = false;
+        let runtime = DesktopBridgeRuntime::start(cfg).await.expect("start");
+
+        // Embedded AssetResolver fallback works when frontend_dist is None (standalone packaged .app)
+        runtime.set_embedded_asset_resolver(Arc::new(|rel_path| match rel_path {
+            "index.html" => Some((
+                b"<!doctype html><title>Embedded SPA</title>".to_vec(),
+                "text/html".to_owned(),
+            )),
+            "assets/app.js" => Some((
+                b"console.log('ok');".to_vec(),
+                "application/javascript".to_owned(),
+            )),
+            _ => None,
+        }));
+
+        let spa = runtime
+            .dispatch(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/write?date=2026-12-31".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(spa.status, 200);
+        assert!(String::from_utf8_lossy(&spa.body).contains("Embedded SPA"));
+
+        let js_asset = runtime
+            .dispatch(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/assets/app.js".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(js_asset.status, 200);
+        assert_eq!(
+            js_asset
+                .headers
+                .iter()
+                .find(|(k, _)| k == "content-type")
+                .map(|(_, v)| v.as_str()),
+            Some("application/javascript; charset=utf-8")
+        );
+
+        // Built-in /__desktop/* subwindow assets served with strict subwindow CSP
+        let model_html = runtime
+            .dispatch(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/__desktop/model-settings.html?theme=dark".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(model_html.status, 200);
+        assert!(String::from_utf8_lossy(&model_html.body).contains("模型设置"));
+        assert_eq!(
+            model_html
+                .headers
+                .iter()
+                .find(|(k, _)| k == "content-security-policy")
+                .map(|(_, v)| v.as_str()),
+            Some(SUBWINDOW_STRICT_CSP)
+        );
+
+        let setup_html = runtime
+            .dispatch(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://localhost/__desktop/first-run.html".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(setup_html.status, 200);
+        assert!(String::from_utf8_lossy(&setup_html.body).contains("选择数据位置"));
+
+        let missing_sub = runtime
+            .dispatch(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/__desktop/does-not-exist.html".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(missing_sub.status, 404);
+
+        // dispatch_streaming rejects non-SSE paths and untrusted origins with 403
+        let non_sse = runtime
+            .dispatch_streaming(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/api/backup".to_owned(),
+                headers: vec![("Origin".to_owned(), "pensieve://app".to_owned())],
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("non-SSE must be rejected");
+        assert_eq!(non_sse.status, 403);
+
+        let bad_origin = runtime
+            .dispatch_streaming(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/api/events".to_owned(),
+                headers: vec![("Origin".to_owned(), "https://evil.example".to_owned())],
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("evil origin must be rejected");
+        assert_eq!(bad_origin.status, 403);
+
+        // dispatch_streaming on /api/events streams live `: connected` chunk and aborts cleanly
+        let events_resp = runtime
+            .dispatch_streaming(BridgeHttpRequest {
+                method: "GET".to_owned(),
+                uri: "pensieve://app/api/events".to_owned(),
+                headers: vec![
+                    ("Origin".to_owned(), "pensieve://app".to_owned()),
+                    ("Accept".to_owned(), "text/event-stream".to_owned()),
+                ],
+                body: Vec::new(),
+            })
+            .await
+            .expect("live /api/events response");
+
+        let registry = Arc::new(SseStreamRegistry::new());
+        let (gen_id, token) = registry.register("events-live-1".to_owned());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            pump_streaming_response(events_resp, token, move |ev| {
+                tx.send(ev).map_err(|e| e.to_string())
+            })
+            .await
+        });
+
+        let start = rx.recv().await.expect("start");
+        assert!(matches!(start, SseChannelEvent::Start { status: 200, .. }));
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("initial connected comment arrives immediately")
+            .expect("chunk");
+        let text = match first_chunk {
+            SseChannelEvent::Chunk { data_base64 } => {
+                String::from_utf8(BASE64_STANDARD.decode(data_base64).expect("b64")).expect("utf8")
+            }
+            other => panic!("expected Chunk, got {other:?}"),
+        };
+        assert!(text.contains(": connected"), "got: {text}");
+
+        assert!(registry.abort("events-live-1"));
+        assert_eq!(rx.recv().await.expect("aborted"), SseChannelEvent::Aborted);
+        assert_eq!(pump.await.expect("join"), SsePumpOutcome::Aborted);
+        registry.remove_if_generation("events-live-1", gen_id);
+        assert_eq!(registry.active_count(), 0);
+
+        runtime.shutdown().await;
     }
 }

@@ -2,6 +2,7 @@
 //! and zero-window `--headless-daemon` / `--headless-self-test` verification modes.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
@@ -39,7 +40,9 @@ struct CliArgs {
 }
 
 fn main() {
-    let args = CliArgs::parse();
+    let filtered_args = std::env::args_os()
+        .filter(|arg| arg.to_str().is_none_or(|value| !value.starts_with("-psn_")));
+    let args = CliArgs::parse_from(filtered_args);
 
     if args.headless_self_test || args.headless_daemon {
         let opts = HeadlessOptions {

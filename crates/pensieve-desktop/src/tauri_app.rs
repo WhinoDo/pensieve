@@ -1,44 +1,36 @@
-//! Native Tauri v2 desktop application wiring:
-//! - Registers `tauri_plugin_updater`.
-//! - Registers asynchronous custom URI scheme `pensieve://app/*` wired to [`DesktopBridgeRuntime`].
-//! - Exposes Tauri `#[tauri::command]` IPC handlers for workspace connection, model settings
-//!   (backed by [`CredentialVault`]), icon preferences, and Ed25519 update checks.
-//! - Builds native macOS/Windows menus (`CmdOrCtrl+U`, `CmdOrCtrl+,`, `CmdOrCtrl+1..4`) and
-//!   restores multi-monitor window bounds (`restore_window_bounds_from_json`).
+//! Native Tauri v2 desktop application bootstrap & managed state wiring.
+//!
+//! Delegates IPC commands to [`crate::tauri_commands`], native menus to [`crate::tauri_menu`],
+//! subwindows to [`crate::subwindows`], and streaming SSE to [`crate::sse_bridge`].
 
 use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use serde_json::json;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewUrl,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, Theme, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::headless::default_frontend_dist;
+use crate::init_scripts::MAIN_WORKSPACE_INIT_SCRIPT;
 use crate::keychain_config::{
-    clear_model_config, get_public_model_config, inspect_legacy_upgrade,
-    load_validated_model_config, resolve_user_data_dir, save_model_config, test_model_connection,
-    validate_model_config, CredentialVault, FileMockVault, InMemoryVault, LegacyUpgradeReport,
-    ModelConfigInput, OsKeyringVault, PublicModelConfigView,
+    inspect_legacy_upgrade, load_validated_model_config, resolve_user_data_dir, CredentialVault,
+    FileMockVault, InMemoryVault, OsKeyringVault,
 };
 use crate::policy::{normalize_server_url, platform_local_workspace_url, same_app_url};
 use crate::protocol_bridge::{DesktopBridgeConfig, DesktopBridgeRuntime};
-use crate::updater::{
-    check_for_updates, ReqwestUpdateFetcher, UpdateCheckOptions, UpdateCheckResult,
-};
+use crate::sse_bridge::SseStreamRegistry;
+use crate::subwindows::{apply_icon_tone_to_all_windows, open_model_settings_window};
+use crate::tauri_commands::is_active_workspace_local;
+use crate::tauri_menu::{build_native_menu, handle_native_menu_event};
+use crate::tauri_smoke::{is_smoke_mode_enabled, spawn_smoke_runner, SmokeSyncState};
+use crate::tauri_updates::{spawn_startup_update_check, DesktopUpdateTracker};
 use crate::window_state::{
     normalize_last_diary_path, restore_window_bounds_from_json, DesktopConnectionConfig,
-    DisplayWorkArea, IconPreference, IconTone, PublicIconPreferenceState, WindowBounds,
-    WorkspaceState,
+    DisplayWorkArea, IconPreference, WindowBounds, WorkspaceState,
 };
-
-const EMBEDDED_ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon.png");
-const EMBEDDED_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon-light.png");
 
 /// Shared managed state for the running Tauri v2 desktop application.
 pub struct DesktopAppState {
@@ -47,6 +39,8 @@ pub struct DesktopAppState {
     pub vault: Arc<dyn CredentialVault>,
     pub workspace_state: Mutex<WorkspaceState>,
     pub active_workspace_url: Arc<Mutex<String>>,
+    pub sse_streams: Arc<SseStreamRegistry>,
+    pub(crate) update_tracker: Mutex<DesktopUpdateTracker>,
 }
 
 /// Checks whether an in-app WebView navigation to `target_url` stays within the active workspace origin boundary.
@@ -95,314 +89,6 @@ fn select_runtime_vault(vault_file: Option<PathBuf>) -> Arc<dyn CredentialVault>
     Arc::new(OsKeyringVault::default())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceSelectionInput {
-    pub mode: String,
-    #[serde(default)]
-    pub server_url: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CommandAck {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[tauri::command]
-fn desktop_get_config(state: State<'_, DesktopAppState>) -> DesktopConnectionConfig {
-    DesktopConnectionConfig::load(&state.config_path())
-}
-
-#[tauri::command]
-async fn desktop_switch_workspace(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    selection: WorkspaceSelectionInput,
-) -> Result<CommandAck, String> {
-    if !matches!(selection.mode.as_str(), "local" | "remote") {
-        return Ok(CommandAck {
-            ok: false,
-            error: Some("请选择数据位置".to_owned()),
-        });
-    }
-
-    let mut cfg = DesktopConnectionConfig::load(&state.config_path());
-    cfg.mode.clone_from(&selection.mode);
-    let target_url = if selection.mode == "remote" {
-        let normalized = match normalize_server_url(&selection.server_url) {
-            Ok(u) => u,
-            Err(err) => {
-                return Ok(CommandAck {
-                    ok: false,
-                    error: Some(err),
-                })
-            }
-        };
-        let health_url = format!("{normalized}api/health");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
-        let probe = client.get(&health_url).send().await;
-        let healthy = match probe {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
-                .await
-                .ok()
-                .is_some_and(|v| v.get("ok").and_then(Value::as_bool) == Some(true)),
-            _ => false,
-        };
-        if !healthy {
-            return Ok(CommandAck {
-                ok: false,
-                error: Some("无法连接 Pensieve 服务器，请检查地址与网络".to_owned()),
-            });
-        }
-        cfg.server_url.clone_from(&normalized);
-        normalized
-    } else {
-        platform_local_workspace_url().to_owned()
-    };
-
-    if let Err(err) = cfg.save(&state.config_path()) {
-        return Ok(CommandAck {
-            ok: false,
-            error: Some(format!("无法保存连接设置: {err}")),
-        });
-    }
-
-    {
-        let mut active_guard = state
-            .active_workspace_url
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        active_guard.clone_from(&target_url);
-    }
-
-    if let Some(win) = app.get_webview_window("main") {
-        if let Ok(parsed) = target_url.parse() {
-            let _ = win.navigate(parsed);
-        }
-        let _ = win.set_title(if selection.mode == "local" {
-            "Pensieve · 本机数据"
-        } else {
-            "Pensieve · 服务器数据"
-        });
-    }
-    Ok(CommandAck {
-        ok: true,
-        error: None,
-    })
-}
-
-#[tauri::command]
-fn desktop_get_model_config(state: State<'_, DesktopAppState>) -> Value {
-    match get_public_model_config(&state.user_data_dir, state.vault.as_ref()) {
-        Ok(view) => serde_json::to_value::<PublicModelConfigView>(view)
-            .unwrap_or_else(|_| json!({"ok": false, "error": "序列化模型配置失败"})),
-        Err(err) => json!({"ok": false, "error": err}),
-    }
-}
-
-#[tauri::command]
-fn desktop_save_model_config(
-    state: State<'_, DesktopAppState>,
-    config: ModelConfigInput,
-) -> CommandAck {
-    let model_cfg_path = state.model_config_path();
-    match save_model_config(&model_cfg_path, &config, state.vault.as_ref()) {
-        Ok(_) => {
-            match load_validated_model_config(&model_cfg_path, state.vault.as_ref()) {
-                Ok(Some(validated)) => state.runtime.apply_model_config(&validated),
-                _ => state.runtime.scrub_model_config(),
-            }
-            CommandAck {
-                ok: true,
-                error: None,
-            }
-        }
-        Err(err) => CommandAck {
-            ok: false,
-            error: Some(err),
-        },
-    }
-}
-
-#[tauri::command]
-async fn desktop_test_model_config(
-    state: State<'_, DesktopAppState>,
-    config: ModelConfigInput,
-) -> Result<CommandAck, String> {
-    let previous = load_validated_model_config(&state.model_config_path(), state.vault.as_ref())
-        .ok()
-        .flatten();
-    let validated = match validate_model_config(&config, previous.as_ref()) {
-        Ok(v) => v,
-        Err(err) => {
-            return Ok(CommandAck {
-                ok: false,
-                error: Some(err),
-            })
-        }
-    };
-    match test_model_connection(&validated).await {
-        Ok(()) => Ok(CommandAck {
-            ok: true,
-            error: None,
-        }),
-        Err(err) => Ok(CommandAck {
-            ok: false,
-            error: Some(err),
-        }),
-    }
-}
-
-#[tauri::command]
-fn desktop_clear_model_config(state: State<'_, DesktopAppState>) -> CommandAck {
-    match clear_model_config(&state.model_config_path(), state.vault.as_ref()) {
-        Ok(()) => {
-            state.runtime.scrub_model_config();
-            CommandAck {
-                ok: true,
-                error: None,
-            }
-        }
-        Err(err) => CommandAck {
-            ok: false,
-            error: Some(err),
-        },
-    }
-}
-
-#[tauri::command]
-fn desktop_inspect_legacy_upgrade(state: State<'_, DesktopAppState>) -> LegacyUpgradeReport {
-    inspect_legacy_upgrade(&state.user_data_dir)
-}
-
-#[tauri::command]
-fn desktop_get_icon_preference(state: State<'_, DesktopAppState>) -> PublicIconPreferenceState {
-    let ws = state
-        .workspace_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    ws.public_icon_state(false)
-}
-
-fn apply_window_icon_tone(app: &AppHandle, tone: IconTone) {
-    let png_bytes = match tone {
-        IconTone::Dark => EMBEDDED_ICON_DARK_PNG,
-        IconTone::Light => EMBEDDED_ICON_LIGHT_PNG,
-    };
-    if let Ok(img) = tauri::image::Image::from_bytes(png_bytes) {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.set_icon(img);
-        }
-    }
-}
-
-#[tauri::command]
-fn desktop_set_icon_preference(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    preference: String,
-) -> Option<PublicIconPreferenceState> {
-    let parsed = IconPreference::parse_strict(&preference)?;
-    let pub_state = {
-        let mut ws = state
-            .workspace_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ws.icon_preference = Some(match parsed {
-            IconPreference::Auto => "auto".to_owned(),
-            IconPreference::Dark => "dark".to_owned(),
-            IconPreference::Light => "light".to_owned(),
-        });
-        let _ = ws.save(&state.workspace_state_path());
-        ws.public_icon_state(false)
-    };
-    apply_window_icon_tone(&app, pub_state.resolved);
-    let _ = app.emit("pensieve:icon-preference", pub_state);
-    Some(pub_state)
-}
-
-#[tauri::command]
-async fn desktop_check_updates() -> Result<UpdateCheckResult, String> {
-    let fetcher = ReqwestUpdateFetcher::new(Duration::from_secs(8))?;
-    let opts = UpdateCheckOptions::default();
-    check_for_updates(&opts, &fetcher).await
-}
-
-fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let nav_write = MenuItemBuilder::with_id("nav_write", "思考图谱")
-        .accelerator("CmdOrCtrl+1")
-        .build(app)?;
-    let nav_answer = MenuItemBuilder::with_id("nav_answer", "核对")
-        .accelerator("CmdOrCtrl+2")
-        .build(app)?;
-    let nav_more = MenuItemBuilder::with_id("nav_more", "备份与数据管理")
-        .accelerator("CmdOrCtrl+3")
-        .build(app)?;
-    let nav_inbox = MenuItemBuilder::with_id("nav_inbox", "资料收件箱与导入")
-        .accelerator("CmdOrCtrl+4")
-        .build(app)?;
-    let cmd_search = MenuItemBuilder::with_id("cmd_search", "搜索日记…")
-        .accelerator("CmdOrCtrl+K")
-        .build(app)?;
-    let cmd_focus = MenuItemBuilder::with_id("cmd_focus", "切换专注模式")
-        .accelerator("CmdOrCtrl+Shift+F")
-        .build(app)?;
-    let open_model = MenuItemBuilder::with_id("open_model_settings", "模型设置…")
-        .accelerator("CmdOrCtrl+,")
-        .build(app)?;
-    let switch_ws = MenuItemBuilder::with_id("switch_workspace", "选择本机或服务器…")
-        .accelerator("CmdOrCtrl+U")
-        .build(app)?;
-    let check_upd = MenuItemBuilder::with_id("check_updates", "检查更新…").build(app)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = PredefinedMenuItem::quit(app, Some("退出 Pensieve"))?;
-
-    let file_submenu = SubmenuBuilder::new(app, "文件")
-        .item(&nav_write)
-        .item(&nav_answer)
-        .item(&nav_more)
-        .item(&nav_inbox)
-        .item(&cmd_search)
-        .item(&cmd_focus)
-        .item(&sep1)
-        .item(&open_model)
-        .item(&switch_ws)
-        .item(&check_upd)
-        .item(&sep2)
-        .item(&quit_item)
-        .build()?;
-
-    let edit_submenu = SubmenuBuilder::new(app, "编辑")
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
-
-    let window_submenu = SubmenuBuilder::new(app, "窗口")
-        .minimize()
-        .maximize()
-        .close_window()
-        .build()?;
-
-    MenuBuilder::new(app)
-        .item(&file_submenu)
-        .item(&edit_submenu)
-        .item(&window_submenu)
-        .build()
-}
-
 fn collect_monitor_work_areas(app: &AppHandle) -> Vec<DisplayWorkArea> {
     let Ok(monitors) = app.available_monitors() else {
         return Vec::new();
@@ -422,6 +108,35 @@ fn collect_monitor_work_areas(app: &AppHandle) -> Vec<DisplayWorkArea> {
             }
         })
         .collect()
+}
+
+fn spawn_graceful_signal_handler(handle: AppHandle) {
+    #[cfg(unix)]
+    tauri::async_runtime::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
+                handle.exit(0);
+            }
+            (Some(t), None) => {
+                let _ = t.recv().await;
+                handle.exit(0);
+            }
+            (None, Some(i)) => {
+                let _ = i.recv().await;
+                handle.exit(0);
+            }
+            (None, None) => {}
+        }
+    });
+    #[cfg(not(unix))]
+    let _ = handle;
 }
 
 /// Boots the full native Tauri v2 desktop application.
@@ -444,8 +159,10 @@ pub fn run_tauri_app(
 
     let runtime = tauri::async_runtime::block_on(DesktopBridgeRuntime::start(bridge_cfg))?;
     let ws_state = WorkspaceState::load(&user_data_dir.join("desktop-state.json"));
+    let sse_streams = Arc::new(SseStreamRegistry::new());
     let runtime_for_protocol = Arc::clone(&runtime);
     let runtime_for_exit = Arc::clone(&runtime);
+    let sse_for_exit = Arc::clone(&sse_streams);
 
     let app_state = DesktopAppState {
         user_data_dir,
@@ -453,11 +170,14 @@ pub fn run_tauri_app(
         vault,
         workspace_state: Mutex::new(ws_state),
         active_workspace_url: Arc::new(Mutex::new(platform_local_workspace_url().to_owned())),
+        sse_streams,
+        update_tracker: Mutex::new(DesktopUpdateTracker::default()),
     };
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
+        .manage(SmokeSyncState::new())
         .register_asynchronous_uri_scheme_protocol("pensieve", move |_ctx, request, responder| {
             let rt = Arc::clone(&runtime_for_protocol);
             tauri::async_runtime::spawn(async move {
@@ -466,43 +186,55 @@ pub fn run_tauri_app(
             });
         })
         .invoke_handler(tauri::generate_handler![
-            desktop_get_config,
-            desktop_switch_workspace,
-            desktop_get_model_config,
-            desktop_save_model_config,
-            desktop_test_model_config,
-            desktop_clear_model_config,
-            desktop_inspect_legacy_upgrade,
-            desktop_get_icon_preference,
-            desktop_set_icon_preference,
-            desktop_check_updates,
+            crate::tauri_commands::desktop_sse_stream,
+            crate::tauri_commands::desktop_sse_abort,
+            crate::tauri_commands::desktop_set_theme,
+            crate::tauri_commands::desktop_get_config,
+            crate::tauri_commands::desktop_switch_workspace,
+            crate::tauri_commands::desktop_get_model_config,
+            crate::tauri_commands::desktop_save_model_config,
+            crate::tauri_commands::desktop_test_model_config,
+            crate::tauri_commands::desktop_clear_model_config,
+            crate::tauri_commands::desktop_close_model_settings,
+            crate::tauri_commands::desktop_restart,
+            crate::tauri_commands::desktop_inspect_legacy_upgrade,
+            crate::tauri_commands::desktop_open_model_settings,
+            crate::tauri_commands::desktop_get_icon_preference,
+            crate::tauri_commands::desktop_set_icon_preference,
+            crate::tauri_commands::desktop_reveal_icon_asset,
+            crate::tauri_updates::desktop_get_update_state,
+            crate::tauri_updates::desktop_check_updates,
+            crate::tauri_updates::desktop_apply_update,
+            crate::tauri_smoke::desktop_smoke_report,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            if let Ok(menu) = build_native_menu(&handle) {
+            let state = app.state::<DesktopAppState>();
+
+            let asset_handle = handle.clone();
+            state
+                .runtime
+                .set_embedded_asset_resolver(Arc::new(move |rel_path| {
+                    asset_handle
+                        .asset_resolver()
+                        .get(rel_path.to_owned())
+                        .map(|asset| (asset.bytes, asset.mime_type))
+                }));
+
+            let initial_icon_pref = state
+                .workspace_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .normalized_icon_preference();
+            if let Ok(menu) = build_native_menu(&handle, initial_icon_pref) {
                 let _ = app.set_menu(menu);
             }
             app.on_menu_event(|app_handle, event| {
-                let payload = match event.id().as_ref() {
-                    "nav_write" => Some(("pensieve:command", "navigate:write")),
-                    "nav_answer" => Some(("pensieve:command", "navigate:answer")),
-                    "nav_more" => Some(("pensieve:command", "navigate:more")),
-                    "nav_inbox" => Some(("pensieve:command", "navigate:inbox")),
-                    "cmd_search" => Some(("pensieve:command", "search")),
-                    "cmd_focus" => Some(("pensieve:command", "focus")),
-                    "open_model_settings" => Some(("pensieve:open-model-settings", "open")),
-                    "switch_workspace" => Some(("pensieve:open-workspace-switcher", "open")),
-                    "check_updates" => Some(("pensieve:trigger-update-check", "check")),
-                    _ => None,
-                };
-                if let Some((ev, val)) = payload {
-                    let _ = app_handle.emit(ev, val);
-                }
+                handle_native_menu_event(app_handle, event.id().as_ref());
             });
 
-            let state = app.state::<DesktopAppState>();
             let conn_cfg = DesktopConnectionConfig::load(&state.config_path());
-            let (saved_bounds, maximized, last_diary, icon_tone) = {
+            let (saved_bounds, maximized, last_diary) = {
                 let ws = state
                     .workspace_state
                     .lock()
@@ -511,14 +243,13 @@ pub fn run_tauri_app(
                     ws.bounds.clone(),
                     ws.maximized == Some(true),
                     ws.last_diary.clone(),
-                    ws.public_icon_state(false).resolved,
                 )
             };
 
             let displays = collect_monitor_work_areas(&handle);
             let bounds = restore_window_bounds_from_json(saved_bounds.as_ref(), &displays);
 
-            let (webview_url, title, active_base) = if conn_cfg.mode == "remote"
+            let (webview_url, title, active_base, is_local_launch) = if conn_cfg.mode == "remote"
                 && !conn_cfg.server_url.is_empty()
             {
                 let normalized_remote = normalize_server_url(&conn_cfg.server_url)
@@ -530,6 +261,7 @@ pub fn run_tauri_app(
                     WebviewUrl::External(parsed),
                     "Pensieve · 服务器数据",
                     normalized_remote,
+                    false,
                 )
             } else {
                 let local_base = platform_local_workspace_url();
@@ -544,6 +276,7 @@ pub fn run_tauri_app(
                     WebviewUrl::CustomProtocol(parsed),
                     "Pensieve · 本机数据",
                     local_base.to_owned(),
+                    true,
                 )
             };
 
@@ -556,7 +289,8 @@ pub fn run_tauri_app(
             }
             let nav_active_base = Arc::clone(&state.active_workspace_url);
 
-            let win = WebviewWindowBuilder::new(app, "main", webview_url)
+            let mut win_builder = WebviewWindowBuilder::new(app, "main", webview_url)
+                .initialization_script(MAIN_WORKSPACE_INIT_SCRIPT)
                 .on_navigation(move |url| should_allow_navigation(url.as_str(), &nav_active_base))
                 .title(title)
                 .position(f64::from(bounds.x), f64::from(bounds.y))
@@ -565,17 +299,22 @@ pub fn run_tauri_app(
                     f64::from(bounds.width.min(620)),
                     f64::from(bounds.height.min(480)),
                 )
-                .maximized(maximized)
-                .build()?;
+                .maximized(maximized);
+
+            #[cfg(target_os = "macos")]
+            if is_local_launch {
+                win_builder = win_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            let win = win_builder.build()?;
 
             let save_handle = handle.clone();
-            win.on_window_event(move |ev| {
-                if matches!(
-                    ev,
-                    WindowEvent::Moved(_)
-                        | WindowEvent::Resized(_)
-                        | WindowEvent::CloseRequested { .. }
-                ) {
+            win.on_window_event(move |ev| match ev {
+                WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::CloseRequested { .. } => {
                     if let Some(w) = save_handle.get_webview_window("main") {
                         if let (Ok(pos), Ok(size)) = (
                             w.outer_position()
@@ -597,15 +336,65 @@ pub fn run_tauri_app(
                         }
                     }
                 }
+                WindowEvent::ThemeChanged(next_theme) => {
+                    let st = save_handle.state::<DesktopAppState>();
+                    let system_dark = *next_theme == Theme::Dark;
+                    let maybe_icon = {
+                        let ws = st.workspace_state.lock().unwrap_or_else(|e| e.into_inner());
+                        (ws.normalized_icon_preference() == IconPreference::Auto)
+                            .then(|| ws.public_icon_state(system_dark))
+                    };
+                    if let Some(icon_state) = maybe_icon {
+                        apply_icon_tone_to_all_windows(&save_handle, icon_state.resolved);
+                        if is_active_workspace_local(&st) {
+                            let _ =
+                                save_handle.emit_to("main", "pensieve:icon-preference", icon_state);
+                        }
+                    }
+                }
+                _ => {}
             });
 
-            apply_window_icon_tone(&handle, icon_tone);
+            let (resolved_initial_icon, initial_dark) = {
+                let system_dark = win.theme().ok().is_some_and(|t| t == Theme::Dark);
+                let ws = state
+                    .workspace_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let dark = match ws.theme.as_deref() {
+                    Some("dark") => true,
+                    Some("light") => false,
+                    _ => system_dark,
+                };
+                (ws.public_icon_state(system_dark).resolved, dark)
+            };
+            apply_icon_tone_to_all_windows(&handle, resolved_initial_icon);
+
+            if is_local_launch && !is_smoke_mode_enabled() {
+                spawn_startup_update_check(handle.clone());
+                let legacy_report = inspect_legacy_upgrade(&state.user_data_dir);
+                if legacy_report.needs_key_rebind {
+                    let legacy_handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        let _ = open_model_settings_window(
+                            &legacy_handle,
+                            initial_dark,
+                            resolved_initial_icon,
+                        );
+                    });
+                }
+            }
+
+            spawn_graceful_signal_handler(handle.clone());
+            spawn_smoke_runner(handle);
             Ok(())
         })
         .build(tauri::generate_context!())?;
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            sse_for_exit.cancel_all();
             tauri::async_runtime::block_on(runtime_for_exit.shutdown());
         }
     });

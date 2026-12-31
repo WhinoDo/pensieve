@@ -35,6 +35,8 @@ pub(crate) fn locate_mcp_app_html() -> Option<(String, String)> {
         for anc in exe.ancestors().skip(1).take(5) {
             candidates.push(anc.join("tools").join("mcp-app").join("pensieve-app.html"));
             candidates.push(anc.join("mcp-app").join("pensieve-app.html"));
+            candidates.push(anc.join("Resources").join("mcp-app").join("pensieve-app.html"));
+            candidates.push(anc.join("resources").join("mcp-app").join("pensieve-app.html"));
         }
     }
     for path in candidates {

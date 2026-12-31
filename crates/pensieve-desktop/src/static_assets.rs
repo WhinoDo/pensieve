@@ -163,6 +163,85 @@ fn plain_status_response(status: StatusCode, msg: &'static str) -> Response {
     resp
 }
 
+/// Embedded asset lookup callback backed by Tauri's compiled `AssetResolver` for packaged builds.
+pub type EmbeddedAssetLookup = dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync;
+
+fn build_embedded_response(
+    method: &Method,
+    bytes: Vec<u8>,
+    mime: &str,
+    cache: &'static str,
+) -> Response {
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    };
+    let content_type = HeaderValue::from_str(mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+        ],
+        body,
+    )
+        .into_response();
+    apply_desktop_csp(&mut resp);
+    resp
+}
+
+fn serve_embedded_static_asset(
+    embedded: &EmbeddedAssetLookup,
+    method: &Method,
+    clean_path: &str,
+) -> Response {
+    let rel = clean_path.trim_start_matches('/');
+    if !rel.is_empty() {
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            if seg == "." || seg == ".." || seg.contains(['\\', '\0', ':']) {
+                return plain_status_response(StatusCode::FORBIDDEN, "Forbidden");
+            }
+        }
+        if let Some((bytes, _resolver_mime)) = embedded(rel) {
+            let mime = guess_static_mime(Path::new(rel));
+            let cache = if rel.starts_with("assets/") {
+                "max-age=31536000, immutable"
+            } else {
+                "max-age=3600"
+            };
+            return build_embedded_response(method, bytes, mime, cache);
+        }
+    }
+
+    if let Some((html_bytes, _)) = embedded("index.html") {
+        return build_embedded_response(method, html_bytes, "text/html; charset=utf-8", "no-cache");
+    }
+    plain_status_response(StatusCode::SERVICE_UNAVAILABLE, "前端入口 index.html 缺失")
+}
+
+/// Serves a static file from `frontend_dist` (or embedded Tauri assets when packaged) or falls back
+/// to `index.html` for clean SPA routes, rejecting escaping symlinks with `403 Forbidden`.
+pub async fn serve_static_asset_with_fallback(
+    frontend_dist: Option<&Path>,
+    embedded: Option<&EmbeddedAssetLookup>,
+    method: &Method,
+    clean_path: &str,
+) -> Response {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return plain_status_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+
+    if frontend_dist.is_none() {
+        if let Some(lookup) = embedded {
+            return serve_embedded_static_asset(lookup, method, clean_path);
+        }
+    }
+
+    serve_static_asset(frontend_dist, method, clean_path).await
+}
+
 /// Serves a static file from `frontend_dist` or falls back to `index.html` for clean SPA routes,
 /// rejecting escaping symlinks with `403 Forbidden`.
 pub async fn serve_static_asset(

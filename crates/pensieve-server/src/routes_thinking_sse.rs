@@ -10,12 +10,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
+use futures_util::stream;
 use pensieve_domain::NodeStage;
 use pensieve_llm::{
     select_reasoning_profile as select_llm_profile, ChatMessage, LlmError, SseFrame, StreamRequest,
@@ -26,10 +27,8 @@ use pensieve_thinking::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-use tower_http::services::fs::AsyncReadBody;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::auth::require_session;
 use crate::error::{ApiError, AppJson};
@@ -64,26 +63,39 @@ fn default_empty_graph() -> Value {
     json!({ "nodes": [], "edges": [] })
 }
 
+struct SseStreamGuard {
+    state: Arc<ServerState>,
+    stream_key: String,
+    generation: u64,
+    _cancel_guard: DropGuard,
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        self.state.release_stream(&self.stream_key, self.generation);
+    }
+}
+
 fn build_sse_response_from_rx(
     state: Arc<ServerState>,
     stream_key: String,
     generation: u64,
     cancel: CancellationToken,
-    mut rx: mpsc::Receiver<ThinkingSseEvent>,
+    rx: mpsc::Receiver<ThinkingSseEvent>,
 ) -> Response {
-    let (reader, mut writer) = tokio::io::duplex(16 * 1024);
-    tokio::spawn(async move {
-        let _cancel_guard = cancel.drop_guard();
-        while let Some(ev) = rx.recv().await {
-            let frame = ev.to_sse_bytes();
-            if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-        state.release_stream(&stream_key, generation);
+    let guard = SseStreamGuard {
+        state,
+        stream_key,
+        generation,
+        _cancel_guard: cancel.drop_guard(),
+    };
+    let byte_stream = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        let ev = rx.recv().await?;
+        let chunk = Bytes::from(ev.to_sse_bytes());
+        Some((Ok::<Bytes, std::convert::Infallible>(chunk), (rx, guard)))
     });
 
-    let body = Body::new(AsyncReadBody::with_capacity(reader, 8192));
+    let body = Body::from_stream(byte_stream);
     let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
     h.insert(

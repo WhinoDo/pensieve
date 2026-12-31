@@ -1,8 +1,27 @@
 // 反向代理可能把同一构建挂在 /pensieve/ 子路径下；部署段集中为常量，避免散落。
 const PENSIEVE_MOUNT = '/pensieve';
 
-export const isLocalDesktop = typeof window !== 'undefined' &&
-  window.location.protocol === 'pensieve:' && window.location.hostname === 'app';
+export interface DesktopLocationLike {
+  protocol: string;
+  hostname: string;
+  port?: string;
+}
+
+/** 跨平台识别本地桌面端协议来源（macOS/Linux `pensieve://app`、Windows WebView2 `pensieve://localhost` / `http(s)://pensieve.localhost`）。 */
+export function isLocalDesktopLocation(loc: DesktopLocationLike | null | undefined): boolean {
+  if (!loc) return false;
+  const protocol = loc.protocol.toLowerCase();
+  const hostname = loc.hostname.toLowerCase();
+  const port = loc.port ?? '';
+  if (port !== '') return false;
+  if (protocol === 'pensieve:') {
+    return hostname === 'app' || hostname === 'localhost';
+  }
+  return (protocol === 'http:' || protocol === 'https:') && hostname === 'pensieve.localhost';
+}
+
+export const isLocalDesktop =
+  typeof window !== 'undefined' && isLocalDesktopLocation(window.location);
 
 /** 桌面内置服务不依赖互联网；请求失败仍由 API 的错误处理负责。 */
 export const isApiAvailable = () => isLocalDesktop || typeof navigator === 'undefined' || navigator.onLine;

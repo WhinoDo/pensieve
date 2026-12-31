@@ -11,6 +11,10 @@ pub const LOCAL_WORKSPACE_URL: &str = "pensieve://app/";
 /// Canonical local workspace entry URL on Windows WebView2 (mapped by Wry to `http://pensieve.localhost/`).
 pub const WINDOWS_LOCAL_WORKSPACE_URL: &str = "pensieve://localhost/";
 
+/// Runtime navigation URL for `WebviewWindow::navigate` on Windows WebView2
+/// (Wry's `load_url` bypasses `apply_uri_work_around` and navigates WebView2 directly).
+pub const WINDOWS_LOCAL_NAVIGATION_URL: &str = "http://pensieve.localhost/";
+
 /// Exact `Origin` header values permitted to access the in-process local desktop bridge.
 pub const PERMITTED_LOCAL_ORIGINS: [&str; 4] = [
     "pensieve://app",
@@ -34,6 +38,23 @@ pub const fn local_workspace_url_for_os(is_windows: bool) -> &'static str {
 #[must_use]
 pub const fn platform_local_workspace_url() -> &'static str {
     local_workspace_url_for_os(cfg!(target_os = "windows"))
+}
+
+/// Selects the local workspace runtime navigation URL for `WebviewWindow::navigate`
+/// (`http://pensieve.localhost/` on Windows WebView2, `pensieve://app/` on macOS/Linux).
+#[must_use]
+pub const fn local_navigation_url_for_os(is_windows: bool) -> &'static str {
+    if is_windows {
+        WINDOWS_LOCAL_NAVIGATION_URL
+    } else {
+        LOCAL_WORKSPACE_URL
+    }
+}
+
+/// Returns the local workspace runtime navigation URL for the compiled platform.
+#[must_use]
+pub const fn platform_local_navigation_url() -> &'static str {
+    local_navigation_url_for_os(cfg!(target_os = "windows"))
 }
 
 /// Returns `true` when `origin` is one of the exact permitted local WebView origins.
@@ -226,6 +247,11 @@ mod tests {
     fn navigation_confines_local_app_origin_and_remote_origins() {
         assert_eq!(local_workspace_url_for_os(false), "pensieve://app/");
         assert_eq!(local_workspace_url_for_os(true), "pensieve://localhost/");
+        assert_eq!(local_navigation_url_for_os(false), "pensieve://app/");
+        assert_eq!(
+            local_navigation_url_for_os(true),
+            "http://pensieve.localhost/"
+        );
         assert!(is_permitted_local_origin("pensieve://app"));
         assert!(is_permitted_local_origin("pensieve://localhost"));
         assert!(is_permitted_local_origin("http://pensieve.localhost"));
