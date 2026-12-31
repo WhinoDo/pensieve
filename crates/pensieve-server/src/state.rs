@@ -237,11 +237,17 @@ impl ThinkingRuntime {
         };
         let pdfium_available = probe_pdfium_plugin_available();
 
+        let first_non_empty_env = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                env::var(k)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+        };
+
         let tier_env = env::var("PENSIEVE_HARDWARE_TIER").unwrap_or_default();
-        let llm_model = env::var("PENSIEVE_LLM_MODEL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        let llm_model = first_non_empty_env(&["PENSIEVE_LLM_MODEL", "LLM_MODEL"])
             .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_owned());
         let hardware_tier = if tier_env.trim().eq_ignore_ascii_case("local-12g")
             || llm_model.to_ascii_lowercase().contains("qwen3")
@@ -251,18 +257,13 @@ impl ThinkingRuntime {
             HardwareTier::RocmW7900d
         };
 
-        let deep_base = env::var("PENSIEVE_DEEP_API_BASE_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let deep_key = env::var("PENSIEVE_DEEP_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let deep_model_env = env::var("PENSIEVE_DEEP_API_MODEL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let deep_base =
+            first_non_empty_env(&["PENSIEVE_DEEP_LLM_BASE_URL", "PENSIEVE_DEEP_API_BASE_URL"]);
+        let deep_key =
+            first_non_empty_env(&["PENSIEVE_DEEP_LLM_API_KEY", "PENSIEVE_DEEP_API_KEY"])
+                .unwrap_or_default();
+        let deep_model_env =
+            first_non_empty_env(&["PENSIEVE_DEEP_LLM_MODEL", "PENSIEVE_DEEP_API_MODEL"]);
 
         let deep_stream_client = if !force_mock && !offline {
             deep_base.as_deref().and_then(|base| {
@@ -282,14 +283,8 @@ impl ThinkingRuntime {
             None
         };
 
-        let llm_base = env::var("PENSIEVE_LLM_BASE_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let llm_key = env::var("PENSIEVE_LLM_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        let llm_base = first_non_empty_env(&["PENSIEVE_LLM_BASE_URL", "LLM_BASE_URL"]);
+        let llm_key = first_non_empty_env(&["PENSIEVE_LLM_API_KEY", "LLM_API_KEY"])
             .unwrap_or_else(|| "EMPTY".to_owned());
 
         let stream_client = if !force_mock {
@@ -310,15 +305,10 @@ impl ThinkingRuntime {
             None
         };
 
-        let gate_base = env::var("PENSIEVE_DECISION_BASE_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let gate_model = env::var("PENSIEVE_DECISION_MODEL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        let gate_base = first_non_empty_env(&["PENSIEVE_DECISION_BASE_URL"]);
+        let gate_model = first_non_empty_env(&["PENSIEVE_DECISION_MODEL"])
             .unwrap_or_else(|| DEFAULT_DECISION_MODEL.to_owned());
+        let gate_api_key = first_non_empty_env(&["PENSIEVE_DECISION_API_KEY"]).unwrap_or_default();
 
         let gate_client = if !force_mock && stream_client.is_some() {
             gate_base.as_deref().and_then(|base| {
@@ -328,7 +318,7 @@ impl ThinkingRuntime {
                 DecisionGateClient::new(DecisionGateConfig {
                     base_url: base.to_owned(),
                     model: gate_model,
-                    api_key: String::new(),
+                    api_key: gate_api_key,
                     timeout: pensieve_llm::DEFAULT_GATE_TIMEOUT,
                     cooldown: pensieve_llm::DECISION_GATE_COOLDOWN,
                     enabled: true,

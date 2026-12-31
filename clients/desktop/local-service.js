@@ -6,25 +6,90 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { isLocalURL } = require('./policy');
 
+function resolveBackendCommand({
+  root,
+  resources,
+  appIsPackaged = false,
+  resourcePaths = null,
+  env = process.env,
+  platform = process.platform,
+  existsSync = fs.existsSync,
+}) {
+  const rustExe = platform === 'win32' ? 'pensieve-server.exe' : 'pensieve-server';
+  const pythonExe = platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend';
+
+  if (resourcePaths?.backend || appIsPackaged) {
+    const backendDir = resourcePaths?.backend || path.join(resources, 'backend');
+    const rustBin = path.join(backendDir, rustExe);
+    if (existsSync(rustBin)) {
+      return {
+        runtime: 'rust',
+        command: rustBin,
+        args: ['--desktop-loopback'],
+        useCompiledBackend: true,
+        backendDir,
+      };
+    }
+    return {
+      runtime: 'python',
+      command: path.join(backendDir, pythonExe),
+      args: [],
+      useCompiledBackend: true,
+      backendDir,
+    };
+  }
+
+  const requested = String(env.PENSIEVE_DESKTOP_BACKEND || 'python').trim().toLowerCase();
+  if (requested === 'rust') {
+    const explicitBin = String(env.PENSIEVE_RUST_SERVER_BIN || '').trim();
+    const rustBin = explicitBin || path.join(root, 'target', 'release', rustExe);
+    return {
+      runtime: 'rust',
+      command: rustBin,
+      args: ['--desktop-loopback'],
+      useCompiledBackend: true,
+      backendDir: path.dirname(rustBin),
+    };
+  }
+
+  const pythonBin = env.PENSIEVE_PYTHON
+    || path.join(root, '.venv', platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  return {
+    runtime: 'python',
+    command: pythonBin,
+    args: ['-m', 'server.desktop'],
+    useCompiledBackend: false,
+    backendDir: null,
+  };
+}
+
 async function startLocalService({ app, onExit, modelEnv = {}, captureEnv = {}, resourcePaths = null }) {
   const root = path.resolve(__dirname, '../..');
   const resources = app.isPackaged ? process.resourcesPath : root;
   const data = path.join(app.getPath('userData'), 'local');
   fs.mkdirSync(data, { recursive: true, mode: 0o700 });
-  const backendExe = process.platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend';
-  const useCompiledBackend = Boolean(resourcePaths?.backend || app.isPackaged);
-  const command = resourcePaths?.backend
-    ? path.join(resourcePaths.backend, backendExe)
-    : app.isPackaged
-      ? path.join(resources, 'backend', backendExe)
-      : process.env.PENSIEVE_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-  const child = spawn(command, useCompiledBackend ? [] : ['-m', 'server.desktop'], {
-    cwd: useCompiledBackend ? data : root, windowsHide: true, detached: process.platform !== 'win32',
+  const resolvedBackend = resolveBackendCommand({
+    root,
+    resources,
+    appIsPackaged: app.isPackaged,
+    resourcePaths,
+  });
+  const cliExe = process.platform === 'win32' ? 'pensieve-cli.exe' : 'pensieve-cli';
+  const extraRustEnv = {};
+  if (resolvedBackend.runtime === 'rust' && resolvedBackend.backendDir) {
+    const bundledCli = path.join(resolvedBackend.backendDir, cliExe);
+    if (fs.existsSync(bundledCli)) extraRustEnv.PENSIEVE_CLI_BIN = bundledCli;
+    const bundledMcpHtml = path.join(resolvedBackend.backendDir, 'mcp-app', 'pensieve-app.html');
+    if (fs.existsSync(bundledMcpHtml)) extraRustEnv.PENSIEVE_MCP_APP_HTML = bundledMcpHtml;
+  }
+  const child = spawn(resolvedBackend.command, resolvedBackend.args, {
+    cwd: resolvedBackend.useCompiledBackend ? data : root, windowsHide: true, detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
       ...modelEnv,
       ...captureEnv,
+      ...extraRustEnv,
       PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
       PENSIEVE_DATA_DIR: data, PENSIEVE_DB: path.join(data, 'pensieve.db'),
       PENSIEVE_FRONTEND_DIST: resourcePaths?.frontend || path.join(resources, app.isPackaged ? 'frontend' : 'frontend/dist'),
@@ -121,4 +186,4 @@ async function proxyLocalRequest(request, service) {
   }
 }
 
-module.exports = { startLocalService, proxyLocalRequest };
+module.exports = { startLocalService, proxyLocalRequest, resolveBackendCommand };

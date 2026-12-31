@@ -19,7 +19,7 @@ use crate::auth::require_session;
 use crate::error::{ApiError, AppJson};
 use crate::routes_diary_ext::{
     check_template_submittable, get_revision_detail, list_revisions, parse_valid_iso_date,
-    update_diary_state,
+    purge_diary, update_diary_state, withdraw_diary,
 };
 use crate::state::{ServerEvent, ServerState};
 
@@ -80,7 +80,7 @@ struct SubmitDiaryBody {
     accepted_spans: Vec<RawWireSpan>,
 }
 
-fn read_sync_head_blocking(storage: &StorageEngine) -> Option<(String, i64)> {
+pub(crate) fn read_sync_head_blocking(storage: &StorageEngine) -> Option<(String, i64)> {
     let caps = storage.get_capabilities_typed().ok()?;
     let head_seq: i64 = storage
         .with_reader(|conn| {
@@ -122,7 +122,7 @@ pub(crate) fn spawn_offline_extract_worker(state: Arc<ServerState>, job_id: Stri
     });
 }
 
-fn broadcast_sync_changed(state: &ServerState, sync_head: Option<(String, i64)>) {
+pub(crate) fn broadcast_sync_changed(state: &ServerState, sync_head: Option<(String, i64)>) {
     if let Some((epoch, head_seq)) = sync_head {
         let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
         let _ = state.event_tx.send(ServerEvent {
@@ -429,6 +429,8 @@ pub fn router() -> Router<Arc<ServerState>> {
         .route("/api/diaries/{diary_id}", get(get_diary))
         .route("/api/diaries/{diary_id}/draft", put(save_draft))
         .route("/api/diaries/{diary_id}/submit", post(submit_diary))
+        .route("/api/diaries/{diary_id}/withdraw", post(withdraw_diary))
+        .route("/api/diaries/{diary_id}/purge", post(purge_diary))
         .route("/api/diaries/{diary_id}/state", put(update_diary_state))
         .route("/api/diaries/{diary_id}/revisions", get(list_revisions))
         .route(

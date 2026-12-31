@@ -26,6 +26,9 @@ fn default_all() -> String {
 fn default_search_limit() -> usize {
     24
 }
+fn default_memory_preview_limit() -> usize {
+    6
+}
 
 async fn get_profile(
     State(state): State<Arc<ServerState>>,
@@ -217,6 +220,39 @@ async fn get_workspace_search(
     Ok(Json(hits))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct MemoryPreviewQuery {
+    #[serde(default)]
+    q: String,
+    exclude_diary_id: Option<String>,
+    exclude_date: Option<String>,
+    #[serde(default = "default_memory_preview_limit")]
+    limit: usize,
+}
+
+async fn get_memory_preview(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<MemoryPreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    if query.q.chars().count() > 600 {
+        return Err(ApiError::unprocessable("查询词超过 600 字符上限"));
+    }
+    let storage = Arc::clone(&state.storage);
+    let preview = tokio::task::spawn_blocking(move || {
+        storage.preview_memory_recall(
+            &query.q,
+            query.exclude_diary_id.as_deref(),
+            query.exclude_date.as_deref(),
+            query.limit.clamp(1, 12),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal("双轨记忆召回预演异常中断"))??;
+    Ok(Json(preview))
+}
+
 pub(crate) fn kb_router() -> Router<Arc<ServerState>> {
     Router::new()
         .route("/api/thinking/profile", get(get_profile).put(put_profile))
@@ -230,5 +266,217 @@ pub(crate) fn kb_router() -> Router<Arc<ServerState>> {
             "/api/thinking/knowledge/quick-add",
             post(post_knowledge_quick_add),
         )
+        .route("/api/thinking/memory/preview", get(get_memory_preview))
         .route("/api/thinking/workspace-search", get(get_workspace_search))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use serde_json::{json, Value};
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    use crate::{build_full_router, ServerConfig, ServerState};
+
+    async fn json_body(resp: axum::response::Response) -> Value {
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("valid json")
+    }
+
+    #[tokio::test]
+    async fn diary_withdraw_purge_and_memory_preview_http_contracts() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = ServerConfig::for_db(dir.path().join("p1.db"), "unit-secret");
+        let state = ServerState::open(cfg).expect("open state");
+        let app = build_full_router(state);
+
+        // Login to acquire session cookie
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "password": "unit-secret" }).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("kv")
+            .to_owned();
+
+        // 1. Ensure diary -> withdraw (CAS check + success) -> purge (confirm check + success)
+        let ensure = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/diaries/ensure")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "diary_date": "2026-10-22" }).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(ensure.status(), StatusCode::CREATED);
+        let ensured_json = json_body(ensure).await;
+        let diary_id = ensured_json["id"].as_str().expect("id").to_owned();
+        let ver0 = ensured_json["version"].as_i64().unwrap_or(0);
+
+        let missing_ver = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/diaries/{diary_id}/withdraw"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(missing_ver.status(), StatusCode::BAD_REQUEST);
+
+        let withdrawn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/diaries/{diary_id}/withdraw"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "expected_version": ver0, "reason": "撤回测试" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(withdrawn.status(), StatusCode::OK);
+        let w_json = json_body(withdrawn).await;
+        assert_eq!(w_json["ok"], true);
+        assert_eq!(w_json["diary_id"], diary_id);
+
+        let get_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/diaries/{diary_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        let after_json = json_body(get_after).await;
+        assert_eq!(after_json["withdrawn"], true);
+        let ver1 = after_json["version"].as_i64().expect("ver1");
+
+        let purged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/diaries/{diary_id}/purge"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "scope": "all", "confirm": true, "expected_version": ver1 })
+                            .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(purged.status(), StatusCode::OK);
+        let p_json = json_body(purged).await;
+        assert_eq!(p_json["ok"], true);
+        assert_eq!(p_json["scope"], "all");
+
+        let gone = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/diaries/{diary_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+        // 2. Quick-add context + sidecar docs and call GET /api/thinking/memory/preview
+        for (title, content, kb_mode) in [
+            (
+                "RadixAttention 前缀指南",
+                "个人画像固化入系统前缀命中 RadixAttention 缓存。",
+                "context",
+            ),
+            (
+                "旁路历史 RAG 隔离手册",
+                "旁路历史记忆未确认前不拼入主提示词。",
+                "sidecar",
+            ),
+        ] {
+            let add_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/thinking/knowledge/quick-add")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "title": title, "content": content, "kb_mode": kb_mode })
+                                .to_string(),
+                        ))
+                        .expect("req"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(add_resp.status(), StatusCode::OK);
+        }
+
+        let preview = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/thinking/memory/preview?q=RadixAttention%20%E6%97%81%E8%B7%AF%E5%8E%86%E5%8F%B2&limit=6")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(preview.status(), StatusCode::OK);
+        let pv = json_body(preview).await;
+        assert_eq!(pv["profile_budget_max"], 650);
+        assert_eq!(pv["kb_counts"]["context"], 1);
+        assert_eq!(pv["kb_counts"]["sidecar"], 1);
+        assert!(pv["context_chunks"]
+            .as_array()
+            .expect("ctx")
+            .iter()
+            .any(|c| c["title"] == "RadixAttention 前缀指南"));
+        assert!(pv["sidecar_items"]
+            .as_array()
+            .expect("sidecar")
+            .iter()
+            .any(|s| s["title"] == "旁路历史 RAG 隔离手册" && s["kb_mode"] == "sidecar"));
+    }
 }

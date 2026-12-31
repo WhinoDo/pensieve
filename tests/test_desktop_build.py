@@ -1228,5 +1228,62 @@ def test_qwen4_fp8_ple_triton_shim_e4m3fn_256_bit_exact_and_arch_gate(tmp_path):
     assert "scripts/sglang_compat/ple_fp8_shim.py" in names
 
 
+def test_rust_backend_build_resource_and_fingerprints(build_repo, tmp_path, monkeypatch):
+    root, _ = build_repo
+    (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+    (root / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+    (root / "crates" / "pensieve-server" / "src").mkdir(parents=True, exist_ok=True)
+    (root / "crates" / "pensieve-server" / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (root / "tools" / "mcp-app").mkdir(parents=True, exist_ok=True)
+    (root / "tools" / "mcp-app" / "pensieve-app.html").write_text("<html></html>\n", encoding="utf-8")
+
+    assert build.normalize_backend(None, {}) == "python"
+    assert build.normalize_backend("rust", {}) == "rust"
+    assert build.normalize_backend(None, {"PENSIEVE_DESKTOP_BACKEND": "rust"}) == "rust"
+    with pytest.raises(ValueError, match="Unsupported desktop backend"):
+        build.normalize_backend("go", {})
+
+    monkeypatch.setattr(build.shutil, "which", lambda name: name)
+    fp_py = build.resource_fingerprints("npm", "node", "darwin", "arm64", backend="python")
+    fp_rs_1 = build.resource_fingerprints("npm", "node", "darwin", "arm64", backend="rust")
+    assert fp_py["backend"] != fp_rs_1["backend"]
+    assert fp_py["frontend"] == fp_rs_1["frontend"]
+
+    (root / "crates" / "pensieve-server" / "src" / "main.rs").write_text("fn main() { /* v2 */ }\n", encoding="utf-8")
+    fp_rs_2 = build.resource_fingerprints("npm", "node", "darwin", "arm64", backend="rust")
+    assert fp_rs_2["backend"] != fp_rs_1["backend"]
+
+    captured: list[list[str]] = []
+
+    def fake_cargo_run(command, **kwargs):
+        captured.append(list(command))
+        rel = root / "target" / "release"
+        rel.mkdir(parents=True, exist_ok=True)
+        (rel / "pensieve-server").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (rel / "pensieve-cli").write_text("#!/bin/sh\necho cli\n", encoding="utf-8")
+
+    monkeypatch.setattr(build.subprocess, "run", fake_cargo_run)
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    staged = tmp_path / "staged-rust"
+    work = tmp_path / "work-rust"
+    staged.mkdir()
+    work.mkdir()
+    build.build_rust_backend(staged / "backend", target_platform="darwin")
+
+    assert captured == [["cargo", "build", "--release", "-p", "pensieve-server", "-p", "pensieve-cli"]]
+    assert (staged / "backend" / "pensieve-server").is_file()
+    assert (staged / "backend" / "pensieve-cli").is_file()
+    assert (staged / "backend" / "mcp-app" / "pensieve-app.html").is_file()
+    assert (staged / "backend" / "claude-skill" / "SKILL.md").is_file()
+    meta = json.loads((staged / "backend" / "backend-runtime.json").read_text(encoding="utf-8"))
+    assert meta == {
+        "runtime": "rust",
+        "executable": "pensieve-server",
+        "args": ["--desktop-loopback"],
+        "cli": "pensieve-cli",
+    }
+
+
+
 
 

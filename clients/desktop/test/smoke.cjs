@@ -22,7 +22,8 @@ async function main() {
   await fs.mkdir(userData);
   // Only platform variables reach the child; real model credentials and remote configuration never do.
   const env = Object.fromEntries(['PATH', 'HOME', 'USER', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'WINDIR',
-    'COMSPEC', 'APPDATA', 'LOCALAPPDATA', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'LANG', 'LC_ALL', 'PENSIEVE_PYTHON']
+    'COMSPEC', 'APPDATA', 'LOCALAPPDATA', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'LANG', 'LC_ALL',
+    'PENSIEVE_PYTHON', 'PENSIEVE_DESKTOP_BACKEND', 'PENSIEVE_RUST_SERVER_BIN']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
   env.PENSIEVE_USER_DATA = userData;
   env.PENSIEVE_DISABLE_UPDATE_CHECK = '1';

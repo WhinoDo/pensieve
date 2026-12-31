@@ -461,15 +461,18 @@ function verifyComponentIntegrity(baseDir, component, platform = process.platfor
   if (!fs.existsSync(compDir) || fs.lstatSync(compDir).isSymbolicLink() || !fs.statSync(compDir).isDirectory()) {
     throw new Error(`组件目录缺失或非法: ${component}`);
   }
-  const requiredFile = component === 'frontend'
-    ? path.join(compDir, 'index.html')
-    : component === 'agent-runtime'
-      ? path.join(compDir, 'runtime.mjs')
-      : component === 'seed'
-        ? path.join(compDir, 'demo_cases.json')
-        : component === 'backend'
-          ? path.join(compDir, platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend')
-          : null;
+  let requiredFile = null;
+  if (component === 'frontend') {
+    requiredFile = path.join(compDir, 'index.html');
+  } else if (component === 'agent-runtime') {
+    requiredFile = path.join(compDir, 'runtime.mjs');
+  } else if (component === 'seed') {
+    requiredFile = path.join(compDir, 'demo_cases.json');
+  } else if (component === 'backend') {
+    const rustEntry = path.join(compDir, platform === 'win32' ? 'pensieve-server.exe' : 'pensieve-server');
+    const pythonEntry = path.join(compDir, platform === 'win32' ? 'pensieve-backend.exe' : 'pensieve-backend');
+    requiredFile = fs.existsSync(rustEntry) ? rustEntry : pythonEntry;
+  }
   if (!requiredFile || !fs.existsSync(requiredFile)) {
     throw new Error(`组件 ${component} 缺少核心入口文件`);
   }
@@ -479,6 +482,10 @@ function verifyComponentIntegrity(baseDir, component, platform = process.platfor
   }
   if (component === 'backend' && platform !== 'win32') {
     fs.chmodSync(requiredFile, 0o755);
+    const cliEntry = path.join(compDir, 'pensieve-cli');
+    if (fs.existsSync(cliEntry) && fs.lstatSync(cliEntry).isFile()) {
+      fs.chmodSync(cliEntry, 0o755);
+    }
   }
 }
 

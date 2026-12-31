@@ -20,6 +20,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "clients" / "desktop"
 UPDATE_MIRROR_CONFIG_NAME = "update-mirror.json"
+BACKEND_RUNTIME_META_NAME = "backend-runtime.json"
+SUPPORTED_BACKENDS = ("python", "rust")
+
+
+def normalize_backend(raw: str | None = None, env: dict[str, str] | None = None) -> str:
+    environ = os.environ if env is None else env
+    value = (raw if raw is not None else environ.get("PENSIEVE_DESKTOP_BACKEND", "python")).strip().lower()
+    if not value:
+        return "python"
+    if value not in SUPPORTED_BACKENDS:
+        raise ValueError(f"Unsupported desktop backend: {raw!r} (expected one of: {', '.join(SUPPORTED_BACKENDS)})")
+    return value
 
 
 def normalize_update_mirror_url(raw: str | None) -> str:
@@ -109,7 +121,14 @@ def tree_hash(path: Path, boundary: Path, *, source: bool = False) -> str:
     return digest.hexdigest()
 
 
-def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch: str) -> dict[str, str]:
+def resource_fingerprints(
+    npm: str,
+    node: str,
+    target_platform: str,
+    target_arch: str,
+    backend: str = "python",
+) -> dict[str, str]:
+    backend = normalize_backend(backend)
     tools = {
         "platform": target_platform, "arch": target_arch, "os": platform.platform(),
         "node": subprocess.check_output([node, "--version"], text=True).strip(),
@@ -119,26 +138,52 @@ def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch
                         if name.startswith(("VITE_", "npm_config_", "NPM_CONFIG_"))
                         or name in {"NODE_ENV", "NODE_OPTIONS", "PENSIEVE_MOUNT", "PENSIEVE_API_TARGET"}},
     }
-    python = {
-        "platform": target_platform, "arch": target_arch, "os": platform.platform(),
-        "python": sys.version, "executable": str(Path(sys.executable).resolve()),
-        "packages": sorted((dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions()),
-        "environment": {name: os.environ.get(name) for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE")},
-    }
+    if backend == "rust":
+        cargo_bin = shutil.which("cargo") or "cargo"
+        rustc_bin = shutil.which("rustc") or "rustc"
+        backend_env = {
+            "backend": "rust",
+            "platform": target_platform,
+            "arch": target_arch,
+            "os": platform.platform(),
+            "cargo": subprocess.check_output([cargo_bin, "--version"], text=True).strip(),
+            "rustc": subprocess.check_output([rustc_bin, "--version"], text=True).strip(),
+            "environment": {
+                name: os.environ.get(name)
+                for name in ("RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET")
+            },
+        }
+        backend_paths = [
+            ROOT / "Cargo.toml",
+            ROOT / "Cargo.lock",
+            ROOT / "crates",
+            *( [ROOT / "tools" / "claude-skill" / "SKILL.md"] if (ROOT / "tools" / "claude-skill" / "SKILL.md").is_file() else [] ),
+            *( [ROOT / "tools" / "mcp-app" / "pensieve-app.html"] if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file() else [] ),
+        ]
+    else:
+        backend_env = {
+            "platform": target_platform, "arch": target_arch, "os": platform.platform(),
+            "python": sys.version, "executable": str(Path(sys.executable).resolve()),
+            "packages": sorted((dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions()),
+            "environment": {name: os.environ.get(name) for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE")},
+        }
+        backend_paths = [
+            ROOT / "server", ROOT / "requirements.txt", ROOT / "tools" / "desktop_entry.py",
+            ROOT / "tools" / "finetune_decision_gateway.py",
+            ROOT / "tools" / "pensieve_agent.py",
+            ROOT / "tools" / "pensieve_lite_store.py",
+            *( [ROOT / "tools" / "pensieve_parallel_worker.py"] if (ROOT / "tools" / "pensieve_parallel_worker.py").is_file() else [] ),
+            *( [ROOT / "tools" / "pensieve_hook.py"] if (ROOT / "tools" / "pensieve_hook.py").is_file() else [] ),
+            ROOT / "tools" / "claude-skill" / "SKILL.md",
+            *( [ROOT / "tools" / "mcp-app" / "pensieve-app.html"] if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file() else [] ),
+            DESKTOP / "requirements-build.txt",
+        ]
     frontend = ROOT / "frontend"
     inputs = {
         "frontend": ([frontend / name for name in ("src", "public", "scripts", "index.html")]
                      + [path for path in sorted(frontend.iterdir())
                         if path.is_file() and (path.suffix in {".json", ".ts"} or path.name.startswith(".env") or path.name == ".npmrc")], tools),
-        "backend": ([ROOT / "server", ROOT / "requirements.txt", ROOT / "tools" / "desktop_entry.py",
-                     ROOT / "tools" / "finetune_decision_gateway.py",
-                     ROOT / "tools" / "pensieve_agent.py",
-                     ROOT / "tools" / "pensieve_lite_store.py",
-                     *( [ROOT / "tools" / "pensieve_parallel_worker.py"] if (ROOT / "tools" / "pensieve_parallel_worker.py").is_file() else [] ),
-                     *( [ROOT / "tools" / "pensieve_hook.py"] if (ROOT / "tools" / "pensieve_hook.py").is_file() else [] ),
-                     ROOT / "tools" / "claude-skill" / "SKILL.md",
-                     *( [ROOT / "tools" / "mcp-app" / "pensieve-app.html"] if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file() else [] ),
-                     DESKTOP / "requirements-build.txt"], python),
+        "backend": (backend_paths, backend_env),
         "agent-runtime": ([ROOT / "agent-runtime" / name for name in ("runtime.mjs", "package.json", "package-lock.json")]
                           + [DESKTOP / "package-lock.json"], tools),
         "seed": ([ROOT / "seed" / name for name in ("demo_cases.json", "life_cases.json")]
@@ -153,13 +198,72 @@ def resource_fingerprints(npm: str, node: str, target_platform: str, target_arch
     return result
 
 
-def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
+def build_rust_backend(target: Path, target_platform: str | None = None) -> None:
+    """Compile and stage the Rust pensieve-server + pensieve-cli desktop backend."""
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        raise ValueError("Install Rust/Cargo before building with --backend rust.")
+    effective_platform = target_platform or sys.platform
+    ext = ".exe" if effective_platform == "win32" else ""
+    subprocess.run(
+        [cargo_bin, "build", "--release", "-p", "pensieve-server", "-p", "pensieve-cli"],
+        cwd=ROOT,
+        check=True,
+    )
+    cargo_target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
+    release_dir = cargo_target_dir / "release"
+    server_src = release_dir / f"pensieve-server{ext}"
+    cli_src = release_dir / f"pensieve-cli{ext}"
+    if not server_src.is_file():
+        raise ValueError(f"Compiled Rust backend missing: {server_src}")
+
+    target.mkdir(parents=True, exist_ok=True)
+    server_dst = target / f"pensieve-server{ext}"
+    shutil.copy2(server_src, server_dst)
+    if effective_platform != "win32":
+        server_dst.chmod(0o755)
+
+    cli_name = f"pensieve-cli{ext}"
+    if cli_src.is_file():
+        cli_dst = target / cli_name
+        shutil.copy2(cli_src, cli_dst)
+        if effective_platform != "win32":
+            cli_dst.chmod(0o755)
+
+    mcp_html = ROOT / "tools" / "mcp-app" / "pensieve-app.html"
+    if mcp_html.is_file():
+        mcp_dir = target / "mcp-app"
+        mcp_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mcp_html, mcp_dir / "pensieve-app.html")
+
+    skill_md = ROOT / "tools" / "claude-skill" / "SKILL.md"
+    if skill_md.is_file():
+        skill_dir = target / "claude-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_md, skill_dir / "SKILL.md")
+
+    runtime_meta = {
+        "runtime": "rust",
+        "executable": f"pensieve-server{ext}",
+        "args": ["--desktop-loopback"],
+        "cli": cli_name if cli_src.is_file() else None,
+    }
+    (target / BACKEND_RUNTIME_META_NAME).write_text(
+        json.dumps(runtime_meta, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def build_resource(name: str, staged: Path, work: Path, npm: str, *, backend: str = "python") -> None:
     target = staged / name
     if name == "frontend":
         subprocess.run([npm, "ci"], cwd=ROOT / "frontend", check=True)
         subprocess.run([npm, "run", "build"], cwd=ROOT / "frontend", check=True)
         shutil.copytree(ROOT / "frontend" / "dist", target, symlinks=True)
     elif name == "backend":
+        if normalize_backend(backend) == "rust":
+            build_rust_backend(target)
+            return
         extra_mcp_app = (
             ["--add-data", f"{ROOT / 'tools' / 'mcp-app' / 'pensieve-app.html'}{os.pathsep}agent_bridge/mcp-app"]
             if (ROOT / "tools" / "mcp-app" / "pensieve-app.html").is_file()
@@ -202,12 +306,23 @@ def build_resource(name: str, staged: Path, work: Path, npm: str) -> None:
             subprocess.run([npm, "ci", "--omit=dev"], cwd=target, check=True)
 
 
-def build_resources(npm: str, node: str, target_platform: str, target_arch: str) -> None:
+def build_resources(
+    npm: str,
+    node: str,
+    target_platform: str,
+    target_arch: str,
+    backend: str = "python",
+) -> None:
+    backend = normalize_backend(backend)
     work, resources = DESKTOP / ".build", DESKTOP / "resources"
     directory(work)
     directory(resources)
     work.mkdir(exist_ok=True)
-    fingerprints = resource_fingerprints(npm, node, target_platform, target_arch)
+    fingerprints = (
+        resource_fingerprints(npm, node, target_platform, target_arch)
+        if backend == "python"
+        else resource_fingerprints(npm, node, target_platform, target_arch, backend=backend)
+    )
     try:
         manifest = json.loads((resources / ".build-manifest.json").read_text(encoding="utf-8"))
         if not isinstance(manifest, dict):
@@ -234,10 +349,18 @@ def build_resources(npm: str, node: str, target_platform: str, target_arch: str)
                 if name in reusable:
                     shutil.copytree(resources / name, staged / name, symlinks=True)
                 else:
-                    print(f"Building desktop resource: {name}", flush=True)
-                    build_resource(name, staged, temporary, npm)
+                    print(f"Building desktop resource: {name} (backend={backend})", flush=True)
+                    if backend == "python":
+                        build_resource(name, staged, temporary, npm)
+                    else:
+                        build_resource(name, staged, temporary, npm, backend=backend)
                 updated[name] = {"input": fingerprint, "output": tree_hash(staged / name, staged / name)}
-            if resource_fingerprints(npm, node, target_platform, target_arch) != fingerprints:
+            current_fps = (
+                resource_fingerprints(npm, node, target_platform, target_arch)
+                if backend == "python"
+                else resource_fingerprints(npm, node, target_platform, target_arch, backend=backend)
+            )
+            if current_fps != fingerprints:
                 raise ValueError("Build inputs changed during compilation; retry after edits finish.")
             (staged / ".build-manifest.json").write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
             previous = work / "previous-resources"
@@ -304,18 +427,37 @@ def verify_package(target_platform: str, target_arch: str) -> None:
     # Exercise the shipped dependencies with the shipped Node runtime, using only a local mock provider.
     subprocess.run([str(executable), "--test", str(ROOT / "agent-runtime" / "runtime.test.mjs")],
                    cwd=app, env=env, check=True, timeout=180)
+    # When packaged with the Rust backend, verify the bundled server & CLI binaries execute cleanly.
+    meta_path = resources / "backend" / BACKEND_RUNTIME_META_NAME
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and meta.get("runtime") == "rust":
+            server_bin = resources / "backend" / str(meta.get("executable") or "pensieve-server")
+            subprocess.run([str(server_bin), "--version"], cwd=app, env=env, check=True, timeout=30)
+            cli_name = meta.get("cli")
+            if isinstance(cli_name, str) and cli_name:
+                cli_bin = resources / "backend" / cli_name
+                if cli_bin.is_file():
+                    subprocess.run([str(cli_bin), "--version"], cwd=app, env=env, check=True, timeout=30)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("darwin", "win32"), help="Defaults to the current OS")
     parser.add_argument("--arch", choices=("x64", "arm64"), help="Defaults to the current Python architecture")
+    parser.add_argument(
+        "--backend",
+        choices=SUPPORTED_BACKENDS,
+        default=None,
+        help="Backend runtime to bundle: python (default, PyInstaller) or rust (pensieve-server + pensieve-cli)",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--pack", action="store_true", help="Also build an unpacked Electron application")
     action.add_argument("--dist", action="store_true", help="Also build DMG/ZIP or NSIS installers")
     args = parser.parse_args()
     try:
         target_platform, target_arch = validate_target(args.platform, args.arch)
+        backend = normalize_backend(args.backend)
     except ValueError as exc:
         parser.error(str(exc))
     npm, node = shutil.which("npm"), shutil.which("node")
@@ -325,7 +467,10 @@ def main() -> int:
     if node_arch != target_arch:
         parser.error(f"Node architecture {node_arch} does not match Python architecture {target_arch}.")
     try:
-        build_resources(npm, node, target_platform, target_arch)
+        if backend == "python":
+            build_resources(npm, node, target_platform, target_arch)
+        else:
+            build_resources(npm, node, target_platform, target_arch, backend)
         if args.pack or args.dist:
             command = [node, str(DESKTOP / "node_modules" / "electron-builder" / "cli.js")]
             command += ["--mac" if target_platform == "darwin" else "--win", f"--{target_arch}", "--publish", "never"]

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { normalizeServerUrl, isLocalURL, sameAppURL } = require('../policy');
-const { proxyLocalRequest } = require('../local-service');
+const { proxyLocalRequest, resolveBackendCommand } = require('../local-service');
 
 test('server addresses retain deployment paths and default to HTTPS', () => {
   assert.equal(normalizeServerUrl(' example.com/pensieve '), 'https://example.com/pensieve/');
@@ -60,4 +60,54 @@ test('proxy reports backend failure without exposing details', async t => {
   const response = await proxyLocalRequest(new Request('pensieve://app/api/me'), { base: 'http://127.0.0.1:1', token: 'secret' });
   assert.equal(response.status, 503);
   assert.doesNotMatch(await response.text(), /sensitive|secret/);
+});
+
+test('resolveBackendCommand auto-detects packaged Rust server and supports dev env switch', () => {
+  const rustPackaged = resolveBackendCommand({
+    root: '/repo',
+    resources: '/app/Resources',
+    appIsPackaged: true,
+    platform: 'darwin',
+    existsSync: target => target === '/app/Resources/backend/pensieve-server',
+  });
+  assert.equal(rustPackaged.runtime, 'rust');
+  assert.equal(rustPackaged.command, '/app/Resources/backend/pensieve-server');
+  assert.deepEqual(rustPackaged.args, ['--desktop-loopback']);
+  assert.equal(rustPackaged.useCompiledBackend, true);
+
+  const pythonPackaged = resolveBackendCommand({
+    root: '/repo',
+    resources: '/app/Resources',
+    appIsPackaged: true,
+    platform: 'darwin',
+    existsSync: () => false,
+  });
+  assert.equal(pythonPackaged.runtime, 'python');
+  assert.equal(pythonPackaged.command, '/app/Resources/backend/pensieve-backend');
+  assert.deepEqual(pythonPackaged.args, []);
+  assert.equal(pythonPackaged.useCompiledBackend, true);
+
+  const rustDev = resolveBackendCommand({
+    root: '/repo',
+    resources: '/repo',
+    appIsPackaged: false,
+    env: { PENSIEVE_DESKTOP_BACKEND: 'rust' },
+    platform: 'win32',
+    existsSync: () => false,
+  });
+  assert.equal(rustDev.runtime, 'rust');
+  assert.match(rustDev.command, /target[\\/]release[\\/]pensieve-server\.exe$/);
+  assert.deepEqual(rustDev.args, ['--desktop-loopback']);
+
+  const pythonDev = resolveBackendCommand({
+    root: '/repo',
+    resources: '/repo',
+    appIsPackaged: false,
+    env: {},
+    platform: 'darwin',
+    existsSync: () => false,
+  });
+  assert.equal(pythonDev.runtime, 'python');
+  assert.deepEqual(pythonDev.args, ['-m', 'server.desktop']);
+  assert.equal(pythonDev.useCompiledBackend, false);
 });

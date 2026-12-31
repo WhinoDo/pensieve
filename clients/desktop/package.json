@@ -11,10 +11,13 @@
     "start": "electron .",
     "test": "node --test test/*.test.cjs",
     "build:resources": "python ../../tools/build_desktop.py",
+    "build:resources:rust": "python ../../tools/build_desktop.py --backend rust",
     "pack": "python ../../tools/build_desktop.py --pack",
+    "pack:rust": "python ../../tools/build_desktop.py --backend rust --pack",
     "dist:win": "python ../../tools/build_desktop.py --platform win32 --dist",
     "dist:mac": "python ../../tools/build_desktop.py --platform darwin --dist",
     "dist": "python ../../tools/build_desktop.py --dist",
+    "dist:rust": "python ../../tools/build_desktop.py --backend rust --dist",
     "hot-update:keygen": "python ../../tools/hot_update.py keygen",
     "hot-update:publish": "python ../../tools/hot_update.py publish-local",
     "build:icons": "python ../../tools/build_icons.py"

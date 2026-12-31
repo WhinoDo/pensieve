@@ -8,10 +8,12 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use chrono::NaiveDate;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::require_session;
 use crate::error::{ApiError, AppJson};
+use crate::routes_diary::{broadcast_sync_changed, read_sync_head_blocking};
 use crate::state::ServerState;
 
 /// Parses a strict `YYYY-MM-DD` calendar date string.
@@ -351,4 +353,93 @@ pub(crate) async fn update_diary_state(
     .map_err(|_| ApiError::internal("更新日记状态任务异常中断"))??;
 
     Ok(Json(updated))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct WithdrawDiaryBody {
+    reason: Option<String>,
+    expected_version: Option<i64>,
+}
+
+fn default_purge_scope() -> String {
+    "all".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PurgeDiaryBody {
+    #[serde(default = "default_purge_scope")]
+    scope: String,
+    #[serde(default)]
+    confirm: bool,
+    expected_version: Option<i64>,
+}
+
+pub(crate) async fn withdraw_diary(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(diary_id): AxumPath<String>,
+    AppJson(body): AppJson<WithdrawDiaryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    if let Some(exp) = body.expected_version {
+        if exp < 0 {
+            return Err(ApiError::unprocessable("expected_version 需是非负整数"));
+        }
+    }
+    if let Some(ref reason) = body.reason {
+        if reason.chars().count() > 500 {
+            return Err(ApiError::unprocessable("reason 超过 500 字符上限"));
+        }
+    }
+
+    let storage = Arc::clone(&state.storage);
+    let (outcome, sync_head) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let res = storage.withdraw_diary(&diary_id, body.expected_version, body.reason.as_deref())?;
+        let head = read_sync_head_blocking(&storage);
+        Ok((res, head))
+    })
+    .await
+    .map_err(|_| ApiError::internal("撤回日记任务异常中断"))??;
+
+    broadcast_sync_changed(&state, sync_head);
+    Ok(Json(json!({
+        "ok": true,
+        "diary_id": outcome["diary_id"],
+        "affected_items": outcome["affected_items"],
+    })))
+}
+
+pub(crate) async fn purge_diary(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(diary_id): AxumPath<String>,
+    AppJson(body): AppJson<PurgeDiaryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    if let Some(exp) = body.expected_version {
+        if exp < 0 {
+            return Err(ApiError::unprocessable("expected_version 需是非负整数"));
+        }
+    }
+    if !matches!(body.scope.as_str(), "all" | "content_only" | "with_derived") {
+        return Err(ApiError::unprocessable(
+            "scope 仅支持 all、content_only 或 with_derived",
+        ));
+    }
+
+    let storage = Arc::clone(&state.storage);
+    let (outcome, sync_head) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let res = storage.purge_diary(&diary_id, body.expected_version, body.confirm, &body.scope)?;
+        let head = read_sync_head_blocking(&storage);
+        Ok((res, head))
+    })
+    .await
+    .map_err(|_| ApiError::internal("清除日记任务异常中断"))??;
+
+    broadcast_sync_changed(&state, sync_head);
+    Ok(Json(json!({
+        "ok": true,
+        "scope": outcome["scope"],
+        "affected_items": outcome["affected_items"],
+    })))
 }

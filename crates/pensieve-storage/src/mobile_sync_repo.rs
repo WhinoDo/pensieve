@@ -387,6 +387,115 @@ impl SyncTxJournal {
         Ok((entity_version, seq))
     }
 
+    /// Records a content-free deletion tombstone in `sync_entity_registry` and `sync_changes`,
+    /// scrubbing active projections and private `sync_entity_details` for the entity.
+    pub fn record_delete(
+        &mut self,
+        conn: &Connection,
+        entity_type: &str,
+        entity_id: &str,
+        diary_date: Option<&str>,
+        diary_generation: Option<i64>,
+    ) -> StorageResult<(i64, i64)> {
+        let now = now_utc_iso();
+        let reg_row: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT entity_version, diary_generation FROM sync_entity_registry
+                 WHERE owner_id=?1 AND entity_type=?2 AND entity_id=?3",
+                params![self.owner_id, entity_type, entity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let entity_version = reg_row.map(|(v, _)| v).unwrap_or(0) + 1;
+        let resolved_generation = match diary_generation {
+            Some(g) => Some(g),
+            None => match diary_date {
+                Some(d) => Some(current_date_generation_in_tx(conn, &self.owner_id, d)?),
+                None => reg_row.and_then(|(_, g)| g),
+            },
+        };
+
+        self.capture_sparse_preimages(conn, entity_type, entity_id, &now)?;
+
+        conn.execute(
+            "DELETE FROM sync_entity_details WHERE owner_id=?1 AND entity_type=?2 AND entity_id=?3",
+            params![self.owner_id, entity_type, entity_id],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_entity_sources WHERE owner_id=?1 AND entity_type=?2 AND entity_id=?3",
+            params![self.owner_id, entity_type, entity_id],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_projection WHERE owner_id=?1 AND entity_type=?2 AND entity_id=?3",
+            params![self.owner_id, entity_type, entity_id],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_detail_expectations WHERE owner_id=?1 AND entity_type=?2 AND entity_id=?3",
+            params![self.owner_id, entity_type, entity_id],
+        )?;
+
+        let tombstone_val = json!({
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "reason": "deleted",
+            "deleted_at": now,
+        });
+        let tombstone_json = canonical_json(&tombstone_val)?;
+
+        conn.execute(
+            "INSERT INTO sync_entity_registry(
+               owner_id, entity_type, entity_id, entity_version, lifecycle,
+               diary_date, diary_generation, committed_seq, created_at, updated_at, tombstone_json
+             ) VALUES (?1, ?2, ?3, ?4, 'deleted', ?5, ?6, NULL, ?7, ?7, ?8)
+             ON CONFLICT(owner_id, entity_type, entity_id) DO UPDATE SET
+               entity_version=excluded.entity_version,
+               lifecycle='deleted',
+               diary_date=COALESCE(excluded.diary_date, sync_entity_registry.diary_date),
+               diary_generation=COALESCE(excluded.diary_generation, sync_entity_registry.diary_generation),
+               committed_seq=NULL,
+               updated_at=excluded.updated_at,
+               tombstone_json=excluded.tombstone_json",
+            params![
+                self.owner_id,
+                entity_type,
+                entity_id,
+                entity_version,
+                diary_date,
+                resolved_generation,
+                now,
+                tombstone_json
+            ],
+        )?;
+
+        conn.execute(
+            "INSERT INTO sync_changes(
+               owner_id, group_id, group_size, entity_type, entity_id,
+               entity_version, operation, lifecycle, projection_json,
+               projection_hash, tombstone_json, committed_at
+             ) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'delete', 'deleted', NULL, NULL, ?6, ?7)",
+            params![
+                self.owner_id,
+                self.group_id,
+                entity_type,
+                entity_id,
+                entity_version,
+                tombstone_json,
+                now
+            ],
+        )?;
+        let seq = conn.last_insert_rowid();
+        self.seqs.push(seq);
+
+        conn.execute(
+            "UPDATE sync_entity_registry SET committed_seq=?1, updated_at=?2
+             WHERE owner_id=?3 AND entity_type=?4 AND entity_id=?5",
+            params![seq, now, self.owner_id, entity_type, entity_id],
+        )?;
+
+        Ok((entity_version, seq))
+    }
+
     fn capture_sparse_preimages(
         &self,
         conn: &Connection,
