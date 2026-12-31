@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       sync_existing_tag:
-        description: "仅将已发布的 Release Tag（如 v0.2.4）同步至 Cloudflare R2（留空则执行完整构建）"
+        description: "仅将已发布的 Release Tag（如 v0.3.0）同步至 Cloudflare R2（留空则执行完整构建）"
         required: false
         default: ""
   push:
@@ -13,29 +13,15 @@ on:
   pull_request:
     paths:
       - ".github/workflows/desktop.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
       - "clients/desktop/**"
-      - "tools/build_desktop.py"
-      - "tools/build_plugins.py"
-      - "tools/desktop_entry.py"
-      - "tools/pensieve_agent.py"
-      - "tools/pensieve_lite_store.py"
-      - "plugins/**"
-      - "tests/test_architecture_review*.py"
-      - "tests/test_backup_restore.py"
-      - "tests/test_desktop*.py"
-      - "tests/test_inbox*.py"
-      - "tests/test_imports.py"
-      - "tests/test_memory_cascade.py"
-      - "tests/test_mobile_sync_*.py"
-      - "tests/test_pensieve_mcp_cli.py"
-      - "tests/test_schema_compatibility.py"
-      - "tests/test_t14_*.py"
-      - "tests/fixtures/imports/**"
-      - "server/**"
+      - "tools/publish_download_manifest.py"
+      - "tools/mcp-app/**"
+      - "tests/test_rust_phase4_desktop.py"
+      - "tests/test_publish_download_manifest.py"
       - "frontend/**"
-      - "agent-runtime/**"
-      - "seed/**"
-      - "requirements.txt"
 
 permissions:
   contents: read
@@ -48,9 +34,28 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Verify release tag matches desktop package version
+      - name: Verify release tag matches Rust workspace, Tauri, and package versions
         run: |
-          python3 -c "import json, os; tag = os.environ['GITHUB_REF_NAME'].lstrip('v'); ver = json.load(open('clients/desktop/package.json', encoding='utf-8'))['version']; assert tag == ver, f'Tag {tag!r} != clients/desktop/package.json version {ver!r}'; print(f'Verified tag v{tag} == package.json {ver}')"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import pathlib
+
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          checks = {
+              "package.json": json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"],
+              "clients/desktop/package.json": json.loads(pathlib.Path("clients/desktop/package.json").read_text(encoding="utf-8"))["version"],
+              "crates/pensieve-desktop/tauri.conf.json": json.loads(pathlib.Path("crates/pensieve-desktop/tauri.conf.json").read_text(encoding="utf-8"))["version"],
+          }
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "Could not find [workspace.package] version in Cargo.toml"
+          checks["Cargo.toml"] = m.group(1)
+          for path, ver in checks.items():
+              assert ver == tag, f"Tag {tag!r} != {path} version {ver!r}"
+          print(f"Verified tag v{tag} matches all manifests: {checks}")
+          PY
       - name: Build release notes from CHANGELOG
         env:
           TAG: ${{ github.ref_name }}
@@ -68,13 +73,14 @@ jobs:
           section = match.group(1).strip() if match else ""
 
           install_guide = (
-              "### Desktop Installers\n\n"
+              "### Desktop Installers (Pure-Rust Tauri v2)\n\n"
               f"- **Windows (x64)**: `Pensieve-Setup-{ver}-x64.exe`\n"
               f"- **macOS (Apple Silicon / M1–M4)**: `Pensieve-{ver}-arm64.dmg` (or `.zip`)\n"
               f"- **macOS (Intel)**: `Pensieve-{ver}-x64.dmg` (or `.zip`)\n"
               "- **Checksums**: `SHA256SUMS.txt`\n\n"
               "> **Upgrade note**: Install directly over your previous Pensieve desktop app. "
-              "Your local SQLite diary database and OS-encrypted model settings are stored in the user data directory and preserved automatically.\n"
+              "Your local SQLite diary database, thinking graphs, and model endpoints are preserved automatically. "
+              "If you are upgrading from an older `v0.2.x` Electron build, Pensieve will prompt you once to re-enter your API key so it can be stored in your OS-native Keychain / Credential Manager.\n"
           )
           notes = f"{section}\n\n{install_guide}" if section else install_guide
           pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
@@ -103,18 +109,17 @@ jobs:
           - runner: macos-15
             platform: darwin
             arch: arm64
-            appPath: clients/desktop/release/mac-arm64/Pensieve.app/Contents/MacOS/Pensieve
+            bundles: app
           - runner: macos-15-intel
             platform: darwin
             arch: x64
-            appPath: clients/desktop/release/mac/Pensieve.app/Contents/MacOS/Pensieve
+            bundles: app
           - runner: windows-2025
             platform: win32
             arch: x64
-            appPath: clients/desktop/release/win-unpacked/Pensieve.exe
+            bundles: nsis
     runs-on: ${{ matrix.runner }}
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -123,74 +128,153 @@ jobs:
           architecture: ${{ matrix.arch }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.12"
           architecture: ${{ matrix.arch }}
-      - run: python -m pip install -r requirements.txt -r clients/desktop/requirements-build.txt
-      - run: npm ci --prefix clients/desktop
-      - run: npm ci --prefix agent-runtime
-      - run: npm test --prefix clients/desktop
-      - run: python -m pytest tests/test_desktop.py tests/test_desktop_build.py tests/test_imports.py tests/test_inbox.py tests/test_inbox_backup.py tests/test_inbox_extract.py tests/test_architecture_review_fixes.py tests/test_architecture_review_round3.py tests/test_architecture_review_round4.py tests/test_memory_cascade.py tests/test_backup_restore.py tests/test_schema_compatibility.py tests/test_t14_existing_layout_upgrade.py tests/test_mobile_sync_write_coverage.py
-      - run: python tools/build_desktop.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Python verification dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Build frontend production bundle
+        run: |
+          npm ci --prefix frontend
+          npm run check --prefix frontend
+          npm run build --prefix frontend
+      - name: Run Rust desktop crate unit tests
+        run: cargo test -p pensieve-desktop
+      - name: Build pure-Rust Tauri v2 desktop bundle
+        working-directory: crates/pensieve-desktop
         env:
+          CI: "true"
           PENSIEVE_UPDATE_MIRROR_URL: ${{ secrets.PENSIEVE_UPDATE_MIRROR_URL }}
           PENSIEVE_UPDATE_RELEASE_PAGE_URL: ${{ secrets.PENSIEVE_UPDATE_RELEASE_PAGE_URL }}
-      - run: node clients/desktop/test/smoke.cjs
-        env:
-          PENSIEVE_DESKTOP_EXECUTABLE: ${{ github.workspace }}/${{ matrix.appPath }}
-          PENSIEVE_DISABLE_UPDATE_CHECK: "1"
-      - name: Build resource hot-update archives
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: python
-        env:
-          TAG: ${{ github.ref_name }}
-          MATRIX_PLATFORM: ${{ matrix.platform }}
-          MATRIX_ARCH: ${{ matrix.arch }}
-        run: |
-          import os
-          import subprocess
-          import sys
-
-          ver = os.environ["TAG"].lstrip("v")
-          platform_name = os.environ["MATRIX_PLATFORM"]
-          arch = os.environ["MATRIX_ARCH"]
-          subprocess.run(
-              [
-                  sys.executable, "tools/hot_update.py", "bundle",
-                  "--version", ver, "--mode", "full",
-                  "--platform", platform_name, "--arch", arch,
-                  "--skip-build",
-              ],
-              check=True,
-          )
-          if platform_name == "darwin" and arch == "arm64":
-              subprocess.run(
-                  [
-                      sys.executable, "tools/hot_update.py", "bundle",
-                      "--version", ver, "--mode", "universal",
-                      "--min-backend-version", ver,
-                      "--skip-build",
-                  ],
-                  check=True,
-              )
-      - name: Generate SHA256 checksums
+        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+      - name: Package canonical installers and verify compiled release binary
         shell: python
         env:
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           import hashlib
+          import json
           import os
           import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
 
-          rel = pathlib.Path("clients/desktop/release")
-          files = sorted(
-              p for p in rel.iterdir()
-              if p.is_file() and (p.suffix in {".dmg", ".zip", ".exe"} or p.name.endswith(".tar.gz"))
+          root = pathlib.Path.cwd()
+          tauri_conf = json.loads((root / "crates/pensieve-desktop/tauri.conf.json").read_text(encoding="utf-8"))
+          ver = tauri_conf["version"]
+          platform_name = os.environ["MATRIX_PLATFORM"]
+          arch = os.environ["MATRIX_ARCH"]
+
+          bundle_roots = [
+              root / "target/release/bundle",
+              root / "crates/pensieve-desktop/target/release/bundle",
+          ]
+          bundle_root = next((p for p in bundle_roots if p.is_dir()), None)
+          assert bundle_root is not None, f"Tauri bundle directory not found in {bundle_roots}"
+
+          release_out = root / "release-out"
+          if release_out.exists():
+              shutil.rmtree(release_out)
+          release_out.mkdir(parents=True, exist_ok=True)
+
+          if platform_name == "darwin":
+              app_bundle = bundle_root / "macos" / "Pensieve.app"
+              assert app_bundle.is_dir(), f"Missing macOS bundle: {app_bundle}"
+              desktop_bin = app_bundle / "Contents" / "MacOS" / "pensieve-desktop"
+              assert desktop_bin.is_file(), f"Missing packaged macOS binary: {desktop_bin}"
+              assert (app_bundle / "Contents" / "Resources" / "mcp-app" / "pensieve-app.html").is_file(), "Missing bundled mcp-app resource"
+
+              zip_out = release_out / f"Pensieve-{ver}-{arch}.zip"
+              subprocess.run(
+                  ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_bundle), str(zip_out)],
+                  check=True,
+              )
+
+              dmg_out = release_out / f"Pensieve-{ver}-{arch}.dmg"
+              with tempfile.TemporaryDirectory(prefix="pensieve-dmg-") as stage_tmp:
+                  stage_dir = pathlib.Path(stage_tmp)
+                  subprocess.run(["ditto", str(app_bundle), str(stage_dir / "Pensieve.app")], check=True)
+                  os.symlink("/Applications", stage_dir / "Applications")
+                  for attempt in range(1, 4):
+                      try:
+                          subprocess.run(
+                              [
+                                  "hdiutil", "create",
+                                  "-volname", "Pensieve",
+                                  "-srcfolder", str(stage_dir),
+                                  "-ov",
+                                  "-format", "UDZO",
+                                  str(dmg_out),
+                              ],
+                              check=True,
+                          )
+                          break
+                      except subprocess.CalledProcessError:
+                          if attempt == 3:
+                              raise
+                          time.sleep(3 * attempt)
+          elif platform_name == "win32":
+              nsis_dir = bundle_root / "nsis"
+              installers = sorted(nsis_dir.glob("*-setup.exe"))
+              assert installers, f"No NSIS setup executable found in {nsis_dir}"
+              exe_out = release_out / f"Pensieve-Setup-{ver}-{arch}.exe"
+              shutil.copy2(installers[0], exe_out)
+
+              bin_candidates = [
+                  root / "target/release/pensieve-desktop.exe",
+                  root / "crates/pensieve-desktop/target/release/pensieve-desktop.exe",
+              ]
+              desktop_bin = next((p for p in bin_candidates if p.is_file()), None)
+              assert desktop_bin is not None, f"Missing release Windows binary in {bin_candidates}"
+          else:
+              raise RuntimeError(f"Unsupported platform: {platform_name}")
+
+          # 1. Verify release binary headless self-test
+          with tempfile.TemporaryDirectory(prefix="pensieve-selftest-") as ud_tmp:
+              test_env = os.environ.copy()
+              test_env["PENSIEVE_USER_DATA"] = ud_tmp
+              test_env["PENSIEVE_MOCK_KEYCHAIN"] = "1"
+              test_env["PENSIEVE_DISABLE_UPDATE_CHECK"] = "1"
+              self_test = subprocess.run(
+                  [str(desktop_bin), "--headless-self-test"],
+                  env=test_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=True,
+              )
+              payload = json.loads(self_test.stdout.strip())
+              assert payload.get("ok") is True and payload.get("health_status") == 200, payload
+              print(f"Verified headless-self-test on {platform_name}/{arch}: {payload}")
+
+          # 2. Verify full Phase 4 black-box contract suite against compiled release binary
+          pytest_env = os.environ.copy()
+          pytest_env["PENSIEVE_DESKTOP_BIN"] = str(desktop_bin)
+          subprocess.run(
+              [sys.executable, "-m", "pytest", "tests/test_rust_phase4_desktop.py", "-q"],
+              env=pytest_env,
+              check=True,
           )
-          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files]
-          assert lines, "No installer artifacts found"
-          out = rel / f"SHA256SUMS-{os.environ['MATRIX_PLATFORM']}-{os.environ['MATRIX_ARCH']}.txt"
-          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          # 3. Generate per-platform SHA256SUMS
+          files = sorted(
+              p for p in release_out.iterdir()
+              if p.is_file() and p.suffix in {".dmg", ".zip", ".exe"}
+          )
+          assert files, "No canonical installer artifacts produced"
+          lines = []
+          for p in files:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              mb = p.stat().st_size / (1024 * 1024)
+              print(f"Artifact: {p.name} ({mb:.2f} MiB, sha256={digest[:12]}...)")
+              lines.append(f"{digest}  {p.name}")
+          sums_path = release_out / f"SHA256SUMS-{platform_name}-{arch}.txt"
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
       - name: Upload installers directly to GitHub Release (bypasses Actions artifact storage quota)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: python
@@ -205,15 +289,13 @@ jobs:
           import subprocess
           import time
 
-          rel = pathlib.Path("clients/desktop/release")
+          rel = pathlib.Path("release-out")
           files = sorted(
               str(p)
               for p in rel.iterdir()
               if p.is_file() and (
                   p.suffix in {".dmg", ".zip", ".exe"}
-                  or p.name.endswith(".tar.gz")
                   or p.name.startswith("SHA256SUMS-")
-                  or p.name.startswith("hot-update-part-")
               )
           )
           assert files, "No release files found to upload"
@@ -233,10 +315,10 @@ jobs:
           name: pensieve-${{ matrix.platform }}-${{ matrix.arch }}
           if-no-files-found: error
           path: |
-            clients/desktop/release/*.dmg
-            clients/desktop/release/*.zip
-            clients/desktop/release/*.exe
-            clients/desktop/release/SHA256SUMS-*.txt
+            release-out/*.dmg
+            release-out/*.zip
+            release-out/*.exe
+            release-out/SHA256SUMS-*.txt
 
   publish-release:
     needs: [build]
@@ -246,36 +328,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Sign hot-update manifest, consolidate SHA256SUMS, and publish Release
+      - name: Consolidate SHA256SUMS and publish Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          PENSIEVE_HOT_UPDATE_PRIVATE_KEY: ${{ secrets.PENSIEVE_HOT_UPDATE_PRIVATE_KEY }}
         run: |
-          mkdir -p checksums hot-parts
+          mkdir -p checksums
           gh release download "$TAG" --pattern "SHA256SUMS-*.txt" --dir checksums --clobber
-          gh release download "$TAG" --pattern "hot-update-part-*.json" --dir hot-parts --clobber || true
-
-          if [ -n "${PENSIEVE_HOT_UPDATE_PRIVATE_KEY:-}" ] && ls hot-parts/hot-update-part-*.json >/dev/null 2>&1; then
-            PART_ARGS=()
-            for part in hot-parts/hot-update-part-*.json; do
-              PART_ARGS+=(--part "$part")
-            done
-            python3 tools/hot_update.py sign-manifest \
-              --version "${TAG#v}" \
-              "${PART_ARGS[@]}" \
-              --out pensieve-hot-update.json
-            gh release upload "$TAG" pensieve-hot-update.json --clobber
-          else
-            echo "::notice::PENSIEVE_HOT_UPDATE_PRIVATE_KEY secret not set; skipping signed pensieve-hot-update.json (full installers remain available)."
-          fi
 
           python3 - <<'PY'
-          import hashlib
           import pathlib
 
           parts = sorted(pathlib.Path("checksums").glob("SHA256SUMS-*.txt"))
@@ -284,20 +346,17 @@ jobs:
               for line in part.read_text(encoding="utf-8").splitlines():
                   if line.strip():
                       lines.append(line.strip())
-          manifest = pathlib.Path("pensieve-hot-update.json")
-          if manifest.is_file():
-              lines.append(f"{hashlib.sha256(manifest.read_bytes()).hexdigest()}  {manifest.name}")
           assert lines, "No checksum entries collected"
           pathlib.Path("SHA256SUMS.txt").write_text("\n".join(sorted(set(lines))) + "\n", encoding="utf-8")
           PY
           gh release upload "$TAG" SHA256SUMS.txt --clobber
-          for part in checksums/SHA256SUMS-*.txt hot-parts/hot-update-part-*.json; do
+          for part in checksums/SHA256SUMS-*.txt; do
             if [ -f "$part" ]; then
               gh release delete-asset "$TAG" "$(basename "$part")" --yes || true
             fi
           done
           gh release edit "$TAG" --draft=false --latest
-      - name: Build public download manifest and mirror installers to Cloudflare R2
+      - name: Build public download manifest and optionally mirror installers to Cloudflare R2
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

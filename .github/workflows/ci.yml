@@ -58,8 +58,51 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           npm ci --prefix agent-runtime --ignore-scripts
-      - name: Run full pytest suite
-        run: python -m pytest -q
+      - name: Run full Python pytest suite
+        run: |
+          python -m pytest -q \
+            --ignore=tests/test_rust_ingest.py \
+            --ignore=tests/test_rust_mcp_cli_and_io.py \
+            --ignore=tests/test_rust_memory_pybridge.py \
+            --ignore=tests/test_rust_phase1_gapfill.py \
+            --ignore=tests/test_rust_phase2_server_e2e.py \
+            --ignore=tests/test_rust_phase3_thinking_and_agent_e2e.py \
+            --ignore=tests/test_rust_phase4_desktop.py \
+            --ignore=tests/test_rust_storage_engine.py
+
+  rust-workspace:
+    name: Rust Core Workspace Clippy & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install Linux Tauri system dependencies & Python test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+          python -m pip install -r requirements.txt
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+      - name: Run workspace clippy (-D warnings) and Rust tests
+        run: |
+          cargo clippy --workspace --exclude pensieve-pybridge --all-targets -- -D warnings
+          cargo test --workspace --exclude pensieve-pybridge
+      - name: Run Rust storage & server parity tests
+        run: |
+          python -m pytest tests/test_rust_storage_engine.py tests/test_rust_phase2_server_e2e.py tests/test_rust_phase3_thinking_and_agent_e2e.py -q
 
   node-and-frontend:
     name: Node Core, Pi Runtime, Frontend & Desktop Unit Tests
