@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::subwindows::{open_setup_window, MODEL_SETTINGS_WINDOW_LABEL, SETUP_WINDOW_LABEL};
-use crate::tauri_app::DesktopAppState;
+use crate::tauri_app::{create_or_show_main_window, DesktopAppState};
 use crate::tauri_commands::resolve_workspace_theme_for_subwindow;
 use crate::tauri_menu::handle_native_menu_event;
 
@@ -396,22 +396,84 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
     }
     wait_for_window_closed(app, SETUP_WINDOW_LABEL, 5000).await?;
 
-    // 5. Reopen model-settings (proving recycle after close) and clear vault
+    // 5. Reopen model-settings (proving recycle after close), verify live theme sync while open, and clear vault
     handle_native_menu_event(app, "open_model_settings");
     wait_for_window(app, MODEL_SETTINGS_WINDOW_LABEL, 5000).await?;
+    let _ = eval_and_wait(
+        app,
+        MODEL_SETTINGS_WINDOW_LABEL,
+        r#"(async () => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            if (window.pensieveDesktop && document.getElementById('base-url')) break;
+            await new Promise(r => setTimeout(r, 50));
+          }
+          await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', { payload: { ready: true } });
+        })();"#,
+        8,
+    )
+    .await?;
+    let _ = eval_and_wait(
+        app,
+        "main",
+        r#"(async () => {
+          const btn = document.querySelector('.theme-toggle');
+          for (let i = 0; i < 4 && document.documentElement.dataset.theme !== 'light'; i++) {
+            btn?.click();
+            await new Promise(r => setTimeout(r, 120));
+          }
+          await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
+            payload: { mainTheme: document.documentElement.dataset.theme || null }
+          });
+        })();"#,
+        5,
+    )
+    .await?;
+    let theme_light_sync = eval_and_wait(
+        app,
+        MODEL_SETTINGS_WINDOW_LABEL,
+        r#"(async () => {
+          const deadline = Date.now() + 2000;
+          while (Date.now() < deadline && document.documentElement.dataset.theme !== 'light') {
+            await new Promise(r => setTimeout(r, 40));
+          }
+          await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
+            payload: { datasetTheme: document.documentElement.dataset.theme || null }
+          });
+        })();"#,
+        5,
+    )
+    .await?;
+    let _ = eval_and_wait(
+        app,
+        "main",
+        r#"(async () => {
+          const btn = document.querySelector('.theme-toggle');
+          for (let i = 0; i < 4 && document.documentElement.dataset.theme !== 'dark'; i++) {
+            btn?.click();
+            await new Promise(r => setTimeout(r, 120));
+          }
+          await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
+            payload: { mainTheme: document.documentElement.dataset.theme || null }
+          });
+        })();"#,
+        5,
+    )
+    .await?;
     let clear_report = eval_and_wait(
         app,
         MODEL_SETTINGS_WINDOW_LABEL,
         r#"(async () => {
           const deadline = Date.now() + 6000;
           while (Date.now() < deadline) {
-            if (window.pensieveDesktop) break;
+            if (window.pensieveDesktop && document.documentElement.dataset.theme === 'dark') break;
             await new Promise(r => setTimeout(r, 50));
           }
+          const datasetThemeAfterDark = document.documentElement.dataset.theme || null;
           const cleared = await window.pensieveDesktop.clearModelConfig();
           const afterClear = await window.pensieveDesktop.getModelConfig();
           await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
-            payload: { cleared, afterClear }
+            payload: { datasetThemeAfterDark, cleared, afterClear }
           });
           await window.pensieveDesktop.closeModelSettings();
         })().catch(err => window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', { payload: { error: String(err) } }));"#,
@@ -419,6 +481,100 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
     )
     .await?;
     wait_for_window_closed(app, MODEL_SETTINGS_WINDOW_LABEL, 5000).await?;
+
+    // 6. Narrow window (720x800 <= 760px) topbar zero-occlusion + focus mode + export duplicate save + lastDiary
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_size(tauri::LogicalSize::new(720.0, 800.0));
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+    let narrow_and_export = eval_and_wait(
+        app,
+        "main",
+        r#"(async () => {
+          const header = document.querySelector('.desktop-titlebar');
+          const headerRect = header ? header.getBoundingClientRect() : null;
+          const buttons = Array.from(document.querySelectorAll('.desktop-titlebar button'))
+            .filter((b) => {
+              const r = b.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            });
+          const occluded = [];
+          for (const b of buttons) {
+            const r = b.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            const okHit = Boolean(hit && (hit === b || b.contains(hit)));
+            const inBounds = headerRect ? (r.left >= headerRect.left - 1 && r.right <= headerRect.right + 1) : true;
+            if (!okHit || !inBounds) {
+              occluded.push({
+                label: b.getAttribute('aria-label') || b.textContent?.trim() || '',
+                okHit,
+                inBounds,
+                rect: { left: Math.round(r.left), right: Math.round(r.right), w: Math.round(r.width) },
+              });
+            }
+          }
+          const hOverflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+          const isFs = await window.pensieveWorkspace.isFullscreen();
+          const b64 = btoa('# D11 Desktop Export Test\n');
+          const save1 = await window.pensieveWorkspace.saveFile({ filename: 'd11-export.md', contentBase64: b64 });
+          const save2 = await window.pensieveWorkspace.saveFile({ filename: 'd11-export.md', contentBase64: b64 });
+          // Test export popover cancel via Escape if present on page
+          let exportCancelOk = true;
+          const expBtn = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('导入/导出'));
+          if (expBtn) {
+            expBtn.click();
+            await new Promise(r => setTimeout(r, 150));
+            const openBefore = Boolean(document.querySelector('[data-testid="board-io-popover"]'));
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            await new Promise(r => setTimeout(r, 150));
+            const openAfter = Boolean(document.querySelector('[data-testid="board-io-popover"]'));
+            exportCancelOk = openBefore && !openAfter;
+          }
+          window.pensieveWorkspace.setLastDiary('write?date=2026-12-31');
+          await new Promise(r => setTimeout(r, 120));
+          await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
+            payload: {
+              viewportWidth: window.innerWidth,
+              topbarButtonCount: buttons.length,
+              occluded,
+              hOverflow,
+              isFs,
+              save1,
+              save2,
+              exportCancelOk,
+            }
+          });
+        })().catch(err => window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', { payload: { error: String(err) } }));"#,
+        10,
+    )
+    .await?;
+
+    // Restore normal size and verify macOS Cmd+W hide -> Reopen restore
+    let mut hide_reopen_ok = false;
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_size(tauri::LogicalSize::new(1180.0, 800.0));
+        let _ = main_win.hide();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let hidden = !main_win.is_visible().unwrap_or(true);
+        let _ = create_or_show_main_window(app, false);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let visible_again = main_win.is_visible().unwrap_or(false);
+        hide_reopen_ok = hidden && visible_again;
+    }
+
+    // Reopen setup subwindow a second time to verify repeated open/close lifecycle
+    {
+        let st = app.state::<DesktopAppState>();
+        let (dark, theme_mode, tone) = resolve_workspace_theme_for_subwindow(app, &st);
+        open_setup_window(app, None, dark, theme_mode.as_deref(), tone)?;
+    }
+    wait_for_window(app, SETUP_WINDOW_LABEL, 5000).await?;
+    if let Some(w) = app.get_webview_window(SETUP_WINDOW_LABEL) {
+        let _ = w.close();
+    }
+    wait_for_window_closed(app, SETUP_WINDOW_LABEL, 5000).await?;
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     let st = app.state::<DesktopAppState>();
@@ -431,7 +587,10 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
         "model_settings": model_report,
         "sse": sse_report,
         "setup": setup_report,
+        "theme_light_sync": theme_light_sync,
         "clear": clear_report,
+        "narrow_and_export": narrow_and_export,
+        "hide_reopen_ok": hide_reopen_ok,
         "active_sse_after": active_sse_after,
     }))
 }

@@ -118,10 +118,13 @@ pub fn allocate_unique_download_path(dir: &Path, raw_filename: &str) -> PathBuf 
 }
 
 pub(crate) fn resolve_download_dir(app: &AppHandle, state: &DesktopAppState) -> PathBuf {
-    let dir = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| state.user_data_dir.join("downloads"));
+    let dir = if crate::tauri_smoke::is_smoke_mode_enabled() {
+        state.user_data_dir.join("downloads")
+    } else {
+        app.path()
+            .download_dir()
+            .unwrap_or_else(|_| state.user_data_dir.join("downloads"))
+    };
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -259,12 +262,15 @@ pub(crate) fn desktop_set_theme(
         apply_icon_tone_to_all_windows(&app, icon_state.resolved);
         let _ = app.emit_to("main", "pensieve:icon-preference", icon_state);
     }
-    let _ = app.emit_to(
-        MODEL_SETTINGS_WINDOW_LABEL,
-        "pensieve:theme-changed",
-        &theme,
+    let sync_js = format!(
+        "document.documentElement.style.colorScheme = '{theme}'; document.documentElement.dataset.theme = '{theme}';"
     );
-    let _ = app.emit_to(SETUP_WINDOW_LABEL, "pensieve:theme-changed", &theme);
+    for label in [MODEL_SETTINGS_WINDOW_LABEL, SETUP_WINDOW_LABEL] {
+        let _ = app.emit_to(label, "pensieve:theme-changed", &theme);
+        if let Some(sub) = app.get_webview_window(label) {
+            let _ = sub.eval(&sync_js);
+        }
+    }
 }
 
 #[tauri::command]

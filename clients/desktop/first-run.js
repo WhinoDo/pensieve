@@ -1,7 +1,7 @@
 'use strict';
 const params = new URLSearchParams(location.search);
 const initialTheme = params.get('theme');
-if (initialTheme === 'light' || initialTheme === 'dark') {
+if (!document.documentElement.dataset.theme && (initialTheme === 'light' || initialTheme === 'dark')) {
   document.documentElement.style.colorScheme = initialTheme;
   document.documentElement.dataset.theme = initialTheme;
 }
