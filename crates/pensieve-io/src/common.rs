@@ -1253,10 +1253,7 @@ pub fn is_non_tree_report(text: &str) -> bool {
     {
         return true;
     }
-    if text.chars().count() > 1200 && heading_depths.is_empty() && bullet_lines < 3 {
-        return true;
-    }
-    false
+    text.chars().count() > 1200 && heading_depths.is_empty() && bullet_lines < 3
 }
 
 pub type JsonObjectList = Vec<Map<String, Value>>;

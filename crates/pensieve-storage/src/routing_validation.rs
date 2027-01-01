@@ -171,11 +171,7 @@ pub fn is_personal_eligible_node(node: &Value) -> bool {
         return false;
     }
     let origin = obj.get("origin").and_then(Value::as_str).unwrap_or("body");
-    if origin == "reference" && obj.get("personal_eligible").and_then(Value::as_bool) != Some(true)
-    {
-        return false;
-    }
-    true
+    origin != "reference" || obj.get("personal_eligible").and_then(Value::as_bool) == Some(true)
 }
 
 /// Walks parent pointers in `graph` to locate the enclosing `issue` node ID.

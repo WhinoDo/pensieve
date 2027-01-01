@@ -253,10 +253,7 @@ pub fn is_trivial_user_input(raw_text: &str) -> bool {
         return true;
     }
     let compact_chars = clean.chars().filter(|c| !c.is_whitespace()).count();
-    if compact_chars < 12 && !tech_signal_re().is_match(&clean) {
-        return true;
-    }
-    false
+    compact_chars < 12 && !tech_signal_re().is_match(&clean)
 }
 
 pub fn is_subagent_conversation(transcript_path: Option<&str>, last_user_input: &str) -> bool {

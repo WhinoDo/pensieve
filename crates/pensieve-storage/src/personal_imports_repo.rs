@@ -1150,7 +1150,7 @@ impl StorageEngine {
                     if !display.is_empty() {
                         let qa = json!({
                             "id": id,
-                            "question": format!("关于你的个人记录，以下内容是什么？"),
+                            "question": "关于你的个人记录，以下内容是什么？",
                             "answer": display,
                             "evidence": item.get("evidence").cloned().unwrap_or_else(|| json!([])),
                             "source_group": grp,
