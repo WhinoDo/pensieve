@@ -93,16 +93,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt "maturin>=1.7,<2.0"
           npm ci --prefix frontend
           npm run build --prefix frontend
       - name: Run workspace clippy (-D warnings) and Rust tests
         run: |
           cargo clippy --workspace --exclude pensieve-pybridge --all-targets -- -D warnings
           cargo test --workspace --exclude pensieve-pybridge
+      - name: Build pensieve-pybridge extension and Rust binaries
+        run: |
+          python -m maturin build \
+            --manifest-path crates/pensieve-pybridge/Cargo.toml \
+            --profile dev \
+            --compatibility linux \
+            --auditwheel skip \
+            --interpreter "$(which python)" \
+            --out "${RUNNER_TEMP:-/tmp}/pensieve-pybridge-wheels"
+          python -m pip install --force-reinstall --no-deps "${RUNNER_TEMP:-/tmp}/pensieve-pybridge-wheels/"pensieve_core_rs-*.whl
+          python -c "import pensieve_core_rs; print(pensieve_core_rs.__version__, pensieve_core_rs.__file__)"
+          cargo build -p pensieve-server -p pensieve-cli
       - name: Run Rust storage & server parity tests
         run: |
-          python -m pytest tests/test_rust_storage_engine.py tests/test_rust_phase2_server_e2e.py tests/test_rust_phase3_thinking_and_agent_e2e.py -q
+          python -m pytest tests/test_rust_storage_engine.py tests/test_rust_phase2_server_e2e.py tests/test_rust_phase3_thinking_and_agent_e2e.py -q --tb=short
 
   node-and-frontend:
     name: Node Core, Pi Runtime, Frontend & Desktop Unit Tests
