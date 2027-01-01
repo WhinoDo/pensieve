@@ -18,7 +18,6 @@ members = [
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -76,4 +75,3 @@ pensieve-storage = { path = "crates/pensieve-storage" }
 pensieve-llm = { path = "crates/pensieve-llm" }
 pensieve-thinking = { path = "crates/pensieve-thinking" }
 pensieve-server = { path = "crates/pensieve-server" }
-pensieve-desktop = { path = "crates/pensieve-desktop" }

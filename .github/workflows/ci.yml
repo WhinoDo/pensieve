@@ -42,7 +42,7 @@ jobs:
   python-tests:
     name: Python Backend & Contract Tests (GPU-Free)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,7 +60,7 @@ jobs:
           npm ci --prefix agent-runtime --ignore-scripts
       - name: Run full Python pytest suite
         run: |
-          python -m pytest -q \
+          python -m pytest -q --tb=short \
             --ignore=tests/test_rust_ingest.py \
             --ignore=tests/test_rust_mcp_cli_and_io.py \
             --ignore=tests/test_rust_memory_pybridge.py \

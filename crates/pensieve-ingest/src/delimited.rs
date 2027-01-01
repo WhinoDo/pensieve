@@ -159,11 +159,12 @@ pub(crate) fn decode_utf16_bytes(
     if !bytes.len().is_multiple_of(2) {
         return Err(ExtractionError::UnrecognizedTableEncoding);
     }
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units = chunks.iter().map(|&pair| {
         if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(pair)
         }
     });
     let mut out = String::with_capacity(bytes.len() / 2);

@@ -41,8 +41,8 @@ pub fn unpack_norm_vector(blob: &[u8], expected_dim: usize) -> Vec<f64> {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(expected_dim);
-    for chunk in blob.chunks_exact(4) {
-        let bytes = [chunk[0], chunk[1], chunk[2], chunk[3]];
+    let (chunks, _) = blob.as_chunks::<4>();
+    for &bytes in chunks {
         out.push(f64::from(f32::from_le_bytes(bytes)));
     }
     out
@@ -78,11 +78,11 @@ pub fn hamming_distance_bytes(q_bytes: &[u8], u_bytes: &[u8]) -> u32 {
     let chunk_bytes = (common_len / 8) * 8;
     let mut dist: u32 = 0;
 
-    let q_chunks = q_bytes[..chunk_bytes].chunks_exact(8);
-    let u_chunks = u_bytes[..chunk_bytes].chunks_exact(8);
-    for (qc, uc) in q_chunks.zip(u_chunks) {
-        let a = u64::from_le_bytes([qc[0], qc[1], qc[2], qc[3], qc[4], qc[5], qc[6], qc[7]]);
-        let b = u64::from_le_bytes([uc[0], uc[1], uc[2], uc[3], uc[4], uc[5], uc[6], uc[7]]);
+    let (q_chunks, _) = q_bytes[..chunk_bytes].as_chunks::<8>();
+    let (u_chunks, _) = u_bytes[..chunk_bytes].as_chunks::<8>();
+    for (&qc, &uc) in q_chunks.iter().zip(u_chunks.iter()) {
+        let a = u64::from_le_bytes(qc);
+        let b = u64::from_le_bytes(uc);
         dist = dist.saturating_add((a ^ b).count_ones());
     }
 

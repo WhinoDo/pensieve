@@ -802,7 +802,13 @@ def test_plugin_python_bundles_are_byte_for_byte_synced():
         (ROOT / "tools" / "mcp-app" / "pensieve-app.html", ROOT / "plugins" / "codex" / "bin" / "pensieve-app.html"),
     ]
     for src, dst in pairs:
-        assert dst.read_bytes() == src.read_bytes(), f"{dst} 与 {src} 不一致"
+        src_bytes = src.read_bytes()
+        dst_bytes = dst.read_bytes()
+        if dst_bytes != src_bytes:
+            pytest.fail(
+                f"{dst} ({len(dst_bytes)} B) 与 {src} ({len(src_bytes)} B) 不一致；"
+                "请运行 .venv/bin/python tools/build_plugins.py 同步插件包"
+            )
 
     for plugin_skill in (
         ROOT / "plugins" / "antigravity" / "skills" / "pensieve" / "SKILL.md",
