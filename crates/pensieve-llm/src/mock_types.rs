@@ -38,6 +38,8 @@ pub struct ExistingGraphNode {
     pub stage: NodeStage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_skeleton: Option<String>,
 }
 
 /// Incremental thinking-graph mutation emitted by [`MockThinkingEngine`](crate::MockThinkingEngine).
@@ -61,6 +63,8 @@ pub enum MockGraphOp {
         insert_skeleton: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        latex: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ref_doc_ids: Vec<String>,
     },

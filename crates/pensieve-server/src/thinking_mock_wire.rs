@@ -33,6 +33,7 @@ pub(crate) fn mock_op_to_wire_json(op: &MockGraphOp) -> Value {
             ai_review,
             insert_skeleton,
             note,
+            latex,
             ref_doc_ids,
         } => {
             let mut obj = json!({
@@ -72,6 +73,9 @@ pub(crate) fn mock_op_to_wire_json(op: &MockGraphOp) -> Value {
                 }
                 if let Some(nt) = note {
                     map.insert("note".to_owned(), Value::String(nt.clone()));
+                }
+                if let Some(lx) = latex {
+                    map.insert("latex".to_owned(), Value::String(lx.clone()));
                 }
                 if !ref_doc_ids.is_empty() {
                     map.insert("ref_doc_ids".to_owned(), json!(ref_doc_ids));
@@ -150,6 +154,12 @@ pub(crate) fn graph_to_existing_mock_nodes(graph: &Value) -> Vec<ExistingGraphNo
             origin,
             stage,
             evidence,
+            insert_skeleton: n
+                .get("insert_skeleton")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         });
     }
     out

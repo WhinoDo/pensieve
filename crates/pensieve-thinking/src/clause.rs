@@ -119,7 +119,7 @@ pub fn is_incomplete_clause_text(fragment: &str) -> bool {
     };
     if matches!(
         last_ch,
-        '（' | '(' | '[' | '【' | '「' | '『' | '《' | '“' | '"'
+        '：' | ':' | '（' | '(' | '[' | '【' | '「' | '『' | '《' | '“' | '"'
     ) {
         return true;
     }

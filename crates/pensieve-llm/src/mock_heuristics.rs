@@ -1,8 +1,10 @@
 //! Pure lexical segmentation, IBIS card classification, and deterministic ID helpers for [`MockThinkingEngine`].
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use pensieve_domain::{content_hash_32, CardKind};
+use regex::Regex;
 
 use crate::dialect::select_reasoning_profile;
 use crate::gate_questions::ChoicePrediction;
@@ -19,23 +21,297 @@ pub(crate) const GHOST_TEMPLATES: [(&str, &str); 2] = [
     ),
 ];
 
+pub(crate) fn clean_ghost_topic(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["待思考：", "待思考:", "追问：", "追问:", "盲点：", "盲点:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+pub(crate) fn trim_ghost_skeleton(raw: &str) -> &str {
+    raw.trim().trim_end_matches(['_', '＿', ' '])
+}
+
 pub(crate) fn short_hash6(seed: &str) -> String {
     let full = content_hash_32(seed);
     full[..6].to_owned()
 }
 
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
+    let raw: String = text.chars().take(max_chars).collect();
+    if text.chars().count() <= max_chars {
+        return raw;
+    }
+    // Never cut inside a trailing LaTeX macro (`\opera`, `\sqrt{`) or unmatched `$` delimiter.
+    let mut trimmed = raw.as_str();
+    if let Some(bs_idx) = trimmed.rfind('\\') {
+        let tail = &trimmed[bs_idx + 1..];
+        let looks_like_cut_macro = tail.is_empty()
+            || tail
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '{' | '}' | '_' | '^'));
+        if looks_like_cut_macro {
+            trimmed = trimmed[..bs_idx].trim_end();
+        }
+    }
+    trimmed = trimmed.trim_end_matches(['$', '\\', '{', '_']).trim_end();
+    if trimmed.is_empty() {
+        raw
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|k| haystack.contains(k))
 }
 
-pub(crate) fn classify_sentence(sentence: &str, is_first: bool) -> CardKind {
-    if is_first {
-        return CardKind::Issue;
+const DAILY_NOTE_TECH_OR_DECISION_CUES: [&str; 42] = [
+    "方案",
+    "架构",
+    "选型",
+    "对比",
+    "权衡",
+    "延迟",
+    "并发",
+    "吞吐",
+    "数据库",
+    "SQLite",
+    "Postgres",
+    "Redis",
+    "Kafka",
+    "SGLang",
+    "GPU",
+    "VRAM",
+    "显存",
+    "推导",
+    "公式",
+    "定理",
+    "复杂度",
+    "梯度",
+    "方差",
+    "OOM",
+    "报错",
+    "故障",
+    "崩溃",
+    "根因",
+    "排查",
+    "部署",
+    "接口",
+    "API",
+    "上线",
+    "灰度",
+    "回归",
+    "测试",
+    "缓存",
+    "索引",
+    "集群",
+    "副本",
+    "服务",
+    "算法",
+];
+
+const DAILY_NOTE_LIFE_CUES: [&str; 36] = [
+    "散步", "秋风", "晚风", "微风", "春风", "阳光", "晒太阳", "公园", "湖边", "河岸", "河边",
+    "海边", "放空", "泡茶", "喝茶", "咖啡", "睡觉", "午睡", "天气", "云层", "夕阳", "日落",
+    "肩颈", "舒服", "放松", "惬意", "心情", "发呆", "听歌", "做饭", "吃饭", "散心", "慢跑",
+    "猫咪", "小狗", "凉爽",
+];
+
+/// Returns `true` when `para_text` is a pure life/mood reflection with no technical,
+/// mathematical, or decision-tradeoff cues, so it stays a gentle `fact` (`日常随笔`) card.
+pub(crate) fn is_daily_note_paragraph(para_text: &str) -> bool {
+    let trimmed = para_text.trim();
+    if trimmed.is_empty() {
+        return false;
     }
+    if extract_mock_latex(trimmed).is_some() {
+        return false;
+    }
+    if contains_any(trimmed, &DAILY_NOTE_TECH_OR_DECISION_CUES) {
+        return false;
+    }
+    let life_hits = DAILY_NOTE_LIFE_CUES
+        .iter()
+        .filter(|&&kw| trimmed.contains(kw))
+        .count();
+    life_hits >= 2
+        || (life_hits >= 1
+            && contains_any(trimmed, &["今天", "傍晚", "晚上", "下午", "上午", "周末", "刚才"]))
+}
+
+fn clean_extracted_latex(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$")] {
+        if s.starts_with(open) && s.ends_with(close) && s.len() > open.len() + close.len() {
+            s = s[open.len()..s.len() - close.len()].trim().to_owned();
+        }
+    }
+    s = s
+        .replace('·', "\\cdot ")
+        .replace('×', "\\times ")
+        .replace('≈', "\\approx ")
+        .replace('≤', "\\le ")
+        .replace('≥', "\\ge ");
+    if s.contains('√') {
+        static SQRT_PAREN_RE: OnceLock<Regex> = OnceLock::new();
+        static SQRT_ATOM_RE: OnceLock<Regex> = OnceLock::new();
+        let re_p = SQRT_PAREN_RE.get_or_init(|| Regex::new(r"√\(([^)]+)\)").expect("regex"));
+        let re_a = SQRT_ATOM_RE.get_or_init(|| Regex::new(r"√([A-Za-z0-9_]+)").expect("regex"));
+        s = re_p.replace_all(&s, r"\sqrt{$1}").into_owned();
+        s = re_a.replace_all(&s, r"\sqrt{$1}").into_owned();
+    }
+    s.trim().to_owned()
+}
+
+/// Extracts an explicit `$$...$$` / `$...$` / `\[...\]` / `\(...\)` LaTeX expression, raw LaTeX
+/// command formula, or simple mathematical equation (`E = mc^2`, `T_{p99} <= ...`) for mock `formula` cards.
+pub(crate) fn extract_mock_latex(sentence: &str) -> Option<String> {
+    static EXPLICIT_MATH_RE: OnceLock<Regex> = OnceLock::new();
+    static SIMPLE_EQ_RE: OnceLock<Regex> = OnceLock::new();
+    static RAW_LATEX_RE: OnceLock<Regex> = OnceLock::new();
+
+    let raw = sentence.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let explicit_re = EXPLICIT_MATH_RE.get_or_init(|| {
+        Regex::new(r"(?s)\$\$([^$]+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)|\$([^$\n]{2,240})\$")
+            .expect("static math regex")
+    });
+    if let Some(caps) = explicit_re.captures(raw) {
+        let inner = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let cleaned = clean_extracted_latex(inner);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+
+    const LATEX_MACROS: [&str; 16] = [
+        "\\frac",
+        "\\sqrt",
+        "\\sum",
+        "\\int",
+        "\\prod",
+        "\\partial",
+        "\\operatorname",
+        "\\alpha",
+        "\\beta",
+        "\\sigma",
+        "\\lambda",
+        "\\nabla",
+        "\\le",
+        "\\ge",
+        "\\mathcal",
+        "\\mathbb",
+    ];
+    if raw.contains('\\') && contains_any(raw, &LATEX_MACROS) {
+        let raw_latex_re = RAW_LATEX_RE.get_or_init(|| {
+            Regex::new(
+                r"(?:[A-Za-z0-9_^{}()\\]+(?:\s*(?:=|≈|≤|≥|<|>|\+|-|\*|/|\\le|\\ge|\\cdot|\\times)\s*[A-Za-z0-9_^{}()\\.,\s+\-*/|]+)*|\\[A-Za-z]+[A-Za-z0-9_^{}()\\.,\s+\-*/|=<>]*)",
+            )
+            .expect("static raw latex regex")
+        });
+        let best = raw_latex_re
+            .find_iter(raw)
+            .map(|m| m.as_str().trim())
+            .filter(|s| s.contains('\\') && s.len() >= 4)
+            .max_by_key(|s| s.len());
+        let cleaned = clean_extracted_latex(best.unwrap_or(raw));
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+
+    let eq_re = SIMPLE_EQ_RE.get_or_init(|| {
+        Regex::new(r"([A-Za-z][A-Za-z0-9_^{}()\\]{0,28}\s*(?:=|≈|≤|≥|<=|>=)\s*[A-Za-z0-9_^{}()\\+\-*/·×÷√∑∏∂\s.]{1,64})")
+            .expect("static eq regex")
+    });
+    if let Some(caps) = eq_re.captures(raw) {
+        let candidate = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        // Avoid matching plain config assignments like `synchronous=NORMAL` unless math operators/exponents exist
+        let has_math_shape = candidate.contains('^')
+            || candidate.contains('_')
+            || candidate.contains('\\')
+            || candidate.contains('/')
+            || candidate.contains('+')
+            || candidate.contains('-')
+            || candidate.contains('*')
+            || candidate.contains('≈')
+            || candidate.contains('≤')
+            || candidate.contains('≥')
+            || candidate.contains("<=")
+            || candidate.contains(">=")
+            || candidate.contains('√')
+            || candidate.contains(" = ");
+        if has_math_shape {
+            let cleaned = clean_extracted_latex(candidate);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+
+    None
+}
+
+/// Derives a clean, readable prose label for a `CardKind::Formula` card without exposing raw `$$`
+/// delimiters or half-sliced LaTeX macros.
+pub(crate) fn derive_formula_label(sentence: &str, latex: &str) -> String {
+    static STRIP_MATH_RE: OnceLock<Regex> = OnceLock::new();
+    let strip_re = STRIP_MATH_RE.get_or_init(|| {
+        Regex::new(r"(?s)\$\$[^$]+?\$\$|\\\[.+?\\\]|\\\(.+?\\\)|\$[^$\n]{1,240}\$").expect("regex")
+    });
+    let mut prose = strip_re.replace_all(sentence, " ").into_owned();
+    if prose.contains('\\') {
+        static STRIP_RAW_LATEX_RE: OnceLock<Regex> = OnceLock::new();
+        let raw_re = STRIP_RAW_LATEX_RE
+            .get_or_init(|| Regex::new(r"\\[A-Za-z]+(?:\{[^{}]*\}|\([^()]*\))*").expect("regex"));
+        prose = raw_re.replace_all(&prose, " ").into_owned();
+    }
+    let collapsed = prose.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '：' | ':' | '，' | ',' | '。' | ';' | '；' | '$' | '\\' | '(' | ')' | '='
+                )
+        })
+        .trim_end_matches(&['为', '则', '有'][..])
+        .trim_end_matches("如下")
+        .trim_end_matches("满足")
+        .trim();
+    let has_cjk_or_words = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '^' | '{' | '}' | '=' | '<' | '>'))
+        .count()
+        >= 4;
+    if has_cjk_or_words && !trimmed.contains('\\') && !trimmed.contains("$$") {
+        return truncate_chars(trimmed, 48);
+    }
+    let compact_plain: String = latex
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '{' | '}'))
+        .take(28)
+        .collect();
+    if !latex.contains('\\') && !compact_plain.trim().is_empty() {
+        return format!("核心公式：{}", compact_plain.trim());
+    }
+    "核心公式推导".to_owned()
+}
+
+pub(crate) fn classify_sentence(sentence: &str, is_first: bool) -> CardKind {
     if contains_any(
         sentence,
         &[
@@ -49,6 +325,12 @@ pub(crate) fn classify_sentence(sentence: &str, is_first: bool) -> CardKind {
         ],
     ) {
         return CardKind::Conclusion;
+    }
+    if extract_mock_latex(sentence).is_some() {
+        return CardKind::Formula;
+    }
+    if is_first {
+        return CardKind::Issue;
     }
     if contains_any(
         sentence,
@@ -95,6 +377,7 @@ pub(crate) fn infer_topology(text: &str) -> &'static str {
 
 pub(crate) fn infer_tag_and_icon(sentence: &str, kind: CardKind) -> (&'static str, &'static str) {
     match kind {
+        CardKind::Formula => ("核心公式", "∑"),
         CardKind::Issue => {
             if contains_any(sentence, &["选", "对比", "方案", "架构"]) {
                 ("选型议题", "🧭")
@@ -113,6 +396,7 @@ pub(crate) fn infer_tag_and_icon(sentence: &str, kind: CardKind) -> (&'static st
 
 pub(crate) const fn edge_relation_for(kind: CardKind) -> &'static str {
     match kind {
+        CardKind::Formula => "公式推导",
         CardKind::Conclusion => "判断结论",
         CardKind::Action => "行动计划",
         CardKind::Option => "备选路径",
@@ -214,9 +498,26 @@ pub(crate) fn split_paragraphs_with_offsets(text: &str) -> Vec<Vec<(usize, usize
 pub(crate) fn split_sentences_with_offsets(line: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut seg_start: Option<usize> = None;
+    let bytes = line.as_bytes();
+    let mut in_display_math = false;
+    let mut in_inline_math = false;
 
-    for (byte_idx, ch) in line.char_indices() {
-        let is_delim = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';');
+    let mut iter = line.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        if ch == '$' && (byte_idx == 0 || bytes[byte_idx - 1] != b'\\') {
+            if seg_start.is_none() {
+                seg_start = Some(byte_idx);
+            }
+            if iter.peek().is_some_and(|&(_, next_ch)| next_ch == '$') {
+                let _ = iter.next();
+                in_display_math = !in_display_math;
+            } else if !in_display_math {
+                in_inline_math = !in_inline_math;
+            }
+            continue;
+        }
+        let in_math = in_display_math || in_inline_math;
+        let is_delim = !in_math && matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';');
         if seg_start.is_none() && !ch.is_whitespace() && !is_delim {
             seg_start = Some(byte_idx);
         }

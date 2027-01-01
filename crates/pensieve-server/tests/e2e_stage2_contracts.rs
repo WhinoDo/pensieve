@@ -704,3 +704,166 @@ async fn native_judgment_capture_unicode_evidence_review_zip_export_and_revoke_b
         .expect("dl2");
     assert_eq!(dl_blocked.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn stream_rewrite_with_empty_graph_does_not_leak_previous_checkpoint_nodes() {
+    let (_dir, state, app, cookie) = open_authed_app().await;
+    let board = state.storage.create_board(Some("清空重写回归"), Some("")).expect("board");
+    let board_id = board["board_id"].as_str().expect("board id").to_owned();
+
+    // Seed an older 95-char checkpoint containing a tail node whose quote ("存储") also appears
+    // inside the new 17-char rewrite sentence.
+    let old_body = concat!(
+        "我们最初打算把所有用户草稿和历史检查点放在内存缓存里加速首屏渲染，",
+        "同时配合定时任务每十分钟把快照打包上传到远端对象桶，",
+        "并在断网状态下仅保留当前会话的临时视图直到恢复连接再补写云端存储。"
+    );
+    let old_len = old_body.chars().count();
+    let quote_start = old_len - 3;
+    let quote_end = old_len - 1;
+    assert_eq!(
+        old_body
+            .chars()
+            .skip(quote_start)
+            .take(quote_end - quote_start)
+            .collect::<String>(),
+        "存储"
+    );
+
+    let old_ckpt = state
+        .storage
+        .create_checkpoint(&pensieve_storage::CreateCheckpointParams {
+            diary_id: board_id.clone(),
+            parent_ckpt_id: None,
+            diary_body_snapshot: old_body.to_owned(),
+            graph: json!({
+                "nodes": [
+                    {"id": "n_old_1", "kind": "issue", "label": "旧议题", "parent_id": null, "origin": "body", "evidence": {"start": 0, "end": 6, "quote": "我们最初打算", "source_type": "diary_body"}},
+                    {"id": "n_fact_cd8998", "kind": "fact", "label": "存储", "parent_id": null, "origin": "body", "evidence": {"start": quote_start, "end": quote_end, "quote": "存储", "source_type": "diary_body"}}
+                ],
+                "edges": []
+            }),
+            pinned_rag: None,
+            branch_name: None,
+            metrics: json!({}),
+            profile_snapshot: None,
+            trigger_kind: "manual".to_owned(),
+            focus_node_id: None,
+        })
+        .expect("old ckpt");
+    let old_ckpt_id = old_ckpt["ckpt_id"].as_str().expect("old ckpt id").to_owned();
+
+    // Case 1: Full clear + rewrite (`parent_ckpt_id: null`, `current_graph: {nodes:[], edges:[]}`)
+    let new_body = "我们正在评估本地优先存储架构方案。";
+    let new_len = new_body.chars().count();
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/thinking/stream")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "diary_id": board_id,
+                        "body": new_body,
+                        "prev_body": "",
+                        "current_graph": {"nodes": [], "edges": []},
+                        "parent_ckpt_id": null,
+                        "auto_checkpoint": true,
+                        "pruned_locally": true,
+                        "seq": 2
+                    })
+                    .to_string(),
+                ))
+                .expect("stream req"),
+        )
+        .await
+        .expect("stream");
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let sse_text = read_text(stream_resp).await;
+    assert!(
+        !sse_text.contains("n_fact_cd8998"),
+        "rewrite SSE must not leak stale node n_fact_cd8998:\n{sse_text}"
+    );
+    assert!(
+        !sse_text.contains(r#""op":"remove_node""#),
+        "rewrite from empty current_graph must not emit remove_node for old checkpoint nodes:\n{sse_text}"
+    );
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/thinking/checkpoints?diary_id={board_id}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("list"),
+        )
+        .await
+        .expect("list");
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed = read_json(list_resp).await;
+    let ckpts = listed["checkpoints"].as_array().expect("ckpts");
+    let newest = ckpts
+        .iter()
+        .find(|c| c["ckpt_id"].as_str() != Some(old_ckpt_id.as_str()))
+        .expect("new checkpoint must be persisted");
+    assert_eq!(
+        newest["parent_ckpt_id"],
+        Value::Null,
+        "rewrite checkpoint must start a fresh root branch"
+    );
+    let new_nodes = newest["graph"]["nodes"].as_array().expect("nodes");
+    assert!(
+        !new_nodes.iter().any(|n| n["id"] == json!("n_fact_cd8998")),
+        "new checkpoint must not contain leaked old node n_fact_cd8998"
+    );
+    for node in new_nodes {
+        if let Some(end) = node.pointer("/evidence/end").and_then(Value::as_u64) {
+            assert!(
+                (end as usize) <= new_len,
+                "evidence end {end} exceeds body len {new_len}: {node}"
+            );
+        }
+    }
+    let old_after = ckpts
+        .iter()
+        .find(|c| c["ckpt_id"].as_str() == Some(old_ckpt_id.as_str()))
+        .expect("old ckpt preserved");
+    assert_eq!(old_after["status"], json!("archived"));
+
+    // Case 2: Explicit empty graph with parent_ckpt_id + pruned_locally must not resurrect old nodes
+    let stream_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/thinking/stream")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "diary_id": board_id,
+                        "body": "全新本地同步架构方案评估。",
+                        "prev_body": "",
+                        "current_graph": {"nodes": [], "edges": []},
+                        "parent_ckpt_id": old_ckpt_id,
+                        "auto_checkpoint": false,
+                        "pruned_locally": true,
+                        "seq": 3
+                    })
+                    .to_string(),
+                ))
+                .expect("stream req 2"),
+        )
+        .await
+        .expect("stream 2");
+    assert_eq!(stream_resp2.status(), StatusCode::OK);
+    let sse_text2 = read_text(stream_resp2).await;
+    assert!(
+        !sse_text2.contains("n_fact_cd8998"),
+        "stream with explicit empty current_graph must not resurrect old nodes:\n{sse_text2}"
+    );
+}

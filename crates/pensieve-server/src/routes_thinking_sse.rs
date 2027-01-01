@@ -185,13 +185,11 @@ async fn post_thinking_stream(
         return Err(ApiError::unprocessable("diary_id 不能为空"));
     }
 
-    let (resolved_graph, resolved_parent) = resolve_initial_graph(
-        &state,
-        &clean_diary,
-        &req.current_graph,
-        req.parent_ckpt_id.as_deref(),
-    )
-    .await?;
+    let initial_graph = normalize_graph_state(&req.current_graph);
+    let initial_parent = req.parent_ckpt_id.and_then(|pid| {
+        let trimmed = pid.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
 
     let stream_key = format!("stream:{clean_diary}");
     let (generation, cancel) = state.preempt_stream(&stream_key);
@@ -206,8 +204,8 @@ async fn post_thinking_stream(
                 diary_id: clean_diary,
                 body: req.body,
                 prev_body: req.prev_body,
-                current_graph: resolved_graph,
-                parent_ckpt_id: req.parent_ckpt_id.or(resolved_parent),
+                current_graph: initial_graph,
+                parent_ckpt_id: initial_parent,
                 seq: req.seq,
                 auto_checkpoint: req.auto_checkpoint,
                 pruned_locally: req.pruned_locally,

@@ -84,6 +84,10 @@ fn sanitize_input_trailing_clause_and_delta_work() {
     ));
     assert!(is_incomplete_trailing_clause("第一阶段已经验证，"));
     assert!(is_incomplete_trailing_clause("准备把核心状态迁移到"));
+    assert!(is_incomplete_trailing_clause(
+        "关于这个方向的边界条件和验证标准，我打算先核对："
+    ));
+    assert!(is_incomplete_trailing_clause("Next step to verify:"));
     assert!(!is_incomplete_trailing_clause("第一阶段已经完成验证。"));
     assert!(!is_incomplete_trailing_clause(""));
 
