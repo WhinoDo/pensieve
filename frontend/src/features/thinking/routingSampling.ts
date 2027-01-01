@@ -388,18 +388,52 @@ export function buildCompactGraphSummary(graph: ThinkingGraphState, maxNodes = 1
   return parts.join('；');
 }
 
+function stripStaleCaseBinding<T extends { selectedOptionId: string }>(selection: T): T {
+  const copy = { ...selection } as Record<string, unknown>;
+  delete copy.caseId;
+  delete copy.caseVersion;
+  delete copy.status;
+  delete copy.trainingAuthorized;
+  return copy as T;
+}
+
+function resolveAliveIssueKeyForOption(
+  optNode: ThinkingNode,
+  nodeById: ReadonlyMap<string, ThinkingNode>,
+  aliveNodeIds: ReadonlySet<string>,
+): string {
+  let cursor = optNode.parent_id;
+  const seen = new Set<string>([optNode.id]);
+  while (cursor && !seen.has(cursor) && aliveNodeIds.has(cursor)) {
+    seen.add(cursor);
+    const parent = nodeById.get(cursor);
+    if (!parent) break;
+    if (parent.kind === 'issue') return parent.id;
+    cursor = parent.parent_id;
+  }
+  return optNode.id;
+}
+
 /**
  * 剪枝、删卡或切换检查点后清理已失效的会话拍板倾向记录：
- * 父议题或所选方案任一不在 aliveNodeIds 中时移除，避免孤立卡残留「★ 已倾向」徽标。
+ * - 未传 survivingGraph 时，父议题或所选方案任一不在 aliveNodeIds 中即移除（保持旧契约）；
+ * - 传入 survivingGraph 时，若原正文父议题被剪枝但已设为倾向的非正文（如 ai_diverged）备选方案卡
+ *   仍存活于画布且满足个人合规条件，则剥离旧 case 绑定并重新归属到存活父议题或自身节点 ID，
+ *   避免存活卡片丢失「★ 已倾向」标记且保证后续「取消倾向」可准确删除。
  */
 export function pruneWeighedIssueSelections<T extends { selectedOptionId: string }>(
   selections: Record<string, T>,
   aliveNodeIds: ReadonlySet<string>,
+  survivingGraph?: ThinkingGraphState,
 ): Record<string, T> {
   const entries = Object.entries(selections);
   if (entries.length === 0) return selections;
+  const nodeById = survivingGraph
+    ? new Map(survivingGraph.nodes.map((n) => [n.id, n]))
+    : null;
   let changed = false;
   const next: Record<string, T> = {};
+  const rehomed: Array<[string, T]> = [];
   for (const [issueKey, sel] of entries) {
     const rawOptId = sel.selectedOptionId.startsWith('opt_')
       ? sel.selectedOptionId.slice(4)
@@ -409,8 +443,27 @@ export function pruneWeighedIssueSelections<T extends { selectedOptionId: string
       aliveNodeIds.has(sel.selectedOptionId) || aliveNodeIds.has(rawOptId);
     if (hasIssue && hasOption) {
       next[issueKey] = sel;
-    } else {
-      changed = true;
+      continue;
+    }
+    changed = true;
+    if (!hasIssue && hasOption && nodeById) {
+      const optNode = nodeById.get(rawOptId) ?? nodeById.get(sel.selectedOptionId);
+      if (
+        optNode &&
+        optNode.kind === 'option' &&
+        isPersonalEligibleNode(optNode) &&
+        (optNode.origin ?? 'body') !== 'body'
+      ) {
+        const nextIssueKey = resolveAliveIssueKeyForOption(optNode, nodeById, aliveNodeIds);
+        if (aliveNodeIds.has(nextIssueKey)) {
+          rehomed.push([nextIssueKey, stripStaleCaseBinding(sel)]);
+        }
+      }
+    }
+  }
+  for (const [nextIssueKey, sel] of rehomed) {
+    if (!(nextIssueKey in next)) {
+      next[nextIssueKey] = sel;
     }
   }
   return changed ? next : selections;

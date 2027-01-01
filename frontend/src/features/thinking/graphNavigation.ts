@@ -319,6 +319,8 @@ export interface JudgmentBranchProjection {
   weighableIssueOptionCounts: ReadonlyMap<string, number>;
   /** 已在当前会话完成拍板倾向选择的 issue 节点集合 */
   decidedIssueIds: ReadonlySet<string>;
+  /** 已在正文中形成非推翻态 conclusion 子卡的分叉 issue 节点集合 */
+  concludedIssueIds: ReadonlySet<string>;
   /** 已拍板主选路径上的核心节点（含拍板 issue、主选 option 及其下游判断链主干） */
   selectedPathNodeIds: ReadonlySet<string>;
   /** 已拍板主选路径上的树连线 ID */
@@ -361,6 +363,7 @@ export function computeJudgmentBranchProjection(
 
   const weighableIssueOptionCounts = new Map<string, number>();
   const decidedIssueIds = new Set<string>();
+  const concludedIssueIds = new Set<string>();
   const selectedPathNodeIds = new Set<string>();
   const unselectedOptionRootIds = new Set<string>();
   const unselectedBranchNodeIds = new Set<string>();
@@ -374,6 +377,12 @@ export function computeJudgmentBranchProjection(
     if (personalOptions.length < 2) continue;
 
     weighableIssueOptionCounts.set(node.id, personalOptions.length);
+    const hasCommittedConclusion = children.some(
+      (child) => child.kind === 'conclusion' && isPersonalEligibleNode(child),
+    );
+    if (hasCommittedConclusion) {
+      concludedIssueIds.add(node.id);
+    }
     const chosenOptions = personalOptions.filter((opt) =>
       isOptionInWeighedSet(opt.id, weighedOptionNodeIds),
     );
@@ -451,6 +460,7 @@ export function computeJudgmentBranchProjection(
   return {
     weighableIssueOptionCounts,
     decidedIssueIds,
+    concludedIssueIds,
     selectedPathNodeIds,
     selectedPathEdgeIds,
     unselectedOptionRootIds,

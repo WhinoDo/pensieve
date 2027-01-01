@@ -1057,6 +1057,74 @@ export const TIMELINE_DOT_SIZE_PX = 24;
 export const TIMELINE_CONNECTOR_WIDTH_PX = 14;
 export const TIMELINE_STEP_PITCH_PX = TIMELINE_DOT_SIZE_PX + TIMELINE_CONNECTOR_WIDTH_PX;
 
+export interface TimelineClickSuppressor {
+  /** 拖动跨越阈值时激活点击抑制，并取消任何残留延时释放定时器。 */
+  activate: () => void;
+  /** 拖动正常结束时在短窗口后自动释放抑制，仅覆盖紧随 pointerup 的同位 click。 */
+  scheduleRelease: (delayMs?: number) => void;
+  /** 通过 Esc 取消、新指针按下或卸载时立即同步复位点击抑制。 */
+  reset: () => void;
+  /** 节点 onClick 触发时消费一次抑制标记：若处于抑制态则复位并返回 true。 */
+  consumeIfSuppressed: () => boolean;
+}
+
+export interface TimelineClickSuppressionTimers {
+  setTimeout: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (timerId: ReturnType<typeof setTimeout>) => void;
+}
+
+const DEFAULT_CLICK_SUPPRESS_RELEASE_MS = 48;
+
+/**
+ * 创建绑定到 suppressNextClickRef 的时间轴拖拽防误触控制器：
+ * 统一管理拖拽激活、松手延时释放、Esc/新按压同步复位与单次 click 消费，避免标志位永久卡死。
+ */
+export function createTimelineClickSuppressor(
+  suppressNextClickRef: { current: boolean },
+  timers: TimelineClickSuppressionTimers = globalThis,
+): TimelineClickSuppressor {
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearReleaseTimer = () => {
+    if (releaseTimer !== null) {
+      timers.clearTimeout(releaseTimer);
+      releaseTimer = null;
+    }
+  };
+
+  const reset = () => {
+    clearReleaseTimer();
+    suppressNextClickRef.current = false;
+  };
+
+  const activate = () => {
+    clearReleaseTimer();
+    suppressNextClickRef.current = true;
+  };
+
+  const scheduleRelease = (delayMs = DEFAULT_CLICK_SUPPRESS_RELEASE_MS) => {
+    clearReleaseTimer();
+    if (!suppressNextClickRef.current) return;
+    releaseTimer = timers.setTimeout(() => {
+      releaseTimer = null;
+      suppressNextClickRef.current = false;
+    }, delayMs);
+  };
+
+  const consumeIfSuppressed = () => {
+    if (!suppressNextClickRef.current) return false;
+    reset();
+    return true;
+  };
+
+  return {
+    activate,
+    scheduleRelease,
+    reset,
+    consumeIfSuppressed,
+  };
+}
+
 /** 计算检查点时间轴轨道的最小滚动偏移，确保目标圆点及外环完整落在可视区内。 */
 export function computeTimelineScrollLeft(params: {
   scrollLeft: number;

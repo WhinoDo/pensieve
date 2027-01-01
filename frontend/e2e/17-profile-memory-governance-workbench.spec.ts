@@ -69,7 +69,7 @@ test.describe('Iteration 18 — 个人认知画像实时前缀预算、知识库
     // 1. 从顶栏「视图与实验」菜单打开「个人画像 · 知识库」抽屉，验证输入角色背景时实时更新 650 字前缀预算
     const pane = page.getByRole('region', { name: '实时思考图谱' });
     await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
-    await pane.getByRole('button', { name: '打开个人画像与知识库配置' }).click();
+    await page.getByRole('button', { name: '打开个人画像与知识库配置' }).click();
 
     const drawer = page.getByRole('dialog', { name: '个人画像与知识库配置' });
     await expect(drawer).toBeVisible();

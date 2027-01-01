@@ -28,7 +28,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     const pane = page.getByRole('region', { name: '实时思考图谱' });
     await expect(pane.locator('.tg-telemetry-row')).toHaveCount(0);
     await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
-    await pane.getByRole('button', { name: '切换实时遥测条' }).click();
+    await page.getByRole('button', { name: '切换实时遥测条' }).click();
     await expect(page.locator('.tg-metrics')).toContainText('ms');
     await expect(page.locator('.tg-metrics')).toContainText('tok/s');
     await page.keyboard.press('Escape');
@@ -300,7 +300,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(ckptDots).toHaveCount(1);
     const pane = page.getByRole('region', { name: '实时思考图谱' });
     await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
-    await pane.getByRole('button', { name: '切换实时遥测条' }).click();
+    await page.getByRole('button', { name: '切换实时遥测条' }).click();
     await page.keyboard.press('Escape');
     await expect(page.locator('.tg-cache-chip')).toBeVisible();
     const archivedCapsule = page.locator('.tg-archived-capsule');
@@ -1879,7 +1879,7 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     await expect(rootCard).toHaveAttribute('data-selected', 'true');
 
     await pane.getByRole('button', { name: '打开视图与实验菜单' }).click();
-    const roamBtn = pane.getByRole('button', { name: '切换光点漫游模式' });
+    const roamBtn = page.getByRole('button', { name: '切换光点漫游模式' });
     await roamBtn.click();
     await expect(pane).toHaveAttribute('data-dot-roam', 'true');
 
@@ -2290,10 +2290,10 @@ test.describe('实时辅助思考图谱与 Checkpoint 分支引擎', () => {
     });
 
     await pane.getByTestId('board-io-trigger-btn').click();
-    await expect(pane.getByTestId('board-io-popover')).toBeVisible();
+    await expect(page.getByTestId('board-io-popover')).toBeVisible();
 
     const downloadPromise = page.waitForEvent('download', { timeout: 10000 });
-    await pane.getByTestId('io-export-png').click();
+    await page.getByTestId('io-export-png').click();
     const download = await downloadPromise;
     expect(download.suggestedFilename().endsWith('.png')).toBe(true);
 

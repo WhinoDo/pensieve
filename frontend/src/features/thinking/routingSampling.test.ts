@@ -276,6 +276,78 @@ test('BUG-20a4e0-R1-8: pruneWeighedIssueSelections clears orphaned preferred opt
   assert.match(sessionTs, /pruneWeighedSelectionsForAlive/);
 });
 
+test('BUG-17fbf1-R1-3: pruneWeighedIssueSelections re-homes surviving ai_diverged option when parent body issue is pruned', async () => {
+  const { readFileSync } = await import('node:fs');
+  const mod = (await import('./routingSampling.ts')) as Record<string, unknown>;
+  const pruneWeighedIssueSelections = mod.pruneWeighedIssueSelections as <
+    T extends { selectedOptionId: string },
+  >(
+    selections: Record<string, T>,
+    aliveNodeIds: ReadonlySet<string>,
+    survivingGraph?: ThinkingGraphState,
+  ) => Record<string, T>;
+
+  const initial = {
+    n_root: {
+      selectedOptionId: 'opt_d_155bc4_1',
+      confidenceTier: 'clear',
+      primaryProb: 0.85,
+      caseId: 'rcase-old-root',
+      caseVersion: 2,
+      status: 'draft',
+      trainingAuthorized: true,
+      rationaleNote: '降低迁移半径',
+    },
+    n_body_issue: {
+      selectedOptionId: 'opt_body_1',
+      confidenceTier: 'clear',
+      primaryProb: 0.85,
+    },
+  };
+
+  const survivingGraph: ThinkingGraphState = {
+    nodes: [
+      {
+        id: 'd_155bc4_1',
+        kind: 'option',
+        label: '路线 A：渐进式演进',
+        parent_id: null,
+        origin: 'ai_diverged',
+        stage: 'committed',
+      },
+      {
+        id: 'opt_body_1',
+        kind: 'option',
+        label: '正文方案',
+        parent_id: null,
+        origin: 'body',
+        stage: 'committed',
+      },
+    ],
+    edges: [],
+  };
+  const aliveIds = new Set(['d_155bc4_1', 'opt_body_1']);
+  const next = pruneWeighedIssueSelections(initial, aliveIds, survivingGraph);
+
+  // 原正文父议题 n_root 移除后，ai_diverged 备选卡 re-home 到自身节点 ID，保留倾向标记并剥离旧 caseId
+  assert.equal(next.n_root, undefined);
+  assert.equal(next.n_body_issue, undefined);
+  assert.deepEqual(next.d_155bc4_1, {
+    selectedOptionId: 'opt_d_155bc4_1',
+    confidenceTier: 'clear',
+    primaryProb: 0.85,
+    rationaleNote: '降低迁移半径',
+  });
+
+  // 当 ai_diverged 备选卡本身也被删掉后，记录必须彻底清空
+  const afterDeleted = pruneWeighedIssueSelections(next, new Set(), { nodes: [], edges: [] });
+  assert.deepEqual(afterDeleted, {});
+
+  // 会话层必须把存活图传递给 pruneWeighedSelectionsForAlive，确保剪枝时触发 re-home
+  const sessionTs = readFileSync(new URL('./useThinkingSession.ts', import.meta.url), 'utf8');
+  assert.match(sessionTs, /pruneWeighedIssueSelections\(prev,\s*aliveIds,\s*survivingGraph\)/);
+});
+
 test('BUG-176bba-R4-1: hydrateWeighedIssueSelections restores persisted graph_choice cases and syncs with session and IbisWeighingStrip', async () => {
   const { readFileSync } = await import('node:fs');
   const mod = (await import('./routingSampling.ts')) as Record<string, unknown>;

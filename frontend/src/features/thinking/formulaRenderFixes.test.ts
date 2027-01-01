@@ -393,5 +393,24 @@ test('BUG-176bba-R4-5: normalizeLatexInput wraps multi-word underscore identifie
   // ThinkingCardNode 须读取实际滚动容器 .tg-formula-view 的 scrollWidth / clientWidth
   const cardTsx = fs.readFileSync(new URL('./ThinkingCardNode.tsx', import.meta.url), 'utf8');
   assert.match(cardTsx, /querySelector<HTMLElement>\('\.tg-formula-view'\)/);
+
+  // D3 展开态超宽公式必须保留 is-overflowing / nowheel 并左对齐，避免 text-align: center 裁切左侧符号
+  assert.match(
+    cardTsx,
+    /formulaOverflowing \? ' is-overflowing nowheel' : ''/,
+    'expanded overflowing formula must retain is-overflowing and nowheel',
+  );
+  const allOverflowKatexDisplay = readCssDeclarations(
+    css,
+    /^\.tg-card-formula\.is-overflowing\s+\.tg-formula-view\.is-display\s+\.katex-display$/,
+  );
+  assert.match(allOverflowKatexDisplay, /text-align\s*:\s*left\b/);
+
+  // D4 hideEmojiIcons 不得抹除正文(body/node_input)用户输入 Emoji，且剥离结果为空时回退原始 label
+  assert.match(
+    cardTsx,
+    /shouldPreserveLabelEmoji/,
+    'ThinkingCardNode must preserve user-authored emojis in body/node_input labels',
+  );
 });
 

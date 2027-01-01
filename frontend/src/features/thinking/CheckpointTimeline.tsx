@@ -14,9 +14,11 @@ import {
   TIMELINE_STEP_PITCH_PX,
   buildArchivedBranchesModel,
   computeTimelineScrollLeft,
+  createTimelineClickSuppressor,
   formatCheckpointTime,
   resolveActiveChain,
   type CheckpointStepDelta,
+  type TimelineClickSuppressor,
 } from './checkpointBranches';
 import { CheckpointBranchGraph } from './CheckpointBranchGraph';
 import { detectRollbackOptionContrast } from './routingSampling';
@@ -243,6 +245,13 @@ export function CheckpointTimeline({
   const trackRef = useRef<HTMLDivElement>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
   const suppressNextClickRef = useRef(false);
+  const clickSuppressorRef = useRef<TimelineClickSuppressor | null>(null);
+  const getClickSuppressor = useCallback(() => {
+    if (!clickSuppressorRef.current) {
+      clickSuppressorRef.current = createTimelineClickSuppressor(suppressNextClickRef);
+    }
+    return clickSuppressorRef.current;
+  }, []);
   const cleanupWindowDragRef = useRef<(() => void) | null>(null);
 
   const onScrubChangeRef = useRef(onScrubChange);
@@ -262,8 +271,10 @@ export function CheckpointTimeline({
   useEffect(() => {
     return () => {
       cleanupWindowDragRef.current?.();
+      dragSessionRef.current = null;
+      getClickSuppressor().reset();
     };
-  }, []);
+  }, [getClickSuppressor]);
 
   // 若选中待回退节点已不在当前列表中（如切换日记），清理选择态
   useEffect(() => {
@@ -386,6 +397,7 @@ export function CheckpointTimeline({
     if (dragSessionRef.current || isScrubbing) {
       cleanupWindowDragRef.current?.();
       dragSessionRef.current = null;
+      getClickSuppressor().reset();
       setIsScrubbing(false);
       setScrubTargetId(null);
       onScrubChangeRef.current?.(null);
@@ -639,8 +651,9 @@ export function CheckpointTimeline({
   };
 
   const handleTrackPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!canScrubTrack || rollingBack) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    getClickSuppressor().reset();
+    if (!canScrubTrack || rollingBack) return;
     const trackEl = trackRef.current;
     if (!trackEl) return;
 
@@ -677,7 +690,7 @@ export function CheckpointTimeline({
       const wasMoved = session.moved;
       if (!wasMoved) {
         session.moved = true;
-        suppressNextClickRef.current = true;
+        getClickSuppressor().activate();
         setIsScrubbing(true);
         setArchiveDrawerOpen(false);
         setHoveredForkCkptId(null);
@@ -729,9 +742,7 @@ export function CheckpointTimeline({
 
       if (!session.moved) return;
 
-      window.setTimeout(() => {
-        suppressNextClickRef.current = false;
-      }, 48);
+      getClickSuppressor().scheduleRelease();
 
       const committedId = session.currentTargetId;
       // 松手瞬间锁定乐观吸附目标，让下方箭头立刻以弹簧曲线从中间位置弹性收回至左/右最近节点中心
@@ -975,7 +986,7 @@ export function CheckpointTimeline({
                             }
                           }}
                           onClick={() => {
-                            if (suppressNextClickRef.current) return;
+                            if (getClickSuppressor().consumeIfSuppressed()) return;
                             void handleRestoreArchived(ckpt.ckpt_id);
                           }}
                         >
@@ -1011,7 +1022,7 @@ export function CheckpointTimeline({
                             }
                           }}
                           onClick={() => {
-                            if (suppressNextClickRef.current) return;
+                            if (getClickSuppressor().consumeIfSuppressed()) return;
                             if (archiveDrawerOpen) {
                               setArchiveDrawerOpen(false);
                               setHoveredForkCkptId(null);

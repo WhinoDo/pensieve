@@ -20,6 +20,7 @@ import {
   getPinnedPositionsForLayout,
   mergePinnedPositionsByLayout,
   prunePinnedPositionsByLayout,
+  resolveSiblingSpringClearance,
   setPinnedPositionInLayout,
   shouldAutoSettleFitAfterGeneration,
   unlockPinInLayout,
@@ -30,6 +31,7 @@ import {
   countSolidDescendants,
   serializeGraphForWire,
   type ThinkingGraphState,
+  type ThinkingNode,
 } from './types.ts';
 import {
   clampWheelAnchor,
@@ -1723,4 +1725,79 @@ test('BUG-36f765-R4-3: single wide 8-10 card tree stays fully inside left-docked
       );
     }
   }
+});
+
+test('BUG-17fbf1-R1-2: resolveSiblingSpringClearance prevents mid-flight sibling overlap between conclusion and ghost_question', () => {
+  const nodes: ThinkingNode[] = [
+    { id: 'n_root', kind: 'issue', label: '选型议题', parent_id: null, origin: 'body', stage: 'committed' },
+    { id: 'n_conclusion_aa010e', kind: 'conclusion', label: '核心主张', parent_id: 'n_root', origin: 'body', stage: 'committed' },
+    { id: 'g_21aa36', kind: 'ghost_question', label: '思考盲点', parent_id: 'n_root', origin: 'body', stage: 'committed' },
+  ];
+  const targets = {
+    n_root: { x: 0, y: 0 },
+    n_conclusion_aa010e: { x: -138.7, y: 164 },
+    g_21aa36: { x: 138.7, y: 164 },
+  };
+  const measuredSizes = {
+    n_root: { width: 248, height: 112 },
+    n_conclusion_aa010e: { width: 248, height: 164 },
+    g_21aa36: { width: 248, height: 130 },
+  };
+
+  // Frame 0 (n_conclusion still at x=0, ghost at target x=138.7) & mid-flight (t=0.10s: cX=-77.3, gX=105.9, gY=125.9)
+  const frames = [
+    { n_root: { x: 0, y: 0 }, n_conclusion_aa010e: { x: 0, y: 164 }, g_21aa36: { x: 138.7, y: 164 } },
+    { n_root: { x: 0, y: 0 }, n_conclusion_aa010e: { x: 0, y: 164 }, g_21aa36: { x: 61, y: 74 } },
+    { n_root: { x: 0, y: 0 }, n_conclusion_aa010e: { x: -77.3, y: 164 }, g_21aa36: { x: 105.9, y: 125.9 } },
+  ];
+  for (const frame of frames) {
+    const resolved = resolveSiblingSpringClearance(nodes, frame, targets, measuredSizes, 'vertical');
+    const cPos = resolved.n_conclusion_aa010e!;
+    const gPos = resolved.g_21aa36!;
+    const gap = gPos.x - (cPos.x + CARD_WIDTH);
+    assert.ok(
+      gap >= 23.9,
+      `expected >=24px horizontal clearance between DEC and GAP, got ${gap.toFixed(2)} (cX=${cPos.x}, gX=${gPos.x})`,
+    );
+  }
+
+  // Pinned sibling must stay fixed (dx=0, dy=0) while unpinned sibling shifts clear
+  const pinnedFrame = {
+    n_root: { x: 0, y: 0 },
+    n_conclusion_aa010e: { x: -20, y: 164 },
+    g_21aa36: { x: 100, y: 164 },
+  };
+  const withPin = resolveSiblingSpringClearance(
+    nodes,
+    pinnedFrame,
+    targets,
+    measuredSizes,
+    'vertical',
+    new Set(['n_conclusion_aa010e']),
+  );
+  assert.deepEqual(withPin.n_conclusion_aa010e, pinnedFrame.n_conclusion_aa010e);
+  assert.ok(withPin.g_21aa36!.x >= pinnedFrame.n_conclusion_aa010e.x + CARD_WIDTH + 23.9);
+
+  // Overlapping targets (e.g. collapsing/folding into parent) must be left untouched
+  const foldingTargets = {
+    n_root: { x: 0, y: 0 },
+    n_conclusion_aa010e: { x: 0, y: 40 },
+    g_21aa36: { x: 0, y: 40 },
+  };
+  const foldingFrame = {
+    n_root: { x: 0, y: 0 },
+    n_conclusion_aa010e: { x: -10, y: 80 },
+    g_21aa36: { x: 10, y: 80 },
+  };
+  const foldingOut = resolveSiblingSpringClearance(nodes, foldingFrame, foldingTargets, measuredSizes, 'vertical');
+  assert.equal(foldingOut, foldingFrame);
+
+  // Already separated settled siblings return the exact input reference (zero allocations)
+  const settledFrame = {
+    n_root: { x: 0, y: 0 },
+    n_conclusion_aa010e: { x: -138.7, y: 164 },
+    g_21aa36: { x: 138.7, y: 164 },
+  };
+  const settledOut = resolveSiblingSpringClearance(nodes, settledFrame, targets, measuredSizes, 'vertical');
+  assert.equal(settledOut, settledFrame);
 });

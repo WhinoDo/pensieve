@@ -7,11 +7,14 @@ import {
   createThinkingCell,
   serializeCells,
 } from '../writing/thinkingCells.ts';
+import * as thinkingLayout from './layout.ts';
 import { reanchorGraphEvidenceForTextEdit } from './prune.ts';
 import { resolveSpatialNeighbor } from './treeNavigation.ts';
 import {
+  extractPinnedPositions,
   getCardDisplayMeta,
   verifyCodePointEvidence,
+  type PinnedPositionMap,
   type Point2D,
   type ThinkingGraphState,
   type ThinkingNode,
@@ -577,4 +580,173 @@ test('轮盘触发发散同步左侧模式胶囊、归档清空按钮紧凑高�
     /^\.tg-residual-banner\s+button$/,
   ).join('\n');
   assert.match(residualBtnCss, /min-height:\s*26px\s*;/);
+});
+
+test('BUG-17fbf1-R4-1: 悬浮写作舱「居底」模式始终抬离右下角 .tg-bottom-right-dock / .tg-footer 安全线，杜绝 1440×900 选卡提示与光点漫游重叠', () => {
+  const css = fs.readFileSync(new URL('./thinking-graph.css', import.meta.url), 'utf8');
+  const podSrc = fs.readFileSync(new URL('../writing/FloatingEditorPod.tsx', import.meta.url), 'utf8');
+
+  // 1) .floating-editor-pod--expanded.floating-editor-pod--dock-bottom 必须整体抬升至 bottom >= 54px（高于 bottom: 12px + 30px 的 .tg-bottom-right-dock）
+  const bottomDockCss = extractDeclarationsForSelector(
+    css,
+    /^\.floating-editor-pod--expanded\.floating-editor-pod--dock-bottom$/,
+  ).join('\n');
+  const bottomMatch = bottomDockCss.match(/\bbottom\s*:\s*(\d+)px\s*;/);
+  assert.ok(bottomMatch, 'expected explicit bottom px on .floating-editor-pod--expanded.floating-editor-pod--dock-bottom');
+  assert.ok(
+    Number(bottomMatch[1]) >= 54,
+    `expected bottom dock clearance >= 54px above .tg-bottom-right-dock, got ${bottomMatch[1]}px`,
+  );
+  assert.match(
+    bottomDockCss,
+    /\bmax-height\s*:\s*calc\(\s*100%\s*-\s*120px\s*\)/,
+    'expected bottom-docked pod to reserve top + bottom chrome clearance via max-height: calc(100% - 120px)',
+  );
+
+  // 2) FloatingEditorPod.tsx 的 safeInsets.bottom 计算必须计入 54px 居底抬升，防止 fitView 与拍板条贴顶
+  assert.match(podSrc, /BOTTOM_DOCK_CLEARANCE\s*=\s*54/);
+});
+
+test('BUG-17fbf1-R4-2: 手动拖拽锁定坐标按 diaryId 与布局方向持久化到 localStorage，未再流式或打点即刷新仍保持锚定与整理计数', () => {
+  const layoutRecord = thinkingLayout as Record<string, unknown>;
+  assert.equal(
+    typeof layoutRecord.readStoredPinnedPositionsByLayout,
+    'function',
+    'expected readStoredPinnedPositionsByLayout helper in layout.ts',
+  );
+  assert.equal(
+    typeof layoutRecord.writeStoredPinnedPositionsByLayout,
+    'function',
+    'expected writeStoredPinnedPositionsByLayout helper in layout.ts',
+  );
+  assert.equal(
+    typeof layoutRecord.clearStoredPinnedPositionsByLayout,
+    'function',
+    'expected clearStoredPinnedPositionsByLayout helper in layout.ts',
+  );
+  assert.equal(
+    typeof layoutRecord.restorePinnedPositionsByLayout,
+    'function',
+    'expected restorePinnedPositionsByLayout helper in layout.ts',
+  );
+
+  const readStoredPinned = layoutRecord.readStoredPinnedPositionsByLayout as (
+    scopeId: string | null | undefined,
+  ) => thinkingLayout.PinnedPositionsByLayout | null;
+  const writeStoredPinned = layoutRecord.writeStoredPinnedPositionsByLayout as (
+    scopeId: string | null | undefined,
+    byLayout: thinkingLayout.PinnedPositionsByLayout,
+  ) => void;
+  const clearStoredPinned = layoutRecord.clearStoredPinnedPositionsByLayout as (
+    scopeId: string | null | undefined,
+  ) => void;
+  const restorePinned = layoutRecord.restorePinnedPositionsByLayout as (
+    loadedGraph: ThinkingGraphState,
+    extractedPins: PinnedPositionMap,
+    stored: thinkingLayout.PinnedPositionsByLayout | null,
+    ownerLayout: 'vertical' | 'horizontal' | 'radial',
+  ) => thinkingLayout.PinnedPositionsByLayout;
+
+  const store = new Map<string, string>();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        store.set(key, val);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    },
+  };
+
+  try {
+    const scopeId = 'diary-2026-10-08';
+    let byLayout = thinkingLayout.createEmptyPinnedPositionsByLayout();
+    byLayout = thinkingLayout.setPinnedPositionInLayout(byLayout, 'vertical', 'n_root', {
+      x: 45.5,
+      y: 75.1,
+    });
+    byLayout = thinkingLayout.setPinnedPositionInLayout(byLayout, 'horizontal', 'n_child', {
+      x: 310,
+      y: 120,
+    });
+    writeStoredPinned(scopeId, byLayout);
+
+    // 模拟刷新页面：服务端 active checkpoint 尚未包含本次拖拽后的 pinned 字段
+    const reloadedGraph: ThinkingGraphState = {
+      nodes: [
+        makeNode('n_root', null, '核心议题'),
+        makeNode('n_child', 'n_root', '子推演'),
+      ],
+      edges: [{ id: 'e1', from: 'n_root', to: 'n_child', relation: '展开' }],
+    };
+
+    const stored = readStoredPinned(scopeId);
+    assert.ok(stored, 'expected stored pinned positions to survive reload');
+    const restored = restorePinned(
+      reloadedGraph,
+      extractPinnedPositions(reloadedGraph),
+      stored,
+      'vertical',
+    );
+    assert.deepEqual(restored.vertical, { n_root: { x: 45.5, y: 75.1 } });
+    assert.deepEqual(restored.horizontal, { n_child: { x: 310, y: 120 } });
+
+    // 用户点击「整理」清空当前纵向布局并刷新，即使后端旧快照曾带 pinned 也不能复活
+    const clearedVertical = thinkingLayout.clearPinsInLayout(restored, 'vertical');
+    writeStoredPinned(scopeId, clearedVertical);
+    const graphWithStaleBackendPin: ThinkingGraphState = {
+      nodes: [
+        { ...makeNode('n_root', null, '核心议题'), pinned: true, x: 45.5, y: 75.1 },
+        makeNode('n_child', 'n_root', '子推演'),
+      ],
+      edges: [{ id: 'e1', from: 'n_root', to: 'n_child', relation: '展开' }],
+    };
+    const restoredAfterReset = restorePinned(
+      graphWithStaleBackendPin,
+      extractPinnedPositions(graphWithStaleBackendPin),
+      readStoredPinned(scopeId),
+      'vertical',
+    );
+    assert.deepEqual(restoredAfterReset.vertical, {});
+    assert.deepEqual(restoredAfterReset.horizontal, { n_child: { x: 310, y: 120 } });
+
+    // 回滚或清空画布后清除本地覆盖，退回读取目标检查点自身坐标
+    clearStoredPinned(scopeId);
+    assert.equal(readStoredPinned(scopeId), null);
+    const restoredFromRollback = restorePinned(
+      graphWithStaleBackendPin,
+      extractPinnedPositions(graphWithStaleBackendPin),
+      null,
+      'vertical',
+    );
+    assert.deepEqual(restoredFromRollback.vertical, { n_root: { x: 45.5, y: 75.1 } });
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+
+  // 验证 useThinkingSession.ts 在 pinPosition / unlockPin / resetAllPins 中同步持久化坐标，且在回滚与清空时清理
+  const sessionSrc = fs.readFileSync(new URL('./useThinkingSession.ts', import.meta.url), 'utf8');
+  assert.match(sessionSrc, /writeStoredPinnedPositionsByLayout/);
+  assert.match(sessionSrc, /readStoredPinnedPositionsByLayout/);
+  assert.match(sessionSrc, /clearStoredPinnedPositionsByLayout/);
+  assert.match(sessionSrc, /restorePinnedPositionsByLayout/);
+  assert.match(
+    sessionSrc,
+    /const\s+pinPosition\s*=\s*useCallback\([\s\S]*?persistPinnedByLayout\(/,
+  );
+  assert.match(
+    sessionSrc,
+    /const\s+unlockPin\s*=\s*useCallback\([\s\S]*?persistPinnedByLayout\(/,
+  );
+  assert.match(
+    sessionSrc,
+    /const\s+resetAllPins\s*=\s*useCallback\([\s\S]*?persistPinnedByLayout\(/,
+  );
 });

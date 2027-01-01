@@ -28,6 +28,7 @@ import {
   shouldDeferCloudIncrementalSync,
 } from './debounce';
 import { applyGraphDeletionUndo, diffGraphDeletion, type GraphDeletionPatch } from './deleteUndo';
+import { resolveStreamDoneSyncAction } from './streamDoneGuard';
 import { playUiSound } from '../../ui/sound';
 import {
   buildCellNodeIndex,
@@ -43,16 +44,20 @@ import {
 } from '../writing/thinkingCells';
 import {
   clearPinsInLayout,
+  clearStoredPinnedPositionsByLayout,
   createEmptyPinnedPositionsByLayout,
   extractRemovedPinsByLayout,
   getPinnedPositionsForLayout,
   mergePinnedPositionsByLayout,
   prunePinnedPositionsByLayout,
   readStoredPinLayoutScope,
+  readStoredPinnedPositionsByLayout,
   replacePinsInLayout,
+  restorePinnedPositionsByLayout,
   setPinnedPositionInLayout,
   unlockPinInLayout,
   writeStoredPinLayoutScope,
+  writeStoredPinnedPositionsByLayout,
   type PinnedPositionsByLayout,
 } from './layout';
 import {
@@ -330,26 +335,37 @@ export function useThinkingSession({
     pinnedRef.current = getPinnedPositionsForLayout(next, layoutModeRef.current);
   }, []);
 
-  const commitPinsForCurrentLayout = useCallback(
-    (nextPins: PinnedPositionMap) => {
-      commitPinnedByLayout(
-        replacePinsInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nextPins),
-      );
+  const persistPinnedByLayout = useCallback(
+    (next: PinnedPositionsByLayout, targetDiaryId?: string) => {
+      commitPinnedByLayout(next);
+      writeStoredPinnedPositionsByLayout(targetDiaryId ?? diaryIdRef.current, next);
     },
     [commitPinnedByLayout],
   );
 
+  const commitPinsForCurrentLayout = useCallback(
+    (nextPins: PinnedPositionMap) => {
+      persistPinnedByLayout(
+        replacePinsInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nextPins),
+      );
+    },
+    [persistPinnedByLayout],
+  );
+
   const restorePinnedFromLoadedGraph = useCallback(
     (loadedGraph: ThinkingGraphState, targetDiaryId: string) => {
-      const extracted = extractPinnedPositions(loadedGraph);
-      if (Object.keys(extracted).length === 0) {
-        commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
-        return;
-      }
       const ownerLayout = readStoredPinLayoutScope(targetDiaryId) ?? 'vertical';
-      commitPinnedByLayout(
-        replacePinsInLayout(createEmptyPinnedPositionsByLayout(), ownerLayout, extracted),
+      const stored = readStoredPinnedPositionsByLayout(targetDiaryId);
+      const restored = restorePinnedPositionsByLayout(
+        loadedGraph,
+        extractPinnedPositions(loadedGraph),
+        stored,
+        ownerLayout,
       );
+      commitPinnedByLayout(restored);
+      if (stored !== null && restored !== stored) {
+        writeStoredPinnedPositionsByLayout(targetDiaryId, restored);
+      }
     },
     [commitPinnedByLayout],
   );
@@ -373,9 +389,14 @@ export function useThinkingSession({
     setRoutingCasesVersion((prev) => prev + 1);
   }, []);
 
-  const pruneWeighedSelectionsForAlive = useCallback((aliveIds: ReadonlySet<string>) => {
-    setWeighedIssueSelections((prev) => pruneWeighedIssueSelections(prev, aliveIds));
-  }, []);
+  const pruneWeighedSelectionsForAlive = useCallback(
+    (aliveIds: ReadonlySet<string>, survivingGraph?: ThinkingGraphState) => {
+      setWeighedIssueSelections((prev) =>
+        pruneWeighedIssueSelections(prev, aliveIds, survivingGraph),
+      );
+    },
+    [],
+  );
 
   /** 串行持久化轻量剪枝或偏移重锚检查点，防止连续清格→删格或归档竞态覆盖较新快照。 */
   const persistPrunedCheckpoint = useCallback(
@@ -550,6 +571,8 @@ export function useThinkingSession({
           lastStreamedBodyRef.current = '';
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
+          clearStoredPinnedPositionsByLayout(targetDiaryId);
+          commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
           clearCellOwnerMap(targetDiaryId);
           pruneWeighedSelectionsForAlive(new Set());
           return;
@@ -559,7 +582,7 @@ export function useThinkingSession({
         if (prunedEmptyOwners) {
           commitCellOwnerMap(prunedEmptyOwners, targetDiaryId);
         }
-        pruneWeighedSelectionsForAlive(emptyAliveIds);
+        pruneWeighedSelectionsForAlive(emptyAliveIds, reconciledEmpty.graph);
         graphRef.current = reconciledEmpty.graph;
         setGraph(reconciledEmpty.graph);
         restorePinnedFromLoadedGraph(reconciledEmpty.graph, targetDiaryId);
@@ -618,6 +641,8 @@ export function useThinkingSession({
           lastStreamedBodyRef.current = '';
           lastSyncedBodyRef.current = '';
           setSyncedBody('');
+          clearStoredPinnedPositionsByLayout(targetDiaryId);
+          commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
           clearCellOwnerMap(targetDiaryId);
           pruneWeighedSelectionsForAlive(new Set());
           return;
@@ -686,6 +711,7 @@ export function useThinkingSession({
     },
     [
       restorePinnedFromLoadedGraph,
+      commitPinnedByLayout,
       clearCellOwnerMap,
       commitCellOwnerMap,
       pruneWeighedSelectionsForAlive,
@@ -944,7 +970,11 @@ export function useThinkingSession({
       );
       const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
       if (nextByLayout !== pinnedByLayoutRef.current) {
-        commitPinnedByLayout(nextByLayout);
+        if (readStoredPinnedPositionsByLayout(diaryIdRef.current) !== null) {
+          persistPinnedByLayout(nextByLayout);
+        } else {
+          commitPinnedByLayout(nextByLayout);
+        }
       }
       const nextPinned = getPinnedPositionsForLayout(nextByLayout, layoutModeRef.current);
 
@@ -960,7 +990,12 @@ export function useThinkingSession({
       }
 
       if (removedSet.size > 0) {
-        pruneWeighedSelectionsForAlive(aliveIds);
+        const survivingNodes = graphRef.current.nodes.filter((n) => !removedSet.has(n.id));
+        const survivingGraph: ThinkingGraphState = {
+          nodes: survivingNodes,
+          edges: graphRef.current.edges.filter((e) => aliveIds.has(e.from) && aliveIds.has(e.to)),
+        };
+        pruneWeighedSelectionsForAlive(aliveIds, survivingGraph);
         setSidecarHints((prev) =>
           prev.filter((h) => !h.target_node_id || !removedSet.has(h.target_node_id)),
         );
@@ -1308,6 +1343,8 @@ export function useThinkingSession({
       const streamBatchId = (generationBatchRef.current += 1);
       const batchNodeIds: string[] = [];
       const batchParentIds = new Set<string>();
+      const preStreamSyncedBody = lastSyncedBodyRef.current;
+      let sawStreamError = false;
 
       void streamThinkingGraph(
         {
@@ -1381,7 +1418,7 @@ export function useThinkingSession({
             graphRef.current = nextGraph;
             setGraph(nextGraph);
             if (evt.op.op === 'remove_node') {
-              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)), nextGraph);
             }
             if (evt.op.op === 'upsert_node') {
               if (!existedBefore) {
@@ -1453,7 +1490,11 @@ export function useThinkingSession({
               const aliveIds = new Set(nextGraph.nodes.map((n) => n.id));
               const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
               if (nextByLayout !== pinnedByLayoutRef.current) {
-                commitPinnedByLayout(nextByLayout);
+                if (readStoredPinnedPositionsByLayout(diaryIdRef.current) !== null) {
+                  persistPinnedByLayout(nextByLayout);
+                } else {
+                  commitPinnedByLayout(nextByLayout);
+                }
               }
               if (cellOwnerMapRef.current.size > 0) {
                 const nextOwners = new Map(cellOwnerMapRef.current);
@@ -1509,6 +1550,8 @@ export function useThinkingSession({
           },
           onError: (evt) => {
             if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            sawStreamError = true;
+            lastSyncedBodyRef.current = preStreamSyncedBody;
             setTelemetry((prev) => ({
               ...prev,
               phase: 'error',
@@ -1517,29 +1560,41 @@ export function useThinkingSession({
           },
           onDone: (evt) => {
             if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            lastStreamedBodyRef.current = syncText;
-            if (!evt.skipped) {
+            const syncAction = resolveStreamDoneSyncAction(evt, sawStreamError);
+            if (syncAction.commitStreamed) {
+              lastStreamedBodyRef.current = syncText;
+            }
+            if (syncAction.commitSynced) {
               lastSyncedBodyRef.current = syncText;
               setSyncedBody(syncText);
             }
-            if (evt.ckpt_id) {
+            if (!syncAction.isFailed && evt.ckpt_id) {
               activeCkptRef.current = evt.ckpt_id;
               setActiveCkptId(evt.ckpt_id);
             }
             if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
               generatorModelRef.current = evt.generator_model.trim();
             }
-            if (typeof evt.board_title === 'string' && evt.board_title.trim()) {
+            if (
+              !syncAction.isFailed &&
+              typeof evt.board_title === 'string' &&
+              evt.board_title.trim()
+            ) {
               onBoardTitleSuggestedRef.current?.(evt.board_title.trim());
             }
-            if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
+            if (
+              !syncAction.isFailed &&
+              !evt.skipped &&
+              evt.ops_count > 0 &&
+              recentCapturedPrunesRef.current.length > 0
+            ) {
               bumpRoutingCasesVersion();
             }
             activeRunCellIdRef.current = null;
             setRunningCellId(null);
             setTelemetry((prev) => ({
               ...prev,
-              phase: prev.phase === 'error' ? 'error' : 'ready',
+              phase: syncAction.isFailed || prev.phase === 'error' ? 'error' : 'ready',
               tokPerSec:
                 typeof evt.tok_per_sec === 'number' && evt.tok_per_sec > 0
                   ? evt.tok_per_sec
@@ -1780,8 +1835,20 @@ export function useThinkingSession({
       graphRef.current = nextGraph;
       setGraph(nextGraph);
 
-      commitPinnedByLayout(prunePinnedPositionsByLayout(pinnedByLayoutRef.current, keptIds));
-      pruneWeighedSelectionsForAlive(keptIds);
+      if (keptIds.size === 0) {
+        clearStoredPinnedPositionsByLayout(diaryIdRef.current);
+        commitPinnedByLayout(createEmptyPinnedPositionsByLayout());
+      } else {
+        const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, keptIds);
+        if (nextByLayout !== pinnedByLayoutRef.current) {
+          if (readStoredPinnedPositionsByLayout(diaryIdRef.current) !== null) {
+            persistPinnedByLayout(nextByLayout);
+          } else {
+            commitPinnedByLayout(nextByLayout);
+          }
+        }
+      }
+      pruneWeighedSelectionsForAlive(keptIds, nextGraph);
       collapsedRef.current = new Set();
       setCollapsedNodeIds(new Set());
       setFocusedNodeId(null);
@@ -2005,20 +2072,20 @@ export function useThinkingSession({
     (nodeId: string, pos: Point2D) => {
       const mode = layoutModeRef.current;
       writeStoredPinLayoutScope(diaryIdRef.current, mode);
-      commitPinnedByLayout(
+      persistPinnedByLayout(
         setPinnedPositionInLayout(pinnedByLayoutRef.current, mode, nodeId, pos),
       );
     },
-    [commitPinnedByLayout],
+    [persistPinnedByLayout],
   );
 
   const unlockPin = useCallback(
     (nodeId: string) => {
-      commitPinnedByLayout(
+      persistPinnedByLayout(
         unlockPinInLayout(pinnedByLayoutRef.current, layoutModeRef.current, nodeId),
       );
     },
-    [commitPinnedByLayout],
+    [persistPinnedByLayout],
   );
 
   const resetAllPins = useCallback(() => {
@@ -2027,7 +2094,7 @@ export function useThinkingSession({
     const hasNodePins = graphRef.current.nodes.some((n) => n.pinned);
     if (!hasMapPins && !hasNodePins) return;
 
-    commitPinnedByLayout(clearPinsInLayout(pinnedByLayoutRef.current, mode));
+    persistPinnedByLayout(clearPinsInLayout(pinnedByLayoutRef.current, mode));
 
     if (hasNodePins) {
       const cleaned: ThinkingGraphState = {
@@ -2039,13 +2106,13 @@ export function useThinkingSession({
       graphRef.current = cleaned;
       setGraph(cleaned);
     }
-  }, [commitPinnedByLayout]);
+  }, [persistPinnedByLayout]);
 
   const removeNodeLocal = useCallback((nodeId: string) => {
     const nextGraph = applyGraphOpClient(graphRef.current, { op: 'remove_node', id: nodeId });
     graphRef.current = nextGraph;
     setGraph(nextGraph);
-    pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+    pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)), nextGraph);
   }, [pruneWeighedSelectionsForAlive]);
 
   const dismissSidecarHint = useCallback(
@@ -2209,7 +2276,8 @@ export function useThinkingSession({
         setActiveCkptId(target.ckpt_id);
         graphRef.current = target.graph;
         setGraph(target.graph);
-        pruneWeighedSelectionsForAlive(new Set(target.graph.nodes.map((n) => n.id)));
+        pruneWeighedSelectionsForAlive(new Set(target.graph.nodes.map((n) => n.id)), target.graph);
+        clearStoredPinnedPositionsByLayout(diaryId);
         restorePinnedFromLoadedGraph(target.graph, diaryId);
         const targetCollapsed = new Set(
           target.graph.nodes.filter((n) => n.collapsed).map((n) => n.id),
@@ -2276,6 +2344,8 @@ export function useThinkingSession({
       errorMessage: null,
       activeKb: [],
     }));
+    const preReapplySyncedBody = lastSyncedBodyRef.current;
+    let sawReapplyError = false;
     try {
       await streamThinkingGraph(
         {
@@ -2343,7 +2413,7 @@ export function useThinkingSession({
             graphRef.current = nextGraph;
             setGraph(nextGraph);
             if (evt.op.op === 'remove_node') {
-              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)));
+              pruneWeighedSelectionsForAlive(new Set(nextGraph.nodes.map((n) => n.id)), nextGraph);
             }
             if (evt.op.op === 'upsert_node') {
               if (lastGatePredictionRef.current) {
@@ -2410,6 +2480,8 @@ export function useThinkingSession({
           },
           onError: (evt) => {
             if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
+            sawReapplyError = true;
+            lastSyncedBodyRef.current = preReapplySyncedBody;
             setTelemetry((prev) => ({
               ...prev,
               phase: 'error',
@@ -2418,23 +2490,35 @@ export function useThinkingSession({
           },
           onDone: (evt) => {
             if (evt.seq !== latestSeqRef.current || controller.signal.aborted) return;
-            lastStreamedBodyRef.current = body;
-            if (!evt.skipped) {
+            const syncAction = resolveStreamDoneSyncAction(evt, sawReapplyError);
+            if (syncAction.commitStreamed) {
+              lastStreamedBodyRef.current = body;
+            }
+            if (syncAction.commitSynced) {
               lastSyncedBodyRef.current = body;
             }
-            if (evt.ckpt_id) setActiveCkptId(evt.ckpt_id);
+            if (!syncAction.isFailed && evt.ckpt_id) setActiveCkptId(evt.ckpt_id);
             if (typeof evt.generator_model === 'string' && evt.generator_model.trim()) {
               generatorModelRef.current = evt.generator_model.trim();
             }
-            if (typeof evt.board_title === 'string' && evt.board_title.trim()) {
+            if (
+              !syncAction.isFailed &&
+              typeof evt.board_title === 'string' &&
+              evt.board_title.trim()
+            ) {
               onBoardTitleSuggestedRef.current?.(evt.board_title.trim());
             }
-            if (!evt.skipped && evt.ops_count > 0 && recentCapturedPrunesRef.current.length > 0) {
+            if (
+              !syncAction.isFailed &&
+              !evt.skipped &&
+              evt.ops_count > 0 &&
+              recentCapturedPrunesRef.current.length > 0
+            ) {
               bumpRoutingCasesVersion();
             }
             setTelemetry((prev) => ({
               ...prev,
-              phase: prev.phase === 'error' ? 'error' : 'ready',
+              phase: syncAction.isFailed || prev.phase === 'error' ? 'error' : 'ready',
               tokPerSec:
                 typeof evt.tok_per_sec === 'number' && evt.tok_per_sec > 0
                   ? evt.tok_per_sec
@@ -2723,7 +2807,7 @@ export function useThinkingSession({
       });
       graphRef.current = res.graph;
       setGraph(res.graph);
-      pruneWeighedSelectionsForAlive(new Set(res.graph.nodes.map((n) => n.id)));
+      pruneWeighedSelectionsForAlive(new Set(res.graph.nodes.map((n) => n.id)), res.graph);
       if (res.checkpoint) {
         const ckpt = res.checkpoint;
         setActiveCkptId(ckpt.ckpt_id);
@@ -2808,7 +2892,11 @@ export function useThinkingSession({
 
       const nextByLayout = prunePinnedPositionsByLayout(pinnedByLayoutRef.current, aliveIds);
       if (nextByLayout !== pinnedByLayoutRef.current) {
-        commitPinnedByLayout(nextByLayout);
+        if (readStoredPinnedPositionsByLayout(diaryIdRef.current) !== null) {
+          persistPinnedByLayout(nextByLayout);
+        } else {
+          commitPinnedByLayout(nextByLayout);
+        }
       }
 
       setCollapsedNodeIds((prev) => {
@@ -2829,7 +2917,7 @@ export function useThinkingSession({
       });
 
       setFocusedNodeId((prev) => (prev && !aliveIds.has(prev) ? null : prev));
-      pruneWeighedSelectionsForAlive(aliveIds);
+      pruneWeighedSelectionsForAlive(aliveIds, graphRef.current);
       setSidecarHints((prev) =>
         prev.filter((h) => !h.target_node_id || aliveIds.has(h.target_node_id)),
       );
@@ -2952,7 +3040,11 @@ export function useThinkingSession({
         entry.pinsByLayout,
       );
       if (mergedPins !== pinnedByLayoutRef.current) {
-        commitPinnedByLayout(mergedPins);
+        if (readStoredPinnedPositionsByLayout(diaryIdRef.current) !== null) {
+          persistPinnedByLayout(mergedPins);
+        } else {
+          commitPinnedByLayout(mergedPins);
+        }
       }
       for (const { node } of entry.patch.removedNodes) {
         retractMatchingNoisePrunes('manual_create', { nodeId: node.id });
@@ -3639,7 +3731,8 @@ export function useThinkingSession({
     const aliveIds = new Set(ckpt.graph.nodes.map((n) => n.id));
     graphRef.current = ckpt.graph;
     setGraph(ckpt.graph);
-    pruneWeighedSelectionsForAlive(aliveIds);
+    pruneWeighedSelectionsForAlive(aliveIds, ckpt.graph);
+    clearStoredPinnedPositionsByLayout(diaryIdRef.current);
     restorePinnedFromLoadedGraph(ckpt.graph, diaryIdRef.current);
     activeCkptRef.current = ckpt.ckpt_id;
     setActiveCkptId(ckpt.ckpt_id);

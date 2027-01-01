@@ -1192,6 +1192,111 @@ const PIN_PENALTY_WEIGHT = 1e9;
 const SETTLED_PENALTY_WEIGHT = 1e6;
 const PARENT_INVERSION_PENALTY = 5e5;
 const UNPINNED_PENALTY_WEIGHT = 1e4;
+const SIBLING_CLEARANCE_MAX_PASSES = 4;
+
+/**
+ * 保证同父节点的兄弟卡片在弹性入场与布局切换过渡帧（含首帧）内不互相遮挡正文：
+ * - 仅对目标包围盒本身已无重叠的同父兄弟生效（折叠收拢进父节点、已重合目标均跳过）；
+ * - 严格保持 fixedIds（pinnedIds / draggingId）内的固定卡片坐标不变；
+ * - 无冲突时直接返回原 positions 对象引用（零额外分配）。
+ */
+export function resolveSiblingSpringClearance(
+  nodes: readonly ThinkingNode[],
+  positions: Record<string, Point2D>,
+  targets: Record<string, Point2D>,
+  measuredSizes: Record<string, NodeSize> | undefined,
+  mode: LayoutMode,
+  fixedIds?: ReadonlySet<string>,
+): Record<string, Point2D> {
+  if (mode === 'radial' || nodes.length < 2) return positions;
+  const gap = mode === 'horizontal' ? HORIZONTAL_V_GAP : VERTICAL_H_GAP;
+
+  const byParent = new Map<string, ThinkingNode[]>();
+  for (const node of nodes) {
+    if (!node.parent_id) continue;
+    if (!positions[node.id] || !targets[node.id]) continue;
+    const bucket = byParent.get(node.parent_id);
+    if (bucket) bucket.push(node);
+    else byParent.set(node.parent_id, [node]);
+  }
+  if (byParent.size === 0) return positions;
+
+  let next: Record<string, Point2D> | null = null;
+  const readPos = (id: string): Point2D => (next ? next[id]! : positions[id]!);
+  const writePos = (id: string, pt: Point2D): void => {
+    if (!next) next = { ...positions };
+    next[id] = pt;
+  };
+
+  for (const group of byParent.values()) {
+    if (group.length < 2) continue;
+    const sorted = [...group].sort((a, b) => {
+      const ta = targets[a.id]!;
+      const tb = targets[b.id]!;
+      return mode === 'horizontal'
+        ? ta.y - tb.y || ta.x - tb.x || a.id.localeCompare(b.id)
+        : ta.x - tb.x || ta.y - tb.y || a.id.localeCompare(b.id);
+    });
+
+    for (let pass = 0; pass < SIBLING_CLEARANCE_MAX_PASSES; pass += 1) {
+      let moved = false;
+      for (let i = 0; i < sorted.length - 1; i += 1) {
+        const a = sorted[i]!;
+        const b = sorted[i + 1]!;
+        const aW = clampMeasuredWidth(measuredSizes?.[a.id]);
+        const aH = clampMeasuredHeight(measuredSizes?.[a.id]);
+        const bW = clampMeasuredWidth(measuredSizes?.[b.id]);
+        const bH = clampMeasuredHeight(measuredSizes?.[b.id]);
+        const ta = targets[a.id]!;
+        const tb = targets[b.id]!;
+        const aFixed = Boolean(fixedIds?.has(a.id));
+        const bFixed = Boolean(fixedIds?.has(b.id));
+        if (aFixed && bFixed) continue;
+
+        if (mode === 'vertical') {
+          if (tb.x - (ta.x + aW) < gap - PIN_OVERLAP_EPS) continue;
+          const pa = readPos(a.id);
+          const pb = readPos(b.id);
+          const overlapY = Math.min(pa.y + aH, pb.y + bH) - Math.max(pa.y, pb.y);
+          if (overlapY <= PIN_OVERLAP_EPS) continue;
+          const needed = pa.x + aW + gap - pb.x;
+          if (needed <= PIN_OVERLAP_EPS) continue;
+          if (aFixed) {
+            writePos(b.id, { x: roundCoord(pb.x + needed), y: pb.y });
+          } else if (bFixed) {
+            writePos(a.id, { x: roundCoord(pa.x - needed), y: pa.y });
+          } else {
+            const half = needed / 2;
+            writePos(a.id, { x: roundCoord(pa.x - half), y: pa.y });
+            writePos(b.id, { x: roundCoord(pb.x + half), y: pb.y });
+          }
+          moved = true;
+        } else {
+          if (tb.y - (ta.y + aH) < gap - PIN_OVERLAP_EPS) continue;
+          const pa = readPos(a.id);
+          const pb = readPos(b.id);
+          const overlapX = Math.min(pa.x + aW, pb.x + bW) - Math.max(pa.x, pb.x);
+          if (overlapX <= PIN_OVERLAP_EPS) continue;
+          const needed = pa.y + aH + gap - pb.y;
+          if (needed <= PIN_OVERLAP_EPS) continue;
+          if (aFixed) {
+            writePos(b.id, { x: pb.x, y: roundCoord(pb.y + needed) });
+          } else if (bFixed) {
+            writePos(a.id, { x: pa.x, y: roundCoord(pa.y - needed) });
+          } else {
+            const half = needed / 2;
+            writePos(a.id, { x: pa.x, y: roundCoord(pa.y - half) });
+            writePos(b.id, { x: pb.x, y: roundCoord(pb.y + half) });
+          }
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+  }
+
+  return next ?? positions;
+}
 
 type EscapeDirection = 'left' | 'right' | 'up' | 'down';
 
@@ -1520,6 +1625,7 @@ export function applyPinnedPositions(
 
 export const LAYOUT_MODE_STORAGE_KEY = 'pensieve-tg-layout-mode-v1';
 const PIN_LAYOUT_SCOPE_STORAGE_PREFIX = 'pensieve-tg-pin-layout-v1:';
+const PIN_POSITIONS_STORAGE_PREFIX = 'pensieve-tg-pinned-positions-v1:';
 const ALL_LAYOUT_MODES: readonly LayoutMode[] = ['vertical', 'horizontal', 'radial'];
 
 export type PinnedPositionsByLayout = Record<LayoutMode, PinnedPositionMap>;
@@ -1573,6 +1679,103 @@ export function writeStoredPinLayoutScope(
   } catch {
     // 忽略存储配额异常
   }
+}
+
+function sanitizeStoredPinBucket(rawBucket: unknown): PinnedPositionMap {
+  if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) {
+    return {};
+  }
+  const clean: PinnedPositionMap = {};
+  for (const [nodeId, rawPoint] of Object.entries(rawBucket as Record<string, unknown>)) {
+    if (!nodeId || !rawPoint || typeof rawPoint !== 'object' || Array.isArray(rawPoint)) {
+      continue;
+    }
+    const pointRecord = rawPoint as Record<string, unknown>;
+    const x = pointRecord.x;
+    const y = pointRecord.y;
+    if (
+      typeof x === 'number' &&
+      Number.isFinite(x) &&
+      typeof y === 'number' &&
+      Number.isFinite(y)
+    ) {
+      clean[nodeId] = {
+        x: Math.round(x * 10) / 10,
+        y: Math.round(y * 10) / 10,
+      };
+    }
+  }
+  return clean;
+}
+
+/** 读取指定作用域在 localStorage 持久化的跨布局锚定坐标映射（缺失或损坏返回 null）。 */
+export function readStoredPinnedPositionsByLayout(
+  scopeId: string | null | undefined,
+): PinnedPositionsByLayout | null {
+  if (typeof window === 'undefined' || !scopeId) return null;
+  try {
+    const raw = window.localStorage.getItem(`${PIN_POSITIONS_STORAGE_PREFIX}${scopeId}`);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      vertical: sanitizeStoredPinBucket(record.vertical),
+      horizontal: sanitizeStoredPinBucket(record.horizontal),
+      radial: sanitizeStoredPinBucket(record.radial),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 将指定作用域的跨布局锚定坐标映射持久化到 localStorage（含显式清空后的空对象）。 */
+export function writeStoredPinnedPositionsByLayout(
+  scopeId: string | null | undefined,
+  byLayout: PinnedPositionsByLayout,
+): void {
+  if (typeof window === 'undefined' || !scopeId) return;
+  try {
+    window.localStorage.setItem(
+      `${PIN_POSITIONS_STORAGE_PREFIX}${scopeId}`,
+      JSON.stringify({
+        vertical: byLayout.vertical,
+        horizontal: byLayout.horizontal,
+        radial: byLayout.radial,
+      }),
+    );
+  } catch {
+    // 忽略存储配额异常
+  }
+}
+
+/** 清除指定作用域的本地锚定坐标覆盖（用于整图清空或检查点回退）。 */
+export function clearStoredPinnedPositionsByLayout(scopeId: string | null | undefined): void {
+  if (typeof window === 'undefined' || !scopeId) return;
+  try {
+    window.localStorage.removeItem(`${PIN_POSITIONS_STORAGE_PREFIX}${scopeId}`);
+  } catch {
+    // 忽略存储异常
+  }
+}
+
+/** 结合本地持久化的跨布局坐标与服务端快照，恢复页面刷新后的锚定映射。 */
+export function restorePinnedPositionsByLayout(
+  loadedGraph: ThinkingGraphState,
+  extractedPins: PinnedPositionMap,
+  stored: PinnedPositionsByLayout | null,
+  ownerLayout: LayoutMode,
+): PinnedPositionsByLayout {
+  const aliveIds = new Set(loadedGraph.nodes.map((node) => node.id));
+  if (stored !== null) {
+    return prunePinnedPositionsByLayout(stored, aliveIds);
+  }
+  if (Object.keys(extractedPins).length === 0) {
+    return createEmptyPinnedPositionsByLayout();
+  }
+  return replacePinsInLayout(createEmptyPinnedPositionsByLayout(), ownerLayout, extractedPins);
 }
 
 /** 创建按布局方向隔离的空锚定坐标映射。 */

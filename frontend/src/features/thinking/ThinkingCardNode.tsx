@@ -17,6 +17,7 @@ import {
   type CandidateActionIntent,
 } from './cardActions';
 import { shouldIgnoreCardMouseLeave } from './cardHover';
+import { formatCardQuotePreview } from './cardQuotePreview';
 import { FormulaRenderer } from './FormulaRenderer';
 import {
   extractBoardPortalLinks,
@@ -96,6 +97,7 @@ export interface ThinkingCardNodeData extends Record<string, unknown> {
   isUnselectedOptionRoot?: boolean;
   weighableOptionCount?: number;
   isIssueDecided?: boolean;
+  hasBodyConclusion?: boolean;
   isSpineCard?: boolean;
   isSpineSupportMuted?: boolean;
   isExternalReference?: boolean;
@@ -196,6 +198,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
     isUnselectedOptionRoot = false,
     weighableOptionCount = 0,
     isIssueDecided = false,
+    hasBodyConclusion = false,
     isSpineCard = false,
     isSpineSupportMuted = false,
     isExternalReference = false,
@@ -241,7 +244,14 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
   const meta = getCardDisplayMeta(node);
   const kindBadge = getCardMeta(node.kind).badge;
-  const plainCardLabel = hideEmojiIcons ? stripEmojiText(node.label) : node.label;
+  const shouldPreserveLabelEmoji =
+    node.origin === 'body' ||
+    node.origin === 'node_input' ||
+    node.evidence?.source_type === 'diary_body';
+  const plainCardLabel =
+    hideEmojiIcons && !shouldPreserveLabelEmoji
+      ? stripEmojiText(node.label) || node.label
+      : node.label;
   const cardAriaLabel =
     meta.badge && meta.badge !== kindBadge
       ? `${kindBadge} · ${meta.badge}：${plainCardLabel}`
@@ -414,12 +424,16 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
   const rawVerifiedQuote =
     hasVerifiedEvidence && node.evidence?.quote ? node.evidence.quote : '';
+  const cleanedVerifiedQuote = formatCardQuotePreview(rawVerifiedQuote, {
+    isFormula,
+    hasLatex,
+  });
   const isDuplicateCompactQuote =
     !isExpanded &&
-    Boolean(rawVerifiedQuote) &&
+    Boolean(cleanedVerifiedQuote) &&
     (() => {
       const normLabel = normalizeForQuoteDedup(node.label);
-      const normQuote = normalizeForQuoteDedup(rawVerifiedQuote);
+      const normQuote = normalizeForQuoteDedup(cleanedVerifiedQuote);
       return Boolean(normQuote && normLabel.includes(normQuote));
     })();
   const shownQuote =
@@ -427,7 +441,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
       ? node.evidence.quote
       : isDuplicateCompactQuote
         ? ''
-        : rawVerifiedQuote;
+        : cleanedVerifiedQuote;
   const hasExtraRefs =
     !isSource &&
     (attachedRefs.length > 2 ||
@@ -776,16 +790,20 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                 {weighableOptionCount >= 2 ? (
                   <button
                     type="button"
-                    className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : ''}`}
+                    className={`tg-fork-weigh-chip nodrag${isIssueDecided ? ' is-decided' : hasBodyConclusion ? ' is-concluded' : ''}`}
                     aria-label={
                       isIssueDecided
                         ? '该分叉议题已拍板，点击查看或调整倾向'
-                        : `待拍板（${weighableOptionCount} 个选项），点击记录取舍判断`
+                        : hasBodyConclusion
+                          ? '该议题已有正文结论，点击可补充显式拍板倾向'
+                          : `待拍板（${weighableOptionCount} 个选项），点击记录取舍判断`
                     }
                     title={
                       isIssueDecided
                         ? '该分叉议题已记录拍板倾向（点击可查看或调整）'
-                        : `该议题下有 ${weighableOptionCount} 个分支待拍板（点击记录你的取舍判断）`
+                        : hasBodyConclusion
+                          ? '该议题已形成正文结论，点击可补充或调整显式拍板偏好'
+                          : `该议题下有 ${weighableOptionCount} 个分支待拍板（点击记录你的取舍判断）`
                     }
                     onClick={(event) => {
                       event.stopPropagation();
@@ -795,6 +813,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
                   >
                     {isIssueDecided ? (
                       '✓ 已拍板'
+                    ) : hasBodyConclusion ? (
+                      '正文已下结论'
                     ) : hideEmojiIcons ? (
                       `待拍板 (${weighableOptionCount})`
                     ) : (
@@ -916,7 +936,7 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         <div className="tg-card-body">
           <p ref={labelRef} className="tg-card-label">
-            {hideEmojiIcons ? stripEmojiText(node.label) : node.label}
+            {plainCardLabel}
           </p>
 
           {!isMacroLod && branchDiff?.status === 'modified' && branchDiff.baseLabel ? (
@@ -938,8 +958,8 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
         {isFormula || hasLatex ? (
           <div
             ref={formulaRef}
-            className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}${formulaOverflowing && !isExpanded ? ' is-overflowing nowheel' : ''}`}
-            data-formula-overflow={formulaOverflowing && !isExpanded ? 'true' : undefined}
+            className={`tg-card-formula${isExpanded ? ' is-expanded' : ''}${formulaOverflowing ? ' is-overflowing nowheel' : ''}`}
+            data-formula-overflow={formulaOverflowing ? 'true' : undefined}
             style={
               formulaScale < 1 && !isExpanded
                 ? ({ '--tg-formula-scale': String(formulaScale) } as CSSProperties)
@@ -1006,9 +1026,9 @@ function ThinkingCardNodeComponent({ data, positionAbsoluteX, positionAbsoluteY 
 
         {pluginFooterSlot}
 
-        {hasVisibleQuote && node.evidence ? (
-          <div ref={quoteRef} className="tg-card-quote" title={isExpanded ? undefined : node.evidence.quote}>
-            “{node.evidence.quote}”
+        {hasVisibleQuote && shownQuote ? (
+          <div ref={quoteRef} className="tg-card-quote" title={isExpanded ? undefined : shownQuote}>
+            “{shownQuote}”
           </div>
         ) : null}
 

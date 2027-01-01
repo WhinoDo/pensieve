@@ -47,6 +47,7 @@ const ORB_SIZE = 54;
 const ORB_DEFAULT_LEFT = 18;
 const ORB_DEFAULT_BOTTOM = 16;
 const STAGE_MARGIN = 16;
+const BOTTOM_DOCK_CLEARANCE = 54;
 const TOP_HUD_CLEARANCE = 64;
 const COMPACT_BREAKPOINT = 760;
 
@@ -428,7 +429,7 @@ export function FloatingEditorPod({
   const effectiveDock: FloatingDockMode = isCompact ? 'bottom' : dockMode;
 
   const maxEditorHeight = useMemo(() => {
-    const reserve = effectiveDock === 'bottom' ? 210 : 230;
+    const reserve = effectiveDock === 'bottom' ? 248 : 230;
     return Math.max(MIN_EDITOR_HEIGHT + 120, stageSize.height - reserve);
   }, [effectiveDock, stageSize.height]);
 
@@ -896,7 +897,7 @@ export function FloatingEditorPod({
         next.left = Math.max(next.left, usableLeft);
       } else if (effectiveDock === 'bottom') {
         const usableBottom = Math.min(
-          Math.round(podSize.height + STAGE_MARGIN + 24),
+          Math.round(podSize.height + BOTTOM_DOCK_CLEARANCE + 24),
           Math.max(baseBottom, Math.round(stageSize.height - 220)),
         );
         next.bottom = Math.max(next.bottom, usableBottom);

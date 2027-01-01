@@ -2940,6 +2940,7 @@ export function ThinkingGraphPane({
         isUnselectedOptionRoot: judgmentBranchProj.unselectedOptionRootIds.has(node.id),
         weighableOptionCount: judgmentBranchProj.weighableIssueOptionCounts.get(node.id) ?? 0,
         isIssueDecided: judgmentBranchProj.decidedIssueIds.has(node.id),
+        hasBodyConclusion: judgmentBranchProj.concludedIssueIds.has(node.id),
         isSpineCard: isJudgmentSpineKind(node.kind),
         isSpineSupportMuted: Boolean(spineFocusProj?.supportMutedNodeIds.has(node.id)),
         isExternalReference: isExternalReferenceNode(node),
@@ -4536,7 +4537,9 @@ export function ThinkingGraphPane({
                   </>
                 )}
               </p>
-              {onAddManualNode || onAttachReference || onLoadSampleBoard || onOpenModelSettings ? (
+              {telemetry.phase !== 'gating' &&
+              telemetry.phase !== 'streaming' &&
+              (onAddManualNode || onAttachReference || onLoadSampleBoard || onOpenModelSettings) ? (
                 <div className="tg-empty-actions">
                   {onLoadSampleBoard ? (
                     <button

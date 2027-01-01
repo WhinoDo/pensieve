@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   buildArchivedBranchesModel,
@@ -7,6 +8,7 @@ import {
   computeBodyTextDiff,
   computeCheckpointGraphDiff,
   computeGraphSignature,
+  createTimelineClickSuppressor,
   resolveActiveChain,
   shouldArchiveBeforeReset,
   summarizeCheckpointDelta,
@@ -662,4 +664,71 @@ test('BUG-20a4e0-R1-7: timeline dot metrics match 24px CSS dots and auto-scroll 
   assert.match(timelineTsx, /TIMELINE_DOT_SIZE_PX/);
   assert.match(timelineTsx, /computeTimelineScrollLeft/);
   assert.match(timelineTsx, /ResizeObserver/);
+});
+
+test('BUG-17fbf1-R2-1: 按 Esc 取消时间轴拖动预演后同步复位 suppressNextClickRef，后续点击检查点圆点不失效', () => {
+  const suppressNextClickRef = { current: false };
+  const pendingTimers = new Map<number, () => void>();
+  let nextTimerId = 1;
+  const suppressor = createTimelineClickSuppressor(suppressNextClickRef, {
+    setTimeout: (cb) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      pendingTimers.set(id, cb);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeout: (id) => {
+      pendingTimers.delete(id as unknown as number);
+    },
+  });
+
+  // 1) 拖动预演激活抑制，按 Esc 取消后必须同步复位为 false，后续点击 .tg-ckpt-dot/.tg-ckpt-ghost-dot 不被吞掉
+  suppressor.activate();
+  assert.equal(suppressNextClickRef.current, true);
+  suppressor.reset();
+  assert.equal(suppressNextClickRef.current, false);
+  assert.equal(suppressor.consumeIfSuppressed(), false);
+
+  // 2) 正常拖动松手后（finishDrag）：紧随 pointerup 的同位 click 被抑制并消费，第二次点击立即恢复正常
+  suppressor.activate();
+  suppressor.scheduleRelease(48);
+  assert.equal(suppressNextClickRef.current, true);
+  assert.equal(pendingTimers.size, 1);
+  assert.equal(suppressor.consumeIfSuppressed(), true);
+  assert.equal(suppressNextClickRef.current, false);
+  assert.equal(pendingTimers.size, 0);
+  assert.equal(suppressor.consumeIfSuppressed(), false);
+
+  // 3) 正常拖动松手在轨道空白处（未触发任何圆点 click）：延时定时器到期后自动复位，且新拖动会取消旧定时器
+  suppressor.activate();
+  suppressor.scheduleRelease(48);
+  const firstTimerId = [...pendingTimers.keys()][0]!;
+  // 在 48ms 内开启第二次拖动
+  suppressor.reset();
+  suppressor.activate();
+  assert.equal(pendingTimers.has(firstTimerId), false);
+  assert.equal(suppressNextClickRef.current, true);
+  // 若旧定时器仍错误存在，执行它也不能破坏第二次拖动的抑制；随后 scheduleRelease 到期应恢复 false
+  suppressor.scheduleRelease(48);
+  for (const cb of [...pendingTimers.values()]) cb();
+  assert.equal(suppressNextClickRef.current, false);
+
+  // 4) 验证 CheckpointTimeline.tsx 接入路径：Esc 取消、新按压、卸载、激活、延时释放与两类圆点 onClick
+  const timelineTsx = readFileSync(new URL('./CheckpointTimeline.tsx', import.meta.url), 'utf8');
+  const escapeMatch = timelineTsx.match(
+    /useEscapeLayer\([\s\S]*?if\s*\(\s*dragSessionRef\.current\s*\|\|\s*isScrubbing\s*\)\s*\{([\s\S]*?)return;\s*\}/,
+  );
+  assert.ok(escapeMatch, 'expected useEscapeLayer scrub-drag cancellation branch in CheckpointTimeline.tsx');
+  assert.match(
+    escapeMatch[1]!,
+    /suppressNextClickRef\.current\s*=\s*false|getClickSuppressor\(\)\.reset\(\)/,
+    'useEscapeLayer must synchronously reset suppressNextClickRef when cancelling a scrub drag',
+  );
+  assert.match(timelineTsx, /getClickSuppressor\(\)\.activate\(\)/);
+  assert.match(timelineTsx, /getClickSuppressor\(\)\.scheduleRelease\(\)/);
+  assert.equal(
+    (timelineTsx.match(/getClickSuppressor\(\)\.consumeIfSuppressed\(\)/g) ?? []).length,
+    2,
+    'expected both .tg-ckpt-ghost-dot and .tg-ckpt-dot onClick handlers to consume click suppression',
+  );
 });

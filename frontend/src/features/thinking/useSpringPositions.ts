@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CARD_HEIGHT, CARD_WIDTH } from './layout';
+import { CARD_HEIGHT, CARD_WIDTH, resolveSiblingSpringClearance } from './layout';
 import type { LayoutMode, NodeSize, Point2D, ThinkingNode } from './types';
 
 interface SpringBody {
@@ -83,7 +83,10 @@ export function useSpringPositions({
 }: UseSpringPositionsOptions): Record<string, Point2D> {
   const bodiesRef = useRef<Map<string, SpringBody>>(new Map());
   const prevSnapRef = useRef<Record<string, Point2D>>({});
+  const nodesRef = useRef<ThinkingNode[]>(nodes);
   const targetsRef = useRef<Record<string, Point2D>>(targets);
+  const measuredSizesRef = useRef<Record<string, NodeSize> | undefined>(measuredSizes);
+  const layoutModeRef = useRef<LayoutMode>(layoutMode);
   const pinnedRef = useRef<ReadonlySet<string>>(pinnedIds);
   const draggingRef = useRef<string | null>(draggingId);
   const onMovingChangeRef = useRef<((moving: boolean) => void) | undefined>(onMovingChange);
@@ -97,7 +100,10 @@ export function useSpringPositions({
     return initial;
   });
 
+  nodesRef.current = nodes;
   targetsRef.current = targets;
+  measuredSizesRef.current = measuredSizes;
+  layoutModeRef.current = layoutMode;
   pinnedRef.current = pinnedIds;
   draggingRef.current = draggingId;
   onMovingChangeRef.current = onMovingChange;
@@ -177,14 +183,32 @@ export function useSpringPositions({
 
     const commitSnapshotIfChanged = (): void => {
       const prevSnap = prevSnapRef.current;
+      const rawSnap: Record<string, Point2D> = {};
+      for (const [id, body] of bodies.entries()) {
+        rawSnap[id] = {
+          x: Math.round(body.x * 100) / 100,
+          y: Math.round(body.y * 100) / 100,
+        };
+      }
+      const activeDrag = draggingRef.current;
+      const currentPinned = pinnedRef.current;
+      const fixedIds = activeDrag ? new Set([...currentPinned, activeDrag]) : currentPinned;
+      const clearedSnap = resolveSiblingSpringClearance(
+        nodesRef.current,
+        rawSnap,
+        targetsRef.current,
+        measuredSizesRef.current,
+        layoutModeRef.current,
+        fixedIds,
+      );
+
       const snap: Record<string, Point2D> = {};
       let anyChanged = false;
       let nextCount = 0;
-
-      for (const [id, body] of bodies.entries()) {
+      for (const [id, pt] of Object.entries(clearedSnap)) {
         nextCount += 1;
-        const rx = Math.round(body.x * 100) / 100;
-        const ry = Math.round(body.y * 100) / 100;
+        const rx = Math.round(pt.x * 100) / 100;
+        const ry = Math.round(pt.y * 100) / 100;
         const prevPt = prevSnap[id];
         if (prevPt && prevPt.x === rx && prevPt.y === ry) {
           snap[id] = prevPt;
@@ -321,5 +345,19 @@ export function useSpringPositions({
     };
   }, []);
 
-  return positions;
+  let hasMissingNode = false;
+  for (const node of nodes) {
+    if (targets[node.id] && !positions[node.id]) {
+      hasMissingNode = true;
+      break;
+    }
+  }
+  if (!hasMissingNode) return positions;
+  const merged: Record<string, Point2D> = { ...positions };
+  for (const node of nodes) {
+    const tgt = targets[node.id];
+    if (tgt && !merged[node.id]) merged[node.id] = tgt;
+  }
+  const fixed = draggingId ? new Set([...pinnedIds, draggingId]) : pinnedIds;
+  return resolveSiblingSpringClearance(nodes, merged, targets, measuredSizes, layoutMode, fixed);
 }
