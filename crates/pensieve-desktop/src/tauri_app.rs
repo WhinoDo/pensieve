@@ -289,7 +289,7 @@ pub fn run_tauri_app(
             }
             let nav_active_base = Arc::clone(&state.active_workspace_url);
 
-            let mut win_builder = WebviewWindowBuilder::new(app, "main", webview_url)
+            let win_builder = WebviewWindowBuilder::new(app, "main", webview_url)
                 .initialization_script(MAIN_WORKSPACE_INIT_SCRIPT)
                 .on_navigation(move |url| should_allow_navigation(url.as_str(), &nav_active_base))
                 .title(title)
@@ -302,11 +302,13 @@ pub fn run_tauri_app(
                 .maximized(maximized);
 
             #[cfg(target_os = "macos")]
-            if is_local_launch {
-                win_builder = win_builder
+            let win_builder = if is_local_launch {
+                win_builder
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true);
-            }
+                    .hidden_title(true)
+            } else {
+                win_builder
+            };
 
             let win = win_builder.build()?;
 
