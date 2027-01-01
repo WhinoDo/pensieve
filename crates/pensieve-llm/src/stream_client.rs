@@ -370,7 +370,7 @@ impl ThinkingStreamClient {
                     retryable: crate::error::is_retryable_http_status(status),
                 });
             }
-            if had_schema_initially && idx == 1 && !has_schema_now {
+            if had_schema_initially && idx >= 1 && !has_schema_now {
                 self.mark_schema_unsupported();
             }
             chosen_resp = Some(response);

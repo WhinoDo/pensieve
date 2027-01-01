@@ -815,6 +815,7 @@ pub async fn execute_thinking_stream_turn(
         .and_then(|c| sanitize_generator_model(Some(c.model())))
         .or_else(|| thinking.mock_mode.then(|| "mock".to_owned()));
 
+    let mut stream_errored = false;
     if should_update && !cancel.is_cancelled() {
         if let Some(ref client) = thinking.stream_client {
             let stream_ctx = PrimaryStreamContext {
@@ -844,6 +845,9 @@ pub async fn execute_thinking_stream_turn(
             .await;
             if pass1.cancelled {
                 return;
+            }
+            if pass1.errored {
+                stream_errored = true;
             }
             if stream_active_topic.is_none() {
                 stream_active_topic = pass1.active_topic;
@@ -885,6 +889,9 @@ pub async fn execute_thinking_stream_turn(
                 .await;
                 if pass2.cancelled {
                     return;
+                }
+                if pass2.errored {
+                    stream_errored = true;
                 }
                 if stream_active_topic.is_none() {
                     stream_active_topic = pass2.active_topic;
@@ -965,6 +972,30 @@ pub async fn execute_thinking_stream_turn(
     }
 
     if cancel.is_cancelled() {
+        return;
+    }
+
+    if stream_errored {
+        let mut failed_done = json!({
+            "seq": input.seq,
+            "skipped": false,
+            "ops_count": ops_emitted,
+            "completion_reason": "failed",
+            "tok_per_sec": last_tps,
+            "ckpt_id": Value::Null,
+            "graph": working_graph,
+        });
+        if let Some(gmodel) = stream_generator_model {
+            if let Some(map) = failed_done.as_object_mut() {
+                map.insert("generator_model".to_owned(), Value::String(gmodel));
+            }
+        }
+        let _ = tx
+            .send(ThinkingSseEvent {
+                event: "done",
+                data: failed_done,
+            })
+            .await;
         return;
     }
 

@@ -209,6 +209,7 @@ pub async fn execute_diverge_turn(
         .collect();
 
     let mut ops_emitted = 0usize;
+    let mut stream_errored = false;
     let active_client = if use_deep {
         thinking.deep_stream_client.as_ref()
     } else {
@@ -286,6 +287,7 @@ pub async fn execute_diverge_turn(
                             Ok(SseFrame::Done) => break,
                             Err(LlmError::Cancelled) => return,
                             Err(err) => {
+                                stream_errored = true;
                                 let _ = tx
                                     .send(ThinkingSseEvent {
                                         event: "error",
@@ -299,26 +301,29 @@ pub async fn execute_diverge_turn(
                             }
                         }
                     }
-                    for op in parser.finish() {
-                        if !is_diverge_op_allowed(&op) {
-                            continue;
-                        }
-                        working_graph = apply_graph_op(&working_graph, &op);
-                        ops_emitted += 1;
-                        if tx
-                            .send(ThinkingSseEvent {
-                                event: "graph_op",
-                                data: json!({ "seq": input.seq, "op": op }),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
+                    if !stream_errored {
+                        for op in parser.finish() {
+                            if !is_diverge_op_allowed(&op) {
+                                continue;
+                            }
+                            working_graph = apply_graph_op(&working_graph, &op);
+                            ops_emitted += 1;
+                            if tx
+                                .send(ThinkingSseEvent {
+                                    event: "graph_op",
+                                    data: json!({ "seq": input.seq, "op": op }),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     }
                 }
                 Err(LlmError::Cancelled) => return,
                 Err(err) => {
+                    stream_errored = true;
                     let _ = tx
                         .send(ThinkingSseEvent {
                             event: "error",
@@ -413,6 +418,25 @@ pub async fn execute_diverge_turn(
     }
 
     if cancel.is_cancelled() {
+        return;
+    }
+
+    if stream_errored {
+        let _ = tx
+            .send(ThinkingSseEvent {
+                event: "done",
+                data: json!({
+                    "seq": input.seq,
+                    "target_node_id": input.target_node_id,
+                    "skipped": false,
+                    "ops_count": ops_emitted,
+                    "completion_reason": "failed",
+                    "tok_per_sec": 0.0,
+                    "ckpt_id": Value::Null,
+                    "graph": working_graph,
+                }),
+            })
+            .await;
         return;
     }
 

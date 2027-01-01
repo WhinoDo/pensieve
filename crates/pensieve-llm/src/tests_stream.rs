@@ -311,3 +311,88 @@ async fn sse_multibyte_utf8_chunk_splitting_and_cancellation_preemption() {
     assert!(t0.elapsed() < Duration::from_millis(250));
     stall_server.abort();
 }
+
+#[tokio::test]
+async fn dual_400_422_fallback_caches_schema_unsupported_across_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_has_schema = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_has_schema);
+
+    let server = tokio::spawn(async move {
+        // Turn 1 attempt 0 (with response_format): reject 400
+        // Turn 1 attempt 1 (without response_format, still has extended params): reject 422
+        // Turn 1 attempt 2 (minimal): succeed 200
+        // Turn 2 attempt 0 (MUST omit response_format from cache, hits extended 422 -> minimal 200)
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = read_raw_http_body(&mut sock).await;
+            let has_schema = body.get("response_format").is_some();
+            let has_ext = ["top_k", "reasoning_effort", "custom_params", "chat_template_kwargs"]
+                .iter()
+                .any(|k| body.get(*k).is_some());
+            seen_clone.lock().expect("lock").push(has_schema);
+            if has_schema {
+                let bad = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                sock.write_all(bad).await.expect("400");
+            } else if has_ext {
+                let bad = b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                sock.write_all(bad).await.expect("422");
+            } else {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                sock.write_all(resp.as_bytes()).await.expect("200");
+            }
+        }
+    });
+
+    let client = ThinkingStreamClient::new(StreamClientConfig {
+        base_url: format!("http://{addr}/v1"),
+        model: "Qwen4-35B-A3B".to_owned(),
+        api_key: "EMPTY".to_owned(),
+        timeout: Some(Duration::from_secs(5)),
+        use_structured_output: true,
+    })
+    .expect("client");
+
+    let req = StreamRequest {
+        messages: vec![ChatMessage::user("hello")],
+        profile: select_reasoning_profile(3, 0.9, false),
+        response_format: Some(json!({"type": "json_schema"})),
+        chat_template_kwargs_override: None,
+        thinking_budget_override: None,
+    };
+
+    let c1 = client
+        .collect_completion(&req, CancellationToken::new())
+        .await
+        .expect("turn 1 succeeds via minimal fallback");
+    assert_eq!(c1.content, "ok");
+    assert!(
+        client.is_schema_unsupported(),
+        "schema_unsupported must be cached even when fallback succeeded on attempt idx >= 2"
+    );
+
+    let c2 = client
+        .collect_completion(&req, CancellationToken::new())
+        .await
+        .expect("turn 2 succeeds without retrying response_format");
+    assert_eq!(c2.content, "ok");
+
+    let recorded = seen_has_schema.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![true, false, false, false, false],
+        "turn 2 must skip response_format instead of wasting a 400 roundtrip"
+    );
+    server.abort();
+}
