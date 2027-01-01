@@ -115,7 +115,7 @@ test('avoids duplicating standalone Rust binary when python_command equals bridg
     port: 55117,
     base_url: 'http://127.0.0.1:55117',
     mode: 'desktop',
-    endpoint_file: '/Users/demo/Library/Application Support/Pensieve/agent-endpoint.json',
+    endpoint_file: '/opt/pensieve/local/agent-endpoint.json',
     bridge_script_path: 'pensieve-cli',
     skill_path: '',
     python_command: 'pensieve-cli',
