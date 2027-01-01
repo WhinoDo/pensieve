@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+### Fixed
+
+- **macOS Tauri v2 + WKWebView Packaged Launch, Deep Links & Window Lifecycle (`crates/pensieve-desktop/src/{static_assets.rs,tauri_app.rs,tauri_commands.rs,tauri_menu.rs,subwindows.rs}`, `capabilities/default.json`)**:
+  - Fixed packaged SPA deep-link routes (`lastDiary` restoration) returning `application/octet-stream` blank screens by serving `index.html` cleanly for SPA routes and persisting `lastDiary` across restarts.
+  - Enabled native overlay titlebar dragging (`core:window:allow-start-dragging` + `data-tauri-drag-region="deep"`), vertically centered macOS traffic lights (`y=22`), removed the startup auto-popup of Model Settings on fresh launches, and dynamically collapsed the 92px traffic-light gutter in macOS fullscreen mode.
+  - Converted macOS Retina physical window/monitor bounds to logical pixels (`physical_bounds_to_logical`) with 300ms debounced persistence, eliminating 2x window enlargement across restarts.
+  - Preserved native macOS window lifecycle (`⌘W`/red-close hides main window instead of leaving a dead windowless process; Dock click / `RunEvent::Reopen` and menu actions immediately re-open the main window) and restored the standard localized five-menu macOS menu bar (`Pensieve` / `文件` / `编辑` / `视图` / `窗口`) with "打开本机数据文件夹".
+- **WKWebView File Exports, Drag-and-Drop Imports, Clipboard & External Links (`frontend/src/ui/{desktopDownload.ts,clipboard.ts}`, `frontend/src/features/**`)**:
+  - Added `.on_download(...)`, `desktop_save_file`, `desktop_reveal_file`, and a unified `desktopDownload.ts` channel so all board exports (`.dossier.md`/`.md`/`.xmind`/`.canvas`/`.opml`/`.mmd`/`.json`/`.svg`/`.png`), full backups, and dataset exports reliably land in the OS Downloads folder with a non-blocking "Show in Finder" toast.
+  - Disabled Tauri's intercepting drag-drop handler (`.disable_drag_drop_handler()`), converted binary uploads to `ArrayBuffer`, guarded accidental out-of-zone drops, and broadened macOS `NSOpenPanel` `accept` filters.
+  - Routed external `http`/`https`/`mailto:` links to the default system browser from both Rust (`on_navigation`/`on_new_window`) and `StructuredDocumentView`, and unified safe clipboard copying (`copyTextSafe`) with truthful feedback across the workspace and MCP App.
+- **Native Subwindows, Agent CLI Snippets, Shortcuts, IME & Narrow-Viewport UX (`clients/desktop/{model-settings,first-run}.*`, `frontend/src/ui/ime.ts`, `frontend/src/features/**`)**:
+  - Integrated `model-settings` into a single macOS Overlay header (no duplicate `×` or 1px border), synced light/dark themes and live model capability updates to all windows (`pensieve:theme-changed` / `pensieve:model-config-changed`), upgraded `setup` height/theme tokens with `Esc` close, fixed `hybrid` runtime mode detection, and converged pure-Rust update checks to `"installer"`.
+  - Fixed duplicated standalone Rust binary commands (`pensieve-cli pensieve-cli`) in Agent MCP setup guides and restored horizontal alignment for scope checkboxes.
+  - Portaled `BoardIoMenu` and `ThinkingGraphPane` popovers to `document.body`, cleared narrow-viewport (`<=760px`) `.tg-header` click interception from `.thinking-stage-foreground`, eliminated false scroll hints in empty narrow cells, isolated macOS `⌘` from `Ctrl` and MathLive `g` keys, hardened macOS WKWebView IME composition-end grace windows, fixed the SSE pre-register abort race, locked `.desktop-main` behind drawers, and unified `-webkit-*` CSS rules.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
