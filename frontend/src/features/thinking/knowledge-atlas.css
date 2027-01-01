@@ -9,6 +9,10 @@
   background: rgba(16, 18, 17, 0.56);
 }
 
+body:has(.desktop-workspace[data-platform='mac']:not([data-fullscreen='true'])) .ka-backdrop {
+  padding-top: 50px;
+}
+
 .ka-modal {
   --ka-bg: #fbfbf9;
   --ka-panel: #f3f4f1;
@@ -248,6 +252,7 @@
     radial-gradient(circle at 50% 50%, var(--ka-accent-soft) 0%, transparent 62%),
     var(--ka-stage-bg);
   overflow: hidden;
+  -webkit-user-select: none;
   user-select: none;
 }
 

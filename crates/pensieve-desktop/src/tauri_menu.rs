@@ -1,15 +1,16 @@
 //! Native macOS/Windows/Linux menu builder and menu event dispatcher for `pensieve-desktop`.
 
 use tauri::menu::{
-    CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
+    AboutMetadata, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem,
+    SubmenuBuilder,
 };
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
-use crate::subwindows::{open_setup_window, reveal_static_icon_asset};
-use crate::tauri_app::DesktopAppState;
+use crate::subwindows::{open_local_data_dir, open_setup_window, reveal_static_icon_asset};
+use crate::tauri_app::{create_or_show_main_window, DesktopAppState};
 use crate::tauri_commands::{
-    apply_icon_preference_update, is_active_workspace_local, main_window_system_dark,
-    open_model_settings_from_state,
+    apply_icon_preference_update, is_active_workspace_local, open_model_settings_from_state,
+    resolve_workspace_theme_for_subwindow,
 };
 use crate::tauri_updates::run_desktop_update_check;
 use crate::window_state::{IconPreference, IconTone};
@@ -21,13 +22,13 @@ pub(crate) fn build_native_menu(
     let nav_write = MenuItemBuilder::with_id("nav_write", "思考图谱")
         .accelerator("CmdOrCtrl+1")
         .build(app)?;
-    let nav_answer = MenuItemBuilder::with_id("nav_answer", "核对")
+    let nav_inbox = MenuItemBuilder::with_id("nav_inbox", "资料库")
         .accelerator("CmdOrCtrl+2")
         .build(app)?;
-    let nav_more = MenuItemBuilder::with_id("nav_more", "备份与数据管理")
+    let nav_more = MenuItemBuilder::with_id("nav_more", "数据与备份")
         .accelerator("CmdOrCtrl+3")
         .build(app)?;
-    let nav_inbox = MenuItemBuilder::with_id("nav_inbox", "资料收件箱与导入")
+    let nav_answer = MenuItemBuilder::with_id("nav_answer", "核对")
         .accelerator("CmdOrCtrl+4")
         .build(app)?;
     let cmd_search = MenuItemBuilder::with_id("cmd_search", "搜索日记…")
@@ -75,54 +76,145 @@ pub(crate) fn build_native_menu(
     let switch_ws = MenuItemBuilder::with_id("switch_workspace", "选择本机或服务器…")
         .accelerator("CmdOrCtrl+U")
         .build(app)?;
+    let open_data_dir = MenuItemBuilder::with_id("open_data_dir", "打开本机数据文件夹").build(app)?;
     let check_upd = MenuItemBuilder::with_id("check_updates", "检查更新…").build(app)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = PredefinedMenuItem::quit(app, Some("退出 Pensieve"))?;
 
-    let file_submenu = SubmenuBuilder::new(app, "文件")
-        .item(&nav_write)
-        .item(&nav_answer)
-        .item(&nav_more)
-        .item(&nav_inbox)
-        .item(&cmd_search)
-        .item(&cmd_focus)
-        .item(&sep1)
-        .item(&open_model)
-        .item(&icon_submenu)
-        .item(&switch_ws)
-        .item(&check_upd)
-        .item(&sep2)
-        .item(&quit_item)
-        .build()?;
+    let undo_item = PredefinedMenuItem::undo(app, Some("撤销"))?;
+    let redo_item = PredefinedMenuItem::redo(app, Some("重做"))?;
+    let cut_item = PredefinedMenuItem::cut(app, Some("剪切"))?;
+    let copy_item = PredefinedMenuItem::copy(app, Some("拷贝"))?;
+    let paste_item = PredefinedMenuItem::paste(app, Some("粘贴"))?;
+    let select_all_item = PredefinedMenuItem::select_all(app, Some("全选"))?;
 
     let edit_submenu = SubmenuBuilder::new(app, "编辑")
-        .undo()
-        .redo()
+        .item(&undo_item)
+        .item(&redo_item)
         .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
+        .item(&cut_item)
+        .item(&copy_item)
+        .item(&paste_item)
+        .item(&select_all_item)
         .build()?;
 
+    let fullscreen_item = PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?;
+    let view_submenu = SubmenuBuilder::new(app, "视图")
+        .item(&cmd_focus)
+        .separator()
+        .item(&fullscreen_item)
+        .build()?;
+
+    let min_item = PredefinedMenuItem::minimize(app, Some("最小化"))?;
+    let max_item = PredefinedMenuItem::maximize(app, Some("缩放"))?;
+    let close_item = PredefinedMenuItem::close_window(app, Some("关闭窗口"))?;
     let window_submenu = SubmenuBuilder::new(app, "窗口")
-        .minimize()
-        .maximize()
-        .close_window()
+        .item(&min_item)
+        .item(&max_item)
+        .separator()
+        .item(&close_item)
         .build()?;
 
-    MenuBuilder::new(app)
-        .item(&file_submenu)
-        .item(&edit_submenu)
-        .item(&window_submenu)
-        .build()
+    #[cfg(target_os = "macos")]
+    {
+        let about_item = PredefinedMenuItem::about(
+            app,
+            Some("关于 Pensieve"),
+            Some(AboutMetadata {
+                name: Some("Pensieve".to_owned()),
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                ..Default::default()
+            }),
+        )?;
+        let hide_item = PredefinedMenuItem::hide(app, Some("隐藏 Pensieve"))?;
+        let hide_others_item = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
+        let show_all_item = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
+        let quit_item = PredefinedMenuItem::quit(app, Some("退出 Pensieve"))?;
+
+        let app_submenu = SubmenuBuilder::new(app, "Pensieve")
+            .item(&about_item)
+            .separator()
+            .item(&open_model)
+            .item(&icon_submenu)
+            .item(&check_upd)
+            .separator()
+            .item(&hide_item)
+            .item(&hide_others_item)
+            .item(&show_all_item)
+            .separator()
+            .item(&quit_item)
+            .build()?;
+
+        let file_submenu = SubmenuBuilder::new(app, "文件")
+            .item(&nav_write)
+            .item(&nav_inbox)
+            .item(&nav_more)
+            .item(&nav_answer)
+            .separator()
+            .item(&cmd_search)
+            .separator()
+            .item(&switch_ws)
+            .item(&open_data_dir)
+            .build()?;
+
+        MenuBuilder::new(app)
+            .item(&app_submenu)
+            .item(&file_submenu)
+            .item(&edit_submenu)
+            .item(&view_submenu)
+            .item(&window_submenu)
+            .build()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = AboutMetadata::default();
+        let quit_item = PredefinedMenuItem::quit(app, Some("退出 Pensieve"))?;
+        let file_submenu = SubmenuBuilder::new(app, "文件")
+            .item(&nav_write)
+            .item(&nav_inbox)
+            .item(&nav_more)
+            .item(&nav_answer)
+            .separator()
+            .item(&cmd_search)
+            .separator()
+            .item(&open_model)
+            .item(&icon_submenu)
+            .item(&switch_ws)
+            .item(&open_data_dir)
+            .item(&check_upd)
+            .separator()
+            .item(&quit_item)
+            .build()?;
+
+        MenuBuilder::new(app)
+            .item(&file_submenu)
+            .item(&edit_submenu)
+            .item(&view_submenu)
+            .item(&window_submenu)
+            .build()
+    }
+}
+
+fn is_main_window_focused_or_only_window(app: &AppHandle) -> bool {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return false;
+    };
+    if !main_win.is_visible().unwrap_or(false) {
+        return false;
+    }
+    if main_win.is_focused().unwrap_or(false) {
+        return true;
+    }
+    // Allow menu-bar click delivery when no subwindow currently holds focus.
+    app.webview_windows()
+        .iter()
+        .all(|(label, win)| label == "main" || !win.is_focused().unwrap_or(false))
 }
 
 pub(crate) fn handle_native_menu_event(app_handle: &AppHandle, menu_id: &str) {
     let state = app_handle.state::<DesktopAppState>();
     match menu_id {
         "nav_write" | "nav_answer" | "nav_more" | "nav_inbox" => {
+            let _ = create_or_show_main_window(app_handle, false);
             let route = menu_id.strip_prefix("nav_").unwrap_or("write");
             if is_active_workspace_local(&state) {
                 let _ = app_handle.emit_to("main", "pensieve:command", format!("navigate:{route}"));
@@ -138,10 +230,16 @@ pub(crate) fn handle_native_menu_event(app_handle: &AppHandle, menu_id: &str) {
                 }
             }
         }
-        "cmd_search" if is_active_workspace_local(&state) => {
+        "cmd_search"
+            if is_active_workspace_local(&state)
+                && is_main_window_focused_or_only_window(app_handle) =>
+        {
             let _ = app_handle.emit_to("main", "pensieve:command", "search");
         }
-        "cmd_focus" if is_active_workspace_local(&state) => {
+        "cmd_focus"
+            if is_active_workspace_local(&state)
+                && is_main_window_focused_or_only_window(app_handle) =>
+        {
             let _ = app_handle.emit_to("main", "pensieve:command", "focus");
         }
         "open_model_settings" => {
@@ -155,15 +253,13 @@ pub(crate) fn handle_native_menu_event(app_handle: &AppHandle, menu_id: &str) {
             let handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let st = handle.state::<DesktopAppState>();
-                let system_dark = main_window_system_dark(&handle);
-                let icon_tone = st
-                    .workspace_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .public_icon_state(system_dark)
-                    .resolved;
-                let _ = open_setup_window(&handle, None, icon_tone);
+                let (dark, theme_mode, icon_tone) =
+                    resolve_workspace_theme_for_subwindow(&handle, &st);
+                let _ = open_setup_window(&handle, None, dark, theme_mode.as_deref(), icon_tone);
             });
+        }
+        "open_data_dir" => {
+            let _ = open_local_data_dir(&state.user_data_dir);
         }
         "icon_dark" => {
             let _ = apply_icon_preference_update(app_handle, &state, IconPreference::Dark, true);

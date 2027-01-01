@@ -27,6 +27,11 @@ import {
 import type { DiarySummary } from '../types/diary';
 import type { DesktopUpdateState, WorkspaceCommand } from './workspace';
 import { AuroraBackdrop } from '../features/writing/AuroraBackdrop';
+import {
+  DESKTOP_DOWNLOAD_TOAST_EVENT,
+  type DesktopDownloadToastDetail,
+} from '../ui/desktopDownload';
+import { isImeKeyEvent, isPrimaryModifierKey, readImeTimestamp } from '../ui/ime';
 import { BrandMark, ConfirmDialog, PILL_SPRING } from '../ui/motion';
 import { SidebarRecordRow } from './SidebarRecordRow';
 import './desktop-workspace.css';
@@ -209,6 +214,11 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   const atlasTriggerRef = useRef<HTMLButtonElement>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [runtimeCaps, setRuntimeCaps] = useState<ThinkingCapabilities | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [downloadToast, setDownloadToast] = useState<DesktopDownloadToastDetail | null>(null);
+  const downloadToastTimerRef = useRef<number | null>(null);
+  const searchComposingRef = useRef(false);
+  const searchLastCompEndRef = useRef(0);
   const sidebar = useRef<HTMLElement>(null);
   const main = useRef<HTMLElement>(null);
   const searchDialog = useRef<HTMLDialogElement>(null);
@@ -678,8 +688,12 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   useEffect(() => {
     const command = (value: WorkspaceCommand) => {
       if (!authenticated) return;
-      if (value === 'search') openSearch();
-      else if (value === 'focus') {
+      const openModalEl = document.querySelector('dialog[open], [role="dialog"]');
+      if (value === 'search') {
+        if (openModalEl && openModalEl !== searchDialog.current) return;
+        openSearch();
+      } else if (value === 'focus') {
+        if (openModalEl) return;
         if (writing && !searchDialog.current?.open) onFocusChange(!focused);
       } else {
         const routes = { 'navigate:write': writeNavTarget, 'navigate:answer': '/answer', 'navigate:more': '/more', 'navigate:inbox': '/inbox' };
@@ -689,17 +703,27 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || !(event.metaKey || event.ctrlKey) || !authenticated) return;
-      const openModalEl = document.querySelector('dialog[open], [role="dialog"]');
-      if (openModalEl && openModalEl !== searchDialog.current) return;
+      if (
+        event.defaultPrevented ||
+        isImeKeyEvent(event) ||
+        event.repeat ||
+        !isPrimaryModifierKey(event, platform) ||
+        !authenticated
+      ) {
+        return;
+      }
       const key = event.key.toLowerCase();
-      if (key === 'k' && !event.shiftKey) { event.preventDefault(); command('search'); return; }
-      if (key === 'g' && event.shiftKey) {
+      const openModalEl = document.querySelector('dialog[open], [role="dialog"]');
+      const blocked = Boolean(openModalEl && openModalEl !== searchDialog.current);
+      const isAtlas = openModalEl?.getAttribute('data-testid') === 'knowledge-atlas-modal';
+      if (key === 'g' && event.shiftKey && (!blocked || isAtlas)) {
         event.preventDefault();
         searchDialog.current?.close();
         setAtlasOpen((prev) => !prev);
         return;
       }
+      if (blocked) return;
+      if (key === 'k' && !event.shiftKey) { event.preventDefault(); command('search'); return; }
       if (searchDialog.current?.open) return;
       if (key === 'b' && !event.shiftKey) { event.preventDefault(); toggleSidebar(); }
       if (key === 'n' && event.shiftKey) { event.preventDefault(); void handleCreateMindMap(); }
@@ -708,7 +732,7 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
     const unsubscribe = window.pensieveWorkspace?.onCommand(command);
     window.addEventListener('keydown', onKeyDown);
     return () => { unsubscribe?.(); window.removeEventListener('keydown', onKeyDown); };
-  }, [authenticated, focused, writing, writeNavTarget, onFocusChange, navigate, closeCompactSidebar, toggleSidebar, handleCreateMindMap]);
+  }, [authenticated, focused, writing, writeNavTarget, platform, onFocusChange, navigate, closeCompactSidebar, toggleSidebar, handleCreateMindMap]);
 
   useEffect(() => {
     if (searchDialog.current?.open) document.getElementById(`desktop-search-result-${activeIndex}`)?.scrollIntoView({ block: 'nearest' });
@@ -776,14 +800,112 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
 
   useEffect(() => {
     if (!authenticated || !isApiAvailable()) return;
-    const controller = new AbortController();
-    void fetchThinkingCapabilities(controller.signal)
-      .then((caps) => {
-        if (!controller.signal.aborted) setRuntimeCaps(caps);
-      })
-      .catch(() => {});
-    return () => controller.abort();
+    let activeController: AbortController | null = null;
+    const refreshCaps = () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      void fetchThinkingCapabilities(controller.signal)
+        .then((caps) => {
+          if (!controller.signal.aborted) setRuntimeCaps(caps);
+        })
+        .catch(() => {});
+    };
+    refreshCaps();
+    const unsubscribeModelConfig = window.pensieveWorkspace?.onModelConfigChanged?.(() => {
+      refreshCaps();
+      window.dispatchEvent(new CustomEvent('pensieve:model-config-changed'));
+    });
+    return () => {
+      activeController?.abort();
+      unsubscribeModelConfig?.();
+    };
   }, [authenticated]);
+
+  useEffect(() => {
+    const bridge = window.pensieveWorkspace;
+    if (!bridge) return;
+    let cancelled = false;
+    void bridge.isFullscreen?.().then((val) => {
+      if (!cancelled) setFullscreen(Boolean(val));
+    }).catch(() => {});
+    const unsubFs = bridge.onFullscreenChange?.((val) => {
+      if (!cancelled) setFullscreen(Boolean(val));
+    });
+    return () => {
+      cancelled = true;
+      unsubFs?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated || !writing) return;
+    const setLastDiary = window.pensieveWorkspace?.setLastDiary;
+    if (!setLastDiary) return;
+    const params = new URLSearchParams(location.search);
+    const route = activeBoardId
+      ? `/write?board=${encodeURIComponent(activeBoardId)}`
+      : params.get('date')
+        ? `/write?date=${encodeURIComponent(date)}`
+        : '';
+    if (route) {
+      void setLastDiary(route).catch(() => {});
+    } else if (location.pathname === '/write' && !location.search) {
+      void setLastDiary('').catch(() => {});
+    }
+  }, [authenticated, writing, activeBoardId, date, location.pathname, location.search]);
+
+  useEffect(() => {
+    const onDragOver = (event: DragEvent) => {
+      if (event.dataTransfer?.types?.includes('Files')) {
+        event.preventDefault();
+      }
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!event.defaultPrevented && event.dataTransfer?.types?.includes('Files')) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
+  useEffect(() => {
+    const showToast = (detail: DesktopDownloadToastDetail) => {
+      setDownloadToast(detail);
+      if (downloadToastTimerRef.current !== null) {
+        window.clearTimeout(downloadToastTimerRef.current);
+      }
+      downloadToastTimerRef.current = window.setTimeout(() => {
+        setDownloadToast(null);
+        downloadToastTimerRef.current = null;
+      }, 6500);
+    };
+    const onCustomDownload = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopDownloadToastDetail>).detail;
+      if (detail) showToast(detail);
+    };
+    window.addEventListener(DESKTOP_DOWNLOAD_TOAST_EVENT, onCustomDownload);
+    const unsubNative = window.pensieveWorkspace?.onDownloadFinished?.((payload) => {
+      showToast({
+        ok: payload.ok,
+        filename: payload.filename || '导出文件',
+        path: payload.path,
+        error: payload.ok ? undefined : '文件下载失败',
+      });
+    });
+    return () => {
+      window.removeEventListener(DESKTOP_DOWNLOAD_TOAST_EVENT, onCustomDownload);
+      unsubNative?.();
+      if (downloadToastTimerRef.current !== null) {
+        window.clearTimeout(downloadToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const runtimeStatusLabel = useMemo(() => {
     if (!runtimeCaps?.runtime_mode) return '本机离线可写';
@@ -913,7 +1035,7 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
   }
 
   return <div className={`app-layout desktop-workspace${writing ? ' app-layout--writing' : ''}`}
-    data-platform={platform} data-focused={focused} data-editor-open={writing && editorExpanded} data-sidebar-open={sidebarVisible} data-active={active}
+    data-platform={platform} data-fullscreen={fullscreen ? 'true' : undefined} data-focused={focused} data-editor-open={writing && editorExpanded} data-sidebar-open={sidebarVisible} data-active={active}
     onPointerOver={event => {
       const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-tip]') : null;
       if (!target) {
@@ -935,7 +1057,7 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
     }}
     onBlurCapture={clearFloatingTip}>
     <AuroraBackdrop />
-    <header className="desktop-titlebar">
+    <header className="desktop-titlebar" data-tauri-drag-region="deep">
       <div className="desktop-titlebar-leading">
         {authenticated ? (
           <>
@@ -1265,10 +1387,33 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
       <main ref={main} tabIndex={-1} className="shell-main desktop-main">{children}</main>
     </div>
     <dialog ref={searchDialog} className="desktop-search" aria-labelledby="desktop-search-title"
-      onClose={() => { if (searchOrigin.current?.isConnected) searchOrigin.current.focus(); }}
+      onCancel={event => {
+        if (
+          isImeKeyEvent(
+            {},
+            {
+              composing: searchComposingRef.current,
+              lastCompositionEndAt: searchLastCompEndRef.current,
+            },
+          )
+        ) {
+          event.preventDefault();
+        }
+      }}
+      onClose={() => {
+        searchComposingRef.current = false;
+        if (searchOrigin.current?.isConnected) searchOrigin.current.focus();
+      }}
       onMouseDown={event => { if (event.target === event.currentTarget) searchDialog.current?.close(); }}
       onKeyDown={event => {
-        if (event.nativeEvent.isComposing) return;
+        if (
+          isImeKeyEvent(event, {
+            composing: searchComposingRef.current,
+            lastCompositionEndAt: searchLastCompEndRef.current,
+          })
+        ) {
+          return;
+        }
         if (event.key === 'Escape') { event.preventDefault(); searchDialog.current?.close(); }
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault();
@@ -1296,7 +1441,13 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         <input ref={searchInput} id="desktop-search-input" type="search" role="combobox" autoComplete="off"
           aria-expanded="true" aria-autocomplete="list" aria-controls="desktop-search-results"
           aria-activedescendant={listState === 'ready' && searchMatches.length ? `desktop-search-result-${activeIndex}` : undefined}
-          placeholder="输入关键词检索语义卡片、画板、日记原文、资料库或日期…" value={query} onChange={event => { setQuery(event.target.value); setSelected(0); }} />
+          placeholder="输入关键词检索语义卡片、画板、日记原文、资料库或日期…" value={query}
+          onCompositionStart={() => { searchComposingRef.current = true; }}
+          onCompositionEnd={() => {
+            searchComposingRef.current = false;
+            searchLastCompEndRef.current = readImeTimestamp();
+          }}
+          onChange={event => { setQuery(event.target.value); setSelected(0); }} />
       </div>
       {listState === 'loading' && <p className="desktop-search-count" role="status">正在读取日记…</p>}
       {listState === 'error' && <p className="desktop-search-count" role="alert">日记列表读取失败 <button onClick={() => setRetry(value => value + 1)}>重试</button></p>}
@@ -1476,6 +1627,45 @@ export function DesktopWorkspace({ children, soundButton, themeButton, focused, 
         style={{ left: `${floatingTip.x}px`, top: `${floatingTip.y}px` }}
       >
         {floatingTip.text}
+      </div>
+    ) : null}
+    {downloadToast ? (
+      <div
+        className={`desktop-download-toast${downloadToast.ok ? '' : ' is-error'}`}
+        role="status"
+        aria-live="polite"
+      >
+        <div className="desktop-download-toast-copy">
+          <strong>{downloadToast.ok ? `已保存 ${downloadToast.filename}` : '保存失败'}</strong>
+          <span>
+            {downloadToast.ok
+              ? (downloadToast.path || '已保存至系统下载目录')
+              : (downloadToast.error || downloadToast.filename)}
+          </span>
+        </div>
+        <div className="desktop-download-toast-actions">
+          {downloadToast.ok && downloadToast.path && window.pensieveWorkspace?.revealFile ? (
+            <button
+              type="button"
+              className="desktop-download-toast-btn"
+              onClick={() => {
+                if (downloadToast.path) {
+                  void window.pensieveWorkspace?.revealFile?.(downloadToast.path);
+                }
+              }}
+            >
+              {platform === 'mac' ? '在访达中显示' : '打开所在文件夹'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="desktop-download-toast-close"
+            aria-label="关闭保存提示"
+            onClick={() => setDownloadToast(null)}
+          >
+            ×
+          </button>
+        </div>
       </div>
     ) : null}
   </div>;

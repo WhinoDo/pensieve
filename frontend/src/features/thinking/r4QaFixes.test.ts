@@ -322,7 +322,7 @@ test('BUG-20a4e0-R4-5: dot roam shortcut avoids Cmd+Shift+G collision with Knowl
   assert.doesNotMatch(paneTsx, /⌘⇧G/, 'dot roam hint must not advertise ⌘⇧G');
   assert.match(
     paneTsx,
-    /\(event\.metaKey \|\| event\.ctrlKey\)\s*&&\s*event\.shiftKey\s*&&\s*!event\.altKey\s*&&\s*event\.key\.toLowerCase\(\)\s*===\s*'e'\s*\)[\s\S]{0,100}handleToggleDotRoam\(\)/,
+    /(?:isPrimaryModifierKey\(event\)|\(event\.metaKey \|\| event\.ctrlKey\))\s*&&\s*event\.shiftKey\s*(?:&&\s*!event\.altKey\s*)?&&\s*event\.key\.toLowerCase\(\)\s*===\s*'e'\s*\)[\s\S]{0,100}handleToggleDotRoam\(\)/,
     'expected dot roam toggle to bind Cmd/Ctrl+Shift+E',
   );
   assert.match(paneTsx, /方向键滑索穿梭（G \/ ⌘\/Ctrl\+Shift\+E）/);

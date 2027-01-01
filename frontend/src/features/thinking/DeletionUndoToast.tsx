@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { isImeKeyEvent, isPrimaryModifierKey } from '../../ui/ime';
 
 export interface DeletionUndoState {
   token: number;
@@ -56,8 +57,8 @@ export function DeletionUndoToast({
   useEffect(() => {
     if (token === null) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey) return;
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'z') return;
+      if (event.defaultPrevented || isImeKeyEvent(event) || event.repeat || event.shiftKey) return;
+      if (!isPrimaryModifierKey(event) || event.key.toLowerCase() !== 'z') return;
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
       onUndoRef.current(token);

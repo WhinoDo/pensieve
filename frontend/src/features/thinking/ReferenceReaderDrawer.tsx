@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { captureActiveTriggerElement, restoreFocusTarget } from '../../ui/focusTrap';
+import { isImeKeyEvent } from '../../ui/ime';
 import { SegmentedPill } from '../../ui/motion';
 import { StructuredDocumentView } from '../../ui/StructuredDocumentView';
 import { buildSafeChunkSlice, type CodePointSpan } from '../../ui/structuredDocument';
@@ -629,6 +630,7 @@ export function ReferenceReaderDrawer({
               setDrawerMatchIdx(0);
             }}
             onKeyDown={(e) => {
+              if (isImeKeyEvent(e)) return;
               if (e.key === 'Enter' && drawerMatches.length > 0) {
                 e.preventDefault();
                 setDrawerMatchIdx((prev) =>

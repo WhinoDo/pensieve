@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isImeKeyEvent } from '../../ui/ime';
 
 const FIELD_LABELS: Record<string, string> = {
   statement: '事实',
@@ -58,6 +59,11 @@ export function PayloadEditor({
               className="ps-input"
               disabled={busy}
               value={String(v ?? '')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isImeKeyEvent(e)) {
+                  e.preventDefault();
+                }
+              }}
               onChange={(e) => {
                 const next = e.target.value;
                 setValue({

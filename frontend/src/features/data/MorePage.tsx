@@ -11,6 +11,7 @@ import {
   type ServiceMetaInfo,
 } from '../../api/client';
 import { isObject } from '../../types/guards';
+import { downloadApiFile } from '../../ui/desktopDownload';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import { JudgmentDataset } from '../dataset/JudgmentDataset';
 import { RoutingDatasetPanel } from '../dataset/RoutingDatasetPanel';
@@ -418,20 +419,38 @@ export function MorePage({
                   >
                     <span>导出文件已就绪（{exported.manifest.output_rows} 条）：</span>
                     <div className="ps-focus-secondary-actions">
-                      {Object.keys(exported.files).map((file) => (
-                        <a
-                          key={file}
-                          className="ps-btn ps-btn--primary ps-btn--sm"
-                          download
-                          href={apiURL(`/api/datasets/exports/${exported.id}?file=${file}`)}
-                        >
-                          {file}
-                        </a>
-                      ))}
+                      {Object.keys(exported.files).map((file) => {
+                        const href = apiURL(`/api/datasets/exports/${exported.id}?file=${file}`);
+                        return (
+                          <a
+                            key={file}
+                            className="ps-btn ps-btn--primary ps-btn--sm"
+                            download={file}
+                            href={href}
+                            onClick={(e) => {
+                              if (window.pensieveWorkspace?.saveFile) {
+                                e.preventDefault();
+                                void downloadApiFile(href, file);
+                              }
+                            }}
+                          >
+                            {file}
+                          </a>
+                        );
+                      })}
                       <a
                         className="ps-btn ps-btn--sm"
-                        download
+                        download={`export-${exported.id}-manifest.json`}
                         href={apiURL(`/api/datasets/exports/${exported.id}`)}
+                        onClick={(e) => {
+                          if (window.pensieveWorkspace?.saveFile) {
+                            e.preventDefault();
+                            void downloadApiFile(
+                              apiURL(`/api/datasets/exports/${exported.id}`),
+                              `export-${exported.id}-manifest.json`,
+                            );
+                          }
+                        }}
                       >
                         来源与校验清单
                       </a>
@@ -466,22 +485,40 @@ export function MorePage({
                             </span>
                           </div>
                           <div className="ps-focus-secondary-actions">
-                            {downloadFiles.map((fileName) => (
-                              <a
-                                key={fileName}
-                                className="ps-btn ps-btn--sm"
-                                download
-                                href={apiURL(
-                                  `/api/datasets/exports/${encodeURIComponent(ex.id)}?file=${encodeURIComponent(fileName)}`,
-                                )}
-                              >
-                                {fileName}
-                              </a>
-                            ))}
+                            {downloadFiles.map((fileName) => {
+                              const href = apiURL(
+                                `/api/datasets/exports/${encodeURIComponent(ex.id)}?file=${encodeURIComponent(fileName)}`,
+                              );
+                              return (
+                                <a
+                                  key={fileName}
+                                  className="ps-btn ps-btn--sm"
+                                  download={fileName}
+                                  href={href}
+                                  onClick={(e) => {
+                                    if (window.pensieveWorkspace?.saveFile) {
+                                      e.preventDefault();
+                                      void downloadApiFile(href, fileName);
+                                    }
+                                  }}
+                                >
+                                  {fileName}
+                                </a>
+                              );
+                            })}
                             <a
                               className="ps-btn ps-btn--ghost ps-btn--sm"
-                              download
+                              download={`export-${ex.id}-manifest.json`}
                               href={apiURL(`/api/datasets/exports/${encodeURIComponent(ex.id)}`)}
+                              onClick={(e) => {
+                                if (window.pensieveWorkspace?.saveFile) {
+                                  e.preventDefault();
+                                  void downloadApiFile(
+                                    apiURL(`/api/datasets/exports/${encodeURIComponent(ex.id)}`),
+                                    `export-${ex.id}-manifest.json`,
+                                  );
+                                }
+                              }}
                             >
                               清单
                             </a>
@@ -521,7 +558,17 @@ export function MorePage({
                 完整备份包含日记草稿与正文、资料库原文及导入批次、问题、回答和所有已确认数据。建议版本升级或换机前留存一份。
               </p>
               <div>
-                <a className="ps-btn ps-btn--primary" download href={apiURL('/api/backup')}>
+                <a
+                  className="ps-btn ps-btn--primary"
+                  download="pensieve-backup.json"
+                  href={apiURL('/api/backup')}
+                  onClick={(e) => {
+                    if (window.pensieveWorkspace?.saveFile) {
+                      e.preventDefault();
+                      void downloadApiFile(apiURL('/api/backup'), 'pensieve-backup.json');
+                    }
+                  }}
+                >
                   下载完整备份
                 </a>
               </div>
@@ -543,6 +590,7 @@ export function MorePage({
                   accept=".json,application/json"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
+                    e.target.value = '';
                     if (file) {
                       void run(async () => {
                         const parsed = await readBackup(file);

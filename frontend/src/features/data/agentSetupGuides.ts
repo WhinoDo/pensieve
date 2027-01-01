@@ -122,13 +122,26 @@ function escapeTomlString(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
 }
 
+function resolveCliInvocation(endpoint: AgentEndpointInfo): {
+  command: string;
+  scriptArg: string | null;
+} {
+  const command = endpoint.python_command.trim();
+  const script = endpoint.bridge_script_path.trim();
+  if (!script || script === command) {
+    return { command: command || script, scriptArg: null };
+  }
+  return { command, scriptArg: script };
+}
+
 function buildMcpServersJson(endpoint: AgentEndpointInfo, token: string): string {
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
   return JSON.stringify(
     {
       mcpServers: {
         pensieve: {
-          command: endpoint.python_command,
-          args: [endpoint.bridge_script_path, 'mcp'],
+          command,
+          args: scriptArg ? [scriptArg, 'mcp'] : ['mcp'],
           env: {
             PENSIEVE_AGENT_TOKEN: token,
             PENSIEVE_ENDPOINT_FILE: endpoint.endpoint_file,
@@ -142,10 +155,14 @@ function buildMcpServersJson(endpoint: AgentEndpointInfo, token: string): string
 }
 
 function buildCodexToml(endpoint: AgentEndpointInfo, token: string): string {
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
+  const argsToml = scriptArg
+    ? `["${escapeTomlString(scriptArg)}", "mcp"]`
+    : '["mcp"]';
   return [
     '[mcp_servers.pensieve]',
-    `command = "${escapeTomlString(endpoint.python_command)}"`,
-    `args = ["${escapeTomlString(endpoint.bridge_script_path)}", "mcp"]`,
+    `command = "${escapeTomlString(command)}"`,
+    `args = ${argsToml}`,
     '',
     '[mcp_servers.pensieve.env]',
     `PENSIEVE_AGENT_TOKEN = "${escapeTomlString(token)}"`,
@@ -154,44 +171,50 @@ function buildCodexToml(endpoint: AgentEndpointInfo, token: string): string {
 }
 
 function buildDoctorCommand(endpoint: AgentEndpointInfo, token: string, win: boolean): string {
-  const py = quoteArg(endpoint.python_command, win);
-  const script = quoteArg(endpoint.bridge_script_path, win);
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
+  const cmdParts = scriptArg
+    ? [quoteArg(command, win), quoteArg(scriptArg, win), 'doctor']
+    : [quoteArg(command, win), 'doctor'];
   if (win) {
     return [
       `$env:PENSIEVE_AGENT_TOKEN=${quoteWin(token)};`,
       `$env:PENSIEVE_ENDPOINT_FILE=${quoteWin(endpoint.endpoint_file)};`,
-      `& ${py} ${script} doctor`,
+      `& ${cmdParts.join(' ')}`,
     ].join(' ');
   }
   return [
     `PENSIEVE_AGENT_TOKEN=${quotePosix(token)}`,
     `PENSIEVE_ENDPOINT_FILE=${quotePosix(endpoint.endpoint_file)}`,
-    py,
-    script,
-    'doctor',
+    ...cmdParts,
   ].join(' ');
 }
 
 function buildSkillInstallCommand(endpoint: AgentEndpointInfo, win: boolean): string {
-  const py = quoteArg(endpoint.python_command, win);
-  const script = quoteArg(endpoint.bridge_script_path, win);
-  return win ? `& ${py} ${script} install-skill` : `${py} ${script} install-skill`;
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
+  const cmdParts = scriptArg
+    ? [quoteArg(command, win), quoteArg(scriptArg, win), 'install-skill']
+    : [quoteArg(command, win), 'install-skill'];
+  return win ? `& ${cmdParts.join(' ')}` : cmdParts.join(' ');
 }
 
 function buildClaudeCommand(endpoint: AgentEndpointInfo, token: string, win: boolean): string {
-  const py = quoteArg(endpoint.python_command, win);
-  const script = quoteArg(endpoint.bridge_script_path, win);
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
+  const cmdParts = scriptArg
+    ? [quoteArg(command, win), quoteArg(scriptArg, win), 'mcp']
+    : [quoteArg(command, win), 'mcp'];
   const tokArg = quoteArg(`PENSIEVE_AGENT_TOKEN=${token}`, win);
   const epArg = quoteArg(`PENSIEVE_ENDPOINT_FILE=${endpoint.endpoint_file}`, win);
-  return `claude mcp add pensieve -s user -e ${tokArg} -e ${epArg} -- ${py} ${script} mcp`;
+  return `claude mcp add pensieve -s user -e ${tokArg} -e ${epArg} -- ${cmdParts.join(' ')}`;
 }
 
 function buildCodexCommand(endpoint: AgentEndpointInfo, token: string, win: boolean): string {
-  const py = quoteArg(endpoint.python_command, win);
-  const script = quoteArg(endpoint.bridge_script_path, win);
+  const { command, scriptArg } = resolveCliInvocation(endpoint);
+  const cmdParts = scriptArg
+    ? [quoteArg(command, win), quoteArg(scriptArg, win), 'mcp']
+    : [quoteArg(command, win), 'mcp'];
   const tokArg = quoteArg(`PENSIEVE_AGENT_TOKEN=${token}`, win);
   const epArg = quoteArg(`PENSIEVE_ENDPOINT_FILE=${endpoint.endpoint_file}`, win);
-  return `codex mcp add pensieve --env ${tokArg} --env ${epArg} -- ${py} ${script} mcp`;
+  return `codex mcp add pensieve --env ${tokArg} --env ${epArg} -- ${cmdParts.join(' ')}`;
 }
 
 function buildAgentReferencePrompt(params: {

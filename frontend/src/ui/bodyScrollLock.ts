@@ -15,6 +15,7 @@ export interface ScrollLockRoot {
 export interface BodyScrollLockEnvironment {
   body: ScrollLockTarget;
   root?: ScrollLockRoot | null;
+  extraContainers?: () => Iterable<ScrollLockTarget>;
   window?: {
     innerWidth: number;
     getComputedStyle?: () => { paddingRight?: string };
@@ -50,6 +51,7 @@ export function createBodyScrollLocker(env: BodyScrollLockEnvironment): BodyScro
   let savedBodyOverflow = '';
   let savedBodyPaddingRight = '';
   let savedRootOverflow = '';
+  let savedExtras: Array<{ target: ScrollLockTarget; overflow: string }> = [];
   let appliedPaddingCompensation = false;
 
   const acquire = (): (() => void) => {
@@ -57,6 +59,7 @@ export function createBodyScrollLocker(env: BodyScrollLockEnvironment): BodyScro
       savedBodyOverflow = env.body.style.overflow;
       savedBodyPaddingRight = env.body.style.paddingRight ?? '';
       savedRootOverflow = env.root?.style.overflow ?? '';
+      savedExtras = [];
 
       const scrollbarWidth = readScrollbarWidthPx(env);
       if (scrollbarWidth > 0) {
@@ -70,6 +73,12 @@ export function createBodyScrollLocker(env: BodyScrollLockEnvironment): BodyScro
       env.body.style.overflow = 'hidden';
       if (env.root) {
         env.root.style.overflow = 'hidden';
+      }
+      if (env.extraContainers) {
+        for (const target of env.extraContainers()) {
+          savedExtras.push({ target, overflow: target.style.overflow });
+          target.style.overflow = 'hidden';
+        }
       }
     }
 
@@ -90,6 +99,10 @@ export function createBodyScrollLocker(env: BodyScrollLockEnvironment): BodyScro
       if (env.root) {
         env.root.style.overflow = savedRootOverflow;
       }
+      for (const entry of savedExtras) {
+        entry.target.style.overflow = entry.overflow;
+      }
+      savedExtras = [];
     };
   };
 
@@ -107,6 +120,8 @@ function getBrowserLocker(): BodyScrollLocker | null {
     browserLocker = createBodyScrollLocker({
       body: document.body,
       root: document.documentElement,
+      extraContainers: () =>
+        Array.from(document.querySelectorAll<HTMLElement>('.desktop-workspace .desktop-main')),
       window:
         typeof window === 'undefined'
           ? null

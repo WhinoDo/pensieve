@@ -11,6 +11,7 @@ import {
   type RefObject,
 } from 'react';
 import type { ViewportSafeInsets } from '../thinking/ThinkingGraphPane';
+import { isImeKeyEvent, readImeTimestamp } from '../../ui/ime';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 
@@ -367,6 +368,8 @@ export function FloatingEditorPod({
   const [orbDragDelta, setOrbDragDelta] = useState<{ dx: number; dy: number } | null>(null);
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
+  const titleComposingRef = useRef(false);
+  const titleLastCompEndRef = useRef(0);
 
   useEffect(() => {
     if (!isNodeFocused || !expanded) {
@@ -382,6 +385,7 @@ export function FloatingEditorPod({
       setLayoutMenuOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -1358,10 +1362,27 @@ export function FloatingEditorPod({
                   placeholder="未命名思考画板"
                   maxLength={120}
                   value={boardTitle}
+                  onCompositionStart={() => {
+                    titleComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    titleComposingRef.current = false;
+                    titleLastCompEndRef.current = readImeTimestamp();
+                  }}
                   onChange={(event) => onBoardTitleChange(event.target.value)}
-                  onBlur={() => onBoardTitleCommit?.()}
+                  onBlur={() => {
+                    titleComposingRef.current = false;
+                    onBoardTitleCommit?.();
+                  }}
                   onKeyDown={(event) => {
-                    if (event.nativeEvent.isComposing) return;
+                    if (
+                      isImeKeyEvent(event, {
+                        composing: titleComposingRef.current,
+                        lastCompositionEndAt: titleLastCompEndRef.current,
+                      })
+                    ) {
+                      return;
+                    }
                     if (event.key === 'Enter') {
                       event.preventDefault();
                       event.currentTarget.blur();

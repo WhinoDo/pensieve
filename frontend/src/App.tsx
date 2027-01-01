@@ -12,6 +12,7 @@ import {
 } from './features/writing/storageKeys';
 import { isLocalDesktop } from './api/base';
 import { BrandMark, EASE_OUT_EXPO, PILL_SPRING, StageTransition } from './ui/motion';
+import { isImeKeyEvent, isPrimaryModifierKey } from './ui/ime';
 import { installDesktopIconSync, syncIconWithUiTheme } from './ui/iconPreference';
 import {
   installSoundGestureUnlock,
@@ -289,8 +290,8 @@ export function App() {
   useEffect(() => {
     if (!authed || !writing) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey) return;
-      if ((event.metaKey || event.ctrlKey) && event.key === '\\') {
+      if (event.defaultPrevented || isImeKeyEvent(event) || event.repeat || event.shiftKey) return;
+      if (isPrimaryModifierKey(event) && event.key === '\\') {
         event.preventDefault();
         toggleEditor();
       }

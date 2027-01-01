@@ -15,6 +15,7 @@ import {
   resolveFocusTrapTarget,
   restoreFocusTarget,
 } from '../../ui/focusTrap';
+import { isImeKeyEvent, readImeTimestamp } from '../../ui/ime';
 import { recordLastEditedThinkingRoute } from '../writing/storageKeys';
 import {
   createThinkingBoard,
@@ -99,6 +100,7 @@ export function KnowledgeAtlasModal({
     moved: boolean;
   } | null>(null);
   const composingRef = useRef(false);
+  const lastCompEndRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -402,7 +404,14 @@ export function KnowledgeAtlasModal({
         aria-labelledby="knowledge-atlas-title"
         data-testid="knowledge-atlas-modal"
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || composingRef.current) return;
+          if (
+            isImeKeyEvent(event, {
+              composing: composingRef.current,
+              lastCompositionEndAt: lastCompEndRef.current,
+            })
+          ) {
+            return;
+          }
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
@@ -520,6 +529,7 @@ export function KnowledgeAtlasModal({
               }}
               onCompositionEnd={() => {
                 composingRef.current = false;
+                lastCompEndRef.current = readImeTimestamp();
               }}
               onChange={(event) => setQuery(event.target.value)}
             />

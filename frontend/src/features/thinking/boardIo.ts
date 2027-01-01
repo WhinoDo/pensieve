@@ -43,7 +43,8 @@ export type BoardExportFormat =
 
 export type PreviewableExportFormat = 'dossier' | 'md' | 'mermaid' | 'svg';
 
-export const BOARD_IMPORT_ACCEPT = '.md,.markdown,.txt,.xmind,.canvas,.opml,.xml,.json';
+export const BOARD_IMPORT_ACCEPT =
+  '.md,.markdown,.txt,.xmind,.canvas,.opml,.xml,.json,text/plain,text/markdown,application/json,application/xml,application/zip';
 
 export const BOARD_EXPORT_OPTIONS: ReadonlyArray<{
   format: BoardExportFormat;

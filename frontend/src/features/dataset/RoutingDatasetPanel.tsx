@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyTextSafe } from '../../ui/clipboard';
+import { downloadBlobFile } from '../../ui/desktopDownload';
 import { errorMessage } from '../../ui/errors';
 import { SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import {
@@ -36,17 +38,6 @@ const WORKFLOW_BADGE_LABELS: Record<string, string> = {
   thinking_gate: ROUTING_WORKFLOW_LABELS.thinking_gate,
   sidecar_rag: ROUTING_WORKFLOW_LABELS.sidecar_rag,
 };
-
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 /**
  * 数据页「认知网关与图谱训练数据」卡片（Spec S2 + Iter16 深度治理工作台）：
@@ -156,11 +147,11 @@ export function RoutingDatasetPanel() {
 
   const handleCopyJsonl = async () => {
     if (!exportPreview?.cases_jsonl) return;
-    try {
-      await navigator.clipboard.writeText(exportPreview.cases_jsonl);
+    const ok = await copyTextSafe(exportPreview.cases_jsonl);
+    if (ok) {
       setCopiedJsonl(true);
       window.setTimeout(() => setCopiedJsonl(false), 2000);
-    } catch {
+    } else {
       setExportError('复制 JSONL 到剪贴板失败，请直接点击下载 JSONL');
     }
   };
@@ -173,7 +164,10 @@ export function RoutingDatasetPanel() {
         include_judgments: true,
         include_routing: true,
       });
-      triggerBlobDownload(blob, filename);
+      const res = await downloadBlobFile(blob, filename);
+      if (!res.ok) {
+        setExportError(res.error || '文件保存失败');
+      }
     } catch (cause: unknown) {
       setExportError(errorMessage(cause));
     } finally {

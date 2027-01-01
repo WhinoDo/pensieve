@@ -1,5 +1,6 @@
 import { Fragment, useMemo, useState, type ReactNode, type RefObject } from 'react';
 import { FormulaRenderer } from '../features/thinking/FormulaRenderer';
+import { copyTextSafe } from './clipboard';
 import {
   computeInlineHighlightSlices,
   parseStructuredDocument,
@@ -53,12 +54,10 @@ function CodeBlockCard({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
+    const ok = await copyTextSafe(code);
+    setCopied(ok);
+    if (ok) {
       window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      setCopied(false);
     }
   };
 
@@ -182,18 +181,30 @@ export function StructuredDocumentView({
           return <strong key={idx}>{renderInlines(node.children)}</strong>;
         case 'em':
           return <em key={idx}>{renderInlines(node.children)}</em>;
-        case 'link':
+        case 'link': {
+          const isInternalHash = node.href.startsWith('#');
           return (
             <a
               key={idx}
               className="ps-doc-link"
               href={node.href}
-              target={node.href.startsWith('#') ? undefined : '_blank'}
-              rel={node.href.startsWith('#') ? undefined : 'noopener noreferrer'}
+              target={isInternalHash ? undefined : '_blank'}
+              rel={isInternalHash ? undefined : 'noopener noreferrer'}
+              onClick={
+                isInternalHash
+                  ? undefined
+                  : (event) => {
+                      if (window.pensieveWorkspace?.openExternal) {
+                        event.preventDefault();
+                        void window.pensieveWorkspace.openExternal(node.href);
+                      }
+                    }
+              }
             >
               {renderInlines(node.children)}
             </a>
           );
+        }
       }
     });
 

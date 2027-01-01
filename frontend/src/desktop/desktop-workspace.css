@@ -92,10 +92,12 @@ body:has(.desktop-workspace)::after { display: none; }
   border-bottom: 1px solid var(--glass-border);
   -webkit-app-region: drag;
   app-region: drag;
+  -webkit-user-select: none;
   user-select: none;
   z-index: 10;
 }
 .desktop-workspace[data-platform='mac'] .desktop-titlebar { padding-left: 92px; }
+.desktop-workspace[data-platform='mac'][data-fullscreen='true'] .desktop-titlebar { padding-left: 14px; }
 .desktop-workspace[data-platform='windows'] .desktop-titlebar {
   padding-right: max(144px, calc(100vw - env(titlebar-area-width, 100vw)));
   background: var(--bg-accent);
@@ -217,6 +219,7 @@ body:has(.desktop-workspace)::after { display: none; }
   overflow: hidden;
   background: var(--desktop-sidebar);
   border-right: 1px solid var(--glass-border);
+  -webkit-user-select: none;
   user-select: none;
   transition: border-right-color 180ms cubic-bezier(0.23, 1, 0.32, 1);
 }
@@ -1019,7 +1022,7 @@ body:has(.desktop-workspace)::after { display: none; }
   }
   .desktop-workspace .desktop-main { background: var(--bg); }
 }
-@supports not (backdrop-filter: blur(1px)) {
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .desktop-workspace .aurora-scene { display: none; }
   .desktop-workspace.app-layout :is(.desktop-titlebar, .desktop-sidebar, .floating-pod-surface, .floating-pod-pill, .floating-judgment-dock .judgment-panel) { background: var(--bg-accent); }
   .desktop-workspace .desktop-main { background: var(--bg); }
@@ -1043,6 +1046,100 @@ body:has(.desktop-workspace)::after { display: none; }
   .desktop-titlebar { gap: 8px; }
   .desktop-toolbar-actions { gap: 3px; }
   .desktop-workspace .judgment-heading { gap: 10px; }
+}
+
+.desktop-workspace .tg-cell-gutter {
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 2px 6px;
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.desktop-download-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1400;
+  max-width: min(440px, calc(100vw - 32px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ps-border, var(--glass-border));
+  background: var(--ps-surface, var(--bg));
+  color: var(--ink);
+  box-shadow: 0 14px 36px rgba(15, 18, 28, 0.22);
+  font-size: 12.5px;
+}
+
+.desktop-download-toast.is-error {
+  border-color: color-mix(in srgb, #dc2626 42%, var(--glass-border));
+}
+
+.desktop-download-toast-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.desktop-download-toast-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desktop-download-toast-copy span {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desktop-download-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.desktop-workspace .desktop-download-toast-btn {
+  min-height: 26px;
+  min-width: 0;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--glass-border));
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.desktop-workspace .desktop-download-toast-close {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.desktop-workspace .desktop-download-toast-close:hover {
+  background: var(--desktop-hover);
+  color: var(--ink);
 }
 
 .desktop-search {

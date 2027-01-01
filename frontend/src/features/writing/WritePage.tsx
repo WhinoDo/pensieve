@@ -3,8 +3,10 @@ import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo,
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { isApiAvailable, isLocalDesktop } from '../../api/base';
+import { copyTextSafe } from '../../ui/clipboard';
 import { useEscapeLayer } from '../../ui/escapeLayer';
 import { captureActiveTriggerElement, resolveRightRailReservePx } from '../../ui/focusTrap';
+import { isImeKeyEvent, isPrimaryModifierKey, readImeTimestamp } from '../../ui/ime';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import { useTouchInput } from '../../hooks/useTouchInput';
@@ -820,6 +822,7 @@ function Editor({
     }
   }, [thinking.syncedBody, thinking.activeCkptId, cacheKey]);
 
+  const lastCompositionEndAtRef = useRef(0);
   const handleCompositionStart = useCallback(() => {
     if (!composingRef.current) {
       preCompositionBodyRef.current = current.current.body;
@@ -831,6 +834,7 @@ function Editor({
 
   const handleCompositionEnd = useCallback(() => {
     composingRef.current = false;
+    lastCompositionEndAtRef.current = readImeTimestamp();
     setComposing(false);
     setMessage((prev) => (prev === IME_SWITCH_NOTICE ? '' : prev));
     const prevBody = preCompositionBodyRef.current;
@@ -940,9 +944,18 @@ function Editor({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || composing || event.repeat) return;
+      if (
+        event.defaultPrevented ||
+        isImeKeyEvent(event, {
+          composing: composingRef.current || composing,
+          lastCompositionEndAt: lastCompositionEndAtRef.current,
+        }) ||
+        event.repeat
+      ) {
+        return;
+      }
       if (document.querySelector('dialog[open], [role="dialog"]')) return;
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 's') {
+      if (isPrimaryModifierKey(event) && event.shiftKey && event.key.toLowerCase() === 's') {
         event.preventDefault();
         void thinking.saveCheckpointNow();
       }
@@ -4736,8 +4749,15 @@ function Editor({
                 onCompositionUpdate={handleCompositionStart}
                 onCompositionEnd={handleCompositionEnd}
                 onKeyDown={e => {
-                  if (e.nativeEvent.isComposing || composing) return;
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  if (
+                    isImeKeyEvent(e, {
+                      composing: composingRef.current || composing,
+                      lastCompositionEndAt: lastCompositionEndAtRef.current,
+                    })
+                  ) {
+                    return;
+                  }
+                  if (isPrimaryModifierKey(e) && e.key === 'Enter') {
                     e.preventDefault();
                     if (isEditorReadOnly) return;
                     void submit();
@@ -4852,11 +4872,16 @@ function Editor({
                                     type="button"
                                     className="link-btn"
                                     onClick={() => {
-                                      void navigator.clipboard?.writeText(bodyText);
-                                      setRevisionCopiedId(rev.id);
-                                      window.setTimeout(() => {
-                                        setRevisionCopiedId((cur) => (cur === rev.id ? null : cur));
-                                      }, 1500);
+                                      void copyTextSafe(bodyText).then((ok) => {
+                                        if (ok) {
+                                          setRevisionCopiedId(rev.id);
+                                          window.setTimeout(() => {
+                                            setRevisionCopiedId((cur) => (cur === rev.id ? null : cur));
+                                          }, 1500);
+                                        } else {
+                                          setMessage('剪贴板不可用，请手动选中复制历史原文。');
+                                        }
+                                      });
                                     }}
                                   >
                                     {revisionCopiedId === rev.id ? '已复制' : '复制原文'}

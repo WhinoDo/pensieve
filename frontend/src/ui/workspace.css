@@ -804,6 +804,11 @@
   animation: ps-modal-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.ps-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
 .ps-modal::backdrop {
   background: rgba(14, 15, 22, 0.42);
 }
@@ -820,6 +825,7 @@
 }
 
 .ps-modal-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -836,6 +842,10 @@
 }
 
 .ps-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px 18px 18px;
   display: flex;
   flex-direction: column;
@@ -2294,6 +2304,7 @@
   color: var(--ink);
   word-break: break-word;
   overflow-wrap: anywhere;
+  -webkit-user-select: text;
   user-select: text;
 }
 

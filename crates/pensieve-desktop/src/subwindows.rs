@@ -9,7 +9,7 @@ use std::process::Command;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use url::form_urlencoded;
 
 use crate::init_scripts::{MODEL_SETTINGS_INIT_SCRIPT, SETUP_WINDOW_INIT_SCRIPT};
@@ -145,6 +145,27 @@ fn node_platform_tag() -> &'static str {
     }
 }
 
+/// Resolves a Tauri [`Theme`] override (`None` follows OS appearance when `mode == Some("system")`).
+#[must_use]
+pub fn resolve_native_window_theme(theme: Option<&str>, mode: Option<&str>) -> Option<Theme> {
+    if mode == Some("system") {
+        return None;
+    }
+    match theme {
+        Some("dark") => Some(Theme::Dark),
+        Some("light") => Some(Theme::Light),
+        _ => None,
+    }
+}
+
+/// Applies the resolved light/dark/system native window appearance to all open windows.
+pub fn apply_theme_to_all_windows(app: &AppHandle, theme: Option<&str>, mode: Option<&str>) {
+    let target = resolve_native_window_theme(theme, mode);
+    for win in app.webview_windows().values() {
+        let _ = win.set_theme(target);
+    }
+}
+
 /// Applies the selected light/dark icon to all currently open desktop windows.
 pub fn apply_icon_tone_to_all_windows(app: &AppHandle, tone: IconTone) {
     let png_bytes = match tone {
@@ -158,10 +179,21 @@ pub fn apply_icon_tone_to_all_windows(app: &AppHandle, tone: IconTone) {
     }
 }
 
+fn apply_subwindow_icon(win: &WebviewWindow, icon_tone: IconTone) {
+    let png_bytes = match icon_tone {
+        IconTone::Dark => EMBEDDED_ICON_DARK_PNG,
+        IconTone::Light => EMBEDDED_ICON_LIGHT_PNG,
+    };
+    if let Ok(img) = tauri::image::Image::from_bytes(png_bytes) {
+        let _ = win.set_icon(img);
+    }
+}
+
 /// Opens (or focuses an already open) singleton native `"model-settings"` subwindow.
 pub fn open_model_settings_window(
     app: &AppHandle,
     dark: bool,
+    theme_mode: Option<&str>,
     icon_tone: IconTone,
 ) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(MODEL_SETTINGS_WINDOW_LABEL) {
@@ -171,39 +203,41 @@ pub fn open_model_settings_window(
         return Ok(());
     }
 
+    let theme_str = if dark { "dark" } else { "light" };
     let url_str = build_subwindow_url(
         platform_local_workspace_url(),
         MODEL_SETTINGS_PATH,
-        &[
-            ("theme", if dark { "dark" } else { "light" }),
-            ("platform", node_platform_tag()),
-        ],
+        &[("theme", theme_str), ("platform", node_platform_tag())],
     );
     let parsed = url_str
         .parse()
         .map_err(|e| format!("构造模型设置窗口地址失败: {e}"))?;
 
-    let win = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         MODEL_SETTINGS_WINDOW_LABEL,
         WebviewUrl::CustomProtocol(parsed),
     )
     .title("Pensieve · 模型设置")
-    .inner_size(580.0, 760.0)
+    .inner_size(580.0, 740.0)
     .min_inner_size(500.0, 560.0)
     .center()
+    .theme(resolve_native_window_theme(Some(theme_str), theme_mode))
     .initialization_script(MODEL_SETTINGS_INIT_SCRIPT)
     .on_navigation(|url| should_allow_subwindow_navigation(url.as_str(), MODEL_SETTINGS_PATH))
-    .build()
-    .map_err(|e| format!("无法打开模型设置窗口: {e}"))?;
+    .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
 
-    let png_bytes = match icon_tone {
-        IconTone::Dark => EMBEDDED_ICON_DARK_PNG,
-        IconTone::Light => EMBEDDED_ICON_LIGHT_PNG,
-    };
-    if let Ok(img) = tauri::image::Image::from_bytes(png_bytes) {
-        let _ = win.set_icon(img);
-    }
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0));
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("无法打开模型设置窗口: {e}"))?;
+
+    apply_subwindow_icon(&win, icon_tone);
     let _ = win.set_focus();
     Ok(())
 }
@@ -212,6 +246,8 @@ pub fn open_model_settings_window(
 pub fn open_setup_window(
     app: &AppHandle,
     error_msg: Option<&str>,
+    dark: bool,
+    theme_mode: Option<&str>,
     icon_tone: IconTone,
 ) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(SETUP_WINDOW_LABEL) {
@@ -221,10 +257,11 @@ pub fn open_setup_window(
         return Ok(());
     }
 
-    let params: Vec<(&str, &str)> = match error_msg.filter(|s| !s.trim().is_empty()) {
-        Some(err) => vec![("error", err)],
-        None => Vec::new(),
-    };
+    let theme_str = if dark { "dark" } else { "light" };
+    let mut params: Vec<(&str, &str)> = vec![("theme", theme_str)];
+    if let Some(err) = error_msg.filter(|s| !s.trim().is_empty()) {
+        params.push(("error", err));
+    }
     let url_str = build_subwindow_url(platform_local_workspace_url(), SETUP_PATH, &params);
     let parsed = url_str
         .parse()
@@ -233,21 +270,17 @@ pub fn open_setup_window(
     let win =
         WebviewWindowBuilder::new(app, SETUP_WINDOW_LABEL, WebviewUrl::CustomProtocol(parsed))
             .title("Pensieve · 数据位置")
-            .inner_size(520.0, 610.0)
-            .min_inner_size(440.0, 540.0)
+            .inner_size(520.0, 572.0)
+            .min_inner_size(440.0, 520.0)
             .center()
+            .theme(resolve_native_window_theme(Some(theme_str), theme_mode))
             .initialization_script(SETUP_WINDOW_INIT_SCRIPT)
             .on_navigation(|url| should_allow_subwindow_navigation(url.as_str(), SETUP_PATH))
+            .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
             .build()
             .map_err(|e| format!("无法打开数据位置窗口: {e}"))?;
 
-    let png_bytes = match icon_tone {
-        IconTone::Dark => EMBEDDED_ICON_DARK_PNG,
-        IconTone::Light => EMBEDDED_ICON_LIGHT_PNG,
-    };
-    if let Ok(img) = tauri::image::Image::from_bytes(png_bytes) {
-        let _ = win.set_icon(img);
-    }
+    apply_subwindow_icon(&win, icon_tone);
     let _ = win.set_focus();
     Ok(())
 }
@@ -334,14 +367,14 @@ pub fn reveal_static_icon_asset(app: &AppHandle, tone: IconTone) -> Result<PathB
     Ok(icon_path)
 }
 
-fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> {
+pub(crate) fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("/usr/bin/open")
             .arg("-R")
             .arg(path)
             .spawn()
-            .map_err(|_| "无法在访达中打开静态图标文件".to_owned())?;
+            .map_err(|_| "无法在访达中打开目标文件".to_owned())?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -349,7 +382,7 @@ fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> {
         Command::new("explorer.exe")
             .arg(format!("/select,{}", path.display()))
             .spawn()
-            .map_err(|_| "无法在资源管理器中打开静态图标文件".to_owned())?;
+            .map_err(|_| "无法在资源管理器中打开目标文件".to_owned())?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -358,25 +391,95 @@ fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> {
         Command::new("xdg-open")
             .arg(target)
             .spawn()
-            .map_err(|_| "无法在文件管理器中打开图标目录".to_owned())?;
+            .map_err(|_| "无法在文件管理器中打开目标目录".to_owned())?;
         Ok(())
     }
 }
 
-/// Opens a validated `http://` or `https://` URL (without credentials) in the user's system browser.
-pub fn open_external_url(raw_url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(raw_url.trim()).map_err(|_| "外部链接格式无效".to_owned())?;
-    if !matches!(parsed.scheme(), "https" | "http")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+/// Opens the local data directory (`<user_data_dir>/local`) in Finder / Explorer / file manager.
+pub fn open_local_data_dir(user_data_dir: &Path) -> Result<PathBuf, String> {
+    let local_dir = user_data_dir.join("local");
+    crate::window_state::ensure_dir_0700(&local_dir)
+        .map_err(|_| "无法访问本机数据目录".to_owned())?;
+    if env::var("PENSIEVE_TEST_NO_REVEAL")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
     {
-        return Err("仅允许打开无凭据的 HTTP/HTTPS 外部链接".to_owned());
+        return Ok(local_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(&local_dir)
+            .spawn()
+            .map_err(|_| "无法在访达中打开本机数据文件夹".to_owned())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&local_dir)
+            .spawn()
+            .map_err(|_| "无法在资源管理器中打开本机数据文件夹".to_owned())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&local_dir)
+            .spawn()
+            .map_err(|_| "无法在文件管理器中打开本机数据文件夹".to_owned())?;
+    }
+    Ok(local_dir)
+}
+
+/// Validates whether `raw_url` is a safe external link (`http://`, `https://`, or `mailto:` without credentials/controls).
+#[must_use]
+pub fn validate_external_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| (c as u32) <= 0x1f || c == '\x7f')
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "https" | "http" => {
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.host_str().is_none_or(str::is_empty)
+            {
+                return None;
+            }
+            Some(parsed.as_str().to_owned())
+        }
+        "mailto" => {
+            let body = parsed.path().trim();
+            if body.is_empty() || !body.contains('@') {
+                return None;
+            }
+            Some(parsed.as_str().to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Opens a validated `http://`, `https://`, or `mailto:` URL (without credentials) in the user's system browser / mail client.
+pub fn open_external_url(raw_url: &str) -> Result<(), String> {
+    let Some(safe_url) = validate_external_url(raw_url) else {
+        return Err("仅允许打开无凭据的 HTTP/HTTPS/mailto 外部链接".to_owned());
+    };
+
+    if env::var("PENSIEVE_TEST_NO_REVEAL")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+    {
+        return Ok(());
     }
 
     #[cfg(target_os = "macos")]
     {
         Command::new("/usr/bin/open")
-            .arg(parsed.as_str())
+            .arg(&safe_url)
             .spawn()
             .map_err(|_| "无法打开系统浏览器".to_owned())?;
         Ok(())
@@ -384,7 +487,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
-            .args(["/C", "start", "", parsed.as_str()])
+            .args(["/C", "start", "", &safe_url])
             .spawn()
             .map_err(|_| "无法打开系统浏览器".to_owned())?;
         Ok(())
@@ -392,7 +495,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(parsed.as_str())
+            .arg(&safe_url)
             .spawn()
             .map_err(|_| "无法打开系统浏览器".to_owned())?;
         Ok(())

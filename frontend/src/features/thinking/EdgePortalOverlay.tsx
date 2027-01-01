@@ -13,6 +13,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react';
+import { isImeKeyEvent } from '../../ui/ime';
 import { playUiSound } from '../../ui/sound';
 import type { DistributedEdgeAnchors } from './edgeAnchors';
 import {
@@ -360,6 +361,7 @@ function EdgePortalOverlayActive({
       };
 
       const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
+        if (isImeKeyEvent(keyEvent)) return;
         if (keyEvent.key === 'Escape') {
           const cur = holdSessionRef.current;
           if (cur?.startedPeek) {

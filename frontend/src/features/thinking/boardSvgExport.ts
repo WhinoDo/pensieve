@@ -102,19 +102,10 @@ const REF_LINE_H = 16;
 const AUTO_LAYOUT_MEASURED_HEIGHT_CAP = 760;
 const MAX_PNG_EDGE = 16384;
 const MAX_PNG_PIXELS = 67_108_864;
-const BLOB_DOWNLOAD_REVOKE_DELAY_MS = 60_000;
+import { downloadBlobFile } from '../../ui/desktopDownload.ts';
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.rel = 'noopener';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  // 留足 60s 窗口，防止 Electron 原生「另存为」系统对话框尚未确认时提前回收 blob URL
-  window.setTimeout(() => URL.revokeObjectURL(url), BLOB_DOWNLOAD_REVOKE_DELAY_MS);
+  void downloadBlobFile(blob, filename);
 }
 
 interface SvgCardPlan {

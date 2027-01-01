@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { copyTextSafe } from '../../ui/clipboard';
+import { isImeKeyEvent } from '../../ui/ime';
 import {
   BOARD_EXPORT_OPTIONS,
   BOARD_IMPORT_ACCEPT,
@@ -36,30 +38,6 @@ export interface BoardIoMenuProps {
   hideEmojiIcons?: boolean;
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // 回退至隐藏 textarea 复制
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function BoardIoMenu({
   hasNodes,
   hasCommittedNodes,
@@ -78,6 +56,7 @@ export function BoardIoMenu({
   const [svgViewTab, setSvgViewTab] = useState<'render' | 'source'>('render');
   const [svgBackdrop, setSvgBackdrop] = useState<'light' | 'dark'>('dark');
   const [copied, setCopied] = useState(false);
+  const [popoverCoords, setPopoverCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -86,6 +65,35 @@ export function BoardIoMenu({
   const wasMenuOpenRef = useRef(false);
   const restoreMenuFocusRef = useRef(false);
   const wasPreviewOpenRef = useRef(false);
+
+  const updatePopoverPosition = useCallback(() => {
+    const trigger = triggerBtnRef.current;
+    if (!trigger || typeof window === 'undefined') return;
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const menuWidth = Math.min(380, Math.max(240, vw - 24));
+    const margin = 12;
+    const left = Math.max(margin, Math.min(rect.right - menuWidth, vw - menuWidth - margin));
+    const top = Math.max(margin, Math.min(rect.bottom + 6, vh - 140));
+    const maxHeight = Math.max(180, vh - top - margin);
+    setPopoverCoords({ top, left, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverCoords(null);
+      return;
+    }
+    updatePopoverPosition();
+    const handleReposition = () => updatePopoverPosition();
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    return () => {
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+    };
+  }, [open, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) {
@@ -113,13 +121,18 @@ export function BoardIoMenu({
     }
 
     const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        !containerRef.current?.contains(target) &&
+        !popoverRef.current?.contains(target)
+      ) {
         restoreMenuFocusRef.current = false;
         setOpen(false);
       }
     };
     const handleMenuKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -186,7 +199,7 @@ export function BoardIoMenu({
     }
 
     const handlePreviewKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.key !== 'Escape') return;
+      if (isImeKeyEvent(event) || event.key !== 'Escape') return;
       event.preventDefault();
       event.stopPropagation();
       setPreview(null);
@@ -299,31 +312,35 @@ export function BoardIoMenu({
         onChange={(e) => void handleFileChange(e)}
       />
 
-      {open ? (
-        <div
-          ref={popoverRef}
-          role="menu"
-          tabIndex={-1}
-          data-testid="board-io-popover"
-          className="tg-io-popover"
-          style={{
-            position: 'absolute',
-            right: 0,
-            top: 'calc(100% + 6px)',
-            width: 'min(380px, calc(100vw - 24px))',
-            zIndex: 60,
-            borderRadius: 12,
-            padding: 8,
-            outline: 'none',
-            background: 'var(--ps-surface, var(--tg-surface, var(--panel, #ffffff)))',
-            color: 'var(--ink, var(--tg-ink, #20212a))',
-            border: '1px solid var(--ps-border, var(--tg-border, var(--line, rgba(15,23,42,0.12))))',
-            boxShadow: 'var(--ps-modal-shadow, 0 14px 36px rgba(15,23,42,0.2))',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 4,
-          }}
-        >
+      {open && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              ref={popoverRef}
+              role="menu"
+              tabIndex={-1}
+              data-testid="board-io-popover"
+              className="tg-io-popover"
+              style={{
+                position: 'fixed',
+                left: popoverCoords ? `${popoverCoords.left}px` : undefined,
+                right: popoverCoords ? undefined : 12,
+                top: popoverCoords ? `${popoverCoords.top}px` : 56,
+                width: 'min(380px, calc(100vw - 24px))',
+                maxHeight: popoverCoords ? `${popoverCoords.maxHeight}px` : 'calc(100dvh - 80px)',
+                overflowY: 'auto',
+                zIndex: 1250,
+                borderRadius: 12,
+                padding: 8,
+                outline: 'none',
+                background: 'var(--ps-surface, var(--tg-surface, var(--panel, #ffffff)))',
+                color: 'var(--ink, var(--tg-ink, #20212a))',
+                border: '1px solid var(--ps-border, var(--tg-border, var(--line, rgba(15,23,42,0.12))))',
+                boxShadow: 'var(--ps-modal-shadow, 0 14px 36px rgba(15,23,42,0.2))',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
           {onImportFile ? (
             <>
               <button
@@ -565,8 +582,10 @@ export function BoardIoMenu({
               {localError}
             </div>
           ) : null}
-        </div>
-      ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
 
       {preview && typeof document !== 'undefined'
         ? createPortal(

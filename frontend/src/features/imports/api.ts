@@ -28,13 +28,15 @@ export type JsonlPreview = {
 export type ApplyResult = { ok: boolean; added: number; skipped: number; total: number; batch_id?: string };
 export type ExtractResult = { content: string; warnings: string[] };
 
-async function request(path: string, body?: unknown, options: { rawBody?: Blob; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+async function request(path: string, body?: unknown, options: { rawBody?: Blob | ArrayBuffer; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
   let response: Response;
   try {
+    const rawPayload =
+      options.rawBody instanceof Blob ? await options.rawBody.arrayBuffer() : options.rawBody;
     response = await fetch(apiURL(path), {
       credentials: 'same-origin', signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
-      ...(options.rawBody !== undefined
-        ? { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: options.rawBody }
+      ...(rawPayload !== undefined
+        ? { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: rawPayload }
         : body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
   } catch (error) {

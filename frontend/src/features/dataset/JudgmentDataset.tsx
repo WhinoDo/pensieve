@@ -1,3 +1,4 @@
+import { downloadApiFile } from '../../ui/desktopDownload';
 import { errorMessage } from '../../ui/errors';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -185,7 +186,17 @@ export function JudgmentDataset({
       {result?.manifest_ref ? (
         <div className="ps-banner ps-banner--success">
           <span>固定训练包已生成。</span>
-          <a className="ps-btn ps-btn--primary ps-btn--sm" download href={apiURL(result.manifest_ref)}>
+          <a
+            className="ps-btn ps-btn--primary ps-btn--sm"
+            download="pensieve-judgment-export.zip"
+            href={apiURL(result.manifest_ref)}
+            onClick={(e) => {
+              if (window.pensieveWorkspace?.saveFile && result.manifest_ref) {
+                e.preventDefault();
+                void downloadApiFile(apiURL(result.manifest_ref), 'pensieve-judgment-export.zip');
+              }
+            }}
+          >
             下载判断训练包（ZIP）
           </a>
         </div>
@@ -211,8 +222,17 @@ export function JudgmentDataset({
                 <div className="ps-focus-secondary-actions">
                   <a
                     className="ps-btn ps-btn--sm"
-                    download
+                    download={`pensieve-judgment-${ex.id}.zip`}
                     href={apiURL(`/api/dataset-exports/${encodeURIComponent(ex.id)}/download`)}
+                    onClick={(e) => {
+                      if (window.pensieveWorkspace?.saveFile) {
+                        e.preventDefault();
+                        void downloadApiFile(
+                          apiURL(`/api/dataset-exports/${encodeURIComponent(ex.id)}/download`),
+                          `pensieve-judgment-${ex.id}.zip`,
+                        );
+                      }
+                    }}
                   >
                     下载 ZIP
                   </a>

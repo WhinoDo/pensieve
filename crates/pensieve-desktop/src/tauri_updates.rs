@@ -104,8 +104,8 @@ pub(crate) fn update_state_from_check_result(res: &UpdateCheckResult) -> Desktop
         }
         "available" => {
             next.phase = "available".to_owned();
-            let mode = res.update_mode.as_deref().unwrap_or("installer");
-            next.update_mode = Some(if mode == "hot" { "hot" } else { "installer" }.to_owned());
+            // Pure-Rust Tauri v2 single binary upgrades via installer packages rather than Electron JS hot bundles.
+            next.update_mode = Some("installer".to_owned());
             let ver = res.latest_version.as_deref().unwrap_or("");
             next.message = Some(format!("发现新版本 v{ver}，可下载安装包升级"));
         }

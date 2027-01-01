@@ -21,6 +21,9 @@
     connect(selection) {
       return invokeCmd('desktop_switch_workspace', { selection });
     },
+    closeSetup() {
+      return invokeCmd('desktop_close_setup');
+    },
   });
 
   Object.defineProperty(window, 'pensieveDesktop', {
@@ -29,4 +32,22 @@
     configurable: false,
     enumerable: true,
   });
+
+  try {
+    const internals = window.__TAURI_INTERNALS__;
+    if (internals && typeof internals.transformCallback === 'function') {
+      const handlerId = internals.transformCallback((ev) => {
+        const theme = ev && typeof ev === 'object' && 'payload' in ev ? ev.payload : ev;
+        if (theme === 'light' || theme === 'dark') {
+          document.documentElement.style.colorScheme = theme;
+          document.documentElement.dataset.theme = theme;
+        }
+      }, false);
+      void internals.invoke('plugin:event|listen', {
+        event: 'pensieve:theme-changed',
+        target: { kind: 'Any' },
+        handler: handlerId,
+      }).catch(() => {});
+    }
+  } catch { /* ignore */ }
 })();

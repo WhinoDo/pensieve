@@ -84,7 +84,9 @@ export function AppearancePanel({ onFeedback }: { onFeedback?: FeedbackHandler }
           : '跟随界面主题';
     onFeedback?.({
       text: isLocalDesktop
-        ? `应用图标已切换为「${label}」，运行中的系统图标与顶栏徽标已即时刷新。`
+        ? mac
+          ? `应用图标已切换为「${label}」，应用内顶栏徽标已即时刷新（如需替换访达与程序坞图标，请点击下方「在访达中显示」手动替换 ${staticExt}）。`
+          : `应用图标已切换为「${label}」，运行中的系统图标与顶栏徽标已即时刷新。`
         : `应用图标已切换为「${label}」，顶栏徽标与浏览器标签页图标已即时刷新。`,
       tone: 'success',
     });
@@ -129,8 +131,13 @@ export function AppearancePanel({ onFeedback }: { onFeedback?: FeedbackHandler }
           </div>
         </div>
         <p className="ps-section-desc" style={{ marginBottom: 0 }}>
-          在深色曜石与浅色暖亚麻两款「盆中思绪树」图标之间随时切换，立即同步至顶栏徽标、标签页图标
-          {isLocalDesktop ? '以及运行中的系统 Dock / 任务栏图标' : ''}。
+          在深色曜石与浅色暖亚麻两款「盆中思绪树」图标之间随时切换，立即同步至应用内顶栏徽标
+          {isLocalDesktop
+            ? mac
+              ? '；macOS 程序坞与访达图标受系统应用包签名保护，可通过下方按钮定位对应 .icns 手动替换'
+              : '以及运行中的系统任务栏图标'
+            : '与浏览器标签页图标'}
+          。
         </p>
 
         <div className="ps-icon-picker-grid" role="radiogroup" aria-label="选择应用图标风格">

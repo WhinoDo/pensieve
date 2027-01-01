@@ -108,3 +108,51 @@ test('escapes Windows paths safely in TOML, JSON, and PowerShell doctor commands
   assert.equal(parsed.mcpServers.pensieve.command, WIN_ENDPOINT.python_command);
   assert.match(zcodeWin.secondarySnippet, /^\$env:PENSIEVE_AGENT_TOKEN=/);
 });
+
+test('avoids duplicating standalone Rust binary when python_command equals bridge_script_path', () => {
+  const rustCliEndpoint: AgentEndpointInfo = {
+    host: '127.0.0.1',
+    port: 55117,
+    base_url: 'http://127.0.0.1:55117',
+    mode: 'desktop',
+    endpoint_file: '/Users/demo/Library/Application Support/Pensieve/agent-endpoint.json',
+    bridge_script_path: 'pensieve-cli',
+    skill_path: '',
+    python_command: 'pensieve-cli',
+    mcp_command_template: 'pensieve-cli mcp',
+  };
+
+  const claude = buildAgentSetupGuide({
+    clientId: 'claude_code',
+    endpoint: rustCliEndpoint,
+    rawToken: 'psv_rust_tok',
+    scopes: ['read', 'write'],
+  });
+  assert.match(claude.primarySnippet, /-- pensieve-cli mcp$/);
+  assert.doesNotMatch(claude.primarySnippet, /pensieve-cli pensieve-cli/);
+  assert.equal(claude.secondarySnippet, 'pensieve-cli install-skill');
+
+  const codex = buildAgentSetupGuide({
+    clientId: 'codex',
+    endpoint: rustCliEndpoint,
+    rawToken: 'psv_rust_tok',
+    scopes: ['read'],
+  });
+  assert.match(codex.primarySnippet, /-- pensieve-cli mcp$/);
+  assert.match(codex.secondarySnippet, /command = "pensieve-cli"/);
+  assert.match(codex.secondarySnippet, /args = \["mcp"\]/);
+
+  const zcode = buildAgentSetupGuide({
+    clientId: 'zcode',
+    endpoint: rustCliEndpoint,
+    rawToken: 'psv_rust_tok',
+    scopes: ['read'],
+  });
+  const parsed = JSON.parse(zcode.primarySnippet) as {
+    mcpServers: { pensieve: { command: string; args: string[] } };
+  };
+  assert.equal(parsed.mcpServers.pensieve.command, 'pensieve-cli');
+  assert.deepEqual(parsed.mcpServers.pensieve.args, ['mcp']);
+  assert.match(zcode.secondarySnippet, /pensieve-cli doctor$/);
+  assert.doesNotMatch(zcode.secondarySnippet, /pensieve-cli pensieve-cli/);
+});

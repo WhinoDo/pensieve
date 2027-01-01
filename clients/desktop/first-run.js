@@ -1,11 +1,17 @@
 'use strict';
+const params = new URLSearchParams(location.search);
+const initialTheme = params.get('theme');
+if (initialTheme === 'light' || initialTheme === 'dark') {
+  document.documentElement.style.colorScheme = initialTheme;
+  document.documentElement.dataset.theme = initialTheme;
+}
 const error = document.getElementById('error');
 const buttons = [...document.querySelectorAll('button')];
 function setStatus(msg, isError = false) {
   error.textContent = msg;
   error.classList.toggle('is-error', Boolean(msg && isError));
 }
-const initialError = new URLSearchParams(location.search).get('error') || '';
+const initialError = params.get('error') || '';
 setStatus(initialError, Boolean(initialError));
 window.pensieveDesktop.getConfig().then(config => {
   document.getElementById('server').value = config.serverUrl || '';
@@ -24,4 +30,14 @@ document.getElementById('local').addEventListener('click', () => connect({ mode:
 document.getElementById('form').addEventListener('submit', event => {
   event.preventDefault();
   void connect({ mode: 'remote', serverUrl: document.getElementById('server').value });
+});
+window.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+    event.preventDefault();
+    if (window.pensieveDesktop && typeof window.pensieveDesktop.closeSetup === 'function') {
+      void window.pensieveDesktop.closeSetup();
+    } else {
+      window.close();
+    }
+  }
 });

@@ -5,6 +5,7 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { BoardIoMenu, type ExportPreviewPayload } from '../features/thinking/BoardIoMenu';
+import { copyTextSafe } from '../ui/clipboard';
 import { useEscapeLayer } from '../ui/escapeLayer';
 import { BrandMark, EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../ui/motion';
 import {
@@ -2169,11 +2170,7 @@ export function McpThinkingApp() {
       if (isStandaloneDemo && !appRef.current) {
         setStagedContext(nextStaged);
         if (blocks.length > 0) {
-          try {
-            await navigator.clipboard?.writeText(blocks.map((b) => b.text).join('\n\n'));
-          } catch {
-            // ignore clipboard permission in headless/demo context
-          }
+          await copyTextSafe(blocks.map((b) => b.text).join('\n\n'));
         }
         return true;
       }
@@ -2205,15 +2202,13 @@ export function McpThinkingApp() {
           showToast(err instanceof Error ? err.message : '注入上下文失败');
         }
       }
-      try {
-        await navigator.clipboard?.writeText(compiledDevBrief);
-      } catch {
-        // Headless/sandbox fallback
-      }
+      const copied = await copyTextSafe(compiledDevBrief);
       showToast(
-        injectContext
-          ? `已携带「${DEV_BRIEF_MODE_META[briefMode].label}简报」就绪（含因果链与踩坑护栏）`
-          : `已复制「${DEV_BRIEF_MODE_META[briefMode].label}简报」到剪贴板`,
+        copied
+          ? injectContext
+            ? `已携带「${DEV_BRIEF_MODE_META[briefMode].label}简报」就绪（含因果链与踩坑护栏）`
+            : `已复制「${DEV_BRIEF_MODE_META[briefMode].label}简报」到剪贴板`
+          : '剪贴板不可用，请手动选中复制简报内容',
       );
     },
     [briefMode, canUpdateContext, compiledDevBrief, showToast, syncStagedContextToHost],
@@ -2300,12 +2295,12 @@ export function McpThinkingApp() {
       });
 
       if (resolution.status === 'missing') {
-        try {
-          await navigator.clipboard.writeText(anchor.canonical);
-        } catch {
-          // ignore clipboard restriction
-        }
-        showToast(`当前工作区未找到 ${anchor.basename}，已复制锚点：${anchor.canonical}`);
+        const copied = await copyTextSafe(anchor.canonical);
+        showToast(
+          copied
+            ? `当前工作区未找到 ${anchor.basename}，已复制锚点：${anchor.canonical}`
+            : `当前工作区未找到 ${anchor.basename}：${anchor.canonical}`,
+        );
         return;
       }
 
@@ -2333,26 +2328,20 @@ export function McpThinkingApp() {
           resolution.plainFileUri !== resolution.uriWithLine &&
           (await tryOpenUri(resolution.plainFileUri))
         ) {
-          try {
-            await navigator.clipboard.writeText(anchor.canonical);
-          } catch {
-            // ignore clipboard restriction
-          }
+          const copied = await copyTextSafe(anchor.canonical);
           showToast(
             anchor.line !== null
-              ? `已打开 ${anchor.basename}（第 ${anchor.line} 行锚点已复制）`
+              ? copied
+                ? `已打开 ${anchor.basename}（第 ${anchor.line} 行锚点已复制）`
+                : `已打开 ${anchor.basename}（请跳转至第 ${anchor.line} 行）`
               : `已打开源码：${anchor.basename}`,
           );
           return;
         }
       }
 
-      try {
-        await navigator.clipboard.writeText(anchor.canonical);
-        showToast(`已复制源码锚点：${anchor.canonical}`);
-      } catch {
-        showToast(anchor.canonical);
-      }
+      const copied = await copyTextSafe(anchor.canonical);
+      showToast(copied ? `已复制源码锚点：${anchor.canonical}` : anchor.canonical);
     },
     [missingAnchors, resolvedAnchors, showToast, workspaceRoot],
   );

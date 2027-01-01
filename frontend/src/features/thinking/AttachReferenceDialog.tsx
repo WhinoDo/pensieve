@@ -219,7 +219,11 @@ export function AttachReferenceDialog({
                   e.preventDefault();
                   setDragOver(true);
                 }}
-                onDragLeave={() => setDragOver(false)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOver(false);
+                  }
+                }}
                 onDrop={handleDrop}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -228,7 +232,11 @@ export function AttachReferenceDialog({
                   type="file"
                   accept=".pdf,.docx,.xlsx,.csv,.tsv,.md,.markdown,.txt"
                   hidden
-                  onChange={(e) => void handleFilePicked(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0];
+                    e.target.value = '';
+                    void handleFilePicked(picked);
+                  }}
                 />
                 <strong>
                   {extracting

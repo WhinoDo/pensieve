@@ -204,9 +204,21 @@ fn serve_embedded_static_asset(
                 return plain_status_response(StatusCode::FORBIDDEN, "Forbidden");
             }
         }
-        if let Some((bytes, _resolver_mime)) = embedded(rel) {
-            let mime = guess_static_mime(Path::new(rel));
-            let cache = if rel.starts_with("assets/") {
+        if let Some((bytes, resolver_mime)) = embedded(rel) {
+            let guessed = guess_static_mime(Path::new(rel));
+            let is_html_fallback = guessed == "application/octet-stream"
+                && resolver_mime
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/html");
+            let mime = if is_html_fallback {
+                "text/html; charset=utf-8"
+            } else {
+                guessed
+            };
+            let cache = if is_html_fallback {
+                "no-cache"
+            } else if rel.starts_with("assets/") {
                 "max-age=31536000, immutable"
             } else {
                 "max-age=3600"
@@ -399,6 +411,91 @@ mod tests {
         assert_eq!(
             parse_and_validate_local_uri("pensieve://localhost"),
             Ok(("/".to_owned(), None))
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_spa_deep_link_never_serves_octet_stream_even_with_tauri_fallback_resolver() {
+        const HTML: &[u8] = b"<!doctype html><div id=\"root\"></div>";
+
+        // Case 1: Resolver mimics raw Tauri AssetResolver::get, which internally falls back to
+        // `index.html` with `text/html` when asked for extensionless SPA routes like `"write"`.
+        let tauri_fallback_resolver = |rel: &str| match rel {
+            "assets/index.js" => Some((
+                b"console.log(1);".to_vec(),
+                "application/javascript".to_owned(),
+            )),
+            _ => Some((HTML.to_vec(), "text/html".to_owned())),
+        };
+
+        let write_resp = serve_static_asset_with_fallback(
+            None,
+            Some(&tauri_fallback_resolver),
+            &Method::GET,
+            "/write",
+        )
+        .await;
+        assert_eq!(write_resp.status(), StatusCode::OK);
+        assert_eq!(
+            write_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            write_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let js_resp = serve_static_asset_with_fallback(
+            None,
+            Some(&tauri_fallback_resolver),
+            &Method::GET,
+            "/assets/index.js",
+        )
+        .await;
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000, immutable")
+        );
+
+        // Case 2: Exact-key resolver returns None for `/write`, hitting explicit index.html fallback.
+        let exact_resolver = |rel: &str| match rel {
+            "index.html" => Some((HTML.to_vec(), "text/html".to_owned())),
+            _ => None,
+        };
+        let exact_resp =
+            serve_static_asset_with_fallback(None, Some(&exact_resolver), &Method::GET, "/write")
+                .await;
+        assert_eq!(exact_resp.status(), StatusCode::OK);
+        assert_eq!(
+            exact_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            exact_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
         );
     }
 }

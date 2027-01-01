@@ -3,7 +3,9 @@ import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import { isObject } from '../../types/guards';
+import { copyTextSafe } from '../../ui/clipboard';
 import { errorMessage } from '../../ui/errors';
+import { isImeKeyEvent } from '../../ui/ime';
 import { ConfirmDialog, EASE_OUT_EXPO, SegmentedPill, type SegmentedOption } from '../../ui/motion';
 import {
   CONFLICT_REASON_META,
@@ -73,7 +75,7 @@ const SCOPE_OPTIONS: readonly { value: AgentScope; label: string; desc: string }
   { value: 'read', label: '读取', desc: '上下文、思考画板、图谱与近期收件箱' },
   { value: 'write', label: '写入', desc: '思考画板、资料收件箱与日记草稿追加' },
   { value: 'ai', label: 'AI 推演', desc: '语义卡片生成、节点发散与内容总结' },
-  { value: 'screen', label: '窗口截屏', desc: '仅限当前桌面主窗口画面（默认不勾选，不含模型密钥窗）' },
+  { value: 'screen', label: '窗口截屏', desc: '仅限当前桌面主窗口画面（默认不勾选，纯 Rust 端以画板快照为主，不含模型密钥窗）' },
 ];
 
 const SCOPE_LABEL_MAP: Record<AgentScope, string> = {
@@ -135,15 +137,6 @@ async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(extractErrorDetail(parsed, `请求失败（HTTP ${res.status}）`));
   }
   return parsed as T;
-}
-
-async function copyToClipboard(value: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function renderInlineCodeText(raw: string) {
@@ -299,7 +292,7 @@ export function AgentAccessPanel({
 
   const handleCopy = useCallback(
     async (key: string, value: string, successText: string) => {
-      const ok = await copyToClipboard(value);
+      const ok = await copyTextSafe(value);
       if (ok) {
         setCopiedKey(key);
         window.setTimeout(() => {
@@ -439,6 +432,11 @@ export function AgentAccessPanel({
                 maxLength={80}
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && isImeKeyEvent(e)) {
+                    e.preventDefault();
+                  }
+                }}
                 placeholder="例如：Claude Code、Codex、ZCode"
               />
             </label>
@@ -455,6 +453,7 @@ export function AgentAccessPanel({
                   key={option.value}
                   style={{
                     display: 'inline-flex',
+                    flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
                     fontSize: 12.5,

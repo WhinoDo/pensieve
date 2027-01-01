@@ -125,7 +125,7 @@ export function FormulaFieldEditor({
             }
             return;
           }
-          // 阻止画布快捷键抢占公式导航与删除键
+          // 阻止画布快捷键（如单键 g 光点漫游、删除、空格、方向键）抢占公式编辑
           if (
             event.key === 'Backspace' ||
             event.key === 'Delete' ||
@@ -133,7 +133,8 @@ export function FormulaFieldEditor({
             event.key === 'ArrowRight' ||
             event.key === 'ArrowUp' ||
             event.key === 'ArrowDown' ||
-            event.key === ' '
+            event.key === ' ' ||
+            (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey)
           ) {
             event.stopPropagation();
           }

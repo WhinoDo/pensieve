@@ -16,6 +16,7 @@ import {
   type GhostInputSlot,
   type ThinkingNode,
 } from '../thinking/types';
+import { isImeKeyEvent, readImeTimestamp } from '../../ui/ime';
 import { computeScrollEdgeState, computeScrollTopToRevealRect, type ScrollEdgeState } from './editorScroll';
 import {
   mapGlobalCpSpanToCellUtf16,
@@ -601,6 +602,11 @@ export function ThinkingCellList({
   cellsRef.current = cells;
   const composingRef = useRef(composing);
   composingRef.current = composing;
+  const lastCompEndRef = useRef(0);
+  const handleCellCompositionEnd = useCallback(() => {
+    lastCompEndRef.current = readImeTimestamp();
+    onCompositionEnd();
+  }, [onCompositionEnd]);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -792,7 +798,7 @@ export function ThinkingCellList({
       cellText: string,
       index: number,
     ) => {
-      if (event.nativeEvent.isComposing || composingRef.current) return;
+      if (isImeKeyEvent(event, { composing: composingRef.current, lastCompositionEndAt: lastCompEndRef.current })) return;
       const curCells = cellsRef.current;
       const isMod = event.metaKey || event.ctrlKey;
 
@@ -956,7 +962,7 @@ export function ThinkingCellList({
             onDeleteCell={onDeleteCell}
             onInsertCellBelow={onInsertCellBelow}
             onCompositionStart={onCompositionStart}
-            onCompositionEnd={onCompositionEnd}
+            onCompositionEnd={handleCellCompositionEnd}
             onRowKeyDown={handleRowKeyDown}
             onFocusTextarea={handleFocusTextarea}
           />

@@ -726,6 +726,17 @@ export function useThinkingSession({
         }
       })
       .catch(() => {});
+    const onModelConfigChanged = () => {
+      void fetchThinkingCapabilities(controller.signal)
+        .then((cap) => {
+          if (!controller.signal.aborted) {
+            capabilitiesRef.current = cap;
+            setCapabilities(cap);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('pensieve:model-config-changed', onModelConfigChanged);
     void fetchNodeReferences(diaryId, controller.signal)
       .then((res) => {
         if (!controller.signal.aborted) setNodeReferences(res.references);
@@ -793,6 +804,7 @@ export function useThinkingSession({
         // 读取失败不阻断离线写作
       });
     return () => {
+      window.removeEventListener('pensieve:model-config-changed', onModelConfigChanged);
       controller.abort();
       clearPendingPrunes();
     };

@@ -1,4 +1,5 @@
 import { AnimatePresence, animate, motion, useMotionValue } from 'motion/react';
+import { isImeKeyEvent } from '../../ui/ime';
 import {
   useCallback,
   useEffect,
@@ -1291,7 +1292,7 @@ export function CheckpointTimeline({
                     value={archiveNote}
                     onChange={(e) => setArchiveNote(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      if (e.key === 'Enter' && !isImeKeyEvent(e)) {
                         e.preventDefault();
                         void handleConfirmRollback();
                       }
@@ -1389,7 +1390,7 @@ export function CheckpointTimeline({
                 value={postScrubNote}
                 onChange={(e) => setPostScrubNote(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !isImeKeyEvent(e)) {
                     e.preventDefault();
                     void handleSavePostScrubNote();
                   }

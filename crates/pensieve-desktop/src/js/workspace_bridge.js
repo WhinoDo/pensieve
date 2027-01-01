@@ -385,6 +385,11 @@
               ...bodyPayload,
             },
             onEvent: channel,
+          }).then(() => {
+            // Guard against AbortSignal firing while invokeCmd was in flight before Rust registered streamId.
+            if (streamFinished || abortRequested) {
+              void invokeCmd('desktop_sse_abort', { streamId }).catch(() => {});
+            }
           });
         })
         .catch((err) => {
@@ -506,6 +511,7 @@
             }
             break;
           case 'end':
+          case 'aborted':
           case 'error':
             processText(decoder.decode());
             flushEvent();
@@ -585,6 +591,73 @@
       if (theme !== 'light' && theme !== 'dark') return;
       const payload = ALLOWED_THEME_MODES.has(mode) ? { theme, mode } : { theme };
       void invokeCmd('desktop_set_theme', payload).catch(() => {});
+    },
+    setLastDiary(route) {
+      const normalized = typeof route === 'string' ? route.trim() : null;
+      return invokeCmd('desktop_set_last_diary', { route: normalized })
+        .then((ok) => Boolean(ok))
+        .catch(() => false);
+    },
+    openExternal(url) {
+      if (typeof url !== 'string' || !url.trim()) {
+        return Promise.resolve({ ok: false, error: '外部链接无效' });
+      }
+      return invokeCmd('desktop_open_external', { url: url.trim() }).then((res) => ({
+        ok: Boolean(res && res.ok),
+        error: res && typeof res.error === 'string' ? res.error : undefined,
+      }));
+    },
+    saveFile(options) {
+      if (!options || typeof options !== 'object') {
+        return Promise.resolve({ ok: false, error: '导出参数无效' });
+      }
+      const filename = typeof options.filename === 'string' ? options.filename : '';
+      const contentBase64 = typeof options.contentBase64 === 'string' ? options.contentBase64 : '';
+      if (!filename || !contentBase64) {
+        return Promise.resolve({ ok: false, error: '导出文件名或内容为空' });
+      }
+      return invokeCmd('desktop_save_file', { filename, contentBase64 }).then((res) => ({
+        ok: Boolean(res && res.ok),
+        path: res && typeof res.path === 'string' ? res.path : undefined,
+        filename: res && typeof res.filename === 'string' ? res.filename : undefined,
+        error: res && typeof res.error === 'string' ? res.error : undefined,
+      }));
+    },
+    revealFile(path) {
+      if (typeof path !== 'string' || !path.trim()) {
+        return Promise.resolve({ ok: false, error: '文件路径无效' });
+      }
+      return invokeCmd('desktop_reveal_file', { path: path.trim() }).then((res) => ({
+        ok: Boolean(res && res.ok),
+        error: res && typeof res.error === 'string' ? res.error : undefined,
+      }));
+    },
+    isFullscreen() {
+      return invokeCmd('desktop_is_fullscreen').then((v) => Boolean(v)).catch(() => false);
+    },
+    onFullscreenChange(callback) {
+      return listenEvent('pensieve:fullscreen-changed', (raw) => {
+        callback(Boolean(raw));
+      });
+    },
+    onModelConfigChanged(callback) {
+      return listenEvent('pensieve:model-config-changed', (raw) => {
+        const action = raw && typeof raw === 'object' && typeof raw.action === 'string' ? raw.action : 'updated';
+        callback({ action });
+      });
+    },
+    onDownloadFinished(callback) {
+      return listenEvent('pensieve:download-finished', (raw) => {
+        if (!raw || typeof raw !== 'object') return;
+        callback({
+          ok: Boolean(raw.ok),
+          path: typeof raw.path === 'string' ? raw.path : undefined,
+          filename: typeof raw.filename === 'string' ? raw.filename : undefined,
+        });
+      });
+    },
+    inspectLegacyUpgrade() {
+      return invokeCmd('desktop_inspect_legacy_upgrade').catch(() => null);
     },
     getIconPreference() {
       return invokeCmd('desktop_get_icon_preference').then(sanitizeIconPreferenceState);

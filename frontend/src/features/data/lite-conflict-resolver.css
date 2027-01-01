@@ -9,6 +9,10 @@
   padding: 20px;
 }
 
+body:has(.desktop-workspace[data-platform='mac']:not([data-fullscreen='true'])) .ps-conflict-backdrop {
+  padding-top: 50px;
+}
+
 [data-theme='dark'] .ps-conflict-backdrop {
   background: rgba(2, 6, 23, 0.68);
 }

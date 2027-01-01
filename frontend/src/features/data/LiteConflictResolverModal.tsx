@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { apiURL } from '../../api/base';
 import { isObject } from '../../types/guards';
 import { errorMessage } from '../../ui/errors';
+import { isImeKeyEvent } from '../../ui/ime';
 import { EASE_OUT_EXPO } from '../../ui/motion';
 import { FormulaRenderer } from '../thinking/FormulaRenderer';
 import { DEV_STATUS_META, type ThinkingNode } from '../thinking/types';
@@ -226,6 +227,7 @@ export function LiteConflictResolverModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape' && !submitting) {
         event.preventDefault();
         onClose();

@@ -287,7 +287,9 @@ pub(crate) fn apply_vault_model_config_to_thinking(
     };
 
     let is_local = is_local_or_private_url(primary.base_url());
-    thinking.runtime_mode = if is_local {
+    thinking.runtime_mode = if is_local && deep_client.is_some() {
+        "hybrid".to_owned()
+    } else if is_local {
         "local_sglang".to_owned()
     } else {
         "cloud_api".to_owned()

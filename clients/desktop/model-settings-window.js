@@ -457,7 +457,7 @@ async function refresh() {
   fields.deepModel.value = result.deepModel || '';
   fields.deepApiKey.value = '';
   fields.deepApiKey.placeholder = result.hasDeepKey ? '已有广域 API 密钥，留空保留；更改地址需重新输入' : '输入外部大模型 API 密钥（可选）';
-  document.getElementById('clear').hidden = result.source !== 'saved';
+  document.getElementById('clear').hidden = result.source !== 'saved' && result.source !== 'legacy';
   syncProviderSelectionFromUrls();
   const preset = inferPreset(result);
   highlightPreset(preset);
@@ -559,31 +559,68 @@ document.getElementById('test').addEventListener('click', () => void run(async (
     result.ok ? '已连通' : '失败',
   );
 }));
+const isTauriRuntime = Boolean(window.__TAURI_INTERNALS__);
+const footnoteEl = document.getElementById('sheet-footnote');
+if (footnoteEl && !isTauriRuntime) {
+  footnoteEl.textContent = '保存后重启生效。连接测试只发送一条简短测试消息，不发送日记。';
+}
+let actionBusy = false;
 document.getElementById('form').addEventListener('submit', event => {
   event.preventDefault();
+  if (actionBusy) return;
   void run(async () => {
-    message('正在加密保存设置…', false, false, '加密中', true);
-    const result = await window.pensieveDesktop.saveModelConfig(values());
-    if (result.ok) { await refresh(); restart.hidden = false; }
-    message(
-      result.ok ? '设置已加密保存，重启应用后生效。' : result.error,
-      !result.ok,
-      result.ok,
-      result.ok ? '已加密' : '未保存',
-    );
+    actionBusy = true;
+    try {
+      message('正在加密保存设置…', false, false, '加密中', true);
+      const result = await window.pensieveDesktop.saveModelConfig(values());
+      if (result.ok) {
+        await refresh();
+        restart.hidden = isTauriRuntime;
+      }
+      message(
+        result.ok
+          ? (isTauriRuntime ? '设置已加密保存并即时生效。' : '设置已加密保存，重启应用后生效。')
+          : result.error,
+        !result.ok,
+        result.ok,
+        result.ok ? '已生效' : '未保存',
+      );
+    } finally {
+      actionBusy = false;
+    }
   });
 });
-document.getElementById('clear').addEventListener('click', () => void run(async () => {
-  const result = await window.pensieveDesktop.clearModelConfig();
-  if (result.ok) { await refresh(); restart.hidden = false; }
-  message(
-    result.ok ? '已清除保存的设置。重启后使用启动环境中的配置（若有）。' : result.error,
-    !result.ok,
-    false,
-    result.ok ? '已清除' : '失败',
-  );
-}));
-restart.addEventListener('click', () => void window.pensieveDesktop.restart());
+document.getElementById('clear').addEventListener('click', () => {
+  if (actionBusy) return;
+  void run(async () => {
+    actionBusy = true;
+    try {
+      const result = await window.pensieveDesktop.clearModelConfig();
+      if (result.ok) {
+        await refresh();
+        restart.hidden = isTauriRuntime;
+      }
+      message(
+        result.ok
+          ? (isTauriRuntime
+              ? '已清除保存的设置并即时生效。'
+              : '已清除保存的设置。重启后使用启动环境中的配置（若有）。')
+          : result.error,
+        !result.ok,
+        false,
+        result.ok ? '已清除' : '失败',
+      );
+    } finally {
+      actionBusy = false;
+    }
+  });
+});
+restart.addEventListener('click', () => {
+  if (actionBusy) return;
+  actionBusy = true;
+  restart.disabled = true;
+  void window.pensieveDesktop.restart();
+});
 const closeWindowBtn = document.getElementById('close-window');
 const cancelBtn = document.getElementById('cancel');
 if (closeWindowBtn) closeWindowBtn.addEventListener('click', () => void closeModelWindow());

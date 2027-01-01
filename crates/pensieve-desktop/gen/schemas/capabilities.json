@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability set for Pensieve local desktop windows","local":true,"windows":["main","setup","model-settings"],"permissions":["core:default","updater:default"]}}
+{"default":{"identifier":"default","description":"Default capability set for Pensieve local desktop windows","local":true,"windows":["main","setup","model-settings"],"permissions":["core:default","core:window:allow-start-dragging","updater:default"]}}

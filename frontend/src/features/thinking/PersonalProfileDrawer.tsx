@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEscapeLayer } from '../../ui/escapeLayer';
+import { isImeKeyEvent, isPrimaryModifierKey } from '../../ui/ime';
 import { SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
@@ -406,8 +407,8 @@ export function PersonalProfileDrawer({
   useEffect(() => {
     if (!open || tab !== 'profile') return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
-      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 's') {
+      if (isImeKeyEvent(event)) return;
+      if (isPrimaryModifierKey(event) && !event.shiftKey && event.key.toLowerCase() === 's') {
         event.preventDefault();
         event.stopPropagation();
         if (isDirty && !saving) {
@@ -765,7 +766,7 @@ export function PersonalProfileDrawer({
                                   handleChangeTerm(idx, 'definition', event.target.value)
                                 }
                                 onKeyDown={(event) => {
-                                  if (event.nativeEvent.isComposing) return;
+                                  if (isImeKeyEvent(event)) return;
                                   if (event.key === 'Enter' && idx === glossary.length - 1 && item.term.trim()) {
                                     event.preventDefault();
                                     handleAddTerm();
@@ -1063,7 +1064,7 @@ export function PersonalProfileDrawer({
                       value={previewQuery}
                       onChange={(event) => setPreviewQuery(event.target.value)}
                       onKeyDown={(event) => {
-                        if (event.nativeEvent.isComposing) return;
+                        if (isImeKeyEvent(event)) return;
                         if (event.key === 'Enter' && previewQuery.trim()) {
                           event.preventDefault();
                           void runRecallPreview();

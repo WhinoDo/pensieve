@@ -29,7 +29,9 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { hasActiveEscapeLayer, useEscapeLayer } from '../../ui/escapeLayer';
+import { isImeKeyEvent, isPrimaryModifierKey } from '../../ui/ime';
 import { BrandMark, SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
 import { playUiSound } from '../../ui/sound';
 import {
@@ -1503,6 +1505,7 @@ export function ThinkingGraphPane({
     });
   }, []);
   const [labMenuOpen, setLabMenuOpen] = useState(false);
+  const [labMenuCoords, setLabMenuCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
   const labMenuWrapRef = useRef<HTMLDivElement>(null);
   const labMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const labMenuRef = useRef<HTMLDivElement>(null);
@@ -1513,6 +1516,36 @@ export function ThinkingGraphPane({
     setLabMenuOpen(false);
   }, []);
   useEscapeLayer(labMenuOpen, closeLabMenuWithFocusRestore);
+
+  const updateLabMenuPosition = useCallback(() => {
+    const trigger = labMenuTriggerRef.current;
+    if (!trigger || typeof window === 'undefined') return;
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const menuWidth = Math.min(264, Math.max(220, vw - 24));
+    const margin = 12;
+    const left = Math.max(margin, Math.min(rect.right - menuWidth, vw - menuWidth - margin));
+    const top = Math.max(margin, Math.min(rect.bottom + 6, vh - 160));
+    const maxHeight = Math.max(160, vh - top - margin);
+    setLabMenuCoords({ top, left, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!labMenuOpen) {
+      setLabMenuCoords(null);
+      return;
+    }
+    updateLabMenuPosition();
+    const onReposition = () => updateLabMenuPosition();
+    window.addEventListener('resize', onReposition);
+    window.addEventListener('scroll', onReposition, true);
+    return () => {
+      window.removeEventListener('resize', onReposition);
+      window.removeEventListener('scroll', onReposition, true);
+    };
+  }, [labMenuOpen, updateLabMenuPosition]);
+
   useEffect(() => {
     if (!labMenuOpen) {
       if (wasLabMenuOpenRef.current) {
@@ -1536,13 +1569,18 @@ export function ThinkingGraphPane({
 
     const handlePointerDownOutside = (event: PointerEvent) => {
       const wrap = labMenuWrapRef.current;
-      if (wrap && event.target instanceof Node && !wrap.contains(event.target)) {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        !wrap?.contains(target) &&
+        !labMenuRef.current?.contains(target)
+      ) {
         restoreLabMenuFocusRef.current = false;
         setLabMenuOpen(false);
       }
     };
     const handleMenuKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -2413,15 +2451,14 @@ export function ThinkingGraphPane({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || isImeKeyEvent(event)) return;
       if (document.querySelector('dialog[open], [role="dialog"]')) return;
 
       // ⌘/Ctrl + Shift + E：即使光标在写作输入框内也可一键启停光点漫游（避免与顶部知识谱系 ⌘/Ctrl+Shift+G 冲突）
       if (
         !event.repeat &&
-        (event.metaKey || event.ctrlKey) &&
+        isPrimaryModifierKey(event) &&
         event.shiftKey &&
-        !event.altKey &&
         event.key.toLowerCase() === 'e'
       ) {
         event.preventDefault();
@@ -2436,8 +2473,9 @@ export function ThinkingGraphPane({
           tag === 'INPUT' ||
           tag === 'TEXTAREA' ||
           tag === 'SELECT' ||
+          tag === 'MATH-FIELD' ||
           target.isContentEditable ||
-          Boolean(target.closest('.tg-ref-reader-drawer, .tg-qa-panel, .tg-tour-hud'))
+          Boolean(target.closest('math-field, .tg-ref-reader-drawer, .tg-qa-panel, .tg-tour-hud'))
         ) {
           return;
         }
@@ -2468,9 +2506,8 @@ export function ThinkingGraphPane({
       }
 
       if (
-        (event.metaKey || event.ctrlKey) &&
+        isPrimaryModifierKey(event) &&
         !event.shiftKey &&
-        !event.altKey &&
         event.key.toLowerCase() === 'f' &&
         graph.nodes.length > 0
       ) {
@@ -2485,9 +2522,8 @@ export function ThinkingGraphPane({
       }
 
       if (
-        (event.metaKey || event.ctrlKey) &&
+        isPrimaryModifierKey(event) &&
         event.shiftKey &&
-        !event.altKey &&
         event.key.toLowerCase() === 'l' &&
         onResetAllPins
       ) {
@@ -4109,13 +4145,21 @@ export function ThinkingGraphPane({
                   ) : null}
                 </button>
 
-                {labMenuOpen ? (
-                  <div
-                    ref={labMenuRef}
-                    className="tg-lab-menu"
-                    role="menu"
-                    aria-label="视图与实验选项"
-                  >
+                {labMenuOpen && typeof document !== 'undefined'
+                  ? createPortal(
+                      <div
+                        ref={labMenuRef}
+                        className="tg-lab-menu is-portaled"
+                        role="menu"
+                        aria-label="视图与实验选项"
+                        style={{
+                          position: 'fixed',
+                          left: labMenuCoords ? `${labMenuCoords.left}px` : undefined,
+                          right: labMenuCoords ? undefined : 12,
+                          top: labMenuCoords ? `${labMenuCoords.top}px` : 56,
+                          maxHeight: labMenuCoords ? `${labMenuCoords.maxHeight}px` : 'calc(100dvh - 80px)',
+                        }}
+                      >
                     {!hideTelemetryRow ? (
                       <button
                         type="button"
@@ -4267,8 +4311,10 @@ export function ThinkingGraphPane({
                         </span>
                       </button>
                     ) : null}
-                  </div>
-                ) : null}
+                      </div>,
+                      document.body,
+                    )
+                  : null}
               </div>
 
               {onClose && !fullScreenStage ? (

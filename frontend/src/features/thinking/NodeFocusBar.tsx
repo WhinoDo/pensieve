@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { EASE_OUT_EXPO, SlidingCapsuleThumb, useSlidingCapsule } from '../../ui/motion';
+import { isImeKeyEvent, isPrimaryModifierKey } from '../../ui/ime';
 import { playUiSound } from '../../ui/sound';
 import { resolveFocusNodeKindConfig } from './cardActions';
 import { FormulaComputePanel } from './FormulaComputePanel';
@@ -485,6 +486,7 @@ export function NodeFocusBar({
       setMoreMenuOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -864,7 +866,7 @@ export function NodeFocusBar({
         className={`tg-focus-card-editor${isCandidate ? ' is-candidate' : ''}`}
         aria-label="编辑当前卡片内容"
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || editComposing) return;
+          if (isImeKeyEvent(e, { composing: editComposing })) return;
           if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
@@ -872,7 +874,7 @@ export function NodeFocusBar({
             return;
           }
           // 只接管 ⌘S；⌘⇧S 留给全局「打点」（保存检查点）
-          if (onUpdateNode && (e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+          if (onUpdateNode && isPrimaryModifierKey(e) && !e.shiftKey && e.key.toLowerCase() === 's') {
             e.preventDefault();
             e.stopPropagation();
             void handleSaveCard();
@@ -1060,6 +1062,8 @@ export function NodeFocusBar({
                 data-testid="tg-split-subtree-title-input"
                 maxLength={120}
                 value={splitTitleDraft}
+                onCompositionStart={() => setEditComposing(true)}
+                onCompositionEnd={() => setEditComposing(false)}
                 onChange={(e) => setSplitTitleDraft(e.target.value)}
                 placeholder="输入独立专题子画板标题…"
               />

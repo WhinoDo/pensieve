@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, type KeyboardEvent } from 'react';
+import { isImeKeyEvent, readImeTimestamp } from '../../ui/ime';
 import {
   CANVAS_FILTER_PRESETS,
   type CanvasFilterPreset,
@@ -47,6 +48,7 @@ export const CanvasCognitiveNavigator = memo(function CanvasCognitiveNavigator({
 }: CanvasCognitiveNavigatorProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
+  const lastCompEndRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
@@ -60,7 +62,14 @@ export const CanvasCognitiveNavigator = memo(function CanvasCognitiveNavigator({
   if (!open) return null;
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || composingRef.current) return;
+    if (
+      isImeKeyEvent(event, {
+        composing: composingRef.current,
+        lastCompositionEndAt: lastCompEndRef.current,
+      })
+    ) {
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -104,6 +113,7 @@ export const CanvasCognitiveNavigator = memo(function CanvasCognitiveNavigator({
             }}
             onCompositionEnd={() => {
               composingRef.current = false;
+              lastCompEndRef.current = readImeTimestamp();
             }}
             onChange={(e) => onQueryChange(e.target.value)}
             onKeyDown={handleKeyDown}

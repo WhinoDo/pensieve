@@ -139,7 +139,7 @@ export function JsonlImport({ onImported }: { onImported?: () => void } = {}) {
             ref={input}
             hidden
             type="file"
-            accept=".jsonl"
+            accept=".jsonl,.txt,text/plain,application/json"
             aria-label="JSONL 文件"
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];

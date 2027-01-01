@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::subwindows::{open_setup_window, MODEL_SETTINGS_WINDOW_LABEL, SETUP_WINDOW_LABEL};
 use crate::tauri_app::DesktopAppState;
-use crate::tauri_commands::main_window_system_dark;
+use crate::tauri_commands::resolve_workspace_theme_for_subwindow;
 use crate::tauri_menu::handle_native_menu_event;
 
 /// Returns `true` only when BOTH `PENSIEVE_SMOKE=1` and `PENSIEVE_MOCK_KEYCHAIN=1` are set.
@@ -152,9 +152,19 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
         "main",
         r#"(async () => {
           const deadline = Date.now() + 12000;
+          let reactMounted = false;
           while (Date.now() < deadline) {
             const root = document.getElementById('root');
-            if (root && root.childElementCount > 0 && window.pensieveWorkspace) break;
+            if (
+              root &&
+              root.childElementCount > 0 &&
+              !root.querySelector('noscript') &&
+              document.querySelector('.desktop-workspace, .app-layout, .login-wrap') &&
+              window.pensieveWorkspace
+            ) {
+              reactMounted = true;
+              break;
+            }
             await new Promise(r => setTimeout(r, 80));
           }
           const health = await fetch('/api/health').then(r => r.json());
@@ -171,10 +181,13 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
           let receivedCmd = null;
           const unsubCmd = window.pensieveWorkspace.onCommand(c => { receivedCmd = c; });
           window.__pensieveSmokeCmd = () => { unsubCmd(); return receivedCmd; };
+          const titlebarDragRegion = document.querySelector('.desktop-titlebar')?.getAttribute('data-tauri-drag-region') ?? null;
           window.pensieveWorkspace.openModelSettings();
           await window.__TAURI_INTERNALS__.invoke('desktop_smoke_report', {
             payload: {
               href: location.href,
+              reactMounted,
+              titlebarDragRegion,
               health,
               me,
               workspaceKeys: keys,
@@ -190,6 +203,16 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
         15,
     )
     .await?;
+    if main_ready.get("reactMounted").and_then(Value::as_bool) != Some(true) {
+        return Err(format!(
+            "React SPA did not mount in main window: {main_ready}"
+        ));
+    }
+    if main_ready.get("titlebarDragRegion").and_then(Value::as_str) != Some("deep") {
+        return Err(format!(
+            "Desktop titlebar missing data-tauri-drag-region=\"deep\": {main_ready}"
+        ));
+    }
 
     // Trigger a native menu command and check main received it
     handle_native_menu_event(app, "cmd_focus");
@@ -347,14 +370,8 @@ async fn run_smoke_sequence(app: &AppHandle) -> Result<Value, String> {
     // 4. Open "setup" subwindow and verify first-run.html + getConfig()
     {
         let st = app.state::<DesktopAppState>();
-        let sys_dark = main_window_system_dark(app);
-        let tone = st
-            .workspace_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .public_icon_state(sys_dark)
-            .resolved;
-        open_setup_window(app, None, tone)?;
+        let (dark, theme_mode, tone) = resolve_workspace_theme_for_subwindow(app, &st);
+        open_setup_window(app, None, dark, theme_mode.as_deref(), tone)?;
     }
     wait_for_window(app, SETUP_WINDOW_LABEL, 5000).await?;
     let setup_report = eval_and_wait(
