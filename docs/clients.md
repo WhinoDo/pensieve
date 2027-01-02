@@ -1,14 +1,16 @@
 # Pensieve 客户端与桌面端架构指南
 
-Pensieve 开源版聚焦**跨平台本地优先桌面端（Windows / macOS，Electron）**与**本地 Web 服务（FastAPI + React）**。
+Pensieve 开源版聚焦**纯 Rust 跨平台本地优先桌面端（Windows / macOS，Tauri v2）**与**纯 Rust 本地 Web 服务（Axum `pensieve-server` + React）**。
 
 桌面端默认使用**本机 SQLite**，安装后无需远程服务器或另装 Python / Node 即可写作、记录与备份；同时保留连接自托管 Pensieve 服务器的入口。本机数据与服务器数据相互独立，切换位置不会自动合并或覆盖数据。
 
 | 端 | 形态 | 代码位置 | 产物与验证 |
 | --- | --- | --- | --- |
-| macOS 桌面端 | Electron + 内置 FastAPI / React / Pi 运行时 | `clients/desktop/` | DMG / ZIP（arm64 / x64），支持 GitHub Actions 自动打包 |
-| Windows 桌面端 | Electron + 内置 FastAPI / React / Pi 运行时 | `clients/desktop/` | NSIS 安装包（x64），支持 GitHub Actions 自动打包 |
-| 本地 / 自托管 Web 服务 | FastAPI 直服 `frontend/dist` | `server/`、`frontend/` | `pytest` + `npm run check/build` + Playwright E2E |
+| macOS 桌面端 | Tauri v2 + 内置纯 Rust 服务 / SQLite / React | `crates/pensieve-desktop/` | DMG / app.tar.gz（arm64 / x64），GitHub Actions 自动打包 |
+| Windows 桌面端 | Tauri v2 + 内置纯 Rust 服务 / SQLite / React | `crates/pensieve-desktop/` | NSIS 安装包（x64），GitHub Actions 自动打包 |
+| 本地 / 自托管 Web 服务 | 纯 Rust `pensieve-server` 直服 `frontend/dist` | `crates/pensieve-server/`、`frontend/` | `cargo test --workspace` + `npm run check/build` + Playwright E2E |
+
+> 旧 Electron 宿主壳（原 `clients/desktop/`）已随纯 Rust Tauri v2 主线完成下线；原 FastAPI 后端（`server/`）已进入契约冻结期，仅保留用于 OpenAPI Schema 生成与兼容性对照测试。
 
 ---
 
@@ -18,7 +20,7 @@ Pensieve 开源版聚焦**跨平台本地优先桌面端（Windows / macOS，Ele
 npm ci --prefix frontend
 npm run build --prefix frontend      # 构建产物 frontend/dist
 export PENSIEVE_AUTH_PASSWORD='change-me'
-.venv/bin/python -m server.main
+cargo run --release -p pensieve-server
 # 访问 http://127.0.0.1:8095/
 ```
 
@@ -26,12 +28,12 @@ export PENSIEVE_AUTH_PASSWORD='change-me'
 
 ---
 
-## 2. 桌面客户端（Windows / macOS，Electron）
+## 2. 桌面客户端（Windows / macOS，Tauri v2 纯 Rust）
 
 ```mermaid
 flowchart LR
-  UI[本地 React 界面] -->|pensieve://app| Main[Electron 主进程]
-  Main -->|单次启动令牌 / 127.0.0.1| API[内置 FastAPI]
+  UI[本地 React 界面] -->|pensieve://app| Shell[Tauri v2 纯 Rust 宿主]
+  Shell -->|进程内 / 127.0.0.1 单次令牌| API[内置 Axum 服务]
   API --> DB[(本机 SQLite)]
   API -->|本地 SGLang 或外部 API| AI[推理端点]
 ```
@@ -105,58 +107,40 @@ xattr -cr /Applications/Pensieve.app
 2. **决策门控端点**（如本地 SGLang `http://127.0.0.1:30001`）；
 3. **可选广域深推端点**（仅在前端显式触发深度发散时使用，未配置或断网时自动回退本地主模型）。
 
-密钥经 Electron `safeStorage`（macOS Keychain / Windows DPAPI）系统加密后保存在 `model-config.json`，不会回传至渲染进程，也不会包含在应用备份导出中。未保存图形化设置时，自动继承启动环境变量 `PENSIEVE_LLM_*` / `PENSIEVE_DECISION_*` / `PENSIEVE_DEEP_LLM_*`。
+密钥仅保存在操作系统原生凭据库（macOS Keychain / Windows Credential Manager）中，`model-config.json` 仅保存非敏感端点元数据，不会回传至渲染进程，也不会包含在应用备份导出中。未保存图形化设置时，自动继承启动环境变量 `PENSIEVE_LLM_*` / `PENSIEVE_DECISION_*` / `PENSIEVE_DEEP_LLM_*`。
 
 ### 开发运行与跨平台打包
 
-需要 **Python 3.12+** 与 **Node.js 22.19+**，且二者 CPU 架构必须一致。PyInstaller 打包依赖宿主平台与架构，需在对应系统构建目标安装包（或使用 `.github/workflows/desktop.yml` 在 CI 构建）。
+需要 **Rust 1.85+（Cargo）** 与 **Node.js 22.19+**（Windows 需安装 Visual Studio C++ Build Tools 与 WebView2，macOS 需安装 Xcode Command Line Tools）。安装包由 `.github/workflows/desktop.yml` 自动跨平台构建并附带 `SHA256SUMS.txt` 与 Cloudflare R2 镜像清单。
 
 ```bash
-# 安装构建与运行依赖
-python -m pip install -r requirements.txt -r clients/desktop/requirements-build.txt
-npm ci --prefix clients/desktop
-npm ci --prefix agent-runtime
+# 构建前端与 MCP App 静态资源
 npm ci --prefix frontend
 npm run build --prefix frontend
+npm run build:mcp-app --prefix frontend
 
-# 本地开发模式启动桌面端
-npm start --prefix clients/desktop
+# 本地编译并启动纯 Rust Tauri v2 桌面端
+cargo run -p pensieve-desktop
 
-# 打包当前系统安装包
-npm run dist:mac --prefix clients/desktop   # macOS: DMG + ZIP
-npm run dist:win --prefix clients/desktop   # Windows: NSIS EXE
-# 仅生成解压可运行目录
-npm run pack --prefix clients/desktop
+# 打包当前系统安装包（DMG / NSIS EXE + Tauri Updater 签名产物）
+npx @tauri-apps/cli@2 build --config crates/pensieve-desktop/tauri.conf.json
 ```
 
-构建脚本 `tools/build_desktop.py` 会按组件计算源码指纹并增量缓存（清单位于 `clients/desktop/resources/.build-manifest.json`），绝不打包 `.env`、个人日记或数据库文件。本地未签名试包可设置 `CSC_IDENTITY_AUTO_DISCOVERY=false`。
+子窗页面资产（`model-settings.html`、`first-run.html`、`provider-presets.js` 等）与 Ed25519 公钥（`hot-update-public.pem`）统一收口在 `crates/pensieve-desktop/assets/`，图标母版与多分辨率图标位于 `crates/pensieve-desktop/icons/`（可通过 `python tools/build_icons.py` 确定性重新生成）。构建流程绝不打包 `.env`、个人日记或数据库文件。
 
-### 签名资源层热更新与本地推送
+### 版本检查与更新分发
 
-桌面客户端内置基于 **Ed25519 数字签名 + SHA-256 完整性校验** 的资源层热更新引擎（`clients/desktop/hot-update.js`）：
-- **客户端体验**：已安装兼容宿主壳的用户可在工作区侧栏左下角点击「检查更新」，或在新版发布后直接点击顶栏/侧栏的「热更新」按钮；客户端后台流式下载资源包、验签并沙箱解压至 `userData/hot-updates/`，随后热重启内置本地服务并刷新页面，无需挂载 DMG 或运行安装向导。
-- **自动回退与自愈**：当新版修改了 Electron 宿主主进程（超过清单的 `minShellVersion` 或 `shellAbi`）或未附带签名清单时，页面按钮自动回退为引导下载完整安装包；若热更新服务启动异常，主进程自动回滚至上一有效版本或内置资源。
-
-```bash
-# 1. 初始化 Ed25519 密钥对（公钥入库 clients/desktop/hot-update-public.pem，私钥仅存 .local/hot-update-private.pem）
-.venv/bin/python tools/hot_update.py keygen
-
-# 2. （一次性）将私钥写入 GitHub Actions Secrets，启用 Tag 发布自动签发全平台热更新包
-gh secret set PENSIEVE_HOT_UPDATE_PRIVATE_KEY < .local/hot-update-private.pem
-
-# 3A. 本地极速推送跨平台轻量热更新（仅前端/Agent 运行时/种子数据改动，免编译后端，Mac + Windows 通用）
-.venv/bin/python tools/hot_update.py publish-local --version 0.2.5
-
-# 3B. 含 Python 后端改动的全平台发布：修改版本号后推送 Git Tag，由 CI 自动构建三端安装包与签名热更新包
-git tag v0.2.5 && git push origin main --tags
-```
+- 桌面端内置 Cloudflare 镜像（`pensieve-download-manifest/1`）与 GitHub Releases 双源更新检查器，并在 `crates/pensieve-desktop/src/updater_crypto.rs` 中保留 Ed25519 SPKI 清单验签能力（公钥位于 `crates/pensieve-desktop/assets/hot-update-public.pem`，与 `tauri.conf.json` 中的 `plugins.updater.pubkey` 对应同一 32 字节原始 Ed25519 公钥）。
+- 推送 `vX.Y.Z` Git Tag 后，`.github/workflows/desktop.yml` 会自动构建三端安装包、生成 `SHA256SUMS.txt` 与 `latest.json` 下载清单（`tools/publish_download_manifest.py`）并发布至 GitHub Releases 与镜像源。
 
 ### 桌面端自动化验证
 
 ```bash
-npm test --prefix clients/desktop
-.venv/bin/python -m pytest tests/test_desktop.py tests/test_desktop_build.py
-node clients/desktop/test/smoke.cjs
-# 验收已打包成品可指定可执行文件路径：
-# PENSIEVE_DESKTOP_EXECUTABLE=/abs/path/to/Pensieve node clients/desktop/test/smoke.cjs
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p pensieve-desktop
+node tests/test-desktop-subwindows.mjs
+cargo build --release -p pensieve-desktop
+PENSIEVE_DESKTOP_BIN=target/release/pensieve-desktop .venv/bin/python -m pytest tests/test_rust_phase4_desktop.py -q
+# 隔离临时数据目录实机冒烟（不触碰本机真实数据）
+PENSIEVE_SMOKE=1 PENSIEVE_MOCK_KEYCHAIN=1 PENSIEVE_USER_DATA=/tmp/pensieve-smoke ./target/release/pensieve-desktop
 ```

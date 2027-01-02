@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="clients/desktop/build/icon.png">
-    <source media="(prefers-color-scheme: light)" srcset="clients/desktop/build/icon-light.png">
-    <img src="clients/desktop/build/icon.png" width="112" alt="Pensieve App Icon">
+    <source media="(prefers-color-scheme: dark)" srcset="crates/pensieve-desktop/icons/icon.png">
+    <source media="(prefers-color-scheme: light)" srcset="crates/pensieve-desktop/icons/icon-light.png">
+    <img src="crates/pensieve-desktop/icons/icon.png" width="112" alt="Pensieve App Icon">
   </picture>
 </p>
 
@@ -181,15 +181,15 @@ set -a && source .env && set +a
 
 ```mermaid
 flowchart LR
-  subgraph Client["Desktop & Web Clients (Electron / Browser / MCP App)"]
+  subgraph Client["Desktop & Web Clients (Tauri v2 Pure-Rust Desktop / Browser / MCP App)"]
     UI["React 19 + Strict TypeScript<br/>Free Writing · Thinking Graph (@xyflow/react + Motion) · Knowledge Atlas · Inbox"]
   end
 
-  subgraph Core["Local Service Foundation (FastAPI + SQLite :8095)"]
-    API["server/main.py + PensieveModule Plugins<br/>thinking / routing_dataset / writing / review / inbox / export / sync"]
+  subgraph Core["Pure-Rust Local Service Foundation (crates/pensieve-server + SQLite :8095)"]
+    API["Axum pensieve-server (legacy server/ contract-frozen)<br/>thinking / routing_dataset / writing / review / inbox / export / sync"]
     DB[("Local SQLite<br/>schema v30 · backup v19")]
-    RAG["0-VRAM Sidecar Retrieval<br/>SQLite FTS/Lexical + CPU INT8 ONNX bge-small-zh"]
-    PI["Sandboxed Pi Agent Runtime<br/>agent-runtime (Zero External Tools)"]
+    RAG["0-VRAM Sidecar Retrieval<br/>SQLite FTS/Lexical + Optional Vector Retrieval"]
+    PI["Sandboxed Agent Runtime<br/>pensieve-thinking / agent-runtime (Zero External Tools)"]
     API --> DB
     API --> RAG
     API --> PI
@@ -214,34 +214,29 @@ flowchart LR
 ## Build & Test from Source
 
 <details>
-<summary>Requires Python 3.12+ and Node.js 22.19+</summary>
+<summary>Requires Rust 1.85+, Node.js 22.19+ (optional Python 3.12+ for contract parity tests)</summary>
 
 ```bash
 git clone https://github.com/WhinoDo/pensieve.git
 cd pensieve
 
-python3 -m venv .venv
-source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-
 npm ci --prefix agent-runtime --ignore-scripts
 npm ci --prefix frontend
 npm run build --prefix frontend
+npm run build:mcp-app --prefix frontend
 
-# Run or package the Electron desktop client
-pip install -r clients/desktop/requirements-build.txt
-npm ci --prefix clients/desktop
-npm start --prefix clients/desktop
-# npm run dist:mac --prefix clients/desktop  /  npm run dist:win --prefix clients/desktop
+# Run or package the pure-Rust Tauri v2 desktop client
+cargo run -p pensieve-desktop
+# npx @tauri-apps/cli@2 build --config crates/pensieve-desktop/tauri.conf.json
 ```
 
 ```bash
 # Full local verification (runs purely against isolated temporary SQLite databases)
-.venv/bin/python -m pytest -q
-node tests/test-core.mjs && node tests/test-framework.mjs
+cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+node tests/test-core.mjs && node tests/test-framework.mjs && node tests/test-desktop-subwindows.mjs
 npm test --prefix agent-runtime
-npm test --prefix clients/desktop
 npm run check --prefix frontend && npm test --prefix frontend && npm run build --prefix frontend
+.venv/bin/python -m pytest -q
 ```
 
 </details>

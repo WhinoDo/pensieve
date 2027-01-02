@@ -1,4 +1,7 @@
-# Pensieve 服务端微框架与插件体系
+# Pensieve 服务端微框架与插件体系（Python 契约参考层 · 已冻结）
+
+> [!IMPORTANT]
+> 自 `v0.3.x` 纯 Rust 主线上线后，生产与桌面端默认由 `crates/pensieve-server`（Axum）承载。`server/` 目录已进入**契约冻结期**，仅保留用于 `frontend/openapi.json` 生成、SQLite 迁移/备份兼容基线与 Rust 一致性对照测试，**不再**接收新业务特性或双写维护。
 
 `server/pensieve/` 是零业务耦合的服务端微框架：**模块注册制 + 惰性服务容器 + 链式生命周期**。核心框架不包含任何应用领域知识，全部业务能力通过 `server/plugins/` 增量挂载。
 

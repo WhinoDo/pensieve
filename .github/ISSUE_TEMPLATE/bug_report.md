@@ -11,15 +11,15 @@ labels: bug
 
 ## 复现步骤
 
-1. 运行模式（Electron 桌面端 / 本地 Web 服务 / SGLang 离线脚本 / Mock 模式）
+1. 运行模式（Tauri v2 纯 Rust 桌面端 / 本地 Web 服务 / SGLang 离线脚本 / Mock 模式）
 2. 执行的具体操作
 3. 观察到的错误提示、控制台日志或截图
 
 ## 运行环境
 
 - 操作系统与架构（如 macOS 15 arm64 / Windows 11 x64 / Ubuntu 24.04 x64）
-- Pensieve 版本或 Commit SHA（如 `v0.1.0`）
-- Python / Node.js 版本
+- Pensieve 版本或 Commit SHA（如 `v0.3.1`）
+- Rust / Node.js / Python 版本（如涉及）
 - 推理后端（SGLang ROCm / CUDA / OpenAI 兼容 API / Mock）与模型名称（如涉及）
 
 ## 补充信息

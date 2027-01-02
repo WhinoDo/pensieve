@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="clients/desktop/build/icon.png">
-    <source media="(prefers-color-scheme: light)" srcset="clients/desktop/build/icon-light.png">
-    <img src="clients/desktop/build/icon.png" width="112" alt="Pensieve 图标">
+    <source media="(prefers-color-scheme: dark)" srcset="crates/pensieve-desktop/icons/icon.png">
+    <source media="(prefers-color-scheme: light)" srcset="crates/pensieve-desktop/icons/icon-light.png">
+    <img src="crates/pensieve-desktop/icons/icon.png" width="112" alt="Pensieve 图标">
   </picture>
 </p>
 
@@ -181,15 +181,15 @@ set -a && source .env && set +a
 
 ```mermaid
 flowchart LR
-  subgraph Client["前端与桌面端 (Electron Desktop / Web / MCP App)"]
+  subgraph Client["前端与桌面端 (Tauri v2 纯 Rust 桌面端 / Web / MCP App)"]
     UI["React 19 + 严格 TypeScript<br/>自由写作 · 思考图谱 (@xyflow/react + Motion) · 知识星图 · 资料收件箱"]
   end
 
-  subgraph Core["本地服务底座 (FastAPI + SQLite :8095)"]
-    API["server/main.py + PensieveModule 插件<br/>thinking / routing_dataset / writing / review / inbox / export / sync"]
+  subgraph Core["纯 Rust 本地服务底座 (crates/pensieve-server + SQLite :8095)"]
+    API["Axum pensieve-server（原 server/ 已契约冻结）<br/>thinking / routing_dataset / writing / review / inbox / export / sync"]
     DB[("本地 SQLite<br/>schema v30 · backup v19")]
-    RAG["零显存旁路检索<br/>SQLite FTS/词法 + CPU ONNX bge-small-zh"]
-    PI["受限 Pi Agent 运行时<br/>agent-runtime (无外部工具权限)"]
+    RAG["零显存旁路检索<br/>SQLite FTS/词法 + 可选向量检索"]
+    PI["受限 Agent 运行时<br/>pensieve-thinking / agent-runtime (无外部工具权限)"]
     API --> DB
     API --> RAG
     API --> PI
@@ -214,34 +214,29 @@ flowchart LR
 ## 从源码构建与测试
 
 <details>
-<summary>需要 Python 3.12+ 与 Node.js 22.19+</summary>
+<summary>需要 Rust 1.85+、Node.js 22.19+（可选 Python 3.12+ 用于契约对照测试）</summary>
 
 ```bash
 git clone https://github.com/WhinoDo/pensieve.git
 cd pensieve
 
-python3 -m venv .venv
-source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-
 npm ci --prefix agent-runtime --ignore-scripts
 npm ci --prefix frontend
 npm run build --prefix frontend
+npm run build:mcp-app --prefix frontend
 
-# 开发模式启动 Electron 桌面端，或打包本机安装包
-pip install -r clients/desktop/requirements-build.txt
-npm ci --prefix clients/desktop
-npm start --prefix clients/desktop
-# npm run dist:mac --prefix clients/desktop  /  npm run dist:win --prefix clients/desktop
+# 开发模式启动纯 Rust Tauri v2 桌面端，或打包本机安装包
+cargo run -p pensieve-desktop
+# npx @tauri-apps/cli@2 build --config crates/pensieve-desktop/tauri.conf.json
 ```
 
 ```bash
 # 全套本地验证（全部运行在隔离临时目录，不触碰个人数据库）
-.venv/bin/python -m pytest -q
-node tests/test-core.mjs && node tests/test-framework.mjs
+cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+node tests/test-core.mjs && node tests/test-framework.mjs && node tests/test-desktop-subwindows.mjs
 npm test --prefix agent-runtime
-npm test --prefix clients/desktop
 npm run check --prefix frontend && npm test --prefix frontend && npm run build --prefix frontend
+.venv/bin/python -m pytest -q
 ```
 
 </details>

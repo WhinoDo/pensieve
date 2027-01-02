@@ -1,6 +1,6 @@
 # 前端架构（Vite + TypeScript + React 19）
 
-前端是独立工程 `frontend/`：**Vite 构建 + TypeScript 严格模式（零显式 `any`）+ React 19 + react-router + `@xyflow/react` + `d3-hierarchy` + `Motion v12`**。FastAPI 直接服务构建产物 `frontend/dist`（根路径与反向代理单级子路径部署均成立），Electron 桌面端通过 `pensieve://app/` 协议内置加载同一产物。
+前端是独立工程 `frontend/`：**Vite 构建 + TypeScript 严格模式（零显式 `any`）+ React 19 + react-router + `@xyflow/react` + `d3-hierarchy` + `Motion v12`**。纯 Rust 服务端（`crates/pensieve-server`）直接服务构建产物 `frontend/dist`（根路径与反向代理单级子路径部署均成立），纯 Rust Tauri v2 桌面端（`crates/pensieve-desktop`）通过 `pensieve://app/` 协议内置加载同一产物。
 
 ## 模块地图
 

@@ -9,10 +9,10 @@ Pensieve 是一款**本地优先（Local-First）**的实时思考图谱与个�
    - 应用数据依赖操作系统的用户账户隔离与全盘加密保护（如 macOS FileVault、Windows BitLocker）。切勿在服务运行期间直接复制正在写入的 SQLite 文件，请使用应用内「完整备份 / 空库恢复」功能。
 2. **凭据与密钥隔离**
    - Web / CLI 运行模式的密码与 API 密钥仅保存在本地 `.env` 文件中（已加入 `.gitignore`，严禁提交至版本控制）。
-   - Electron 桌面端的模型配置密钥通过系统级 `safeStorage`（macOS Keychain / Windows DPAPI）加密保存于本机 `model-config.json`，不会暴露给渲染进程，也不会包含在应用导出的日记或数据集备份中。
+   - 纯 Rust Tauri v2 桌面端（`crates/pensieve-desktop`）的模型配置密钥仅保存在操作系统原生凭据库（macOS Keychain / Windows Credential Manager）中，`model-config.json` 仅保存非敏感端点元数据，不会暴露给渲染进程，也不会包含在应用导出的日记或数据集备份中。
 3. **本机回环与进程沙箱**
-   - 桌面端内置 FastAPI 服务仅监听 `127.0.0.1` 随机空闲端口，并由 Electron 主进程使用每次启动生成的独立随机令牌鉴权。
-   - 收件箱文档解析（PDF / DOCX / XLSX / CSV / TSV）通过受限子进程与 `defusedxml` 防护执行，限制单文件与批次大小，防止 XML 实体展开与内存耗尽。
+   - 桌面端内置纯 Rust Axum 服务仅在进程内协议桥接或 `127.0.0.1` 随机空闲端口提供服务，并由宿主使用每次启动生成的独立随机令牌鉴权。
+   - 收件箱文档解析（PDF / DOCX / XLSX / CSV / TSV）由纯 Rust `pensieve-ingest`（及契约参考层的受限子进程 + `defusedxml` 防护）执行，限制单文件与批次大小，防止 XML 实体展开与内存耗尽。
 4. **离线推理与外部 API 显式边界**
    - 使用本地 SGLang（`:30000` / `:30001`）与本地 CPU ONNX 向量模型时，完整思考图谱生成与旁路历史检索可 100% 断网离线运行，不向任何外部服务器发送正文。
    - 仅当用户在设置或 `.env` 中显式配置并主动触发外部 OpenAI 兼容端点（如广域深度探索 `PENSIEVE_DEEP_LLM_*`）时，才会发送对应的最小化局部上下文。

@@ -6,7 +6,8 @@
 
 ## 1. 当前开发主线与基线
 
-- **唯一开发主线**：跨平台本地优先桌面端（Windows / macOS，Electron + 内置 React / FastAPI / SQLite + Pi Runtime）与 **SGLang 双模型实时思考图谱**（`clients/desktop/`、`frontend/`、`server/`、`agent-runtime/`、`scripts/`、`tools/`）。
+- **唯一开发主线**：纯 Rust 单进程跨平台本地优先桌面端（Windows / macOS，Tauri v2 `crates/pensieve-desktop` + 内置 Axum `crates/pensieve-server` / SQLite `crates/pensieve-storage` / React 前端 `frontend/`）与 **SGLang 双模型实时思考图谱**（`crates/`、`frontend/`、`agent-runtime/`、`scripts/`、`tools/`）。
+- **旧 Python 后端冻结策略（`server/`）**：`server/`（FastAPI）已进入**契约冻结期**，仅作为 OpenAPI Schema（`frontend/openapi.json`）、数据库迁移/备份兼容基准与 Rust 一致性对照（`tests/test_rust_conformance_harness.py`、`crates/pensieve-pybridge`）保留。**严禁**再向 `server/` 新增业务特性或做双写维护；仅在变更公开 API 契约或冻结同步/备份协议时同步最小契约定义，直至后续阶段完成纯 Rust 彻底切换。
 - **开源与赛事基线**：首个公开发行版锚定 Git Tag `v0.1.0`（见 [Build on SGLang 2027 指南](docs/hackathon/BUILD_ON_SGLANG_2027.md)）。后续新特性与优化以原子化、语义化 Commit 增量提交，保持 `git diff v0.1.0..HEAD` 清晰可审阅。
 - **核心文档入口**：
   - 实时思考图谱与节点发散 Spec：[realtime-thinking-graph.md](docs/architecture/realtime-thinking-graph.md)、[node-divergent-thinking-graph.md](docs/architecture/node-divergent-thinking-graph.md)
@@ -30,16 +31,16 @@
 - **画布动效职责分离**：在 `@xyflow/react` 自定义节点外框上**禁止**直接开启 `<motion.div layout>`（避免与画布缩放 `transform` 矩阵冲突）；节点坐标与连线位移走 `requestAnimationFrame` 阻尼插值，卡片内部进退场与胶囊滑块走 `Motion v12`；卡片禁止叠加嵌套 `backdrop-filter`；严格遵守 `prefers-reduced-motion: reduce`、IME 输入法 `isComposing` 保护与窗口失焦动画暂停。
 
 ### 2.3 SQLite 迁移、完整备份与冻结契约
-- **单调追加迁移**：新增或修改表结构只能在 `server/migrations.py` 的 `MIGRATIONS` 末尾单调递增追加，禁止改写已发布的历史迁移。
-- **备份白名单强制同步**：每次数据库结构变更必须同步更新 `server/backup.py`：
+- **单调追加迁移**：新增或修改表结构只能在 `crates/pensieve-storage`（及契约参考 `server/migrations.py` 的 `MIGRATIONS`）末尾单调递增追加，禁止改写已发布的历史迁移。
+- **备份白名单强制同步**：每次数据库结构变更必须同步更新备份白名单（`crates/pensieve-storage` 与契约参考 `server/backup.py`）：
   - 持久业务表升级 `VERSION` 并加入最新 `TABLES` 白名单，同时保留旧版本（`v2` 至上一版）空库恢复兼容；
   - 运行时派生缓存表（如 `knowledge_chunk_embeddings`、`RUNTIME_SYNC_TABLES`）显式登记为运行时表，不得混入备份快照。
 - **冻结契约与独立基准**：遵循 [ADR 0001](docs/adr/0001-frozen-contracts-are-not-refactor-targets.md) 与 [ADR 0002](docs/adr/0002-benchmark-oracle-stays-independent.md)，线上冻结同步契约与基准独立复算不作为重构合并对象。
-- **服务端微框架纪律**：`server/pensieve/` 保持零应用知识，业务扩展优先落在 `server/plugins/`。
+- **Rust 安全与服务端边界**：工作区 Rust crate 保持 `#![forbid(unsafe_code)]` 且 `cargo clippy --workspace --all-targets -- -D warnings` 零警告；契约参考层 `server/pensieve/` 保持零应用知识。
 
 ### 2.4 桌面端安全边界
-- 本地 API 仅绑定 `127.0.0.1` 随机空闲端口并校验单次启动令牌；渲染进程保持 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`。
-- 模型密钥必须经 Electron `safeStorage` 系统加密保存，严禁明文落盘、回传渲染进程或写入业务备份。
+- 纯 Rust Tauri v2 桌面端（`crates/pensieve-desktop`）将本地 Axum API 绑定在进程内或 `127.0.0.1` 随机空闲端口并校验单次启动令牌，WebView 通过严格 CSP 与自定义 `pensieve://` 协议隔离渲染上下文；子窗资产与 Ed25519 公钥统一收口在 `crates/pensieve-desktop/assets/`。
+- 模型密钥必须经操作系统原生凭据库（macOS Keychain / Windows Credential Manager，对应 `crates/pensieve-desktop/src/keychain_config.rs`）加密保存，严禁明文落盘、回传渲染进程或写入业务备份；严禁擅自改动 `crates/pensieve-desktop/tauri.conf.json` 中的 `plugins.updater.pubkey`。
 
 ---
 
@@ -67,12 +68,12 @@
 
 | 改动范围 | 必跑验证命令 |
 | :--- | :--- |
-| 后端业务 / 插件 / 思考图谱 | `.venv/bin/python -m pytest -q`（或先跑受影响文件再全量回归） |
-| 数据库迁移 / 备份 / 同步契约 | `.venv/bin/python -m pytest tests/test_backup_restore.py tests/test_schema_compatibility.py tests/test_judgment_migration.py tests/test_mobile_sync_migration.py tests/test_mobile_sync_write_coverage.py -q` |
-| 共用内核与 Pi 运行时 | `node tests/test-core.mjs`、`node tests/test-framework.mjs`、`npm test --prefix agent-runtime` |
-| 前端代码 / 样式 / 动效 / API 类型 | `npm run check --prefix frontend`、`npm run build --prefix frontend`（交互/关键链路改动补跑 `npm run e2e --prefix frontend`） |
-| 桌面端主进程 / IPC / 打包脚本 | `npm test --prefix clients/desktop`、`.venv/bin/python -m pytest tests/test_desktop.py tests/test_desktop_build.py -q`、`node clients/desktop/test/smoke.cjs` |
-| SGLang 启动与部署脚本 | `bash -n scripts/start_local_sglang.sh scripts/hackathon_start.sh scripts/setup_wsl_4070s.sh` 及多档位 `--dry-run` 校验 |
+| Rust 内核 / 服务 / 思考图谱 | `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
+| Python 契约参考 / 迁移 / 备份 | `.venv/bin/python -m pytest tests/test_backup_restore.py tests/test_schema_compatibility.py tests/test_judgment_migration.py tests/test_mobile_sync_migration.py tests/test_mobile_sync_write_coverage.py -q`（或全量 CI pytest） |
+| 共用内核、子窗资产与 Pi 运行时 | `node tests/test-core.mjs`、`node tests/test-framework.mjs`、`node tests/test-desktop-subwindows.mjs`、`npm test --prefix agent-runtime` |
+| 前端代码 / 样式 / 动效 / API 类型 | `npm run check --prefix frontend`、`npm test --prefix frontend`、`npm run build --prefix frontend`（交互/关键链路改动补跑 `npm run e2e --prefix frontend`） |
+| 纯 Rust Tauri v2 桌面端 | `cargo test -p pensieve-desktop`、`.venv/bin/python -m pytest tests/test_rust_phase4_desktop.py -q` 及隔离 `PENSIEVE_SMOKE=1 PENSIEVE_MOCK_KEYCHAIN=1 PENSIEVE_USER_DATA=/tmp/...` 实机冒烟 |
+| SGLang 启动与部署脚本 | `bash -n scripts/start_local_sglang.sh scripts/hackathon_start.sh scripts/setup_wsl_4070s.sh scripts/benchmark_sglang_profile.sh scripts/colab_rehearsal.sh` 及多档位 `--dry-run` 校验 |
 | 纯文档改动 | 核对链接、命令准确性与 `git diff`，不重复运行无关测试 |
 
 ### 4.3 进程清理与任务汇报
