@@ -9,11 +9,11 @@ Design: "Pensieve Radix Tree" (盆中思绪树 · 定稿 A) in dual palettes:
   deep amber apex (#D97706), preserving identical symmetric negative-space isolation.
 
 Outputs (zero third-party Python dependencies; reproducible on macOS, Linux, and Windows):
-- clients/desktop/build/icon.svg / icon-light.svg         (1024x1024 vector masters)
-- clients/desktop/build/icon.png / icon-light.png         (1024x1024 Apple-HIG squircle PNGs)
-- clients/desktop/build/icon.icns / icon-light.icns       (macOS 16..1024 multi-res bundles)
-- clients/desktop/build/icon.ico / icon-light.ico         (Windows 16..256 multi-res bundles)
-- frontend/public/favicon.svg / favicon-light.svg         (32x32 optical-hinted tab icons)
+- crates/pensieve-desktop/icons/icon.svg / icon-light.svg         (1024x1024 vector masters)
+- crates/pensieve-desktop/icons/icon.png / icon-light.png         (1024x1024 Apple-HIG squircle PNGs)
+- crates/pensieve-desktop/icons/icon.icns / icon-light.icns       (macOS 16..1024 multi-res bundles)
+- crates/pensieve-desktop/icons/icon.ico / icon-light.ico         (Windows 16..256 multi-res bundles)
+- frontend/public/favicon.svg / favicon-light.svg                 (32x32 optical-hinted tab icons)
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
-DESKTOP_BUILD = ROOT / "clients" / "desktop" / "build"
+DESKTOP_BUILD = ROOT / "crates" / "pensieve-desktop" / "icons"
 FRONTEND_PUBLIC = ROOT / "frontend" / "public"
 
 IconVariant = Literal["dark", "light"]

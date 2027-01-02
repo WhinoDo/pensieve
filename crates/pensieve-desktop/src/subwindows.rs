@@ -1,5 +1,5 @@
 //! Native Tauri v2 subwindow lifecycle (`model-settings`, `setup`), embedded HTML/JS asset
-//! hosting under `/__desktop/*` (reusing `clients/desktop/` single-source UI), and static icon
+//! hosting under `/__desktop/*` (served from `crates/pensieve-desktop/assets/`), and static icon
 //! asset reveal (`revealIconAsset`).
 
 use std::env;
@@ -23,17 +23,14 @@ pub const SETUP_WINDOW_LABEL: &str = "setup";
 pub const MODEL_SETTINGS_PATH: &str = "/__desktop/model-settings.html";
 pub const SETUP_PATH: &str = "/__desktop/first-run.html";
 
-/// Strict CSP matching `clients/desktop/{model-settings,first-run}.html` meta tags.
+/// Strict CSP matching `crates/pensieve-desktop/assets/{model-settings,first-run}.html` meta tags.
 pub const SUBWINDOW_STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const EMBEDDED_MODEL_SETTINGS_HTML: &[u8] =
-    include_bytes!("../../../clients/desktop/model-settings.html");
-const EMBEDDED_MODEL_SETTINGS_JS: &[u8] =
-    include_bytes!("../../../clients/desktop/model-settings-window.js");
-const EMBEDDED_PROVIDER_PRESETS_JS: &[u8] =
-    include_bytes!("../../../clients/desktop/provider-presets.js");
-const EMBEDDED_FIRST_RUN_HTML: &[u8] = include_bytes!("../../../clients/desktop/first-run.html");
-const EMBEDDED_FIRST_RUN_JS: &[u8] = include_bytes!("../../../clients/desktop/first-run.js");
+const EMBEDDED_MODEL_SETTINGS_HTML: &[u8] = include_bytes!("../assets/model-settings.html");
+const EMBEDDED_MODEL_SETTINGS_JS: &[u8] = include_bytes!("../assets/model-settings-window.js");
+const EMBEDDED_PROVIDER_PRESETS_JS: &[u8] = include_bytes!("../assets/provider-presets.js");
+const EMBEDDED_FIRST_RUN_HTML: &[u8] = include_bytes!("../assets/first-run.html");
+const EMBEDDED_FIRST_RUN_JS: &[u8] = include_bytes!("../assets/first-run.js");
 
 pub(crate) const EMBEDDED_ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon.png");
 pub(crate) const EMBEDDED_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon-light.png");
@@ -325,12 +322,6 @@ pub fn resolve_static_icon_asset_path(
             root.join("crates")
                 .join("pensieve-desktop")
                 .join("icons")
-                .join(filename),
-        );
-        candidates.push(
-            root.join("clients")
-                .join("desktop")
-                .join("build")
                 .join(filename),
         );
         candidates.push(root.join(filename));

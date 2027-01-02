@@ -18,9 +18,8 @@ use uuid::Uuid;
 
 use crate::updater_policy::{compare_versions, parse_semver};
 
-/// Embedded production Ed25519 SPKI public key (`clients/desktop/hot-update-public.pem`).
-pub const EMBEDDED_HOT_UPDATE_PUBLIC_PEM: &str =
-    include_str!("../../../clients/desktop/hot-update-public.pem");
+/// Embedded production Ed25519 SPKI public key (`crates/pensieve-desktop/assets/hot-update-public.pem`).
+pub const EMBEDDED_HOT_UPDATE_PUBLIC_PEM: &str = include_str!("../assets/hot-update-public.pem");
 
 /// 12-byte ASN.1 DER SubjectPublicKeyInfo header for RFC 8410 Ed25519 (`OID 1.3.101.112`).
 pub const ED25519_SPKI_PREFIX: [u8; 12] = [

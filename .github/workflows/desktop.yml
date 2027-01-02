@@ -16,7 +16,6 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
-      - "clients/desktop/**"
       - "tools/publish_download_manifest.py"
       - "tools/mcp-app/**"
       - "tests/test_rust_phase4_desktop.py"
@@ -45,7 +44,7 @@ jobs:
           tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
           checks = {
               "package.json": json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"],
-              "clients/desktop/package.json": json.loads(pathlib.Path("clients/desktop/package.json").read_text(encoding="utf-8"))["version"],
+              "frontend/package.json": json.loads(pathlib.Path("frontend/package.json").read_text(encoding="utf-8"))["version"],
               "crates/pensieve-desktop/tauri.conf.json": json.loads(pathlib.Path("crates/pensieve-desktop/tauri.conf.json").read_text(encoding="utf-8"))["version"],
           }
           cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")

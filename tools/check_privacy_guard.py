@@ -42,19 +42,8 @@ ALLOWED_RFC1918_IPS: frozenset[str] = frozenset(
     }
 )
 
-# Explicit synthetic fake API keys used only in Electron `safeStorage` encryption unit tests.
-ALLOWED_SYNTHETIC_SK_KEYS_BY_FILE: dict[str, frozenset[str]] = {
-    "clients/desktop/test/model-settings.test.cjs": frozenset(
-        f"sk-{suffix}"
-        for suffix in (
-            "cloud-main-secret",
-            "decision-env-key",
-            "decision-only-key",
-            "deep-secret-999",
-            "synthetic-test-key",
-        )
-    )
-}
+# Explicit synthetic fake API keys allowlisted per tracked test file (currently empty).
+ALLOWED_SYNTHETIC_SK_KEYS_BY_FILE: dict[str, frozenset[str]] = {}
 
 _MACOS_PATH_RE = re.compile(r"(?i)(?<![A-Z]:)/Users/([A-Za-z0-9._-]+)")
 _LINUX_PATH_RE = re.compile(r"/home/([A-Za-z0-9._-]+)")

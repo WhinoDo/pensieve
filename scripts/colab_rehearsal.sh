@@ -69,7 +69,7 @@ audit_archive_privacy() {
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     case "$line" in
-      .env.example|*/.env.example|clients/desktop/hot-update-public.pem)
+      .env.example|*/.env.example|crates/pensieve-desktop/assets/hot-update-public.pem)
         continue
         ;;
       .env|.env.*|*/.env|*/.env.*|.local/*|*/.local/*|*.db|*.db-shm|*.db-wal|*.sqlite|*.sqlite3|*.pem|*.key|*runs.json)

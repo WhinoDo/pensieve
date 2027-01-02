@@ -117,11 +117,9 @@ jobs:
           python -m pytest tests/test_rust_storage_engine.py tests/test_rust_phase2_server_e2e.py tests/test_rust_phase3_thinking_and_agent_e2e.py -q --tb=short
 
   node-and-frontend:
-    name: Node Core, Pi Runtime, Frontend & Desktop Unit Tests
+    name: Node Core, Pi Runtime, Subwindow Assets & Frontend Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,11 +131,11 @@ jobs:
         run: |
           npm ci --prefix agent-runtime --ignore-scripts
           npm ci --prefix frontend
-          npm ci --prefix clients/desktop
-      - name: Run shared core & signal framework tests
+      - name: Run shared core, signal framework & desktop subwindow asset tests
         run: |
           node tests/test-core.mjs
           node tests/test-framework.mjs
+          node tests/test-desktop-subwindows.mjs
       - name: Run Pi agent-runtime unit tests
         run: npm test --prefix agent-runtime
       - name: Run frontend strict typecheck, zero-any check, unit tests & production builds
@@ -146,5 +144,3 @@ jobs:
           npm test --prefix frontend
           npm run build --prefix frontend
           npm run build:mcp-app --prefix frontend -- --outDir "${RUNNER_TEMP:-/tmp}/pensieve-mcp-app-ci"
-      - name: Run desktop main-process & IPC unit tests
-        run: npm test --prefix clients/desktop

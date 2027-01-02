@@ -32,7 +32,7 @@ and `--headless-daemon` (ZERO GUI windows opened, ZERO macOS Keychain access, 10
      `local/pensieve.db` diaries -> preserves diaries in-place and reports `needs_key_rebind == True`
      while retaining `baseUrl` and `model`.
 5. Ed25519 SPKI signed update manifest & Cloudflare mirror verification:
-   - Verifying `keyId` of `clients/desktop/hot-update-public.pem` byte-for-byte,
+   - Verifying `keyId` of `crates/pensieve-desktop/assets/hot-update-public.pem` byte-for-byte,
    - Generating an Ed25519 keypair, signing a canonical manifest, verifying acceptance,
    - Tampering 1 byte of `version`, `sha256`, and `signature` and asserting rejection,
    - Downgrade rejection (`0.2.13` vs `0.2.14`),
@@ -327,11 +327,17 @@ def _compute_pem_key_id(pem_text: str) -> str:
 
 
 def _generate_node_ed25519_keypair() -> dict[str, str]:
-    hot_js = REPO_ROOT / "clients" / "desktop" / "hot-update.js"
-    script = (
-        f"const h = require({json.dumps(str(hot_js))});"
-        "console.log(JSON.stringify(h.generateHotUpdateKeyPair()));"
-    )
+    script = """
+const crypto = require('node:crypto');
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+const der = publicKey.export({ type: 'spki', format: 'der' });
+const keyId = crypto.createHash('sha256').update(der).digest('hex').slice(0, 16);
+console.log(JSON.stringify({
+  keyId,
+  publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+}));
+"""
     out = subprocess.check_output(
         ["node", "-e", script],
         cwd=REPO_ROOT,
@@ -342,13 +348,31 @@ def _generate_node_ed25519_keypair() -> dict[str, str]:
     return json.loads(out.strip())
 
 
-def _sign_manifest_via_hot_update_js(unsigned: dict[str, Any], private_key_pem: str) -> dict[str, Any]:
-    hot_js = REPO_ROOT / "clients" / "desktop" / "hot-update.js"
-    script = (
-        f"const h = require({json.dumps(str(hot_js))});"
-        "const input = JSON.parse(process.argv[1]);"
-        "console.log(JSON.stringify(h.signHotUpdateManifest(input.manifest, input.priv)));"
-    )
+def _sign_manifest_ed25519(unsigned: dict[str, Any], private_key_pem: str) -> dict[str, Any]:
+    script = """
+const crypto = require('node:crypto');
+function canonicalize(v) {
+  if (v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+    return JSON.stringify(v);
+  }
+  if (Array.isArray(v)) {
+    return '[' + v.map(canonicalize).join(',') + ']';
+  }
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(v[k])).join(',') + '}';
+}
+const input = JSON.parse(process.argv[1]);
+const privKey = crypto.createPrivateKey(input.priv);
+const pubDer = crypto.createPublicKey(privKey).export({ type: 'spki', format: 'der' });
+const keyId = crypto.createHash('sha256').update(pubDer).digest('hex').slice(0, 16);
+const payload = {};
+for (const [k, v] of Object.entries(input.manifest)) {
+  if (k !== 'signature') payload[k] = v;
+}
+payload.keyId = keyId;
+const sig = crypto.sign(null, Buffer.from(canonicalize(payload), 'utf8'), privKey).toString('base64');
+console.log(JSON.stringify({ ...payload, signature: sig }));
+"""
     payload = json.dumps({"manifest": unsigned, "priv": private_key_pem})
     out = subprocess.check_output(
         ["node", "-e", script, payload],
@@ -894,7 +918,7 @@ def test_ed25519_signed_update_manifest_and_cloudflare_mirror_verification(
     desktop_binary: Path,
     tmp_path: Path,
 ) -> None:
-    pem_path = REPO_ROOT / "clients" / "desktop" / "hot-update-public.pem"
+    pem_path = REPO_ROOT / "crates" / "pensieve-desktop" / "assets" / "hot-update-public.pem"
     expected_embedded_key_id = _compute_pem_key_id(pem_path.read_text(encoding="utf-8"))
 
     kp = _generate_node_ed25519_keypair()
@@ -920,11 +944,11 @@ def test_ed25519_signed_update_manifest_and_cloudflare_mirror_verification(
             }
         },
     }
-    signed_manifest = _sign_manifest_via_hot_update_js(unsigned_manifest, test_priv_pem)
+    signed_manifest = _sign_manifest_ed25519(unsigned_manifest, test_priv_pem)
 
     user_data = tmp_path / "userdata-updater"
     with running_headless_desktop(desktop_binary, user_data) as daemon:
-        # 1. Verify embedded public key ID matches clients/desktop/hot-update-public.pem byte-for-byte
+        # 1. Verify embedded public key ID matches crates/pensieve-desktop/assets/hot-update-public.pem byte-for-byte
         assert daemon.handshake["embedded_update_key_id"] == expected_embedded_key_id
 
         # 2. Valid Ed25519 signed manifest is accepted
@@ -992,7 +1016,7 @@ def test_ed25519_signed_update_manifest_and_cloudflare_mirror_verification(
 
         # 6. Downgrade rejection (`0.2.13` vs `0.2.14`)
         downgrade_unsigned = {**unsigned_manifest, "version": "0.2.13", "tagName": "v0.2.13"}
-        downgrade_signed = _sign_manifest_via_hot_update_js(downgrade_unsigned, test_priv_pem)
+        downgrade_signed = _sign_manifest_ed25519(downgrade_unsigned, test_priv_pem)
         res_downgrade = daemon.rpc(
             {
                 "cmd": "verify_update_manifest",
